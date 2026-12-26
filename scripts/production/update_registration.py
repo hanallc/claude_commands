@@ -3857,7 +3857,7 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
 def review_sent_question(record: QuestionRecord, scope: QuestionScope,
                          action: Literal["answer", "feedback", "question", "read", "mark-important"], words: str,
                          new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof
-                         = reply_tokens.MINT_REPLY_PROOF, *, read_by: str = "nate") -> None:
+                         = reply_tokens.MINT_REPLY_PROOF, *, read_by: str = "nate", superseded: str = "") -> None:
     """Apply the user's action to the exact sent question under its locks."""
     with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
         current = current_open_question(record, "mark-important" if action == "mark-important" else "answer")
@@ -3872,6 +3872,8 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
         now = now.astimezone(timezone.utc)
         pending = current.item.pop("followup", None)
         events = review_events.decode(current.item.get("review_log", ""))
+        if superseded:
+            events = review_events.append(events, review_events.ReviewLog(now, "nate", superseded))
         if pending is not None:
             events = review_events.append(events, review_events.ReviewLog(now, "nate", "Superseded followup: " + pending["text"]))
         if action == "question":

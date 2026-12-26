@@ -684,10 +684,12 @@ def sent_question_action(item: review_items.ReviewItem, record: update_registrat
         with update_registration.outstanding_lock(update_registration.outstanding_path(scope)):
             if verify_revision is not None:
                 _ = verify_revision()
-            if item.state == review_items.ReviewState.WAITING:
-                record_superseded(item, action, scope=scope)
-            update_registration.review_sent_question(record, scope, action, words,
-                                                    scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF)
+            superseded = superseded_words(action) if item.state == review_items.ReviewState.WAITING else ""
+            proof = scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF
+            update_registration.review_sent_question(record, scope, action, words, proof, superseded=superseded)
+        if superseded:
+            with review_items.after_store_write(item.key):
+                log_superseded(item, superseded, scope=scope)
 
     delivery = save_delivery(page, record.owner, lambda _key: save(), status, change_page.NoQuestion())
     return delivery, {'answer': words, 'question': 'question sent', 'feedback': 'feedback sent'}[action]

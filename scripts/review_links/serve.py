@@ -3766,12 +3766,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if browser_signed or self.signed_review_save(fields):
                 from scripts.review_links.answer_sources import filed_question_row
 
-                root = cast(ReviewLinksServer, self.server).review_cache.root
-                target = review_items.read_reply_target(root, key, staff.snapshot())
-                if isinstance(target.source, review_items.QuestionSource):
-                    row = filed_question_row(target.source.record)
-                    if row is not None:
-                        the_list.recover_item_answers(row)
+                members = staff.snapshot()
+                if key.startswith("question/"):
+                    _, owner, filename = key.split("/", 2)
+                    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", owner) or filename != Path(filename).name:
+                        return
+                    record = update_registration.read_filed_staff_question(
+                        staff.StaffId(owner), filename, members, use_default_on_folder_error=True)
+                    if not isinstance(record, update_registration.QuestionRecord):
+                        return
+                else:
+                    root = cast(ReviewLinksServer, self.server).review_cache.root
+                    target = review_items.read_reply_target(root, key, members)
+                    if not isinstance(target.source, review_items.QuestionSource):
+                        return
+                    record = target.source.record
+                row = filed_question_row(record)
+                if row is not None:
+                    the_list.recover_item_answers(row)
         except Exception as error:
             print(f"review-links found work recovery: {error}", file=sys.stderr)
 

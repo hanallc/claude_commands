@@ -3249,8 +3249,6 @@ const until=async(test,message)=>{
         folder = list_records.folder(keeper)
         list_settings.write_model(folder, list_settings.Model.NEW)
         record = case.file_refusal(case.fixture.unit)
-        key = review_items.question_record_key(record)
-        identity = record.path.stem
         other = case.file_refusal(case.fixture.unit, "other", command="mv draft saved")
         choice = list_records.FoundWorkAnswer.START
         write = record_store.NumberedRecords.write
@@ -3268,27 +3266,44 @@ const until=async(test,message)=>{
                 _ = the_list.answer_question(keeper, parent, question.question_id, choice, "Use Studio.", "start")
             return folder / f".found-work-{parent}-{question.question_id}"
 
+        fields = update_registration.OutstandingItem(since="2026-11-12T12:00", text="Choose the layout",
+                                                     question="Which layout?", asked_by=case.fixture.unit.id, review_id="Q1")
+        moved = update_registration.QuestionRecord(folder / "L9.md", record.owner, case.fixture.unit.id, fields,
+                                                   "open", source_name="Q1.md")
         unrelated = interrupt_answer(other.path.stem)
         saved = unrelated.read_bytes()
-        claim = interrupt_answer(identity)
-        before = set(folder.glob("L*.md"))
-        pending = cast(dict[str, object], json.loads(claim.read_bytes()))
-        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
-        self.addCleanup(cache.close)
-        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
-              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
-            body = case.refusal_answer(cache.get(), key, "Keep the draft.")
-            status, reply = self.post(review_page.PAGE_PATH, body)
-            self.assertEqual(status, 200, reply)
-        self.assertEqual(unrelated.read_bytes(), saved)
-        parent = list_records.load(keeper, identity)
-        self.assertIs(parent.state, list_records.ItemState.CLOSED)
-        child, = set(folder.glob("L*.md")) - before
-        answer = parent.agent_questions[0].status
-        assert isinstance(answer, list_records.AgentQuestionAnswer)
-        self.assertEqual((answer.answer, answer.words, answer.number), (choice, "Use Studio.", pending["number"]))
-        self.assertEqual(child.stem, f"L{answer.number}")
-        self.assertFalse(claim.exists())
+        for target in (record, moved):
+            if target is moved:
+                answer_sources.create_question(moved, staff.snapshot())
+            identity = target.path.stem
+            key = review_items.question_record_key(target)
+            claim = interrupt_answer(identity)
+            before = set(folder.glob("L*.md"))
+            pending = cast(dict[str, object], json.loads(claim.read_bytes()))
+            cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+            self.addCleanup(cache.close)
+            with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+                  patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
+                if target is record:
+                    path = review_page.PAGE_PATH
+                    body = case.refusal_answer(cache.get(), key, "Keep the draft.")
+                else:
+                    path = "/console/changes.html"
+                    browser = change_browser.page_at(self.root, path)
+                    route = change_browser.question_route(target, staff.snapshot())
+                    body = urlencode({"row": key, "token": change_browser.row_token(browser, key),
+                                      "question_revision": route.signature, "outcome": "answer", "feedback": "Keep it."})
+                status, reply = self.post(path, body)
+                self.assertEqual(status, 200, reply)
+            self.assertEqual(unrelated.read_bytes(), saved)
+            parent = list_records.load(keeper, identity)
+            self.assertIs(parent.state, list_records.ItemState.CLOSED)
+            child, = set(folder.glob("L*.md")) - before
+            answer = parent.agent_questions[0].status
+            assert isinstance(answer, list_records.AgentQuestionAnswer)
+            self.assertEqual((answer.answer, answer.words, answer.number), (choice, "Use Studio.", pending["number"]))
+            self.assertEqual(child.stem, f"L{answer.number}")
+            self.assertFalse(claim.exists())
 
     def test_refusal_answer_saves_when_the_index_folder_is_unwritable(self) -> None:
         case = self.review_fixture()
