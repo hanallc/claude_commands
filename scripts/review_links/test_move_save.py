@@ -238,9 +238,9 @@ class MoveSaveTests(unittest.TestCase):
                 window.effort("medium")
                 window.account("claude2")
 
-            # The window opens with the account that the picker selects.
-            for change, target in ((lambda: window.effort("medium"), {"profile": "claude:opus:medium", "account": "claude1"}),
-                                   (lambda: window.model("fable"), {"profile": "claude:fable:medium", "account": "claude1"}),
+            # A change of model or effort keeps the member's current account.
+            for change, target in ((lambda: window.effort("medium"), {"profile": "claude:opus:medium", "account": "claude3"}),
+                                   (lambda: window.model("fable"), {"profile": "claude:fable:medium", "account": "claude3"}),
                                    (lambda: window.account("claude2"), {"account": "claude2"}),
                                    (effort_and_account, {"profile": "claude:opus:medium", "account": "claude2"})):
                 with self.subTest(target=target):

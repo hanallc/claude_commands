@@ -784,7 +784,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                             self.assertEqual(moves.read_tracked_move(old.progress.batch_id), old)
                             self.assertIn("Not moved.", case.moves_window())
                         else:
-                            case.check_settled(old, "codex2")
+                            case.check_settled(old, "codex2", hold)
                             self.assertNotIn("Not moved.", case.moves_window())
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(f"{source.id}: not started: The worker ", result.stdout)
@@ -980,15 +980,14 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 _ = staff.set_hold(source.id, hold)
             self.check_resume_changes_the_program(source, family)
 
-    def check_resume_changes_the_program(self, source: staff.StaffRow, family: staff.NativeFamily, reference: str = "", *,
-                                         finished: bool = False) -> None:
-        """Resume the worker, and prove that it runs its task on this program. The normal start of a `finished` switch prints no session."""
+    def check_resume_changes_the_program(self, source: staff.StaffRow, family: staff.NativeFamily, reference: str = "") -> None:
+        """Resume the worker, and prove that it runs its task on this program."""
         line = progress_history.dispatch_delivery(worker_panes.worker_pass(self.current(source), self.fixture.run_dir)).line
         code, output, errors = self.resume(reference or source.name)
         current = self.current(source)
         self.assertEqual(code, 0, errors)
         self.assertNotIn(source.name, errors)
-        self.assertEqual(f"{current.current_session}: {family.capitalize()} is up on " in output, not finished, output)
+        self.assertIn(f"{current.current_session}: {family.capitalize()} is up on ", output)
         self.assertIn(f"{source.name}: restored under ", output)
         self.assertEqual(models_registry.member_family(current), family)
         self.assertFalse(moves.has_open_family_switch(source.id))
@@ -1670,7 +1669,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
                 self.assertIn('data-move-stage="running">1</b> running', page)
             return
-        self.check_shown_as_moved(shown)
+        self.check_shown_as_moved(shown, idle=True)
         self.assertTrue(state.kept_stopped)
         if found == "stopped pane on the target":
             self.assertEqual(outcome, accounts.SessionMoveRefused(source.id, f"already on {account}", 0))
@@ -1804,10 +1803,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             yield
         move.assert_called_once()
 
-    def check_shown_as_moved(self, shown: moves.MoveProgress) -> None:
+    def check_shown_as_moved(self, shown: moves.MoveProgress, *, idle: bool = False) -> None:
         """Prove that the card and the Moves window tell the move of the one stopped worker, and count no running worker."""
         for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
-            self.assertIn(">showrunner/director/writer moved.<", page)
+            text = (f"has no task now. Its next task starts on {shown.target}." if idle
+                    else f"is paused. Its next start uses {shown.target}.")
+            self.assertIn(f">showrunner/director/writer {text}<", page)
             self.assertNotIn("</b> running", page)
             self.assertNotIn("attention", page)
 
@@ -1962,7 +1963,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertIn("1 worker needs attention", self.moves_window())
         return record
 
-    def check_settled(self, failed: moves.TrackedMove, account: str) -> None:
+    def check_settled(self, failed: moves.TrackedMove, account: str, hold: staff.Paused | staff.Exited = HOLDS[0]) -> None:
         """Prove that the failed first row of a move shows as moved, and that the record stays the same."""
         row, *others = failed.progress.members
         state = row.state
@@ -1971,9 +1972,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         window = accounts_page.moves_dialog((moves.read_tracked_move(failed.progress.batch_id).progress,), timezone.utc)
         # The line is for a worker on the target of the row. The page counts a worker on another account as elsewhere.
         elsewhere = int(failed.progress.target != account)
-        self.assertEqual((window.count(f">{row.member.name} moved.<"), window.count("</b> elsewhere"), window.count("</b> running")),
+        status = "paused" if isinstance(hold, staff.Paused) else "exited"
+        line = f">{row.member.name} is {status}. Its next start uses {account}.<"
+        self.assertEqual((window.count(line), window.count("</b> elsewhere"), window.count("</b> running")),
                          (1 - elsewhere, elsewhere, int(bool(others))))
-        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True, kept_stopped=True))
+        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True,
+                                                   kept_stopped=True, stopped_state=status))
         self.assertEqual(moves.read_tracked_move(failed.progress.batch_id),
                          replace(failed, progress=replace(failed.progress, members=(moved, *others))))
 
@@ -2017,7 +2021,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 # A Codex worker uses the account of the workers role, so the move saves no account of its own.
                 self.assertEqual(moves.member_pin(source.id, moves.member_group(source), test_member=False),
                                  moves.FollowMemberGroup() if family == "codex" else note_file.NumberedAccountLabel("claude", 2))
-                case.check_settled(old, f"{family}2")
+                case.check_settled(old, f"{family}2", hold)
 
     def test_a_group_move_finishes_the_claim_when_the_task_ends_during_admission(self) -> None:
         source = self.worker("claude")
@@ -2669,8 +2673,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                         if not isinstance(hold, staff.Active):
                             self.assertIn(f"To finish it, run `agents resume {source.id}`.", refusal)
                         case.check_resume_changes_the_program(
-                            source, "codex" if second == "codex" else "claude", source.id,
-                            finished=at in ("end_live_switch", "finish_member_move") and isinstance(hold, staff.Exited))
+                            source, "codex" if second == "codex" else "claude", source.id)
                     self.assertEqual(case.fixture.world.stops.count(str(source.current_session)), 0 if at in (
                         "fence_switch_owner", "after the fence", "stop") and isinstance(hold, staff.Exited) else 1)
 
@@ -2821,9 +2824,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertIn(f"The worker is paused and stays stopped. Run `agents resume {source.id}`", printed.getvalue())
             self.assertEqual(moves.read_member_move_claims(source.id), claims)
             with patch.object(quota_state, "no_worker_mode", return_value=True):
-                code, output, _ = self.resume(source.id)
+                code, output, errors = self.resume(source.id)
         self.assertEqual(code, int(ExitCode.REFUSED))
-        self.assertIn("not resumed: no-worker mode", output)
+        self.assertEqual(output, f"{source.name}: not resumed: no-worker mode\n")
+        self.assertNotIn("no-worker mode", errors)
         self.assertIsInstance(self.current(source).paused, staff.Paused)
         self.assertEqual(len(self.fixture.world.requests), launches)
 

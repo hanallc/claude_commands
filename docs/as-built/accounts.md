@@ -1173,9 +1173,13 @@ If the session still runs on the source account, the Moves window shows **Not mo
 A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
 If the pane state or the live account is unknown, the retry keeps the failure.
 After a move without a retry, `moves.settle_worker_move` checks that the move saved the target.
-If the session runs on that target, the function marks the older row as moved and counts the session as running.
-If the move confirms that the session stopped, the function marks the row as moved and sets `kept_stopped`.
-Otherwise, the older failure stays.
+If the move did not save the target, the older failure stays.
+If the move saved the target, the session state determines the result.
+
+- If the session runs on the target, the function marks the older row as moved and clears `stopped_state`. The session counts as running.
+- If the session stopped, the function marks the row as moved and saves both `kept_stopped` and `stopped_state`.
+- If the session runs elsewhere or the move cannot confirm its state, the older failure stays.
+
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
@@ -1954,9 +1958,16 @@ The page counts each member once. It uses the latest member timestamp across all
 A later observation on the same account preserves the resume message receipt.
 The card and dialog read the delivery result from the saved move record.
 They count each running session once, whether the receipt arrives on time or late.
-A worker that the move kept stopped on the target of the row is not in the running count or the bar. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one.
-The number of members in the heading includes this worker.
-A saved result without `kept_stopped` counts as running.
+The running count and the bar exclude workers that the move kept stopped on the target account.
+The card and the dialog use the saved `stopped_state` and the target account of the row.
+
+- `<worker> has no task now. Its next task starts on <account>.`
+- `<worker> is paused. Its next start uses <account>.`
+- `<worker> is exited. Its next start uses <account>.`
+
+For an older result with `kept_stopped` and no state, both views show `<worker> moved.`
+The heading includes all members, even workers that stayed stopped.
+A successful move on the target counts as running only when the row lacks `kept_stopped`.
 Only an unknown delivery result adds a message to the attention table.
 
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
@@ -2003,6 +2014,15 @@ At zero, the browser removes the entry and removes the card if no entries remain
 
 Accounts and `?view=move-form` show the same Role profiles table.
 Select **Move** beside a member to change its account, model or effort.
+**Move** opens the current member or role settings with **Now**.
+A failure or pending message opens the window only when the message is a button.
+**Save** closes an unchanged member or live role window without a request.
+If the current account of a running Codex worker has no capacity, **Save** needs a selection.
+On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.
+The message beside **Next** of the workers opens the **Next** window.
+If you select the target of an open member move, the browser reuses its request ID and preview ID.
+**Retry removal** repeats the removal. **Next** keeps its queued target.
+If a failed save opens the same window again, the window keeps your changes.
 A live member moves immediately. The move does not wait for the running step.
 **Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).

@@ -697,17 +697,48 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
     machine = stop_resume.member_machine(parent)
     if machine and not unit_retirement.unit_machine_is_local(machine):
         return _resume_on(row, machine, options)
-    from scripts.production import worker
-
-    # The restore checks no-worker mode and the holds. Then it ends the pause or the exit, and starts the worker.
-    code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
-    if code == worker.ExitCode.OK:
+    report = worker.RestoreReport()
+    # The remote command returns only stdout, including diagnostics that Herdr prints during restore.
+    stream = sys.stdout if options.here else sys.stderr
+    try:
+        with redirect_stderr(stream):
+            code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END, report=report)
+    except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound, UnknownAccountName, UnreadableAccount,
+            herdr_types.HerdrFailure) as error:
+        print(f"{row.name}: {moves.move_failure_reason(str(error))}", file=stream)
+        return 2
+    if row.id in report.already_reported:
+        return int(code)
+    if row.id in report.failures:
+        text = moves.move_failure_reason(report.failures[row.id][1])
+    elif report.run_failures:
+        text = moves.move_failure_reason(next(iter(report.run_failures.values())))
+    elif row.id in report.skipped:
+        text = moves.move_failure_reason(report.skipped[row.id])
+    elif row.id in report.running:
+        opened = report.running[row.id]
+        home = opened.row.home
+        label = ""
+        backend = staff.backend(opened.row)
+        if isinstance(home, staff.SessionHome):
+            codex = isinstance(backend, staff.CodexBackend)
+            label = accounts.codex_home_label(home.path) if codex else accounts.claude_config_label(home.path)
+        program = ""
+        if not isinstance(note_file.parse_account_label(label), note_file.NumberedAccountLabel):
+            label = "unknown account"
+            if isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend)):
+                program = backend.family.capitalize()
+        up = stop_resume.ClaudeUp(opened.row.current_session, opened.pane, label, report.elapsed[row.id])
+        text = f"restored under {parent.name}, {stop_resume.claude_up_line(up, program=program)}"
+    else:
+        code = worker.ExitCode.UNCERTAIN
+        text = worker_panes.WorkerNotObserved.CURRENT.value
+    if code == worker.ExitCode.OK and staff.is_paused_or_exited(row):
         current = staff.initial_snapshot().by_id(row.id)
-        if (staff.is_paused_or_exited(row) and current is not None
-                and (current.paused, current.exited) == (row.paused, row.exited)):
+        if current is not None and (current.paused, current.exited) == (row.paused, row.exited):
             # The worker needed no start, so its pause or its exit is still there.
             _ = staff.resume(str(row.id))
-        print(f"{row.name}: restored under {parent.name}")
+    print(f"{row.name}: {text}", file=stream if code and text != worker.NO_WORKER_RESUME else sys.stdout)
     return int(code)
 
 
@@ -748,7 +779,8 @@ def _resume_on(row: staff.StaffRow, machine: str, options: CommandLine) -> int:
         print(f"{row.name}: cannot reach {machine} to resume the session", file=sys.stderr)
         return 1
     if output:
-        print(output)
+        failure = code and base_kind(row.kind) == "worker" and not output.endswith(f"{row.name}: {worker.NO_WORKER_RESUME}")
+        print(output, file=sys.stderr if failure else sys.stdout)
     elif code:
         print(f"{row.name}: resume failed on {machine} (status {code})", file=sys.stderr)
     return code

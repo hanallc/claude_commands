@@ -488,7 +488,7 @@ def link_html(markup: str, links: TextLinks, location: ItemLinkLocation) -> str:
         return markup
     parts: list[str] = []
     end = 0
-    tags = _tag_references(markup) if links.tags else iter(())
+    tags = _tag_references(markup)
     references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
     for reference in references:
         # The exact tag precedes its shorter alternative at the same position.

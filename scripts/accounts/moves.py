@@ -1726,6 +1726,7 @@ class MemberMoved:
     later: bool = False
     # The worker is paused or exited, or it has no work, and the move did not start it.
     kept_stopped: bool = False
+    stopped_state: str = ""
 
 
 @dataclass(frozen=True)
@@ -1735,6 +1736,7 @@ class MemberAlreadyOnTarget:
     target: str
     # The worker is paused or exited, or it has no work, and the move did not start it.
     kept_stopped: bool = False
+    stopped_state: str = ""
 
 
 class MoveFailureKind(Enum):
@@ -2882,12 +2884,15 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
             raise ValueError("invalid late resume")
         late = LateResume(identity, move_id, text)
     kept_stopped = fields.get("kept_stopped") is True
+    saved = fields.get("stopped_state")
+    stopped_state = saved if kept_stopped and isinstance(saved, str) and saved in ("paused", "exited", "no task") else ""
     result: MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         result = MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                             destination, later=fields.get("later") is True, kept_stopped=kept_stopped)
+                             destination, later=fields.get("later") is True, kept_stopped=kept_stopped,
+                             stopped_state=stopped_state)
     elif state == "already on target" and isinstance(destination, str):
-        result = MemberAlreadyOnTarget(ended, duration, destination, kept_stopped)
+        result = MemberAlreadyOnTarget(ended, duration, destination, kept_stopped, stopped_state)
     elif state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
@@ -2928,6 +2933,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
     if isinstance(state, (MemberMoved, MemberAlreadyOnTarget)) and state.kept_stopped:
         fields["kept_stopped"] = True
+        if state.stopped_state:
+            fields["stopped_state"] = state.stopped_state
     if isinstance(state, MemberMoved):
         return fields | {"state": "moved", "recovered_holder": state.recovered_holder} | (
             {"later": True} if state.later else {})
@@ -3462,6 +3469,14 @@ def _move_staff() -> dict[str, staff.StaffRow]:
     return {str(row.id): row for row in rows}
 
 
+def worker_hold_state(reference: str) -> str:
+    """An unconfirmed move records only that the worker stayed stopped."""
+    row = _move_staff().get(reference)
+    if row is None or not staff.is_paused_or_exited(row):
+        return ""
+    return "paused" if isinstance(row.paused, staff.Paused) else "exited"
+
+
 def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
     """The move did not finish this row, and its staff row names the target account."""
     return (_unfinished_row(row) and isinstance(row.state, MemberMoveFailed)
@@ -3469,7 +3484,7 @@ def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
 
 
 def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime],
-                      stopped: Collection[str]) -> MoveProgress:
+                      stopped: Mapping[str, str]) -> MoveProgress:
     """A member that the move did not finish shows as moved when its staff row names the target.
 
     A Codex worker can have the target account before the refusal, so it needs a start after the refusal.
@@ -3484,7 +3499,8 @@ def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex
                 and (not isinstance(state.target, str) or not state.target.startswith("codex")
                      or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)):
             row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True,
-                                                 kept_stopped=row.member.reference in stopped))
+                                                 kept_stopped=row.member.reference in stopped,
+                                                 stopped_state=stopped.get(row.member.reference, "")))
         members.append(row)
     return replace(progress, members=tuple(members))
 
@@ -3608,6 +3624,7 @@ def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -
     kept_stopped = result.running_account is WorkerSession.STOPPED
     if not kept_stopped and result.running_account != target:
         return
+    stopped_state = result.stopped_state if kept_stopped else ""
     moved_at = datetime.now(timezone.utc)
     directory = _progress_folder()
     try:
@@ -3624,14 +3641,15 @@ def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -
                 progress = record.progress
                 newest[progress.retry_of if progress.retry_of in records else progress.batch_id] = record
             for record in newest.values():
-                _settle_failed_row(record, reference, target, moved_at, kept_stopped)
+                _settle_failed_row(record, reference, target, moved_at, kept_stopped, stopped_state)
     except FileNotFoundError:
         pass  # No move has a record.
     except (OSError, ValueError, RecursionError) as error:
         print(f"moves: {reference}: could not settle a failed move ({type(error).__name__})", file=sys.stderr)
 
 
-def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime, kept_stopped: bool) -> None:
+def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime, kept_stopped: bool,
+                       stopped_state: str) -> None:
     """Change one saved row. The caller holds the progress lock."""
     members = list(record.progress.members)
     for index, row in enumerate(visible_move_progress(record).members):
@@ -3639,7 +3657,7 @@ def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_a
         if row.member.reference == reference and isinstance(state, MemberMoveFailed) and state.ended <= moved_at:
             # Discard the message from the failed move.
             members[index] = replace(row, state=MemberMoved(state.ended, state.elapsed, target=move_destination(target), later=True,
-                                                            kept_stopped=kept_stopped),
+                                                            kept_stopped=kept_stopped, stopped_state=stopped_state),
                                      resume_message=None, resume_command="", late_resume=None)
     if tuple(members) != record.progress.members:
         _write_move_progress(replace(record, progress=replace(record.progress, members=tuple(members))),
@@ -3784,7 +3802,8 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
         starts = _codex_starts({row.member.reference for index in local_indexes for row in records[index].members
                                 if _names_target(row, homes) and homes[row.member.reference].startswith("codex")})
         proved = {member: homes[member] for member in starts}
-        stopped = {identity for identity, row in owners.items() if staff.must_stay_stopped(row)}
+        stopped = {identity: "paused" if isinstance(row.paused, staff.Paused) else "exited"
+                   for identity, row in owners.items() if staff.must_stay_stopped(row)}
         for index in local_indexes:
             original, progress = tracked[index], records[index]
             records[index] = _settle_held_rows(progress, homes, starts, stopped)
@@ -4194,7 +4213,8 @@ def recorded_move_retry_observations(history: Sequence[MoveProgress]) -> dict[tu
     for batch_id, row, ended, target in failed:
         success = successes.get((row.member.reference, target))
         checks[batch_id, row.member.reference] = (
-            MoveRetryObservation(MoveRetryRefusal.LATER_SUCCESS, kept_stopped=success.kept_stopped)
+            MoveRetryObservation(MoveRetryRefusal.LATER_SUCCESS, kept_stopped=success.kept_stopped,
+                                 stopped_state=success.stopped_state)
             if success is not None and success.ended > ended else MoveRetryObservation(MoveRetryAllowed()))
     return checks
 
@@ -4210,6 +4230,7 @@ class MoveRetryObservation:
     succeeded_at: datetime | None = None
     # The last success kept the worker stopped.
     kept_stopped: bool = False
+    stopped_state: str = ""
 
 
 def local_move_retry_observations(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
@@ -4261,7 +4282,8 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
             else:
                 check = MoveRetryAllowed()
             checks[candidate] = (MoveRetryObservation(check, running) if success is None
-                                 else MoveRetryObservation(check, running, success.ended, success.kept_stopped))
+                                 else MoveRetryObservation(check, running, success.ended, success.kept_stopped,
+                                                           success.stopped_state))
         except (OSError, ValueError, staff.StaffRefused):
             checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
     return checks

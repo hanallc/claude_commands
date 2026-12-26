@@ -1,6 +1,7 @@
 """Test that the item reads of the user run before the start jobs of a restarted server."""
 from __future__ import annotations
 
+import json
 import math
 import os
 import queue
@@ -18,8 +19,8 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import list_records, staff
-from scripts.review_links import review_page, review_submissions, serve, start_order, studio_page
+from scripts.production import list_records, staff, the_list
+from scripts.review_links import change_page, item_details, list_page, review_page, review_submissions, send_hold, serve, start_order, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.start_order import StartJob, StartOrder
@@ -111,6 +112,43 @@ class StartOrderTests(unittest.TestCase):
         for waiting in turns.waiting.values():
             self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
         return turns
+
+    def test_recovery_waits_for_quiet_without_a_job_turn(self) -> None:
+        def recover(order: StartOrder, started: threading.Event) -> bool:
+            started.set()
+            return order.wait_quiet()
+
+        with limits(0.05, NEVER), ThreadPoolExecutor(max_workers=1) as worker:
+            for release in ("no hold", "quiet", "Review", "Studio", "stop"):
+                with self.subTest(release=release):
+                    order = StartOrder()
+                    started = threading.Event()
+
+                    if release != "no hold":
+                        order.hold()
+                    try:
+                        with order.item_read():
+                            result = worker.submit(recover, order, started)
+                            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                            if release == "quiet":
+                                with self.assertRaises(TimeoutError):
+                                    _ = result.result(start_order.QUIET_SECONDS * 2)
+                            elif release != "no hold":
+                                self.assertFalse(result.done())
+                            if release == "Review":
+                                order.need(StartJob.REVIEW)
+                            elif release == "Studio":
+                                order.need(StartJob.STUDIO)
+                            elif release == "stop":
+                                order.stop()
+                            if release != "quiet":
+                                self.assertEqual(result.result(TEST_HANG_GUARD_SECS), release != "stop")
+                            ended = time.monotonic()
+                        if release == "quiet":
+                            self.assertTrue(result.result(TEST_HANG_GUARD_SECS))
+                            self.assertGreaterEqual(time.monotonic(), ended + start_order.QUIET_SECONDS)
+                    finally:
+                        order.stop()
 
     def test_the_jobs_run_in_order_after_a_quiet_time(self) -> None:
         with limits(0.05, NEVER):
@@ -206,6 +244,43 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
         self.assertTrue(self.turns.ended.empty())
 
+    def test_start_prepares_folder_links_before_the_first_detail(self) -> None:
+        ready = threading.Event()
+        prepare = serve.ReviewLinksServer.prepare_list_links
+        links: dict[Path, object] = {}
+
+        def load(server: serve.ReviewLinksServer) -> None:
+            # A restart discards the links of the previous process.
+            links.clear()
+            prepare(server)
+            ready.set()
+
+        with (patch.object(list_page, "_published_links", links),
+              patch.object(serve.ReviewLinksServer, "prepare_list_links", load), self.restarted() as server):
+            self.assertTrue(ready.wait(TEST_HANG_GUARD_SECS))
+            with patch.object(the_list, "_folder_rows", side_effect=AssertionError("detail rescanned the folder")):
+                detail = server.item_detail_build(self.item_key)
+                self.assertIsInstance(detail, item_details.ItemDetail)
+
+            keeper = staff.StaffId(self.item_key.partition("/")[0])
+            folder = list_records.list_folder_identity(keeper)
+            load_lock = threading.Lock()
+            with ThreadPoolExecutor(max_workers=1) as worker, patch.object(list_page, "_folder_loads", {folder: load_lock}):
+                with load_lock:
+                    current = worker.submit(list_page.ListLinks.loaded, keeper)
+                    self.assertEqual(current.result(TEST_HANG_GUARD_SECS).keeper, keeper)
+
+    def observe_recovery(self) -> threading.Event:
+        recovered = threading.Event()
+        recover = change_page.recover_pending
+
+        def resume(status: change_page.DeliveryStatus, *, stopping: Callable[[], bool]) -> None:
+            recover(status, stopping=stopping)
+            recovered.set()
+
+        _ = self.enterContext(patch.object(change_page, "recover_pending", resume))
+        return recovered
+
     def test_an_item_read_runs_before_each_job(self) -> None:
         reading, release = threading.Event(), threading.Event()
         load = list_records.load
@@ -217,7 +292,8 @@ class RestartedServerTests(ReviewLinksServerFixture):
             return load(keeper, identity)
 
         path = studio_page.PAGE_PATH + "?" + urlencode({"item": self.item_key, "detail": "1"})
-        with self.restarted():
+        recovered = self.observe_recovery()
+        with self.restarted() as server:
             self.wait_for_all_jobs()
             statuses: list[int] = []
             with patch.object(list_records, "load", held):
@@ -225,6 +301,8 @@ class RestartedServerTests(ReviewLinksServerFixture):
                 reader.start()
                 try:
                     self.assertTrue(reading.wait(TEST_HANG_GUARD_SECS))
+                    self.assertTrue(server.delivery_status.startup_recovery_pending.is_set())
+                    self.assertFalse(recovered.is_set())
                     self.assertTrue(self.turns.ended.empty())
                 finally:
                     # The end of the read is the event that starts the jobs.
@@ -232,6 +310,7 @@ class RestartedServerTests(ReviewLinksServerFixture):
                     release.set()
                     reader.join(TEST_HANG_GUARD_SECS)
             self.assertEqual(statuses, [200])
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual([self.turns.next() for _ in StartJob], [(job, True) for job in StartJob])
 
     def test_a_review_visit_starts_the_review_build_at_once(self) -> None:
@@ -251,6 +330,31 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
             self.assertTrue(self.turns.ended.empty())
+
+    def test_a_pending_save_result_starts_delivery_recovery(self) -> None:
+        hold = send_hold.new_hold_id()
+        folder = self.root / send_hold.HOLD_FOLDER
+        folder.mkdir(exist_ok=True)
+        reply = send_hold.HeldResponse(200, "application/json", b'{"review_save_record": true}')
+        _ = (folder / f"{hold}.json").write_text(json.dumps(send_hold.released_file(reply)))
+        owner = staff.StaffId(self.item_key.partition("/")[0])
+        source = self.root / "feedback.md"
+        page = change_page.ReviewMessagePage(source, self.root, (source.stem,), "", {
+            "saved": True, "source": str(source), "owner": owner, "message": "Check the layout."})
+        delivery = self.server.delivery_status.begin(page, source.stem, "verdict", recipients=(owner,))
+        self.server.review_attempts.prepare_delivery(hold, serve.SavedReviewAttempt(
+            True, hold, delivery, serve.SavedReviewDelivery(source, source.stem), serve.ReviewDeliveryInProgress(hold)))
+        recovered = self.observe_recovery()
+        path = f"{send_hold.HOLD_PATH}/{hold}"
+        with patch.object(change_page, "send_to_staff", return_value="sent") as send, self.restarted() as server:
+            self.wait_for_all_jobs()
+            self.assertTrue(server.delivery_status.startup_recovery_pending.is_set())
+            self.assertEqual(self.request(path).status, 202)
+            self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+            send.assert_called_once()
+            result = self.request(path)
+            self.assertEqual((result.status, json.loads(result.body)), (200, {"words_saved": True, "hold": hold}))
 
     def test_the_snapshot_sweep_waits_for_its_turn(self) -> None:
         # The last server can still sweep, and only the sweep of the next server counts.
@@ -307,8 +411,12 @@ class RestartedServerTests(ReviewLinksServerFixture):
                              [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
 
     def test_a_server_stop_ends_each_wait(self) -> None:
-        with self.restarted():
-            self.wait_for_all_jobs()
+        with patch.object(change_page, "recover_pending", wraps=change_page.recover_pending) as recover:
+            with self.restarted() as server:
+                self.wait_for_all_jobs()
+                self.assertTrue(server.delivery_status.startup_recovery_pending.is_set())
+            recover.assert_not_called()
+            self.assertFalse(server.delivery_status.startup_recovery_pending.is_set())
         self.assertEqual({self.turns.next() for _ in StartJob}, {(job, False) for job in StartJob})
 
 

@@ -788,7 +788,7 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
     from scripts.production import promotion as publication
     from scripts.production.merge_checkpoint import (
         PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-        promote_local_checkout,
+        promote_local_checkout, publish_review_after_promotion,
     )
 
     state = checkout_ready(production)
@@ -812,9 +812,10 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                 report("push", "held", str(conflict))
             raise LifecycleStop("push", "held", "incoming tree conflicts with live production files")
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
-        if git(production.checkout, "merge-base", "--is-ancestor", "origin/main", tip).returncode:
+        old_main = checked(production.checkout, "main", "rev-parse", "origin/main")
+        if git(production.checkout, "merge-base", "--is-ancestor", old_main, tip).returncode:
             raise LifecycleStop("main", "held", f"origin/main has commits absent from {tip}")
-        report("main", "ok", f"origin/main is behind {tip}")
+        report("main", "ok", f"origin/main is {'at' if old_main == tip else 'behind'} {tip}")
         promotion = production_doc.promotion_from_doc(lines)
         approval: publication.PromotionApproval
         if no_ci:
@@ -862,6 +863,14 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
             raise LifecycleStop("push", "failed", str(error)) from error
         except Stop as error:
             raise LifecycleStop(error.step, error.state, error.detail) from error
+    try:
+        merges = checked(production.checkout, "change review", "rev-list", "--reverse", "--first-parent",
+                         "--merges", f"{old_main}..{published.sha}", "--").splitlines()
+        publish_review_after_promotion(production, published=merges)
+    except Stop as error:
+        state = "main already contains" if old_main == published.sha else "main moved to"
+        raise LifecycleStop("change review", "failed",
+                            f"{state} {published.sha}. Run the same command again to repeat the scan. {error.detail}") from error
     return published.sha
 
 

@@ -10,7 +10,6 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
 from functools import partial
-from pathlib import Path
 from typing import Literal, NamedTuple
 
 from scripts.for_you.action import ActionListItem
@@ -19,7 +18,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, pasted_image, review_items, staff_names, unapplied_saves
+from scripts.review_links import card_links, change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, pasted_image, review_items, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -115,10 +114,7 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     tags = the_list.known_tags() if any(True for text in texts for _ in item_links.reference_tags(text)) else frozenset[str]()
     if not numbers and not tags:
         return item_links.NO_ITEM_TARGETS
-    aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_references(numbers, aliases=aliases)
-    found = (item_links.item_target(keeper, item) for keeper, item in items)
-    return item_links.LinkTargets(item_links.item_link_targets(found, members, folder_aliases=aliases), tags)
+    return item_links.LinkTargets(card_links.named_items(numbers, members), tags)
 
 
 def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:
