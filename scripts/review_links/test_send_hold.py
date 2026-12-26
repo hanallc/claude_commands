@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lib import atomic_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
@@ -781,6 +782,18 @@ class HoldsTests(unittest.TestCase):
             _ = holds.hold("/review", {}, b"words", 0, request_id=key)
         self.assertEqual((path.read_text(), replays.sent), ("not json", []))
 
+    def test_a_press_over_a_damaged_file_runs_after_a_failed_folder_sync(self) -> None:
+        key, replays = "1" * 24, Replays()
+        self.folder.mkdir(parents=True)
+        _ = (self.folder / f"{key}.json").write_text("not json")
+        holds = Holds(self.folder, replays, check=lambda path, headers, body, key: send_hold.NotDone())
+        with contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(atomic_file, "sync_folder", side_effect=OSError("No sync.")), self.assertRaises(send_hold.StoreError):
+                _ = holds.hold("/review", {}, b"words", 0, request_id=key)
+            _ = holds.hold("/review", {}, b"words", 0, request_id=key)
+        self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+        self.assertEqual(len(replays.sent), 1)
+
     def test_a_post_over_a_damaged_file_waits_for_the_running_save_of_its_item(self) -> None:
         started, finish, bodies = threading.Event(), threading.Event(), list[bytes]()
 
@@ -812,7 +825,8 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(holds.damaged_files(), {})
         for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}'),
                              ("3" * 24, b'{"state": "pending", "body": "d29yZHM="}'),
-                             ("4" * 24, b'{"state": "applying", "body": "d29yZHM="}')):
+                             ("4" * 24, b'{"state": "applying", "body": "d29yZHM="}'), ("5" * 24, b'{"state": "released"}'),
+                             ("6" * 24, b'{"state": "released", "status": 200, "body": "d29y"')):
             with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
                 path = self.folder / f"{key}.json"
                 _ = path.write_bytes(content)

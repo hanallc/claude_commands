@@ -696,6 +696,8 @@ class Holds:
                     raise ValueError("Invalid deadline or headers.")
                 return saved
             elif saved["state"] in ("released", "confirmed", "undone", "closing"):
+                if saved["state"] == "released":
+                    _ = _refused(saved), base64.b64decode(saved["body"], validate=True)
                 return saved
         except FileNotFoundError:
             return NoHold.ABSENT
@@ -961,7 +963,8 @@ class Holds:
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
                 if self._matches_request(existing, path, body, digest):
-                    if active is None and existing["state"] == "pending":
+                    if active is None and (existing["state"] == "pending" or existing["state"] == "applying"):
+                        # The write replaced the file, but its first request failed before the timer started.
                         try:
                             sync_folder(self._folder)
                         except OSError as error:

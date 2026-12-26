@@ -959,14 +959,17 @@ async function resume(id,pressedAt){
 (async()=>{
  const id='c'.repeat(24),key='console-save:'+id;
  localStorage.setItem(key,JSON.stringify({key,id,hold:id,path:'/answer?item=7',body:'words=Keep',headers:[],
-  stored:true,timeout:3000,pressedAt:Date.now()}));
+  stored:true,timeout:3000,pressedAt:Date.now(),keepRefusal:true}));
  const response=await heldFetch.resume(id);
- document.body.dataset.result=JSON.stringify([response.status,await response.json()]);
+ document.body.dataset.result=JSON.stringify([response.status,await response.json(),
+  saveOutbox.takeRefusals('/answer?item=7').map(row=>[row.body,row.response.status])]);
 })();
 </script>"""
         self.completed.add("c" * 24)
-        for confirmed, expected in ((self.confirmed_reply, [200, {"saved": True}]),
-                                    ('{"hold_state":"confirmed"}', [503, {"reason": save_outbox.UNCONFIRMED_SAVE}])):
+        cases: tuple[tuple[str, list[object]], ...] = (
+            (self.confirmed_reply, [200, {"saved": True}, []]),
+            ('{"hold_state":"confirmed"}', [503, {"reason": save_outbox.UNCONFIRMED_SAVE}, [["words=Keep", 503]]]))
+        for confirmed, expected in cases:
             self.confirmed_reply = confirmed
             with self.subTest(confirmed=confirmed), self.browser.page(self.origin + "/resume", 1000, 760):
                 self.until("document.body?.dataset.result && !localStorage.length")

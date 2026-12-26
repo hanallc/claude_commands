@@ -668,6 +668,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     # The page can confirm the result before this read.
                     reply = cast(dict[str, object], saved["result"])
                     if reply.get("hold_state") == "confirmed":
+                        self.assertEqual(saved["status"], 404, saved)
                         reply = cast(dict[str, object], reply["reply"])
                     else:
                         self.assertEqual(saved["status"], 200, saved)

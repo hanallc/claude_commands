@@ -419,10 +419,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return reply ? new Response(reply.body,reply) : Response.json({reason:UNCONFIRMED_SAVE},{status:503});
  }
  // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
- function storeRefusal(entry){
+ function storeRefusal(entry,reply){
   const stored=read(entry.key);
-  if(!entry.stored || !stored || stored===unavailable || stored.final) return;
-  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:entry.final}));}catch{}
+  if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
+  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply}));}catch{}
+ }
+ async function replyFields(response){
+  return {status:response.status,headers:[...response.headers],
+   body:response.body===null ? null : await response.clone().text()};
  }
  function takeRefusals(path){
   let keys;
@@ -441,6 +445,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(!proof){
     mark(entry);
     const reply=saved(entry);
+    // Nothing proves the save, so a page that did not wait for this reply gets the words back.
+    if(!finalReply(entry)) storeRefusal(entry,await replyFields(reply));
     if(!entry.pictures?.length) remove(entry);
     else{
      entry.accepted=true;
@@ -464,10 +470,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
    return response;
   }
   entry.delay=Math.max(0,Date.now()-entry.pressedAt);
-  entry.final={status:response.status,headers:[...response.headers],
-   body:response.body===null ? null : await response.clone().text()};
+  entry.final=await replyFields(response);
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(!response.ok && outcome!=='undone') storeRefusal(entry,entry.final);
   update(entry);
   void confirm(entry,returned);
   return response;
