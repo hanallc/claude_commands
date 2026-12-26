@@ -7829,6 +7829,17 @@ window.fetch=()=>new Promise(resolve=>{
         pending = change_review.review_snapshot(page.review_list).pending
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
 
+    def picture_repository(self, main_message: str) -> Path:
+        repo = self.root / "pictures-repo"
+        repo.mkdir()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
+        _ = self.enterContext(patch.object(worktree_records, "main_checkout_for_word", return_value=repo))
+        for arguments in (("init", "-q", "-b", "main"), ("commit", "--allow-empty", "-qm", main_message),
+                          ("update-ref", "refs/remotes/origin/main", "HEAD")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        return repo
+
     def test_unclaimed_change_images(self) -> None:
         from scripts.review_links import images
 
@@ -7836,6 +7847,7 @@ window.fetch=()=>new Promise(resolve=>{
         pictures = root / image_store.CHANGE_FOLDER
         detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
             registered_fixture_image(root) for _ in range(9))
+        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {unused}")
         for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
             os.utime(pictures / identity, (1, 1))
         os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
@@ -7862,7 +7874,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
         owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
                   replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
-        _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
@@ -7873,6 +7885,23 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(output.getvalue().splitlines(), [
             "0 of 9 picture folders have no name and are older than 14 days"])
 
+        first, second, planned = (registered_fixture_image(root) for _ in range(3))
+        for identity in (first, second, planned):
+            os.utime(pictures / identity, (1, 1))
+        message = (f"Work in progress\n\nChange-Review: First | Open | Read | item L1 | image {first}\n"
+                   f"Change-Review: Second | Open | Read | item L2 | image {second}")
+        for arguments in (("checkout", "-qb", "topic"), ("commit", "--allow-empty", "-qm", message),
+                          ("checkout", "-q", "main")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        plans = root / ".change-publication"
+        plans.mkdir()
+        _ = (plans / "pending.json").write_text(json.dumps({"image": planned}))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 12 picture folders have no name and are older than 14 days"])
+
     def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
         from scripts.review_links import images
 
@@ -7882,8 +7911,20 @@ window.fetch=()=>new Promise(resolve=>{
         _ = listing.write_text(change_review.BODY)
         pictures = self.root / "reviews" / image_store.CHANGE_FOLDER
         pictures.mkdir()
+        repo = self.picture_repository("Start")
+        main = repo / ".git/refs/remotes/origin/main"
+        plan = pictures.parent / ".change-publication/pending.json"
+        plan.parent.mkdir()
+        _ = plan.write_text("{}")
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{listing}`\n")
+        owner = replace(OWNER, doc=staff.WrappedDoc(local_machine(), doc))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
         state = self.root / "state"
         for fault, path, replacement in (
+                ("unreadable repository", main, "none"), ("missing production document", doc, "none"),
+                ("unreadable saved plan", plan, "broken"),
                 ("missing List root", state, "none"), ("empty List", state, "folder"),
                 ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
                 ("no review list", listing, "none"), ("unreadable review list", listing, "broken"),
@@ -7907,6 +7948,8 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertEqual(code, 1)
                 self.assertEqual(output.getvalue(), "")
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                if path in (main, doc, plan):
+                    self.assertIn(str(repo if path == main else path), errors.getvalue())
 
     def test_stop_interrupts_the_list_scan(self) -> None:
         _ = self.add("Read the first item")

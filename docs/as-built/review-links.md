@@ -6710,33 +6710,39 @@ The accept loop still expires Review receipts, page captures and send holds itse
 
 The sweep skips `change-images/` at any age. It deletes no change picture.
 
-Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list old pictures that no item or review row names.
-This command only reads. A save can name a picture after the first read.
-Before removal, read the names a second time under `change_review.image_reference_lock`.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list old pictures that no source names.
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
 Keep the lock and remove only pictures that still have no name.
 
-The command takes no lock. It counts real picture folders with names that match `image_store.IDENTITY`.
+The command counts real picture folders with names that match `image_store.IDENTITY`.
 It skips symlinks. It prints the count of unclaimed folders older than `change_image_unclaimed_days` and the total count.
 It prints the counts even for zero matches. Then it prints each full path in name order.
 
-These sources can name a picture.
+The command checks these sources in order, even when no picture qualifies.
 
-- A pending review row.
-- A reviewed row with or without an Item.
-- The saved text of an open or closed List item. This text includes its changes.
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
 
-The review rows come from each list in the review folder and from each list that a showrunner's document names.
-A named list with no file has no row yet, so the command skips it.
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
 
-The command checks all sources even when no picture qualifies.
 It returns 1 with one line on stderr and nothing on stdout for these errors.
 
 - The picture folder is missing, is a symlink or cannot be read.
 - The command cannot read a candidate folder. It skips a folder that disappears during the read.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
 - The List root is missing, the scan finds no item or the command cannot read an item.
 - The review folder is missing or contains no review list.
 - A review list is not a regular file, cannot be read or is in a missing folder.
-- The staff list or a showrunner's document cannot be read.
+- The command cannot read the staff record or a production document.
+- A local live or wrapped production document is missing or is not a file.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.
