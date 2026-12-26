@@ -578,6 +578,15 @@ def work_questions(item_questions: tuple[question_record.Question, ...], convers
     return tuple(question for question in item_questions if question.question_id in ids)
 
 
+def replacement_refusal(conversation: Conversation | None, key: str) -> str:
+    """Name the open List question that replaces the request of a card. Give no text when nate asked no later question."""
+    replaced = work_questions(project_questions((), conversation), conversation, key)
+    if not replaced:
+        return ""
+    waiting = " or ".join(question.question_id for question in replaced if question.answer is None)
+    return "This request has a replacement." + (f" Answer question {waiting}." if waiting else "")
+
+
 def project_questions(
     saved: tuple[question_record.Question, ...], conversation: Conversation | None,
 ) -> tuple[question_record.Question, ...]:

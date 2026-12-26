@@ -13,6 +13,7 @@ from scripts.aws_target import machines
 from scripts.lib import conf
 from scripts.build_targets import target_config
 if TYPE_CHECKING:
+    from scripts.lib import build_folders
     from scripts.production import staff
 
 
@@ -26,6 +27,13 @@ def gpu_trial_build_folder() -> Path:
     from scripts.lib import build_folders  # Most readers of this module need no build folder.
 
     return build_folders.unit_folder("claude", ".aws")
+
+
+def gpu_trial_target(name: str) -> build_folders.BuildFolderSpec:
+    from scripts.lib import build_folders
+
+    return build_folders.BuildFolderSpec(kind="target", parent=gpu_trial_build_folder(),
+                                        purpose=name, suffix_length=0)
 
 
 @dataclass(frozen=True)

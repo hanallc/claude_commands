@@ -39,6 +39,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from io import BufferedIOBase, BytesIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import BinaryIO, Literal, NamedTuple, cast, override
 from weakref import finalize, ref
 from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
@@ -74,6 +75,7 @@ from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
+from scripts.review_links.item_details import ScreenshotFailure, UnavailableScreenshot
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_fault, save_log, settings_zone
@@ -440,6 +442,10 @@ def _capture_markup(base: str, snapshot: str, dark: bool) -> str:
             f'{_LAYOUT_CAPTURE}</script>')
 
 
+class UnusableScreenshot(OSError):
+    """Firefox finished without a usable PNG."""
+
+
 def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.LivePageCapture) -> bytes:
     """Render the live snapshot at its original viewport size."""
     request = capture.request
@@ -453,11 +459,14 @@ def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.Live
         output = profile.folder / "page.png"
         run_process_group([firefox, "--headless", "--no-remote", "--profile", str(profile.folder),
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
-                          timeout=15, pass_fds=(profile.lock,)).check_returncode()
-        with output.open("rb") as stream:
-            image = stream.read(limit + 1)
+                          timeout=PAGE_CAPTURE_FIREFOX_SECONDS, pass_fds=(profile.lock,)).check_returncode()
+        try:
+            with output.open("rb") as stream:
+                image = stream.read(limit + 1)
+        except OSError as error:
+            raise UnusableScreenshot("Firefox did not return a readable PNG.") from error
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > limit:
-        raise OSError("Firefox did not return a PNG within the attachment limit.")
+        raise UnusableScreenshot("Firefox did not return a PNG within the attachment limit.")
     return image
 
 
@@ -474,6 +483,7 @@ def page_capture_failure(error: OSError | subprocess.SubprocessError) -> str:
             return type(error).__name__
 
 
+PAGE_CAPTURE_FIREFOX_SECONDS = 15
 PAGE_CAPTURE_TTL_SECONDS = 600
 PAGE_CAPTURE_PREVIEW_SECONDS = 20
 PAGE_CAPTURE_FOLDER = ".review-link-page-captures"
@@ -522,14 +532,19 @@ class CaptureReservation(Enum):
 class PageCapture:
     expires: float
     state: (PageCapturePending | PageCaptureToResume | PageCaptureForSavedItem
-            | new_item_dialog.PageScreenshot | new_item_dialog.FiledPageScreenshot | UnavailableBoundCapture)
+            | new_item_dialog.PageScreenshot | new_item_dialog.FiledPageScreenshot | UnavailableScreenshot)
     target: (new_item_dialog.ScopedSubmissionKey
              | new_item_dialog.NoBoundCaptureTarget) = new_item_dialog.NoBoundCaptureTarget.UNBOUND
     completed: threading.Event = field(default_factory=threading.Event)
+    sent: bool = False
     filing: bool = False
     discard_after_filing: bool = False
     attaching: bool = False
     filed_image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
+
+
+def capture_evidence_key(target: new_item_dialog.ScopedSubmissionKey) -> str:
+    return f"investigation/{target.recipient_id}/{target.item_id}"
 
 
 class PageCaptures:
@@ -537,6 +552,7 @@ class PageCaptures:
         self._folder: Path = folder
         self._lock: threading.Lock = threading.Lock()
         self._sessions: dict[str, PageCapture] = {}
+        self._failures: dict[str, UnavailableScreenshot] = {}
         self._restore()
 
     def _restore(self) -> None:
@@ -564,7 +580,7 @@ class PageCaptures:
                             and not now < cast(float, expires) <= now + PAGE_CAPTURE_TTL_SECONDS):
                         raise ValueError("Expired capture record.")
                     state: (PageCaptureToResume | new_item_dialog.PageScreenshot
-                            | new_item_dialog.FiledPageScreenshot | UnavailableBoundCapture)
+                            | new_item_dialog.FiledPageScreenshot | UnavailableScreenshot)
                     match values.get("kind"):
                         case "pending":
                             request = new_item_dialog.read_page_capture(
@@ -588,11 +604,18 @@ class PageCaptures:
                             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                                 raise ValueError("Invalid screenshot digest.")
                             state = new_item_dialog.FiledPageScreenshot(digest)
-                        case "unavailable" if isinstance(target, str):
-                            state = UnavailableBoundCapture.UNAVAILABLE
+                        case "unavailable" if isinstance(target, str) or values.get("sent") is True:
+                            seconds = values.get("seconds", 0)
+                            try:
+                                cause = ScreenshotFailure(values.get("cause", ""))
+                            except ValueError:
+                                cause = ScreenshotFailure.UNKNOWN
+                            if cause is ScreenshotFailure.TIMEOUT and (type(seconds) is not int or seconds <= 0):
+                                cause = ScreenshotFailure.UNKNOWN
+                            state = UnavailableScreenshot(cause, seconds if type(seconds) is int else 0)
                         case _:
                             raise ValueError("Invalid capture state.")
-                capture = PageCapture(cast(float, expires), state)
+                capture = PageCapture(cast(float, expires), state, sent=values.get("sent") is True)
                 if values.get("filed") and isinstance(state, new_item_dialog.PageScreenshot):
                     capture.filed_image = state
                     capture.state = new_item_dialog.FiledPageScreenshot(state.digest)
@@ -601,6 +624,9 @@ class PageCaptures:
                 if not isinstance(state, PageCaptureToResume):
                     capture.completed.set()
                 self._sessions[path.name] = capture
+                if (isinstance(state, UnavailableScreenshot) and state.cause
+                        and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
+                    self._failures[capture_evidence_key(capture.target)] = state
             except conf.Unusable as error:
                 print(f"review-links page captures: {error}", file=sys.stderr)
             except (OSError, ValueError, RecursionError):
@@ -622,6 +648,8 @@ class PageCaptures:
             target = capture.target
             header["target"] = new_item_dialog.submission_key(
                 target.kind, target.recipient_id, target.item_id, target.request_id)
+        elif capture.sent:
+            header["sent"] = True
         payload = b""
         match state:
             case PageCapturePending(live) | PageCaptureToResume(live):
@@ -635,8 +663,13 @@ class PageCaptures:
                     payload = image.png
                 else:
                     header.update(kind="filed", digest=digest)
-            case UnavailableBoundCapture.UNAVAILABLE:
+            case UnavailableScreenshot(cause, seconds):
                 header.update(kind="unavailable")
+                if cause:
+                    header.update(cause=cause.value, seconds=seconds)
+                    if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
+                        # A render can still use the previous snapshot.
+                        self._failures = {**self._failures, capture_evidence_key(capture.target): state}
             case PageCaptureForSavedItem():
                 self._forget(key)
                 return
@@ -645,6 +678,22 @@ class PageCaptures:
             atomic_file.write_bytes_atomic(self._folder / key, json.dumps(header).encode() + b"\n" + payload, mode=0o600)
         except OSError as error:
             print(f"review-links page capture save: {error}", file=sys.stderr)
+
+    def failures(self) -> item_details.ScreenshotFailures:
+        with self._lock:
+            return MappingProxyType(self._failures)
+
+    def mark_sent(self, key: str) -> None:
+        """Keep a preview failure until Send supplies the saved target."""
+        with self._lock:
+            capture = self._active(key)
+            if capture is not None:
+                capture.sent = True
+
+    def shows_failures(self, detail: item_details.ItemDetail) -> bool:
+        with self._lock:
+            return all(self._failures.get(key, item_details.NO_SCREENSHOT_FAILURE) == outcome
+                       for key, outcome in detail.screenshots.items())
 
     def _remove(self, key: str) -> None:
         self._sessions.pop(key).completed.set()
@@ -677,12 +726,15 @@ class PageCaptures:
         with self._lock:
             self._expire()
             if key in self._sessions:
+                if isinstance(pending, PageCaptureToResume):
+                    self._sessions[key].sent = True
                 return CaptureReservation.PRESENT
             active = sum(1 for capture in self._sessions.values() if not isinstance(
-                capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableBoundCapture)))
+                capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableScreenshot)))
             if active >= limit:
                 return CaptureReservation.FULL
-            capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending)
+            capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending,
+                                                        sent=isinstance(pending, PageCaptureToResume))
             self._save(key, capture)
             return CaptureReservation.STARTED
 
@@ -711,17 +763,21 @@ class PageCaptures:
                 return capture.state
             return new_item_dialog.NO_PAGE_SCREENSHOT
 
-    def unavailable(self, key: str, target: new_item_dialog.ScopedSubmissionKey) -> None:
+    def unavailable(self, key: str, target: new_item_dialog.ScopedSubmissionKey,
+                    cause: ScreenshotFailure = ScreenshotFailure.UNKNOWN) -> None:
         """Keep the outcome when the committed capture cannot produce an image."""
         with self._lock:
             capture = self._sessions.get(key)
             if capture is None:
-                capture = self._sessions[key] = PageCapture(time.time(), UnavailableBoundCapture.UNAVAILABLE, target)
+                capture = self._sessions[key] = PageCapture(time.time(), UnavailableScreenshot(cause), target)
             elif capture.target in (target, new_item_dialog.NoBoundCaptureTarget.UNBOUND):
                 if isinstance(capture.state, new_item_dialog.FiledPageScreenshot):
                     return
+                if capture.target == target and isinstance(capture.state, UnavailableScreenshot):
+                    return
                 capture.target = target
-                capture.state = UnavailableBoundCapture.UNAVAILABLE
+                if not isinstance(capture.state, UnavailableScreenshot):
+                    capture.state = UnavailableScreenshot(cause)
             else:
                 raise record_store.SubmissionConflict("This screenshot belongs to another item.")
             capture.completed.set()
@@ -891,16 +947,16 @@ class PageCaptures:
                     capture.filing = False
                     self._save(key, capture)
 
-    def complete(self, key: str, image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot
+    def complete(self, key: str, image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot | UnavailableScreenshot
                  ) -> review_submissions.SavedSubmission | new_item_dialog.ScopedSubmissionKey | None:
         """Hold the finished image or return the item that needs it."""
         with self._lock:
             capture = self._active(key)
             if capture is None or not isinstance(capture.state, (PageCapturePending, PageCaptureForSavedItem)):
                 return None
-            if isinstance(image, new_item_dialog.NoPageScreenshot):
-                if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
-                    capture.state = UnavailableBoundCapture.UNAVAILABLE
+            if not isinstance(image, new_item_dialog.PageScreenshot):
+                if capture.sent or isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
+                    capture.state = image if isinstance(image, UnavailableScreenshot) else UnavailableScreenshot()
                     capture.completed.set()
                     self._save(key, capture)
                 elif capture.filing:
@@ -3550,8 +3606,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def _write_post[Result](self, action: Callable[[], Result]) -> Result:
         server = cast(ReviewLinksServer, self.server)
         try:
-            with reply_tokens.serving(server.store_folder):
-                return action()
+            return action()
         finally:
             self.answer_read = None
             server.clear_staff_snapshot()
@@ -4319,6 +4374,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {})
                 return
             has_capture_metadata = "defer_capture" in fields
+            stage_failure = ScreenshotFailure.UNKNOWN
             deferred: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT
             request: new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry | None = None
             refusal: record_store.SubmissionError | None = None
@@ -4361,9 +4417,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                     and review_submissions.DRAFT_ID.fullmatch(draft))
                             or not new_item_dialog.capture_key_matches_draft(key, draft)):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
+                    if valid_token:
+                        server.page_captures.mark_sent(key)
                     if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
-                        deferred = new_item_dialog.DeferredCaptureIntent(
-                            key, draft, server.stage_page_capture(key, page, fields["defer_capture"], limits=limits))
+                        staged, stage_failure = server.stage_page_capture(key, page, fields["defer_capture"], limits=limits)
+                        deferred = new_item_dialog.DeferredCaptureIntent(key, draft, staged)
+                elif key and valid_token:
+                    server.page_captures.mark_sent(key)
             except record_store.SubmissionError as error:
                 if not list_draft_id:
                     raise
@@ -4540,7 +4600,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except record_store.SubmissionError as error:
             self.json_response(400, {"error": str(error)})
             return
-        except (reply_tokens.UnavailableReplyToken, review_actions.SubmissionDeliveryPending) as error:
+        except (reply_tokens.UnavailableReplyWait, review_actions.SubmissionDeliveryPending) as error:
             print(f"review-links New item Send: {error}", file=sys.stderr)
             self.json_response(503, {"error": f"{error} Try Send again."})
             return
@@ -4583,7 +4643,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             finally:
                 if isinstance(details.capture_intent, new_item_dialog.DeferredCaptureIntent):
                     server.process_committed_capture(new_item_dialog.read_submission_key(saved.key), details.capture_intent,
-                                                     attached=review_submissions.PAGE_SCREENSHOT in details.images)
+                                                     attached=review_submissions.PAGE_SCREENSHOT in details.images,
+                                                     stage_failure=stage_failure)
 
     def scheduled_item_post(self, server: ReviewLinksServer, request: new_item_dialog.ScheduledSubmission) -> None:
         """File or recover a Scheduled item under the shared draft lock."""
@@ -6533,7 +6594,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         started = time.monotonic()
         try:
-            with server.list_store_access(), server.staff_read_scope():
+            with (server.list_store_access(), server.staff_read_scope(),
+                  item_details.screenshot_view(server.page_captures.failures())):
                 content = list_page.render_closed_rows(server.root, held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             print(f"review-links List closed rows: {error}", file=sys.stderr)
@@ -6579,7 +6641,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 (tag,) = fields.get("tag-removal", [])
                 tag_removal = list_page.TagRemoval(request, list_records.Tag(tag))
             staff_scope = nullcontext() if park_request else server.staff_read_scope()
-            with server.list_store_access(), staff_scope:
+            with server.list_store_access(), staff_scope, item_details.screenshot_view(server.page_captures.failures()):
                 current = list_page.saved_action_state(keeper, identity, status=server.delivery_status,
                                                        park_request=park_request, include_detail=True,
                                                        not_fixed_request=not_fixed_request,
@@ -6711,7 +6773,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 list_page.validate_held_action(body)
             if self.end_replaced_press(server, body, fields):
                 return
-            with server.list_store_access():
+            with server.list_store_access(), item_details.screenshot_view(server.page_captures.failures()):
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
                     review_records=server.list_review_records(), include_detail=True,
@@ -7022,7 +7084,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
             label = "answer" if "answer" in fields else "Go"
-            with server.list_store_access(), server.staff_save_scope():
+            with (server.list_store_access(), server.staff_save_scope(),
+                  item_details.screenshot_view(server.page_captures.failures())):
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    token_checked=token_checked, review_records=server.list_review_records())
         except (OSError, ValueError) as error:
@@ -8847,28 +8910,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 except Exception as error:
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
-            with reply_tokens.serving(self.store_folder):
-                try:
-                    self.send_holds.wait_for_recovery()
-                    if defer_moves:
-                        recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
-                    recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
-                    recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
-                    recover("held receipt", partial(receipt_alert.check_messages, self.delivery_status))
-                    recover("producer message", self.restore_action_words)
+            try:
+                self.send_holds.wait_for_recovery()
+                if defer_moves:
+                    recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
+                recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
+                recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
+                recover("held receipt", partial(receipt_alert.check_messages, self.delivery_status))
+                recover("producer message", self.restore_action_words)
 
-                    recover("stored question", partial(review_submissions.recover_stored_question_messages,
-                                                       self.delivery_status.root, stopping=stopping))
-                    recover("first message", partial(review_actions.recover_submission_deliveries,
-                                                     self.delivery_status, review_page.PAGE_PATH, stopping=stopping))
-                finally:
-                    self.delivery_status.startup_recovery_pending.clear()
-                # Recover Go first because its message includes the producer's next-step notice.
-                recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
-                recover("List feedback", partial(
-                    recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
-                    held=self.list_request_held))
-                recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
+                recover("stored question", partial(review_submissions.recover_stored_question_messages,
+                                                   self.delivery_status.root, stopping=stopping))
+                recover("first message", partial(review_actions.recover_submission_deliveries,
+                                                 self.delivery_status, review_page.PAGE_PATH, stopping=stopping))
+            finally:
+                self.delivery_status.startup_recovery_pending.clear()
+            # Recover Go first because its message includes the producer's next-step notice.
+            recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
+            recover("List feedback", partial(
+                recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
+                held=self.list_request_held))
+            recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
         startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
         startup_recovery.start()
         self._startup_workers.append(startup_recovery)
@@ -8939,7 +9001,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         def send() -> None:
             try:
-                with list_admission.operation(), reply_tokens.serving(self.store_folder):
+                with list_admission.operation():
                     _ = deliver()
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"review-links New item notices: {error}", file=sys.stderr)
@@ -9202,9 +9264,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         receipt_alert.check_saves(self.send_holds, stopped=False)
         receipt_alert.check_messages(self.delivery_status)
         self.retry_action_words()
-        with reply_tokens.serving(self.store_folder):
-            review_actions.retry_submission_deliveries(self.delivery_status, review_page.PAGE_PATH,
-                                                       stopping=self._stopping.is_set)
+        review_actions.retry_submission_deliveries(self.delivery_status, review_page.PAGE_PATH,
+                                                   stopping=self._stopping.is_set)
         with self._item_delivery_lock:
             notes, self._unapplied_retries = self._unapplied_retries, set()
         for note in notes:
@@ -9228,24 +9289,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
         sources = studio_cache.source_stamps()
         reviews: list_page.ImmediateReviewRecords
         if sources is not None and sources.inputs is not None:
+            screenshots = sources.inputs.screenshots
             held_unlinks = sources.inputs.held_unlinks
             publication = sources.inputs.publication
             reviews = list_page.LinkedReviewRead.FROM_DISK if publication is None else publication
         else:
+            screenshots = self.page_captures.failures()
             reviews = self.list_review_records()
             held_unlinks = self.send_holds.sequence_unlinks()
         if sources is not None and isinstance(reviews, review_page.ReviewCardRecords):
             reads = review_page.StudioReviewReads(ref(reviews))
             sources.reviews = reads.current
             reviews = replace(reviews, studio_reads=reads)
-        content = list_page.render(self.root, include_counts=live, defer_links=True,
-                                   status=self.delivery_status, query=query, request_token=self.new_item_token,
-                                   rows_from=list_page.StudioRows.PUBLISHED,
-                                   source_stamps=sources,
-                                   held_unlinks=held_unlinks,
-                                   review_records=(list_page.LinkedReviewRead.AFTER_RENDER
-                                                   if reviews is list_page.LinkedReviewRead.FROM_DISK
-                                                   else reviews))
+        with item_details.screenshot_view(screenshots):
+            content = list_page.render(self.root, include_counts=live, defer_links=True,
+                                       status=self.delivery_status, query=query, request_token=self.new_item_token,
+                                       rows_from=list_page.StudioRows.PUBLISHED,
+                                       source_stamps=sources,
+                                       held_unlinks=held_unlinks,
+                                       review_records=(list_page.LinkedReviewRead.AFTER_RENDER
+                                                       if reviews is list_page.LinkedReviewRead.FROM_DISK
+                                                       else reviews))
         return owned_document(content, "studio")
 
     def studio_build(self, query: str) -> bytes:
@@ -9265,7 +9329,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return linked_review_reads.LinkedReviewAnswer(b"", 503)
             if query != list_page.COUNTS_QUERY:
                 try:
-                    with self.list_store_access():
+                    with self.list_store_access(), item_details.screenshot_view(self.page_captures.failures()):
                         if query == list_page.CLOSED_REVIEWS_QUERY:
                             content = list_page.render_closed_review_updates(
                                 self.root, members, disk_cache=self.closed_review_cache)
@@ -9294,7 +9358,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             records = self.list_review_records()
             held_unlinks = self.send_holds.sequence_unlinks()
             item_details.end_step("kept records")
-            with form_nonce.recording() as forms:
+            with (form_nonce.recording() as forms,
+                  item_details.screenshot_view(self.page_captures.failures()) as screenshots):
                 body = list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item),
                                                     status=self.delivery_status, review_records=records,
                                                     held_unlinks=held_unlinks)
@@ -9303,7 +9368,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             body, forms,
             item_details.DetailSource.DISK if records is list_page.LinkedReviewRead.FROM_DISK
             else item_details.DetailSource.KEPT_RECORDS,
-            stamp, bool(review_page.review_detail_keys(item)), held_unlinks, steps)
+            stamp, bool(review_page.review_detail_keys(item)), held_unlinks, steps, screenshots.used)
 
     def kept_item_detail(self, key: str) -> item_details.ItemDetail | None:
         """Return the last detail of this item if it shows each save of the user."""
@@ -9313,7 +9378,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self.staff_read_scope():
             shows_saves = kept.answer.shows_saves(key, kept.started, self.studio_cache.readers.saved_at,
                                                   self.send_holds.sequence_unlinks())
-        return kept.answer if shows_saves else None
+        return kept.answer if shows_saves and self.page_captures.shows_failures(kept.answer) else None
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
@@ -9323,7 +9388,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             publication = records if isinstance(records, review_page.ReviewCardRecords) else None
             return studio_cache.StudioInputs(staff.snapshot(), user_zone(), repr((held_ids, record_store.list_view())),
                                              settings_page.theme(self.store_folder), publication is not None, publication,
-                                             held_unlinks=unlinks)
+                                             held_unlinks=unlinks, screenshots=self.page_captures.failures())
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -9346,24 +9411,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
         return True
 
     def stage_page_capture(self, key: str, page: str, value: object, *, limits: new_item_dialog.NewItemLimits
-                           ) -> new_item_dialog.PageCaptureRequest | new_item_dialog.UnavailableCapture:
+                           ) -> tuple[new_item_dialog.PageCaptureRequest | new_item_dialog.UnavailableCapture, ScreenshotFailure]:
         """Keep a pending document outside the native item before Send files it."""
         try:
             if isinstance(value, dict) and "document_gzip" not in value and "document" not in value:
                 legacy = new_item_dialog.read_page_capture(cast(object, value), limits=limits.capture)
                 if capture_matches_page(self.root, legacy.place, page):
-                    return legacy
+                    return legacy, ScreenshotFailure.UNKNOWN
             else:
                 capture = new_item_dialog.read_live_page_capture(cast(object, value), limits=limits.capture)
                 if capture_matches_page(self.root, capture.request.place, page):
-                    _ = self.page_captures.reserve(key, PageCaptureToResume(capture), limit=limits.active_captures)
-                    return capture.request
+                    reservation = self.page_captures.reserve(key, PageCaptureToResume(capture), limit=limits.active_captures)
+                    if reservation is CaptureReservation.FULL:
+                        return capture.request, ScreenshotFailure.FULL
+                    return capture.request, ScreenshotFailure.UNKNOWN
         except ValueError:
             pass
-        return new_item_dialog.UnavailableCapture.UNAVAILABLE
+        return new_item_dialog.UnavailableCapture.UNAVAILABLE, ScreenshotFailure.UNKNOWN
 
     def process_committed_capture(self, target: new_item_dialog.ScopedSubmissionKey,
-                                  intent: new_item_dialog.DeferredCaptureIntent, *, attached: bool) -> None:
+                                  intent: new_item_dialog.DeferredCaptureIntent, *, attached: bool,
+                                  stage_failure: ScreenshotFailure = ScreenshotFailure.UNKNOWN) -> None:
         """Process capture work after Send publishes and responds."""
         key, draft, request = intent.capture_key, intent.submitted_draft_id, intent.request
         try:
@@ -9379,7 +9447,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 case new_item_dialog.PageScreenshot() as image:
                     self.launch_bound_attachment(key, target, image)
                 case UnavailableBoundCapture.UNAVAILABLE:
-                    self.page_captures.unavailable(key, target)
+                    self.page_captures.unavailable(key, target, stage_failure)
                 case _:
                     self.resume_page_capture(key)
         except (OSError, ValueError, RuntimeError) as error:
@@ -9395,7 +9463,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if firefox and capture_page_key(self.root, capture.capture.request.place):
                 _ = self.launch_page_capture(key, firefox, capture.capture, queued=True)
             else:
-                _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
+                _ = self.page_captures.complete(key, UnavailableScreenshot(ScreenshotFailure.START))
 
     def image_read_status(self) -> ImageReadResult:
         with self._image_read_lock:
@@ -9472,13 +9540,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
         try:
             started = self.start_capture_worker("Page capture", partial(worker, key, firefox, base, capture))
         except (OSError, RuntimeError) as error:
+            print(f"review-links capture worker: {error}", file=sys.stderr)
+            started = False
+        if not started:
             if not queued:
                 self.capture_slot.release()
-            _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
-            print(f"review-links capture worker: {error}", file=sys.stderr)
-            return False
-        if not started and not queued:
-            self.capture_slot.release()
+            if not self._stopping.is_set():
+                _ = self.page_captures.complete(key, UnavailableScreenshot(ScreenshotFailure.START))
         return started
 
     def capture_queued_page(self, key: str, firefox: str, base: str,
@@ -9488,7 +9556,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             return
         if not self.capture_slot.acquire(timeout=PAGE_CAPTURE_TTL_SECONDS):
             if not self._stopping.is_set():
-                _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
+                _ = self.page_captures.complete(key, UnavailableScreenshot(ScreenshotFailure.QUEUE))
             return
         if self._stopping.is_set() or not self.page_captures.queued(key):
             self.capture_slot.release()
@@ -9496,7 +9564,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.capture_page(key, firefox, base, capture)
 
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
-        image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
+        image: new_item_dialog.PageScreenshot | UnavailableScreenshot = UnavailableScreenshot()
         render_query = f"token={secrets.token_urlsafe(24)}"
         started = time.monotonic()
         try:
@@ -9509,6 +9577,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
             png = page_screenshot(firefox, render_url, capture)
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
         except (OSError, subprocess.SubprocessError) as error:
+            if isinstance(error, subprocess.TimeoutExpired):
+                image = UnavailableScreenshot(ScreenshotFailure.TIMEOUT, int(error.timeout))
+            elif isinstance(error, UnusableScreenshot):
+                image = UnavailableScreenshot(ScreenshotFailure.OUTPUT)
+            else:
+                image = UnavailableScreenshot(ScreenshotFailure.FIREFOX)
             print(f"review-links page capture: no picture after {time.monotonic() - started:.1f} s: "
                   + page_capture_failure(error), file=sys.stderr)
         except conf.Unusable as error:
@@ -9748,7 +9822,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         list_page.clear_closed_alerts(self.store_folder)
         evidence = self.receipt_reader.prepare(self._stopping.is_set)
-        with reply_tokens.serving(self.store_folder), suppress(list_page.ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
+        with suppress(list_page.ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
             stopping = self._stopping.is_set
             list_page.recover_goes(self.store_folder, stopping=stopping, admit=admit)
             if not stopping():
@@ -9756,8 +9830,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                           stopping=stopping, admit=admit)
 
     def resend_questions(self) -> None:
-        with reply_tokens.serving(self.store_folder):
-            change_page.resend_questions(self.delivery_status, stopping=self._stopping.is_set)
+        change_page.resend_questions(self.delivery_status, stopping=self._stopping.is_set)
 
     def recover_alerts(self, retry_faults: bool) -> None:
         self.delivery_status.recover_deferred_alerts(stopping=self._stopping.is_set)
@@ -9855,8 +9928,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if (self.delivery_status.has_deferred_studio_notices()
                     and (self.studio_review_recovery is None or not self.studio_review_recovery.is_alive())):
                 def recover_studio_notices() -> None:
-                    with reply_tokens.serving(self.store_folder):
-                        change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
+                    change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
 
                 self.studio_review_recovery = self.recovery_thread("Studio review notice recovery", recover_studio_notices)
             if (change_review.deferred_verdict_commits(self.delivery_status.root)

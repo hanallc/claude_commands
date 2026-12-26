@@ -32,6 +32,7 @@ from scripts.review_links import (
     new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions, save_receipts, send_hold,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -213,15 +214,15 @@ class ListPageTests(ListPageFixture):
             status = change_page.DeliveryStatus(status.root)
             self.assertEqual(status.slots(page, "C2").question, question)
             with patch.object(change_review, "record_review_log", side_effect=OSError("stop after answer")):
-                self.assertTrue(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+                self.assertTrue(answer_as_owner(keys[1], "The first.", question.question_id, status))
             interrupted = list_records.load(MORTY.id, item.id)
             self.assertNotIn("Answer: The first.", item_changes.cells(interrupted, keys[1])["Review log"])
             status = change_page.DeliveryStatus(status.root)
-            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            self.assertFalse(answer_as_owner(keys[1], "The first.", question.question_id, status))
             saved = list_records.load(MORTY.id, item.id)
             events = review_events.decode(item_changes.cells(saved, keys[1])["Review log"])
             self.assertEqual([event.words for event in events if event.words.startswith("Answer:")], ["Answer: The first."])
-            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            self.assertFalse(answer_as_owner(keys[1], "The first.", question.question_id, status))
             change_page.recover_pending(status)
             self.assertFalse(status.slots(page, "C1").validation_requested)
             self.assertEqual(send.call_count, 2)
@@ -5315,7 +5316,7 @@ class ListPageTests(ListPageFixture):
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
         questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names,
-                                              answer_links=list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
+                                              answer_links=list_page.AnswerLinks(MORTY.id, list_page.ListLinks.empty(MORTY.id), 0))
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -5389,7 +5390,7 @@ class ListPageTests(ListPageFixture):
         self.assertIn(f'<td data-label="Next step">{step}</td>', row)
         self.assertEqual(row.count("<a "), 1)
         band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(),
-                                       links=lambda: list_page.NO_LINKS, definition=workflow.FIXED)
+                                       links=lambda: list_page.ListLinks.empty(MORTY.id), definition=workflow.FIXED)
         self.assertIn(f'<div class="list-top-next">{step}</div>', band)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), step)
@@ -5834,7 +5835,7 @@ class ListPageTests(ListPageFixture):
             list_records.QuestionItemKind.FROM_NATE, "submission/question/item-numbers"))
         self.assertEqual(list_page.linked_review_keys(question), ())
         self.assertEqual(list_page.review_summary(question, {}, NOW), "")
-        self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)),
+        self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.ListLinks.empty(MORTY.id), 0)),
                          "<div data-list-review-links></div>")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
         self.assertNotIn("Linked", log)

@@ -1876,7 +1876,8 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                     observed_home = _account_process_home(client, pane, applied_id, family)
                     if observed_home.resolve() != home.resolve():
                         raise ValueError("the destination native account is unproved")
-                    result["observed_profile"] = _account_pane_profile(client, pane, applied_id, family, observed_home)
+                    verify_live_pane_profile(client, pane, applied_id, settings_from_profile(item["profile"]))
+                    result["observed_profile"] = item["profile"]
                     result["observed_account"] = destination.label
                     result["status"], result["reason"] = "confirmed", ""
             except (OSError, ValueError, staff.StaffRefused, accounts.AccountsError, HerdrFailure) as error:
@@ -2280,7 +2281,8 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                         return result
                 moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                       expected.get("actual_account", ""))
-                if isinstance(moved, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
+                if (isinstance(moved, accounts.SessionIdlePaneClosed)
+                        or isinstance(moved, stop_results.WorkerKeptStopped) and moved.saved_account == expected["account"]):
                     save_idle_account_move(row.id)
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):
