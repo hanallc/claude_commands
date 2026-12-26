@@ -46,26 +46,64 @@ REAL_SEND_ROUTE = send._send  # pyright: ignore[reportPrivateUsage]
 
 
 class NativeHookEntryTests(unittest.TestCase):
+    def test_parent_forwards_exact_payload_before_project_imports(self) -> None:
+        payload = '  {"hook_event_name": "Stop", "session_id": "unknown-6397", "text": "π"}\n'
+        probe = """
+import runpy, subprocess, sys
+from contextlib import ExitStack
+from unittest.mock import patch
+
+spawn = subprocess.Popen
+def receive(command, **options):
+    assert command[2:] == ["--handle-hook"]
+    options["stdout"] = sys.stdout
+    return children.enter_context(spawn([sys.executable, "-c",
+        "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"], **options))
+
+sys.argv.pop(0)
+before = set(sys.modules)  # The test message guard loads its own modules at startup.
+with ExitStack() as children, patch.object(subprocess, "Popen", side_effect=receive) as start:
+    try:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    except SystemExit as exit:
+        assert exit.code == 0
+    start.assert_called_once()
+    loaded = [name for name in sys.modules.keys() - before if name.startswith("scripts.")]
+    assert not loaded, loaded
+"""
+        result = subprocess.run([sys.executable, "-c", probe, turn_end.__file__], input=payload.encode(),
+                                capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, payload.encode())
+
     def test_program_starts_and_refuses_a_bad_payload(self) -> None:
-        """A failed import prints a traceback in place of the last message, also an import inside the Stop handler."""
+        """The hook shows import errors and releases stderr before the handler runs."""
         scripts = Path(turn_end.__file__).resolve().parents[1]
+        command = [str(scripts / "lib/py"), str(scripts / "herdr/turn_end.py")]
         with TemporaryDirectory() as folder:
             home = Path(folder).resolve()
             job = home / "missing-job"
             environment = {"HOME": str(home), "PATH": os.environ["PATH"], "CLAUDE_PYTHON": sys.executable,
                            "STAFF_FILE": str(home / "staff.json"), "XDG_STATE_HOME": str(home / "state"),
                            "PYTHONDONTWRITEBYTECODE": "1", "DOCUMENT_JOB": str(job)}
-            for options, payload, message in (
-                ([], "not JSON", "Expecting value: line 1 column 1 (char 0)"),
-                (["--handle-hook"], json.dumps({"hook_event_name": "Stop"}),
-                 f"[Errno 2] No such file or directory: '{job / 'document-job.lock'}'"),
+            stop = json.dumps({"hook_event_name": "Stop"})
+            for options, payload, stderr in (
+                ([], "not JSON", "turn_end: Expecting value: line 1 column 1 (char 0)\n"),
+                (["--handle-hook"], stop, ""),
             ):
                 with self.subTest(options=options):
-                    result = subprocess.run([str(scripts / "lib/py"), str(scripts / "herdr/turn_end.py"), *options], cwd=home,
+                    result = subprocess.run([*command, *options], cwd=home,
                                             env=environment, input=payload, capture_output=True, text=True,
                                             timeout=TEST_HANG_GUARD_SECS, check=False)
-                    self.assertEqual((result.returncode, result.stdout, result.stderr.splitlines()[-1:]),
-                                     (1, "", [f"turn_end: {message}"]))
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", stderr))
+
+            atomic_file.write_text_atomic(home / "sitecustomize.py",
+                'import sys\nif sys.argv[1:] == ["--handle-hook"]:\n    sys.modules["scripts.production.development_roles"] = None\n')
+            result = subprocess.run(command, cwd=home, env={**environment, "PYTHONPATH": str(home)},
+                                    input=stop, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Traceback (most recent call last)", result.stderr)
+            self.assertIn("ModuleNotFoundError: import of scripts.production.development_roles", result.stderr)
 
     def test_native_entry_starts_a_separate_handler_without_calling_handle(self) -> None:
         real_popen = subprocess.Popen
@@ -90,11 +128,11 @@ class NativeHookEntryTests(unittest.TestCase):
                 children: list[ManagedProcess[bytes]] = []
 
                 def receive(arguments: list[str], *, start_new_session: bool, stdin: int,
-                            stdout: int, stderr: int) -> ManagedProcess[bytes]:
+                            stdout: int) -> ManagedProcess[bytes]:
                     self.assertTrue(start_new_session)
                     with patch.object(subprocess, "Popen", real_popen):
                         child = self.enterContext(launch([arguments[0], str(receiver), str(receipt), *arguments[2:]],
-                            stdin=stdin, stdout=stdout, stderr=stderr))
+                            stdin=stdin, stdout=stdout))
                     children.append(child)
                     return child
 
@@ -107,7 +145,7 @@ class NativeHookEntryTests(unittest.TestCase):
                 handler.assert_not_called()
                 start.assert_called_once_with(
                     [sys.executable, str(Path(turn_end.__file__).resolve()), "--handle-hook"],
-                    start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
                 self.assertEqual(children[0].wait(timeout=TEST_HANG_GUARD_SECS), 0)
                 self.assertEqual(json.loads(receipt.read_text()),
                                  {"thread_id": "native-thread", "kind": "turn end", "reply": reply, "cwd": folder,
@@ -1044,8 +1082,7 @@ class TurnEndTests(unittest.TestCase):
                             self.assertEqual(turn_end.main([]), 0)
                         start.assert_called_once_with(
                             [sys.executable, str(Path(turn_end.__file__).resolve()), "--handle-hook"],
-                            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
                         handler_input = io.StringIO(pipe.getvalue().decode())
                     # Use the fixture's pane and delivery stubs in the hook handler.
                     with (handler_input, patch.object(sys, "stdin", handler_input),

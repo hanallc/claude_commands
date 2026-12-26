@@ -2,19 +2,44 @@
 """Save a worker turn and notify its director through one completion rule."""
 from __future__ import annotations
 
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+
+
+def _start_hook(args: list[str]) -> int:
+    try:
+        payload = args[0] if args else sys.stdin.read()
+        if not isinstance(json.loads(payload), dict):
+            raise ValueError("hook payload must be a JSON object")
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--handle-hook"],
+            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        with cast(io.BufferedWriter, child.stdin) as stream:
+            _ = stream.write(payload.encode())
+        return 0
+    except (OSError, ValueError) as error:
+        print(f"turn_end: {error}", file=sys.stderr)
+        return 1
+
+
+# Only the handler and the commands need the worker modules.
+if __name__ == "__main__":
+    _args = sys.argv[1:]
+    if len(_args) <= 1 and _args not in (["--handle-hook"], ["retry-document-notices"]):
+        raise SystemExit(_start_hook(_args))
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
     pass
 
 import hashlib
-import io
-import json
 import os
 import re
 import shlex
-import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Generator, Iterable
@@ -23,8 +48,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import cache
-from pathlib import Path
-from typing import Callable, Literal, TypeGuard, cast
+from typing import Callable, Literal, TypeGuard
 
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import detached_runs, remote, shutdown_record, worker_lifecycle
@@ -37,6 +61,11 @@ from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 from scripts.message import review_hold, send, session_send
 from scripts.production import staff, worker, worker_admission
+
+if __name__ == "__main__" and sys.argv[1:] == ["--handle-hook"]:
+    # Show import errors, then release the hook's stderr before the handler runs.
+    with open(os.devnull, "w") as _discard:
+        _ = os.dup2(_discard.fileno(), 2)
 
 
 class EventKind(StrEnum):
@@ -2000,23 +2029,16 @@ def main(arguments: list[str] | None = None) -> int:
                 raise ValueError(f"worker {args[1]} is not in this director's staff")
             _ = handle(WorkerEvent(str(row.current_session), EventKind.STAGE_READY))
             return 0
-        separate = args == ["--handle-hook"]
-        payload = args[0] if args and not separate else sys.stdin.read()
-        value = cast(dict[str, object], json.loads(payload))
-        if separate:
-            event = hook_event(value)
-            if event.kind is EventKind.TURN_END and event.thread_id:
-                review_hold.wake_kept_at_turn_end("codex:" + event.thread_id)
-            try:
-                _ = handle(event)
-            except Exception as error:  # The detached child has no stderr, so each failure goes to the director.
-                _report_hook_failure(event, error)
-                raise
-        else:
-            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--handle-hook"],
-                start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            with cast(io.BufferedWriter, child.stdin) as stream:
-                _ = stream.write(payload.encode())
+        if args != ["--handle-hook"]:
+            return _start_hook(args)
+        event = hook_event(cast(dict[str, object], json.loads(sys.stdin.read())))
+        if event.kind is EventKind.TURN_END and event.thread_id:
+            review_hold.wake_kept_at_turn_end("codex:" + event.thread_id)
+        try:
+            _ = handle(event)
+        except Exception as error:  # Report handler failures to the director.
+            _report_hook_failure(event, error)
+            raise
         return 0
     except (OSError, ValueError, staff.StaffUnreadable, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         print(f"turn_end: {error}", file=sys.stderr)
