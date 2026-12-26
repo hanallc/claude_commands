@@ -9267,7 +9267,8 @@ function pendingTags(key,item=rowIn(content,key)){
 function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  if(!editor) return;
  const status=editor.querySelector('[data-tag-error]'),pending=editor.querySelector('[data-tag-pending]');
- const error=tagErrors.get(key) ?? '';
+ const failure=tagErrors.get(key);
+ const error=failure?.hiddenMessage && editor.hasAttribute('data-tag-editor') ? '' : failure?.message ?? '';
  const count=tagSaves.get(key)?.edits.length ?? 0;
  status.textContent=error;
  status.hidden=!error;
@@ -9328,7 +9329,7 @@ function mountOpenTagEditor(item){
   },
   writeText:text=>{
    tagDrafts.set(key,{text});
-   tagErrors.delete(key);
+   if(tagErrors.delete(key)) tableView.showHiddenActionResults();
    showTagEditorStatus(key,editor);
   },
  });
@@ -9490,7 +9491,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  tagSaves.set(key,queue);
  queue.edits.push(edit);
  queue.latest=edit;
- tagErrors.delete(key);
+ if(tagErrors.delete(key)) tableView.showHiddenActionResults();
  startListSave();
  const hadFocus=rowHasFocus(key);
  syncTagEditors(key);
@@ -9517,6 +9518,11 @@ async function readTagResult(response,receipt=false){
   throw new Error('The response has no saved tags.');
  return result;
 }
+function clearSavedNotice(key,action){
+ tableView.clearActionNotice(key,action);
+ const card=activeListCard();
+ if(card?.item?.dataset.key===key) card.view.clearActionNotice(action);
+}
 async function saveListTag(key,edit,draft,undo,answer){
  const [keeper,id]=key.split('/');
  const {action,words,query,reads}=edit;
@@ -9535,11 +9541,12 @@ async function saveListTag(key,edit,draft,undo,answer){
   reply=result;
   if(result.applied===false){answer?.end(false);return false;}
   if(result.held){
-   if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
+   if(tagSaves.get(key).latest===edit) tagErrors.set(key,{message:result.held});
    if(answer) endRead(true);
    return true;
   }
   saved=true;
+  clearSavedNotice(key,action);
  }catch(error){
   message=error.message;
  }
@@ -9556,7 +9563,7 @@ async function saveListTag(key,edit,draft,undo,answer){
   }
  }
  if(!saved){
-  if(tagSaves.get(key).latest===edit) tagErrors.set(key,message);
+  if(tagSaves.get(key).latest===edit) tagErrors.set(key,{message});
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
  }
@@ -9940,6 +9947,7 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
 }
 /** Say above the rows why a press is not saved, while its item is not open. */
 function* unsavedReasons(){
+ for(const [key,{hiddenMessage}] of tagErrors) if(hiddenMessage) yield {key,message:hiddenMessage};
  for(const key of waitingRows.unsavedItems()){
   const press=waitingRows.unsaved(key);
   if(!press.ids.every(id=>stops.showsPress?.(id)))
@@ -10609,8 +10617,8 @@ try{
 addEventListener('pagehide',()=>{
  const edits=map=>[...map].filter(([,record])=>record.edit?.draft.feedback || record.edit?.draft.later)
   .map(([key,{edit}])=>[key,edit]);
- const fields=map=>[...map].filter(([,draft])=>hasText(draft)).map(([key,{words,stamp,schedule,requestId}])=>
-  [key,{words,stamp,schedule,requestId}]);
+ const fields=map=>[...map].filter(([,draft])=>hasText(draft)).map(([key,{words,stamp,schedule,requestId,error,scheduleError}])=>
+  [key,{words,stamp,schedule,requestId,error:map===drafts ? error : undefined,scheduleError}]);
  try{sessionStorage.setItem(studioDraftKey,JSON.stringify({sent:sentWords,words:fields(drafts),agents:fields(agentDrafts),
   review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
 });
@@ -10638,7 +10646,7 @@ function returnStudioWords([id,sent,kind],message){
   }
  }else{
   const latest=drafts.get(key);
-  const draft={...latest,stamp:(latest?.stamp ?? 0)+1,error:message};
+  const draft={...latest,stamp:(latest?.stamp ?? 0)+1,error:message,scheduleError:kind==='schedule'};
   if(kind==='schedule'){
    draft.words??='';
    draft.schedule={...sent,...latest?.schedule,words:appendWords(latest?.schedule?.words,sent.words)};
@@ -10685,6 +10693,17 @@ function returnRefusals(){
 }
 function showRefusal(press,{path,body},reason){
  const key=resolveListKey(content,press.item),words=press.words.trim(),isGo=waitingPressPaths.go.includes(path);
+ if(press.tag){
+  const newer=tagDrafts.get(key)?.text;
+  if(!newer) tagDrafts.set(key,{text:press.tag});
+  const message=reason+' You wrote: “'+press.tag+'”';
+  tagErrors.set(key,{message:newer && newer!==press.tag ? message : reason,
+   hiddenMessage:'Item '+key.split('/L').at(-1)+': '+message});
+  syncTagEditors(key);
+  tableView.showHiddenActionResults();
+  saveOutbox.refusalShown(press.id);
+  return;
+ }
  if(press.edits){
   const edits=press.value==='edit-title' ? failedTitles : failedDescriptions;
   edits.set(key,{id:press.id,draft:press.words,message:reason});
@@ -10712,7 +10731,8 @@ function showRefusal(press,{path,body},reason){
  const item=rowIn(content,key) ?? {dataset:{key,number},querySelector:()=>null};
  const questionKey=!isGo && path!==waitingPressPaths.clear && press.answer || undefined;
  const view=studioCardHost ? activeListCard().view : tableView;
- view.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
+ view.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,action:press.value,
+  hiddenMessage:label+': '+message,onSaved:()=>saveOutbox.refusalShown(press.id)});
 }
 function restoreStudioDrafts(){
  let owner=window;
@@ -12142,7 +12162,8 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  },
 });
 const tableView=createRecordTable({content:()=>content,
- pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,unsavedReasons,
+ pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,
+ unsavedReasons,userClosed:discardShownEdits,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
@@ -13136,7 +13157,8 @@ function bindFeedbackForm(form,view=tableView){
    if(latest?.stamp>draftStamp) return;
    const schedule=waitingForm ? latest?.schedule : scheduleEditor?.draft();
    if(schedule && schedule.words===latest?.schedule?.words) schedule.requestId=latest?.schedule?.requestId;
-   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : draftWords(),stamp:draftStamp,unconfirmed,schedule,
+   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,scheduleError:latest?.scheduleError,
+    words:waitingForm ? latest?.words ?? '' : draftWords(),stamp:draftStamp,unconfirmed,schedule,
     requestId:latest?.stamp===draftStamp ? latest.requestId : undefined});
    identity(matching() ?? fresh);
   };
@@ -13190,6 +13212,17 @@ function bindFeedbackForm(form,view=tableView){
    queueMicrotask(releaseDraftRows);
    persistDraft();
   };
+  function sendDraftWords(sent,schedule=false){
+   const latest=drafts.get(key);
+   if(!latest?.error || latest.stamp!==draftStamp || Boolean(latest.scheduleError)!==schedule || !sent?.trim()) return;
+   for(const copy of studioCopies(key)){
+    const status=recordDetails(copy).querySelector('[data-feedback-form] [data-send-status]');
+    if(status?.textContent===latest.error) showActionFailure(status);
+   }
+   delete latest.error;
+   delete latest.scheduleError;
+   tableView.showHiddenActionResults();
+  }
   form.captureWords=()=>{
    retainDraft();
    const stamp=draftStamp,sent=wordsToSend();
@@ -13203,6 +13236,7 @@ function bindFeedbackForm(form,view=tableView){
     sending:id=>{
      const latest=drafts.get(key);
      if(!sent.trim() || latest?.stamp!==stamp || latest.words!==sent) return;
+     sendDraftWords(sent);
      requestId=id;
      latest.requestId=id;
     },
@@ -13346,7 +13380,9 @@ function bindFeedbackForm(form,view=tableView){
     data.set('words',choice);
     data.set('until','');
    }
-'''), r'''   let repair;
+'''), r'''   if(action==='schedule') sendDraftWords(schedule.words,true);
+   else if(!workAction && action!=='approve-plan') sendDraftWords(data.get('words'));
+   let repair;
    if(rejectsRepair){
     data.set('words',submittedWords);
     retainDraft();
@@ -15893,12 +15929,16 @@ function closeActiveDialogCard(options){
  if(activeDialogCard?.kind==='list') closeListCard(options);
  else closeReviewCard();
 }
-bindConsoleDialog(reviewDialog,closeActiveDialogCard);
+function dismissItemWindow(){
+ if(discardShownEdits(activeListCard()?.item)) tableView.apply(false);
+ closeActiveDialogCard();
+}
+bindConsoleDialog(reviewDialog,dismissItemWindow);
 reviewDialog.addEventListener('keydown',event=>{
  if(activeListCard() && event.key==='Escape' && !event.target.closest('[data-title-editor],[data-description-editor]')){
   if(reviewDialog.querySelector('.schedule-dialog[open],[data-schedule-picker] :popover-open,:is([data-repeat]:open)')) return;
   event.preventDefault();
-  closeActiveDialogCard();
+  dismissItemWindow();
  }
 },true);
 
@@ -15979,7 +16019,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
 
 const linkedListDetails=new WeakMap();
 function listOverlayView(item,source){
- let request,actionMessage='';
+ let request,actionMessage='',refusal;
  const showInList=()=>{
   const row=rowIn(content,item.dataset.key);
   // A newer action on the item owns the row.
@@ -15991,6 +16031,7 @@ function listOverlayView(item,source){
  const current=()=>activeListCard()?.item===item;
  const notice=message=>{
   actionMessage=message;
+  refusal=undefined;
   const detail=recordDetails(item);
   const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? actionNoticeStatus(item);
   if(status) showActionFailure(status,message);
@@ -16021,7 +16062,16 @@ function listOverlayView(item,source){
    if(redraw) showInList();
    return submission;
   },
-  showActionResult:(_item,_submission,_label,result)=>{if(current()) notice(result.message);},
+  showActionResult:(_item,_submission,_label,result)=>{
+   if(!current()) return;
+   notice(result.message);
+   if(result.action) refusal=result;
+  },
+  clearActionNotice:action=>{
+   if(refusal?.action!==action) return;
+   refusal.onSaved?.();
+   notice('');
+  },
   savedItemError:()=>notice('Saved; the item could not refresh.'),
   closeCard:()=>{if(current()) closeListCard();},
   applyAction:showInList,
@@ -16209,7 +16259,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
   mountTitleControls(item);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   nameOverlayFields(item);
-  openRecordOverlay(item,()=>closeListCard());
+  openRecordOverlay(item,dismissItemWindow);
   const table=document.createElement('table');
   table.setAttribute('aria-label',label);
   table.append(source.closest('table').querySelector('colgroup').cloneNode(true),item);
@@ -16384,6 +16434,7 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
    throw new Error('The saved title could not be read.');
   saved=true;
+  clearSavedNotice(key,'edit-title');
   showListTitle(key,result.title,result.title_sort);
   return result.title;
  }finally{
@@ -16426,7 +16477,8 @@ async function submitTitleEditor(form){
      showListTitle(key,title,savedSort);
      if(error.refusalId){
       const label='Item '+row.dataset.number;
-      tableView.showActionResult(row,undefined,label,{kind:'failure',message:error.message,hiddenMessage:label+': '+error.message});
+      tableView.showActionResult(row,undefined,label,{kind:'failure',action:'edit-title',
+       message:error.message,hiddenMessage:label+': '+error.message});
       saveOutbox.refusalShown(error.refusalId);
      }
      return false;
@@ -16553,13 +16605,29 @@ function discardEdit(edits,key){
  saveOutbox.refusalShown(edits.get(key)?.id);
  edits.delete(key);
 }
+function closedEditMessage(key){
+ return [failedTitles.get(key),failedDescriptions.get(key)].filter(Boolean)
+  .map(edit=>edit.message+' You wrote: “'+edit.draft+'”').join(' ');
+}
+// Only an explicit close can dismiss the exact text that this item shows.
+function discardShownEdits(item){
+ if(!item || item.dataset.state!=='Closed' && !closedKeys.has(item.dataset.key)) return false;
+ const key=item.dataset.key,message=closedEditMessage(key),status=actionNoticeStatus(item);
+ if(!message || status?.textContent!==message || !status.getClientRects().length) return false;
+ discardEdit(failedTitles,key);
+ discardEdit(failedDescriptions,key);
+ for(const copy of studioCopies(key)){
+  const line=actionNoticeStatus(copy);
+  if(line?.textContent===message) showActionFailure(line);
+ }
+ queueMicrotask(releaseDraftRows);
+ return true;
+}
 function restoreEditors(item){
  const key=item.dataset.key,detail=recordDetails(item);
  if(item.dataset.state==='Closed' || closedKeys.has(key)){
-  const messages=[failedTitles.get(key),failedDescriptions.get(key)].filter(Boolean)
-   .map(edit=>edit.message+' You wrote: “'+edit.draft+'”');
-  const status=actionNoticeStatus(item);
-  if(status && messages.length) showActionFailure(status,messages.join(' '));
+  const message=closedEditMessage(key),status=actionNoticeStatus(item);
+  if(status && message) showActionFailure(status,message);
   return;
  }
  const title=item.querySelector('[data-edit-title]'),description=detail?.querySelector('[data-edit-description]');
@@ -16942,6 +17010,7 @@ content.addEventListener('keydown',event=>{
  if(!item || item.hidden || recordFromDetail(event.target)!==item ||
     event.target.closest('[role="menu"],[role="listbox"],[popover]')) return;
  event.preventDefault();
+ discardShownEdits(item);
  tableView.closeCard(item.dataset.key);
  tableView.apply();
 });
@@ -16954,7 +17023,7 @@ addEventListener('popstate',event=>{
  }
  if(overlayURL){
   overlayURL='';
-  closeActiveDialogCard();
+  dismissItemWindow();
   if(reviewDialog.open) pushOverlay();
   else restoreScrollMode();
   return;

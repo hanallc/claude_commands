@@ -158,8 +158,9 @@ function waitingPress(entry){
   if(!Array.isArray(pair) || pair.length!==2 || !pair.every(text=>typeof text==='string')) return null;
   words=pair[1];
  }
- return {...press,answer,words,edits,
-  kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits,message:action==='tell' || action==='question',
+ return {...press,answer,words,edits,tag:action==='add-tag' ? press.words : '',
+  kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits && action!=='add-tag',
+  message:action==='tell' || action==='question',
   waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
   // The button that sends this press again.
   value:{schedule:'park',unschedule:'unpark'}[action] ?? action};

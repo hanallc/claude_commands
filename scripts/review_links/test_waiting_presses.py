@@ -5,6 +5,7 @@ import json
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -537,6 +538,8 @@ class SavedAnswerTests(ListPageFixture):
 
     def test_a_closed_item_shows_the_refused_title_at_its_status_line(self) -> None:
         item = self.add("Read the plan")
+        source = self.add("Read the link")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "?show=closed")
@@ -549,6 +552,107 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.assertIn("The item closed. You wrote: “New title”", str(self.studio_evaluate(
                 f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).innerText""")))
+
+            self.reload_studio()
+            self.studio_review_check(f"await openRow(row({item.number}));")
+            self.studio_wait("document.body.innerText.includes('New title')")
+            self.studio_review_check(f"row({item.number}).querySelector('.list-toggle').click();")
+            self.assertNotIn("New title", str(self.studio_evaluate("document.body.innerText")))
+            self.reload_studio()
+            self.assertIsNone(self.studio_evaluate("localStorage.getItem('console-refused:title')"))
+
+            record["body"] = urlencode({"keeper": MORTY.id, "id": item.id, "action": "edit-description",
+                                        "words": '["Old","New description"]'})
+            _ = self.studio_evaluate("localStorage.setItem('console-refused:description',JSON.stringify(" + json.dumps(record) + "))")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_wait("document.body.innerText.includes('New description')")
+            self.studio_review_check(f"""
+ (await openRow(row({source.number}))).querySelector('[data-list-linked-card]').click();
+ await until(()=>dialog.innerText.includes('New description'));
+ close();
+ await paint();
+ check(!document.body.innerText.includes('New description'),'The window kept the refused description.');
+""")
+            self.assertIsNone(self.studio_evaluate("localStorage.getItem('console-refused:description')"))
+
+    def test_a_save_ends_only_the_matching_refusal_after_reload(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        tagged = self.add("Read the plan")
+        _ = the_list.add_tag(MORTY.id, tagged.id, list_records.Tag("layout"), source="nate")
+        delayed = self.add("Review the plan")
+        self.add_after(delayed, tagged.number)
+        titled = self.add("Publish the plan")
+        cases = ((tagged, "remove-tag", "layout"), (delayed, "start-delay", "[0,24]"), (titled, "edit-title", '["New","Old"]'))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            for item, action, words in cases:
+                record = {"path": studio_page.PAGE_PATH, "hasWords": False,
+                          "body": urlencode({"keeper": MORTY.id, "id": item.id, "action": action, "words": words}),
+                          "reply": {"status": 409, "body": json.dumps({"reason": "Retry " + action})}}
+                _ = self.studio_evaluate(f"localStorage.setItem('console-refused:{action}',JSON.stringify({json.dumps(record)}))")
+            self.reload_studio()
+            for item, action, _words in cases:
+                with self.subTest(action=action):
+                    self.assertIn("Retry " + action, str(self.studio_evaluate("document.body.innerText")))
+                    self.studio_review_check("""
+ const action=ACTION,item=row(NUMBER);
+ await openRow(item);
+ if(action==='remove-tag'){
+  item.querySelector('[data-open-tag-editor] [data-value-pill] button').click();
+  await until(()=>!item.querySelector('[data-open-tag-editor] [data-tag-pending]:not([hidden])'));
+ }else if(action==='start-delay'){
+  const input=item.querySelector('[data-open-tag-editor] input');
+  input.value='report';
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  await until(()=>!item.querySelector('[data-open-tag-editor] [data-tag-pending]:not([hidden])'));
+  check(recordDetails(row(NUMBER)).innerText.includes('Retry start-delay'),'A tag save removed the Sequence reason.');
+  const choice=recordDetails(row(NUMBER)).querySelector('[data-start-delay-choice]');
+  choice.value='24';
+  choice.dispatchEvent(new Event('change',{bubbles:true}));
+  await until(()=>recordDetails(row(NUMBER)).querySelector('[data-start-delay="24"]'));
+ }else{
+  item.querySelector('[data-edit-title]').click();
+  const form=item.querySelector('[data-title-editor]');
+  form.elements.title.value='Read the new plan';
+  form.requestSubmit();
+  await until(()=>form.hidden);
+ }
+ await paint();
+ if(recordIsOpen(row(NUMBER))) row(NUMBER).querySelector('.list-toggle').click();
+ await paint();
+ check(!document.body.innerText.includes('Retry '+action),'The saved press kept its old reason.');
+""".replace("ACTION", json.dumps(action)).replace("NUMBER", str(item.number)))
+
+    def test_a_refused_tag_returns_to_its_field_without_replacing_newer_text(self) -> None:
+        item = self.add("Read the plan")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            record = {"path": studio_page.PAGE_PATH,
+                      "body": urlencode({"keeper": MORTY.id, "id": item.id, "action": "add-tag", "words": "layout"}),
+                      "reply": {"status": 409, "body": '{"reason":"Tag refused."}'}}
+            _ = self.studio_evaluate(f"localStorage.setItem('console-refused:tag',JSON.stringify({json.dumps(record)}))")
+            self.reload_studio()
+            self.studio_review_check("""
+ check(document.body.innerText.includes('Tag refused. You wrote: “layout”'),'The collapsed row lost the tag.');
+ const item=row(NUMBER),detail=await openRow(item);
+ const editor=item.querySelector('[data-open-tag-editor]'),input=editor.querySelector('input');
+ check(input.value==='layout' && editor.innerText.includes('Tag refused.'),'The tag field lost the refused text or reason.');
+ check(!detail.querySelector('[data-feedback-form]').elements.words.value,'The tag reached the message box.');
+ input.value='newer';
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ localStorage.setItem('console-refused:another',JSON.stringify(RECORD));
+ dispatchEvent(new Event('console-refusal-ready'));
+ check(input.value==='newer' && editor.innerText.includes('Tag refused. You wrote: “layout”'),'The later text must stay.');
+ input.value='layout';
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ await until(()=>!editor.querySelector('[data-tag-pending]:not([hidden])'));
+ check(editor.querySelector('[data-value-pill="layout"]') && !input.value,'The tag did not save.');
+ item.querySelector('.list-toggle').click();
+ await paint();
+ check(!document.body.innerText.includes('Tag refused.'),'The old tag reason stays.');
+""".replace("NUMBER", str(item.number)).replace("RECORD", json.dumps(record)))
 
     def test_a_collapsed_item_keeps_a_picture_deletion_refusal(self) -> None:
         item = self.add("Check the picture")
@@ -565,6 +669,66 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.assertIn("The picture changed.", str(self.studio_evaluate(
                 f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).innerText""")))
+
+    def test_sending_returned_words_ends_the_old_reason_in_each_form(self) -> None:
+        tell = self.add("Read the plan")
+        source = self.add("Read the link")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (tell.number,)}, source="morty")
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Original instruction.")
+        scheduled = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
+                                 changes={"state": list_records.ItemState.SCHEDULED, "schedule": start})
+        cases = (("tell", tell), ("top", self.add("Start first")), ("remove", self.add("Close this")), ("schedule", scheduled))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            for action, item in cases:
+                fields = {"keeper": MORTY.id, "id": item.id, "action": action,
+                          "schedule_words" if action == "schedule" else "words": "Check the dates."}
+                record = {"path": studio_page.PAGE_PATH, "body": urlencode(fields),
+                          "reply": {"status": 409, "body": json.dumps({"reason": "Old reason for " + action})}}
+                _ = self.studio_evaluate(f"localStorage.setItem('console-refused:{action}',JSON.stringify({json.dumps(record)}))")
+            sent = [[f"{MORTY.id}/{scheduled.id}", {"words": "Check the dates.", "requestId": "schedule"}, "schedule"]]
+            _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.setItem('studio-words:'+location.pathname,"
+                                     + "JSON.stringify({sent:" + json.dumps(sent) + "})))")
+            self.reload_studio()
+            self.studio_wait("document.body.innerText.includes('Old reason for tell')")
+            self.assertIsNone(self.studio_evaluate("localStorage.getItem('console-refused:tell')"))
+            self.reload_studio()
+            self.studio_review_check("""
+ const read=window.fetch;
+ window.fetch=(url,options)=>{
+  const action=new URLSearchParams(options?.body).get('action');
+  if(action==='tell') return Promise.resolve(Response.json({saved:true}));
+  if(['remove','schedule','top'].includes(action))
+   return Promise.resolve(Response.json({reason:'Disk full for '+action},{status:400}));
+  return read(url,options);
+ };
+""")
+            for action, item in cases:
+                with self.subTest(action=action):
+                    self.assertIn("Old reason for " + action, str(self.studio_evaluate("document.body.innerText")))
+                    self.studio_review_check("""
+ const action=ACTION,detail=await openRow(row(NUMBER));
+ let form=detail.querySelector('[data-feedback-form]');
+ if(action==='tell'){
+  (await openRow(row(SOURCE))).querySelector('[data-list-linked-card]').click();
+  await until(()=>dialog.querySelector('[data-feedback-form]'));
+  form=dialog.querySelector('[data-feedback-form]');
+ }
+ if(action==='schedule') form.querySelector('[data-later-toggle]').click();
+ const box=action==='schedule' ? form.querySelector('[data-schedule-words]') : form.elements.words;
+ check(box.value==='Check the dates.','The form has the returned words.');
+ form.querySelector('button[value="'+(action==='schedule' ? 'park' : action)+'"]').click();
+ await paint();
+ check(!document.body.innerText.includes('Old reason for '+action),'The old reason stays on the page.');
+ check(!detail.textContent.includes('Old reason for '+action),'The row keeps the old reason.');
+ if(action==='tell'){
+  await until(()=>!form.dataset.sending);
+  if(dialog.open) close();
+  await paint();
+  const current=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]');
+  check(!current.elements.words.value && !document.body.innerText.includes('Old reason for tell'),'The saved Tell returned.');
+ }else await until(()=>document.body.innerText.includes('Disk full for '+action));
+""".replace("ACTION", json.dumps(action)).replace("NUMBER", str(item.number)).replace("SOURCE", str(source.number)))
 
     def test_an_unreadable_refusal_returns_the_words(self) -> None:
         item = self.add("Read the plan")

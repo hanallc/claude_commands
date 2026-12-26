@@ -324,6 +324,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
    saved=true;applied=false;
    throw new Error(result.reason);
   }
+  clearSavedNotice(key,action);
   if(result.sequence_key && result.sequence_key!==key){
    const text=await readListDetail(key,'action:'+request);
    const detail=document.createElement('template');detail.innerHTML=text;

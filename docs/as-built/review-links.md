@@ -839,7 +839,7 @@ A Studio frame that shows only an item reads the refusal when that item opens.
 If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
 When the page returns words to a draft, it removes the refusal.
-A reload within five seconds keeps the words but loses the reason.
+A later reload keeps the words with their reason. An edit or a new press ends the reason.
 After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
 If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
 A failed Undo of a title shows the reason without creating a draft.
@@ -847,9 +847,12 @@ For other presses without an editor draft, the browser removes the refusal five 
 If the page or frame closes sooner, the next List can show the reason again.
 Two open windows can each show the same refusal.
 A refused title or description keeps its own draft and reason through each reload.
+When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
+A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
-A closed item shows the reason and the draft on its status line.
+A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
+If the page closes the item, or if the status line did not show the text, the text stays.
 If you open a closed item through Builds, the item can hide the words that the page returned.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
@@ -3583,11 +3586,13 @@ The matcher links each written item number in these forms.
 
 - `item N`, `List N` and `item 2262/2263`
 - `#N` and `LN` with at least two digits, including `#2275/#2281` and `see:#2275`
-- Sequences with commas or `and`, such as `items 1079, 1112 and 2262` and `Lists 2268 and 2517`
+- Sequences with commas or `and`, such as `items 1079, 1112 and 2262` and `Lists 2268 and 2517`. A number with one or two digits in a sequence stays plain
 - A single number with at least three digits after `items`
 - Both ends of `items 2281 to 2292`, `items 2281-2292` and `items 2281–2292`
 
-Lowercase `list` and `lists` with one or two digits stay plain.
+A range and a pair such as `item 2262/2263` link only if both numbers have at least three digits. Thus, `item 3/7` and `items 1 to 3` stay plain.
+
+Lowercase `lists` is no label, because it is also a verb. Lowercase `list` with one or two digits stays plain.
 The matcher skips `run #812`, `lines L10-L20`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
 An item has no link to itself.
 An open item reads each named item one time.
@@ -3611,7 +3616,7 @@ Closing the dialog returns focus to the Studio link that opened it.
 
 The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
 It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
-It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
+It skips `#N` after `color`, `PR`, or `attempt`, also each number of a pair such as `PR #812/#813`. It skips `LN` after a filename or before `cache`.
 Other numbers stay as text.
 
 List and Mockups questions share one delivery record for each question and recipient.
@@ -4144,6 +4149,7 @@ Words that the action does not send also keep the row. A row that stays keeps it
   A later action on the item does not remove the text above the rows. The row also stays while a press is not saved.
   When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
   A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
+  A new press with these words ends the old reason, in the item and above the rows. A new refusal shows its own reason.
   A save that only waits for a delivery shows none of these texts, and its row stays away.
   A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
