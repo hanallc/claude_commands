@@ -188,10 +188,6 @@ class ChangedBeforeLock(LedgerError):
     """Rows a writer read before its write lock changed before it took the lock."""
 
 
-class MissingApproval(ChangedBeforeLock):
-    """A finding needs a decision that the Mac did not request."""
-
-
 def retry_on_change[T](attempt: Callable[[], T], last: Callable[[], AbstractContextManager[None]] = nullcontext) -> T:
     """Run attempt again while the rows it read change before its write lock; the last change refuses.
 
@@ -6166,19 +6162,15 @@ class Ledger:
                 self._named_files.clear()
 
     def _retry_follow[T](self, attempt: Callable[[], T], approved: Callable[[Path], bool]) -> T:
-        """Refresh missing answers before the next attempt, and never in a write transaction."""
-        missing = False
+        """Ask for fresh approvals before each retry outside a transaction."""
+        first = True
 
         def check() -> T:
-            nonlocal missing
-            if missing and isinstance(approved, SavedApprovals) and not self._connection.in_transaction:
+            nonlocal first
+            if not first and isinstance(approved, SavedApprovals) and not self._connection.in_transaction:
                 approved.ask_again()
-            missing = False
-            try:
-                return attempt()
-            except MissingApproval:
-                missing = True
-                raise
+            first = False
+            return attempt()
 
         return retry_on_change(check)
 
@@ -6287,7 +6279,7 @@ class Ledger:
         If selection holds the lock, the Mac uses the answers it got just before selection took the lock.
 
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
-        validate checks the plan against a selection reply before each write attempt.
+        validate checks each plan before the lock and checks the changes again under the lock.
         """
         ids = tuple(finding_ids)
         writer = self._ticket_writer

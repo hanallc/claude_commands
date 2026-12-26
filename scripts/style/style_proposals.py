@@ -2157,7 +2157,7 @@ def approval_check(issues: Callable[[], Iterable[Path]]) -> Callable[[Path], boo
 
         def approved(issue: Path) -> bool:
             if issue not in paths:
-                raise style_ledger.MissingApproval(f"no approval answer for {issue}; rerun")
+                raise style_ledger.ChangedBeforeLock(f"no approval answer for {issue}; rerun")
             return is_approved(issue, proposals)
 
         return approved
@@ -2281,15 +2281,23 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
         planned = ledger.declaration_reading(ids, approved)
     actions = _follow_plan(planned)
     skipped, refused = _follow_refusals(planned, actions.inspect, ProposalReader(actions.inspect))
-    # Built means approved and in the code, so follow_declarations gets a new answer before it builds a rename.
-    # The first step after the approval builds it.
+    permitted = set(actions.inspect).difference(skipped)
+
+    def validate(current: style_ledger.DeclarationReading) -> None:
+        # Use only local data under the lock. Approved renames need no refresh check.
+        for outcome in current.outcomes:
+            state = outcome.finding.state
+            if (isinstance(state, style_ledger.Filed) and state.proposal not in permitted
+                    and _follow_change(outcome) in ("moved", "removed", "unchanged_site")):
+                raise style_ledger.LedgerError("the decision of a followed finding changed; rerun the command")
+
     reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
                                                                  if outcome.finding.finding_id not in refused))
                if refused else planned)
     if not dry_run and actions.writes - refused:
         with ledger.follow_outcomes():
             reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                                 reading.tip, approved, reading=reading)
+                                                 reading.tip, approved, reading=reading, validate=validate)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):
