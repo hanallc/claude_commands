@@ -3292,9 +3292,9 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
     # This List scan is slow, so do it before the write lock.
     current_proposals = live_proposals()
     effects = style_next_adapter.reply_list(reply, "effects")
-    # Get fresh approvals last. Proposal writes can still contact natedev under the lock.
+    # Get fresh approvals last. No question goes to natedev under the lock.
     context = style_next_adapter.EffectContext(ledger, row.worktree, style_next_adapter.selection_proposals(ledger, effects))
-    with ledger.selection_write():
+    with style_next_adapter.effects_write(context):
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
         if reported is None:
@@ -3338,9 +3338,11 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         if repeated_refusal is not None:
             return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
         style_next_adapter.apply_effects(context, effects)
-        for note in style_next_adapter.reply_list(reply, "notes"):
-            print(_note_line(note))
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
+    for note in style_next_adapter.reply_list(reply, "notes"):
+        if note["kind"] == "decision_close" and Path(style_reader.json_text(note["issue"])).expanduser() in context.kept_open:
+            continue
+        print(_note_line(note))
     for path, content in phase_files.items():
         atomic_write(path, content)
     if digests is not None:
