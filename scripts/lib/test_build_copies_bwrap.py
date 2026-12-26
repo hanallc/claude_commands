@@ -45,7 +45,8 @@ for number in (1, 2, 3):
     with build_copies.take_copy(source, head, showrunner="proof", unit="unit", work="sweep", purpose="test",
                                 selection=build_copies.ExactCopyRequest(number)) as copy:
         assert copy.path == copies / str(number), copy.path
-    os.utime(copy.path / build_folders.COPY_USE_STAMP, (0, 0))
+    for used in (copy.path / build_folders.COPY_USE_STAMP, copy.path / "target"):
+        os.utime(used, (0, 0))
 (copies / "2/untracked").write_text("keep this work")
 
 proc = Path("/tmp/fake-proc")

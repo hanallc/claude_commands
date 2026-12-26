@@ -44,6 +44,7 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 class SweepCause(StrEnum):
     UNUSED_PICTURE = "unused change picture"
     LEFT_LIST_BASE = "Old base folder of a List copy"
+    AWS_TEST_PACKAGE = "unused AWS test package"
 
 
 class RemovalKind(Enum):
@@ -57,6 +58,7 @@ class RemovalKind(Enum):
     SESSION = "session"
     UNUSED_PICTURE = "unused-picture"
     LEFT_LIST_BASE = "left-list-base"
+    AWS_TEST_PACKAGE = "aws-test-package"
     OLD_UNIT = "old-unit"
     MAC = "mac"
     OUTSIDE = "outside"
@@ -86,6 +88,7 @@ KIND_WORDS = {
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.UNUSED_PICTURE: "unused pictures of changes",
     RemovalKind.LEFT_LIST_BASE: "old base folders of List copies",
+    RemovalKind.AWS_TEST_PACKAGE: "AWS test packages that no test run used for 2 days",
     RemovalKind.OLD_UNIT: "old build parts",
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",

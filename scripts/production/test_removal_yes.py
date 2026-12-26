@@ -822,7 +822,7 @@ class CommandTests(YesCase):
 
     def test_a_yes_starts_idle_worktree_output_and_cargo_berth_output(self) -> None:
         for kind in (RemovalKind.IDLE_WORKTREE_OUTPUT, RemovalKind.CARGO_BERTH_OUTPUT,
-                     RemovalKind.UNUSED_PICTURE, RemovalKind.LEFT_LIST_BASE):
+                     RemovalKind.UNUSED_PICTURE, RemovalKind.LEFT_LIST_BASE, RemovalKind.AWS_TEST_PACKAGE):
             with self.subTest(kind=kind):
                 reasons = sorted(sweep.proof_rules()[kind].reasons)
                 listing = self.publish("3a", *reasons)
