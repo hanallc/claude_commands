@@ -513,6 +513,9 @@ class RecordComparisons(LedgerTestCase):
     def test_unreadable_commit(self) -> None:
         """A Git object that nobody can read is a failed check, never a refusal."""
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
+        # The template objects are in one pack. This commit gives the test an object file that it can hide.
+        self.write(self.sources[0], "pub fn earlier() {}\n")
+        self.initial_tip = self.commit("Write the file to judge")
         self.set_tip(self.initial_tip)
         self.record(rule, self.sources[0], self.initial_tip)
         self.write(self.sources[0], "pub fn later() {}\n")
