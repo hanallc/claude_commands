@@ -939,9 +939,12 @@ class RetireUnitTests(RetireUnitFixture):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
 
+        requests: list[str] = []
+
         def fail_completion(args: list[str], stdin: str = "",
                             limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
             del limit
+            requests.append(args[0])
             if args == ["_unit-local"]:
                 request = cast(dict[str, object], json.loads(stdin))
                 self.assertEqual(request["action"], "retire-complete")
@@ -958,8 +961,10 @@ class RetireUnitTests(RetireUnitFixture):
             with self.subTest(retained=retained), mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
                 if not retained:
                     forwarding.unlink()
+                requests.clear()
                 code, output = self.retire()
                 self.assertEqual(code, 0, output)
+                self.assertEqual(requests, ["_retired-retry-journal", *(["_unit-local"] if retained else [])])
                 detail = "Cleanup journal retained. " if retained else ""
                 self.assertEqual(output.splitlines(), [
                     "Remote cleanup is incomplete: fixture remote completion failed. "
@@ -976,8 +981,11 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         _ = git(self.worktree, "switch", "-qc", "replacement")
 
+        requests: list[str] = []
+
         def retry_reply(args: list[str], stdin: str = "",
                         limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            requests.append(args[0])
             if args == ["_unit-local"]:
                 self.assertEqual(cast(dict[str, object], json.loads(stdin))["action"], "retire-complete")
                 return self.remote_call(args, stdin, limit)
@@ -991,6 +999,7 @@ class RetireUnitTests(RetireUnitFixture):
         with mock.patch.object(shutdown, "run_remote", side_effect=retry_reply):
             code, output = self.retire()
         self.assertEqual(code, 1, output)
+        self.assertEqual(requests, ["_retired-retry-journal", "_unit-local"])
         self.assertEqual(output.splitlines(), [
             "The local branch changed after the merge check. The checkout is present. "
             + f"This attempt removed no branch refs. Run agents retire {row.id} again.",

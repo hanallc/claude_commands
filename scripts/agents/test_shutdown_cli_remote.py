@@ -711,7 +711,7 @@ class RetireUnitTests(RetireUnitFixture):
         with mock.patch.object(retired_units, "record_retirement", side_effect=fail_host_record):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
-        self.assertIn("fixture host record failure", output)
+        self.assertEqual(output.count("fixture host record failure"), 1, output)
         self.assertNotIn("alpha retired", output)
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
         self.assertTrue(journal.exists())
@@ -1130,7 +1130,7 @@ class RetireUnitTests(RetireUnitFixture):
                     return 0, ""
                 if problem == "staff read":
                     _ = self.enterContext(mock.patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("fixture read failed")))
-                    return 0, ""
+                    return 0, "fixture host report\n"
             return self.remote_call(args, stdin, limit)
 
         with mock.patch.object(shutdown, "run_remote", side_effect=retry):
@@ -1145,7 +1145,8 @@ class RetireUnitTests(RetireUnitFixture):
             self.assertEqual(output.count("is incomplete"), 1, output)
             self.assertNotIn("cannot retry retirement journal", output)
             if problem == "staff read":
-                self.assertIn("fixture read failed", output)
+                self.assertEqual(output.count("fixture read failed"), 1, output)
+                self.assertEqual(output.splitlines().count("fixture host report"), 1, output)
             self.assertEqual(forwarding.read_bytes(), saved)
             self.assertTrue(self.worktree.is_dir())
 

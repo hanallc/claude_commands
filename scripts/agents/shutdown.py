@@ -5116,16 +5116,24 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     if isinstance(receipt, staff.RetirementCheckoutClaim) and not unit_retirement.unit_machine_is_local(receipt.machine):
         status, output = run_remote(["_retired-retry-journal", identity], limit=remote.WhileLinkAlive(kind="while link alive"))
         if status == 0:
+            if output:
+                print(output, end="" if output.endswith("\n") else "\n")
             try:
                 current = staff.authority_snapshot()
             except RETIREMENT_IO_ERRORS as error:
                 report_retirement_journal(identity, "Remote cleanup is incomplete", str(error), remote_retry=True)
                 return 0
             claim_gone = identity not in current.retirement_cleanup
-            if output:
-                print(output, end="" if output.endswith("\n") else "\n")
             if claim_gone and current.by_id(identity) is None:
-                return finish_forwarded_retirement(identity).code
+                completion = StringIO()
+                with redirect_stdout(completion):
+                    retirement = finish_forwarded_retirement(identity)
+                # The host can report the same facts to both requests.
+                reported = set(output.splitlines())
+                for line in completion.getvalue().splitlines():
+                    if line not in reported:
+                        print(line)
+                return retirement.code
             if claim_gone or output:
                 return 0
         result = complete_from_retirement_receipt(name, record)
