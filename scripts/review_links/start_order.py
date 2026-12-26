@@ -79,18 +79,6 @@ class StartOrder:
             self._stopped = True
             self._condition.notify_all()
 
-    def wait_quiet(self) -> bool:
-        """Let recovery run after item reads, or when a page or save needs a build."""
-        with self._condition:
-            while not self._stopped:
-                if StartJob.REVIEW in self._needed or StartJob.STUDIO in self._needed:
-                    return True
-                remaining = self._quiet_start() - time.monotonic()
-                if remaining <= 0:
-                    return True
-                _ = self._condition.wait(remaining)
-            return False
-
     def wait_turn(self, job: StartJob) -> bool:
         """Wait until this job can run. Return False when the server stops."""
         with self._condition:
@@ -106,9 +94,6 @@ class StartOrder:
         """Return the start time of this job if nothing changes before it."""
         if job in self._needed:
             return -math.inf
-        if any(earlier not in self._finished for earlier in StartJob if earlier < job):
+        if self._reads or any(earlier not in self._finished for earlier in StartJob if earlier < job):
             return self._end
-        return self._quiet_start()
-
-    def _quiet_start(self) -> float:
-        return self._end if self._reads else min(self._end, self._quiet_since + QUIET_SECONDS)
+        return min(self._end, self._quiet_since + QUIET_SECONDS)

@@ -84,7 +84,10 @@ window.fetch=async url=>{
  };
  const mode=MODE;
  try{
-  if(mode==='plain') check(stopReads===1,'Read at once without an item.');
+  if(mode==='unknown'){
+   await Promise.resolve();
+   check(stopReads===1 && !detailStarted,'Read at once for an unknown number.');
+  }else if(mode==='plain') check(stopReads===1,'Read at once without an item.');
   else{
    await until(()=>detailStarted,'Start the detail read.');
    dispatchEvent(new Event('focus'));
@@ -119,12 +122,14 @@ window.fetch=async url=>{
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
 </script>"""
-        for mode in ("cards", "failed", "missing", "restored", "open", "action", "plain"):
+        for mode in ("cards", "failed", "missing", "restored", "open", "action", "plain", "unknown"):
             key = f"{MORTY.id}/L{99 if mode == 'missing' else 1}"
             state = {"recordTable": {"opened": [key], "linkedItem": ""}} if mode == "restored" else None
             fragment = "" if mode == "plain" else f"#item={key}"
             page = markup
-            if mode == "open":
+            if mode == "unknown":
+                fragment = "#L999"
+            elif mode == "open":
                 fragment = "#L1"
                 page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="1"', markup, count=1)
             with self.subTest(mode=mode):

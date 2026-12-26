@@ -11500,6 +11500,10 @@ async function continuedFetch(url,headers,wanted,whileWaiting=()=>{},send=fetch)
 }
 let openingDetails=!studioCardHost && (recordPlaceParams().get('item') || /^#L[1-9][0-9]*$/.test(location.hash))
  ? {...Promise.withResolvers(),pending:0} : null;
+function finishOpeningDetails(){
+ openingDetails.resolve();
+ openingDetails=null;
+}
 async function readDetailAnswer(url,unavailable='The item is unavailable.'){
  if(openingDetails) openingDetails.pending++;
  try{
@@ -11511,10 +11515,7 @@ async function readDetailAnswer(url,unavailable='The item is unavailable.'){
  }finally{
   // Let the detail start its cards before we check for the last read.
   if(openingDetails && --openingDetails.pending===0) setTimeout(()=>{
-   if(openingDetails?.pending===0){
-    openingDetails.resolve();
-    openingDetails=null;
-   }
+   if(openingDetails?.pending===0) finishOpeningDetails();
   },0);
  }
 }
@@ -17301,6 +17302,7 @@ function expandStudioNumber(){
  if(matches.length===1) history.replaceState(null,'','#'+new URLSearchParams({item:matches[0]}));
 }
 expandStudioNumber();
+if(openingDetails && !recordPlaceParams().get('item')) finishOpeningDetails();
 const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
