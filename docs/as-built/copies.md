@@ -228,7 +228,7 @@ Also name each of the following commits that no shared ref reaches, unless Git p
 The proof covers the commit and all its ancestors outside `origin/main`.
 Git must reproduce each merge without a conflict and with the same tree.
 If the proof fails or exceeds the time limit, the commit still needs a hash.
-Its unshared ancestors then get no proof of their own, so the refusal lists them too. After the owner names the commit, the check tries a proof for each ancestor.
+Its unshared ancestors then get no proof of their own, so the refusal also lists each ancestor that no other proof covers. After the owner names each such commit, the check tries a proof for its ancestors.
 The command also accepts the hash of an unshared commit with equal changes.
 Equal changes never remove the requirement to name HEAD outside `origin/main`.
 
