@@ -16,6 +16,8 @@ from unittest import mock
 from scripts.aws_target import cargo_box, gate_box, gate_source, ledger
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 
+MEMORY_ROOT = '/dev/shm'
+
 TOOL = r'''
 import os, sys
 tool = os.path.basename(sys.argv[0])
@@ -207,13 +209,13 @@ else:
 CHILD_CASE = """
 import json, sys
 from pathlib import Path
-from scripts.aws_target.test_cargo_box import run_fixture
+from scripts.aws_target.test_cargo_box import MEMORY_ROOT, run_fixture
 
 source = Path(sys.argv[1])
 report = run_fixture(source, json.load(sys.stdin))
 if report['verdict'] == 'pass' and source.parent.name != 'allowed':
     tmp = Path(json.loads((source / 'environment').read_text())['TMPDIR'])
-    assert tmp.parent == Path('/dev/shm')
+    assert tmp.parent == Path(MEMORY_ROOT)
     assert tmp.name not in {entry.name for entry in tmp.parent.iterdir()}
 if source.parent.name in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
     print((source / 'child').read_text())
@@ -222,7 +224,7 @@ print(json.dumps(report))
 
 
 def config_read_mounts() -> list[str]:
-    """Keep the folder of each config read log visible above a new /dev/shm."""
+    """Keep the folder of each config read log visible in a sandbox that hides the shared memory folder."""
     folders = {str(Path(log).parent) for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG) if (log := os.environ.get(name))}
     return [word for folder in sorted(folders) for word in ('--bind', folder, folder)]
 
@@ -312,8 +314,9 @@ class CargoBoxTests(unittest.TestCase):
 from pathlib import Path
 import os
 from scripts.aws_target.cargo_box import CargoMemory
+from scripts.aws_target.test_cargo_box import MEMORY_ROOT
 
-root = Path('/dev/shm')
+root = Path(MEMORY_ROOT)
 memory = CargoMemory(root, 3 * 1024**2, os.statvfs(root))
 memory.check_capacity()
 (root / 'temporary').write_bytes(bytes(2 * 1024**2))
@@ -323,7 +326,7 @@ except RuntimeError as error:
     print(error)
 """
         result = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(4 * 1024**2),
-                                          '--tmpfs', '/dev/shm', '--', sys.executable, '-c', program],
+                                          '--tmpfs', MEMORY_ROOT, '--', sys.executable, '-c', program],
                                          cwd=Path(__file__).resolve().parents[2], text=True)
         self.assertRegex(result, r'Programs .* GiB, temporary files .* GiB, limit .* GiB')
 
@@ -334,7 +337,7 @@ except RuntimeError as error:
         (root / 'gate.log').mkdir()
         task = dict(cargo_commit='local', cargo_tree='tree', nextest_version='0.9.143',
                     arguments=['--workspace'], test_environment={})
-        output = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(9 << 30), '--tmpfs', '/dev/shm',
+        output = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(9 << 30), '--tmpfs', MEMORY_ROOT,
                                           *config_read_mounts(), '--bind', str(root), str(root), '--',
                                           sys.executable, '-c', CHILD_CASE, str(source)],
                                          cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True)
@@ -413,9 +416,9 @@ except RuntimeError as error:
                     task['test_environment'] = {'TEST_API_KEY': 'first-private\nsecond-private'}
                 # The size caps the mount. Only the pages that the tool writes use memory.
                 size = (1 if case == 'capacity' else 9) << 30
-                # A mounted log folder makes /dev/shm. The absent case must not have it.
+                # A mounted log folder makes the memory folder. The absent case must not have it.
                 mount = (['--tmpfs', '/dev', '--dev-bind', '/dev/null', '/dev/null', '--unsetenv', CONF_READ_LOG]
-                         if case == 'absent' else ['--size', str(size), '--tmpfs', '/dev/shm', *config_read_mounts()])
+                         if case == 'absent' else ['--size', str(size), '--tmpfs', MEMORY_ROOT, *config_read_mounts()])
                 tools = Path('/dev') / root.name if case == 'absent' else root
                 child = subprocess.run([bwrap, '--bind', '/', '/', *mount, '--bind', str(root), str(tools),
                                         '--setenv', 'PATH', str(tools), '--', sys.executable, '-c',
@@ -434,10 +437,10 @@ except RuntimeError as error:
                 if case == 'peaks':
                     self.assertRegex(log.read_text(), r'Cargo memory bytes tmp_peak=2097152 root_size=9663676416 program_peak=[1-9][0-9]*')
                 if case == 'capacity':
-                    self.assertIn('/dev/shm has 1 GiB free', str(report['error']))
+                    self.assertIn(f'{MEMORY_ROOT} has 1 GiB free', str(report['error']))
                     self.assertIn('limit is 8 GiB', str(report['error']))
                 if case == 'absent':
-                    self.assertIn('/dev/shm', str(report['error']))
+                    self.assertIn(MEMORY_ROOT, str(report['error']))
                 if case == 'prepare':
                     self.assertEqual(log.read_text().count('Cargo memory bytes'), 1)
                 if case == 'long':

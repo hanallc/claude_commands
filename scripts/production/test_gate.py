@@ -463,6 +463,9 @@ class GateFolderGuardTests(unittest.TestCase):
         aws_box = {
             ("scripts/aws_target/gate_box.py",
              f"suite_location = gate_runner.GateBoxParent(build_folders.{root_reader}())"),
+            # List 6634: a Cargo test run keeps its temporary files in memory.
+            ("scripts/aws_target/cargo_box.py", f"memory_root = build_folders.{root_reader}()"),
+            ("scripts/aws_target/test_cargo_box.py", "MEMORY_ROOT = '" + memory + "'"),
             ("scripts/aws_target/test_gate_box.py",
              r"'from pathlib import Path\ndef " + root_reader + r'(): return Path("/fixture/gate-root")\n' + "')"),
             ("scripts/aws_target/test_aws_trial.py",
