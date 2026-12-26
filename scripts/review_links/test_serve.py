@@ -401,7 +401,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
-        """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
+        """The Mac does not refuse a press after a 503, or after a result that another page read.
+
+        Only the facts of that result prove the save.
+        """
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
         json_type = ("Content-Type", "application/json")
@@ -409,6 +412,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         done = (200, [json_type], b'{"state":"done"}')
         held = (202, [json_type, ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
         confirmed = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")], b'{"hold_state":"confirmed"}')
+        proved = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")],
+                  b'{"hold_state":"confirmed","reply":{"state":"done"}}')
         holds = mac.send_holds
         folder = mac.root / send_hold.HOLD_FOLDER
         timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
@@ -416,14 +421,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def start_now(identity: str, _seconds: float) -> None:
             timer(identity, 0)
 
-        for name, replies, methods in (("delivery waits", [waits, done], ["POST", "POST"]),
-                                       ("result read", [held, confirmed], ["POST", "GET"])):
+        for name, replies, methods, result in (
+                ("delivery waits", [waits, done], ["POST", "POST"], {"state": "done"}),
+                ("result read", [held, confirmed], ["POST", "GET"], {"hold_state": "confirmed"}),
+                ("proved result read", [held, proved], ["POST", "GET"], {"state": "done"})):
             with self.subTest(name=name):
                 key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
                 with (patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_now)):
                     self.assertTrue(holds.send_now(key))
-                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (200, result))
                 self.assertEqual([call.args[0] for call in send.call_args_list], methods)
                 for call in send.call_args_list:
                     if call.args[0] == "POST":
