@@ -314,7 +314,7 @@ class ListPageTests(ListPageFixture):
                 move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
                 detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
                 log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
-                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                rows: list[str] = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
                 self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
                                  ["Updated — Owner move State Queued"])
                 for word in ("plan conversion", "owner-move-plan-", "design-ready"):
@@ -644,7 +644,11 @@ class ListPageTests(ListPageFixture):
   return listFetch(path,options);
  };
  const words=form.elements.words;
+ const labels=new MutationObserver(()=>{});
+ for(const button of form.querySelectorAll('[value=tell],[value=question]')) labels.observe(button,{childList:true});
  words.value='Use the wide layout.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!labels.takeRecords().length,'Typing must keep the button text in place.');
+ labels.disconnect();
  show('needs-me');
  form.requestSubmit(form.querySelector('[value="tell"]'));
  check(row.hidden && count()==='0','Tell leaves the list before the server holds it.');
@@ -9152,7 +9156,7 @@ window.fetch=()=>new Promise(resolve=>{
                 "--see", "The owner stays selected.", "--image", str(proof))),
             ("C19 add", command(lambda: linked("C6", "Keep the owner filter"), "C6\n",
                 "add", *publish, "--change", "Keep the owner filter", "--check", "Reload Studio.",
-                "--see", "The owner filter stays.", "--image", image)),
+                "--see", "The owner filter stays.", "--image", registered_fixture_image(status.root))),
             ("C20 list-ready", command(lambda: linked("C7", "Keep filters after reload"), "Keep filters after reload",
                 "list-ready", *ready)),
             ("C21 live", command(lambda: linked("C8", "Release the filters"), "Release the filters",
@@ -9634,6 +9638,7 @@ window.fetch=()=>new Promise(resolve=>{
  const detail=()=>recordDetails(row(1));
  await ready(()=>detail().querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'),
              'the stale read message');
+ check(document.body.innerText.split('A new answer arrived').length===2,'Show the stale read reason once.');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)
             fresh = self.rendered_list_read(item, status)

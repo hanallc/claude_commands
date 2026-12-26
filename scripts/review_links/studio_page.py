@@ -358,6 +358,7 @@ if(orgSwitch && orgView){{
   try{{localStorage.setItem('{VIEW_KEY}',view);}}catch(_){{}}
   clearTimeout(orgTimer);
   if(view==='org-chart') void loadOrgChart();
+  else tableView.showHiddenActionResults();
  }}
  function orgFocus(){{
   const node=document.activeElement;
