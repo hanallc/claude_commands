@@ -2805,6 +2805,24 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         with patch.object(moves, "store_file", return_value=authority_store):
             self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
+    def test_a_page_save_to_the_account_of_an_idle_pane_writes_the_pin_and_closes_the_pane(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker(live=False)
+        fixture.dispatch(worker, status="completed")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude2", test_member=False))
+        outcome = pane_moves.move_worker(worker, staff.local_snapshot(), "claude1", "account move by hand", fixture.run_dir,
+                                         operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
+        self.assertEqual(outcome, accounts.SessionIdlePaneClosed(worker.id))
+        self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                         note_file.NumberedAccountLabel("claude", 1))
+        self.assertEqual(fixture.world.closed, [("w1:p1", "terminal-w1:p1")])
+        self.assertEqual((fixture.world.launches, fixture.world.requests), ([], []))
+        fixture.stop.assert_not_called()
+
     def exercise_worker_restart(self, fixture: PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
         set_test_account("claude2")
         worker = fixture.worker(f"i1716-gomez-4-ordinary-{boundary}")
