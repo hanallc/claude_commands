@@ -212,6 +212,61 @@ class StandingTests(StandingCopyFixture):
                 self.assertEqual((result.returncode, result.stdout), (0, f"removed {tree}: numbered copy\n"), result.stderr)
                 self.assertFalse(tree.exists())
 
+    def test_removal_outside_main_needs_head_and_each_parent_without_a_ref(self) -> None:
+        self.publish_head()
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        parent = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", self.head, "-m", "Parent")
+        head = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", parent, "-m", "Child")
+        _ = self.git(tree, "checkout", "-q", "--detach", head)
+        outside = "the worktree has commits outside origin/main"
+        for names, reason in (((), outside), ((head,), parent[:12]), ((parent,), outside)):
+            with self.subTest(names=names):
+                arguments = ("--not-needed", *names) if names else ()
+                result = self.cli("remove", "--copy", str(tree), *arguments)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertTrue(tree.is_dir())
+                if names == (head,):
+                    date = self.git(tree, "show", "-s", "--format=%cI", parent)
+                    self.assertEqual(result.stdout, f"only in {tree}: {parent} {date} Parent\n")
+        arguments = ("remove", "--copy", str(tree), "--not-needed", head, parent)
+        tracked = tree / "tracked.txt"
+        _ = tracked.write_text("keep this change\n")
+        result = self.cli(*arguments)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("the worktree has tracked or untracked changes", result.stderr)
+        self.assertEqual(tracked.read_text(), "keep this change\n")
+        _ = self.git(tree, "checkout", "-q", "--", "tracked.txt")
+        result = self.cli(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(tree.exists())
+
+    def test_the_owner_can_name_the_commit_that_the_tool_made_of_staged_files(self) -> None:
+        self.publish_head()
+        _ = (self.source / "tracked.txt").write_text("staged change\n")
+        _ = (self.source / "staged.txt").write_text("staged file\n")
+        _ = self.git(self.source, "add", "tracked.txt", "staged.txt")
+        with copies.standing(self.owner_id, self.source, copies.StagedSource(copies.staged_tree(self.source))) as tree:
+            pass
+        head = self.git(tree, "rev-parse", "HEAD")
+        self.assertEqual(self.git(tree, "show", "-s", "--format=%s", head), "copies: staged source")
+        refused = self.cli("remove", "--copy", str(tree))
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("the worktree has commits outside origin/main", refused.stderr)
+        result = self.cli("remove", "--copy", str(tree), "--not-needed", head)
+        self.assertEqual((result.returncode, result.stdout), (0, f"removed {tree}: numbered copy\n"), result.stderr)
+        self.assertFalse(tree.exists())
+        self.assertEqual((self.source / "staged.txt").read_text(), "staged file\n")
+
+    def test_a_named_head_outside_main_can_go_when_a_branch_holds_it(self) -> None:
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        _ = self.git(self.source, "branch", "saved", self.head)
+        result = self.cli("remove", "--copy", str(tree), "--not-needed", self.head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(tree.exists())
+
     def test_a_commit_that_a_checkout_put_in_the_copy_does_not_keep_it(self) -> None:
         self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:

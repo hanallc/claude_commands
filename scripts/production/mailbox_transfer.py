@@ -509,7 +509,7 @@ def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
                 continue
             courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
             stopped.messages.extend(courier_move.stop_mailbox(mailbox))
-        except (OSError, conf.Unusable) as error:
+        except OSError as error:
             stopped.faults[mailbox] = f"{mailbox}: {error}"
         else:
             stopped.mailboxes.append(mailbox)

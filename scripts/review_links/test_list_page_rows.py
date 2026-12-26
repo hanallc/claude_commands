@@ -1380,6 +1380,58 @@ const savedStudioTop=""", 1)
  await until(()=>row(1)!==old);
 """)
 
+    def check_unsaved_question(self, item: list_records.ListItem, box: str, press: str, words: str) -> None:
+        """Press in the box of a question while the server cannot save. The item comes back with the reason until the save."""
+        line = ("Your words are not saved yet, because of a fault in the Studio. They stay here until they are saved. You do nothing."
+                if words else
+                "Your answer is not saved yet, because of a fault in the Studio. It stays here until it is saved. You do nothing.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(f"const BOX={json.dumps(box)},PRESS={json.dumps(press)},WORDS={json.dumps(words)};" + r"""
+ const send=window.fetch;
+ window.savesFail=true;
+ window.fetch=(path,options={})=>savesFail && options.method==='POST' ? Promise.resolve(Response.json({reason:'Fault.'},{status:500})) :
+  send(path,options);
+ const item=row(NUMBER),box=()=>recordDetails(item).querySelector(BOX);
+ await openRow(item);
+ await until(()=>box()?.querySelector(PRESS));
+ if(WORDS){
+  const field=box().querySelector('textarea');
+  field.value=WORDS;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }else box().querySelector('[data-later-toggle]').click();
+ box().querySelector(PRESS).click();
+ check(item.hidden,'The item leaves at the press.');
+""".replace("NUMBER", str(item.number)))
+            row = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"]')"
+            self.studio_wait(f"!{row}.hidden && [...recordDetails({row})?.querySelectorAll('[data-saved-text]') ?? []]"
+                             + f".some(line=>line.textContent==={json.dumps(line)})")
+            _ = self.studio_evaluate("savesFail=false;window.dispatchEvent(new Event('online'))")
+            self.studio_wait("![...document.querySelectorAll('[data-saved-text]')].some(line=>line.getClientRects().length)"
+                             # The refresh after a saved Later shows the row again.
+                             + (f" && (!{row} || {row}.hidden)" if words else ""))
+            self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_later_on_a_question_comes_back_until_the_server_saves_it(self) -> None:
+        item = self.studio_team_question(refusal=update_registration.RefusalCard(
+            "The draft is old.", "The move needs approval.", "Bash", "mv draft.md archive/", 0,
+            (update_registration.RefusalAnswer("Approve the move", "The draft moves to the archive."),
+             update_registration.RefusalAnswer("Keep the draft", "The draft stays in its folder."))))
+        self.check_unsaved_question(item, "[data-studio-question-card]", '[data-later-preset="soon"]', "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_answer_to_a_question_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_question(self.studio_team_question(), "[data-studio-question-card]", '[value="answer"]',
+                                    "Use the wide layout.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reply_to_an_agent_comes_back_until_the_server_saves_it(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Choose the color", number=1)
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.check_unsaved_question(item, "[data-agent-reply]", '[value="answer-question"]', "Use blue.")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answer_keeps_the_item_for_its_other_studio_question(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
@@ -2798,8 +2850,8 @@ const savedStudioTop=""", 1)
               send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
   await flush();
   check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
-  check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
-   answer+' explains retries only for a failed send');
+  check(notice.textContent.includes('Your answer is saved and waits. You do not need to do anything.')===!unconfirmed,
+   answer+' says that the answer is saved only for a failed send');
   const failure=notice.textContent;
   // A refresh reads the result again, because the server can deliver the answer later.
   const press=JSON.stringify(saveOutbox.lastPress());

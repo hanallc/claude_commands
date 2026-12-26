@@ -181,7 +181,9 @@ def _saved(keeper: staff.StaffId, item: list_records.ListItem, key: str) -> List
                               "", details["gain"], "", details["source_unit"])
         title = report.words.removeprefix(candidate.report_prefix).removesuffix(candidate.annotations)
         candidate = candidate._replace(title=title)
-    state = "done" if item.state is list_records.ItemState.CLOSED else details.get("deferred", "proposed")
+    # A Delivered item has its work done, so its efficiency waits for no answer.
+    ended = item.state in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)
+    state = "done" if ended else details.get("deferred", "proposed")
     review = efficiency_reviews.item_review(item, key, details)
     candidate = candidate._replace(state=state, identity=item.id, waiting_why=review.waiting_why)
     owner = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
@@ -508,7 +510,8 @@ def _item_outcome(saved: ListCandidate, state: str, applied: str, reason: str) -
         console_text.clear_refusal(draft)
         return changed, line
     closing = cast(Callable[[str], str], import_module(DECISION_ITEMS).efficiency_words)(line)
-    if candidate.state == "done":
+    # Only a Closed item has closing words. An outcome can still close a Delivered item.
+    if saved.closing_words:
         if saved.closing_words == closing:
             return False, line
         raise OutcomeRefused(f"This candidate is no longer open: {candidate.line}")

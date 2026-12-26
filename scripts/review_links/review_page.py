@@ -236,6 +236,7 @@ class ReviewIndexEntry(TypedDict):
     ownerName: str
     title: str
     state: ReviewState
+    # These are 0 and empty for a change with no date.
     filed: int
     updated: str
     hiddenUntil: float
@@ -503,7 +504,7 @@ def pick_list_review(copies: Iterable[ReviewItem], members: staff.StaffSnapshot,
     def order(item: ReviewItem) -> tuple[bool, datetime, str]:
         path = review_items.source_path(item)
         in_checkout = path.parent in checkout or any(path.is_relative_to(folder) for folder in archives)
-        return in_checkout, item.times.filed, str(path)
+        return in_checkout, review_items.order_date(item), str(path)
 
     return max(opened, key=order)
 
@@ -1271,9 +1272,10 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
                zone: ZoneInfo) -> ReviewIndexEntry:
     owner = owner_name(item, members)
     source = review_items.name(item.source_unit, members)
+    filed = item.times.filed
     entry = ReviewIndexEntry(key=item.key, id=item.id, type=item.type, owner=str(item.owner),
         sourceOwner=str(item.source_unit), ownerName=owner, title=item.title, state=item.state,
-        filed=int(item.times.filed.timestamp()), updated=item.times.updated.isoformat(),
+        filed=int(filed.timestamp()) if isinstance(filed, datetime) else 0, updated=item.times.revision,
         hiddenUntil=item.times.later.timestamp()*1000 if isinstance(item.times.later, datetime) else 0,
         sourceName=source, urgency=item.urgency.level, ownerHtml=names.html(item.owner, owner),
         sourceHtml=names.html(item.source_unit, source))
@@ -1305,7 +1307,7 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
 
 
 def validate_body_inputs(item: ReviewItem, assets: Mapping[str, str]) -> None:
-    for event in item.log:
+    for event in chain(item.log, item.undated_log):
         validate_text(event.who)
         validate_text(event.words)
     for text in assets.values():
@@ -2847,7 +2849,7 @@ def waiting_items(request: console.NewsRequest, *, snapshot: ReviewSnapshot | No
     else:
         now = datetime.now(snapshot.zone)
         records = (item for item in snapshot.records.values() if item.for_you(now))
-    return frozenset(item.key+'/'+item.times.updated.isoformat() for item in records
+    return frozenset(item.key+'/'+item.times.revision for item in records
                      if listed_in_review(item))
 
 
@@ -3219,26 +3221,36 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
     response = item.response
     handoff = item.exchange_handoff
     filed_copies = item.filed_followup_log_indices
+
+    def staff_html(who: str) -> str:
+        label = owner if response is not None and who == item.owner else who
+        if inputs.linked_change is not None:
+            label = review_items.name(staff.StaffId(who), inputs.members)
+        return inputs.names.html(who, label)
+
+    def line_html(index: int | str, stamp: str, words: str, actor: str) -> str:
+        return (f'<li data-log-index="{index}">'+stamp+'<span>'+pasted_image.render_joined_words(words, html.escape)
+                +(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+
     for index, entry in enumerate(item.log):
         if index in filed_copies:
             continue
-        time = entry.time.isoformat()
         words = entry.words
         if isinstance(handoff, review_items.FiledReviewExchange) and index in handoff.answer_events:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
             words = 'Answered'
-        actor_label = owner if response is not None and entry.who == item.owner else entry.who
-        if inputs.linked_change is not None:
-            actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
         actor = (change_page.command_filing_source_html(filing, inputs.names)
                  if index == 0 and isinstance(filing, new_item_dialog.CommandFiling)
-                 else inputs.names.html(entry.who, actor_label))
-        rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
-                       +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                       +pasted_image.render_joined_words(words, html.escape)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+                 else staff_html(entry.who))
+        stamp = (f'<time datetime="{entry.time.isoformat()}">'
+                 +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time>')
+        rows[index] = line_html(index, stamp, words, actor)
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        return ''.join(reversed(rows.values()))
+        # An empty first cell keeps the words of an undated line in their column.
+        undated = [line_html(f'undated-{index}', '<span></span>', line.words, staff_html(line.who))
+                   for index, line in enumerate(item.undated_log)]
+        return ''.join((*reversed(rows.values()), *reversed(undated)))
     asks = change_page.native_asks(item.log)
     display_copies = {copy.log_index for copy in item.followup_log_copies}
     replies: dict[int, list[str]] = {}
@@ -3819,14 +3831,18 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     fallback = '<section data-title-fallback hidden><h3>Item</h3><p>'+html.escape(item.title)+'</p></section>'
     log_id = html.escape('review-log-'+item.key.replace('/', '-'), quote=True)
     if linked is not None:
-        age = max(0, int((the_list.now() - item.times.filed).total_seconds() // 60))
-        age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
+        filed_at = item.times.filed
+        age_html = ''
+        if isinstance(filed_at, datetime):
+            age = max(0, int((the_list.now() - filed_at).total_seconds() // 60))
+            age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
+            age_html = f'<time datetime="{filed_at.isoformat()}">{age_label}</time>'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
         waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = ('<div class="review-box-meta"><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
-                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
+                + age_html + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner, filing))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
@@ -5815,7 +5831,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
      if(!index.has(item.dataset.key) || !matches(item,filters)) continue;
      const entry=item.dataset;
      yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,reviewShownState(entry),
-      new Date(entry.filed*1000).toISOString()];
+      entry.filed ? new Date(entry.filed*1000).toISOString() : ''];
     }
    })()
   });

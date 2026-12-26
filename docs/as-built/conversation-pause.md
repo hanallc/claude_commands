@@ -61,7 +61,7 @@ The hook waits for the command, because a later step can release messages.
 After `COURIER_PROMPT_SECONDS`, two seconds, the hook stops the command and its child processes.
 If the hook itself is ended during the wait, the command continues until its own time limits end it.
 The hook ignores the exit code and discards the output.
-An absent program or a damaged `courier.program` value prints nothing and changes no later step.
+If the hook cannot find `cargo-courier`, it prints nothing and continues with the later steps.
 
 `scripts/hooks/pause_record.py` defines the pause record and scheduled prompt record.
 The Stop hook imports this module in its worker and calls:

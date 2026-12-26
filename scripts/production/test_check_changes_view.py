@@ -238,6 +238,13 @@ class CheckChangesViewTests(ListPageFixture):
             self.assertEqual(code, 1, output)
             self.assertIn(f"DIFFERENT 1 | filed before the move, not in the old view: open | no verdict | {self.place(OPEN)}\n", output)
 
+        with (self.subTest(case="withdrawn change with no date, not in the old view"), edited(WITHDRAWN, lambda _: None, moved=False),
+              edited(WITHDRAWN, lambda change: replace(
+                  change, times=replace(change.times, filed=review_items.NoReviewDate.ABSENT)))):
+            code, output = self.check()
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"DIFFERENT 1 | filed before the move, not in the old view: withdrawn | {self.place(WITHDRAWN)}\n", output)
+
         with (self.subTest(case="change filed after the move"), edited(OPEN, lambda _: None, moved=False),
               edited(OPEN, lambda change: replace(change, times=replace(change.times, filed=MOMENT)))):
             code, output = self.check()

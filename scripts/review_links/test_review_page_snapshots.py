@@ -1551,7 +1551,9 @@ class ReviewPageTests(ReviewPageFixture):
             for number in range(1,401)]
         with patch_snapshot_records(records):
             initial = review_page.build_snapshot(self.root)
-        changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
+        changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1)))
+                   for item in records if isinstance(item.times.updated, datetime)]
+        self.assertEqual(len(changed), len(records))
         with patch_snapshot_records(changed):
             fresh = review_page.build_snapshot(self.root)
         fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
@@ -2192,8 +2194,10 @@ frame.src=PLACE;
         question = next(item for item in review_items.read(self.root) if item.key == key)
         question = replace(question, key='change-1')
         page, initial = self.browser_snapshot([question])
-        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
-        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        older = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=2)))
         _, stale = self.browser_snapshot([older])
         _, card = self.browser_snapshot([current])
         _, fresh = self.browser_snapshot([])
@@ -2246,7 +2250,9 @@ frame.src=PLACE;
         page, initial = self.browser_snapshot([question])
         question.source.record.item['parts'] = update_registration.QuestionParts(
             ask=parts['ask'], context='Another session changed the context.', items=[], recommend='', choices=parts['choices'])
-        changed = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        changed = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=1)))
         _, fresh = self.browser_snapshot([changed])
         page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
         steps = r"""
@@ -2302,7 +2308,9 @@ frame.src=PLACE;
         key = self.question()
         question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
         page, initial = self.browser_snapshot([question])
-        later = [replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=second)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        later = [replace(question, times=replace(question.times, updated=updated + timedelta(seconds=second)))
                  for second in (1, 2)]
         (_, fresh), (_, again) = (self.browser_snapshot([record]) for record in later)
         bodies = cast(dict[str, str], fresh['bodies'])

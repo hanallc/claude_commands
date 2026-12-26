@@ -149,7 +149,7 @@ The claim stays until a result ends it. A repeat that finds the claim follows th
 
 - Routine mail starts `cargo-courier send` again with the saved ID. The program returns the saved result and makes no second copy.
   If this attempt fails, `send.py` starts `cargo-courier status` one time and uses the saved result.
-- Urgent mail starts `cargo-courier status` first, because the program keeps no record of direct urgent mail. `SENT`, `KEPT` or `FAILED` is the result.
+- For urgent mail, `send.py` starts `cargo-courier status` first. `SENT`, `KEPT` or `FAILED` is the result.
   Each other answer starts `cargo-courier send` again with the saved ID. The member can then get the message two times, and no message is lost.
 - Another text does not go out under this key, unless the repeat window is zero. `send.py` saves it in the outbox. The claim stays. `send.py reopen KEY` removes it.
 - If the program refuses the repeat, is absent or does not start, the result is `PENDING` and the claim stays.
@@ -266,6 +266,8 @@ The default is `message-owner-notices`. For an unknown duty, `courier_unread.py`
 Only a holder with a mailbox in `cargo-courier` can receive an alert. An alert without a file gives no push.
 
 `courier_unread.py` sends nate a push when an urgent message with the identity reason `service_notice` waits for 15 minutes.
+A sender usually gets a routine notice. If a direct message has no proof of a read, the sender gets an urgent notice.
+The check includes that notice when the duty holder sent the message.
 The file `courier-unread.told` in the state folder of `send.py` lists the IDs of the late alerts that nate knows.
 At each tick, `notifier.sh` starts the check only if one of these conditions applies.
 
@@ -274,6 +276,7 @@ At each tick, `notifier.sh` starts the check only if one of these conditions app
 
 The check removes old IDs even when it sends no push.
 While a known alert still waits for delivery, the check adds new late alerts to the list without another push.
+A `direct` claim in `delivery/` records a direct message. That message has no file in `pending/`.
 An uncertain delivery or a rejection without a retry does not prevent a push for a new late alert.
 The check reads the claims again for each new alert because a late refusal can permit another try.
 If a claim in the mailbox has damage, the check permits another push for a new late alert.
@@ -384,7 +387,7 @@ If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the n
 If no single member holds `MESSAGE_OWNER_NOTICES`, or the staff row of that member names an unknown mailbox owner, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
 If a staff row names an unknown mailbox owner, `refused_send.py` refuses the send and gives that holder one notice for each wrong value.
-If cargo-courier owns the mailbox and its program is absent, `send.py` keeps the message in the outbox. A duty holder gets one notice each day (UTC) for each machine and program name.
+If cargo-courier owns the mailbox and its program is absent, `send.py` keeps the message in the outbox. A duty holder gets one notice per machine each UTC day.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.

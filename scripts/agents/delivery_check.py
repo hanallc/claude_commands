@@ -128,7 +128,7 @@ def _check_listener(holder: staff.StaffRow) -> Fault | Literal[Check.PASSED]:
                               errors="replace", timeout=LISTENER_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         return Fault(f"{unproved}: cargo-courier did not end in {LISTENER_SECONDS:g} s")
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         return Fault(f"{unproved}: {error}")
     if done.returncode == 0:
         return Check.PASSED

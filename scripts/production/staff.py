@@ -3296,7 +3296,7 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
 }
 mv -f "$temporary" "$directory/staff.json"
 PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
-''' + f"program={shlex.quote(courier_index.courier_program())}\n" + '''if command -v "$program" >/dev/null; then
+''' + f"program={shlex.quote(courier_index.COURIER_PROGRAM)}\n" + '''if command -v "$program" >/dev/null; then
     "$program" staff-index build --staff "$directory/staff.json" >/dev/null || {
         echo "the Mac has the new record, but no new cargo-courier index" >&2
         exit 1
