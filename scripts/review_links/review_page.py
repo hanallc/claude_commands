@@ -4233,7 +4233,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
             if outcome not in linked_change_actions(shown):
                 raise question_record.AnswerRefused('Choose an action on this change.')
             if outcome in ('not works', 'feedback'):
-                review_actions.require_linked_fault_target(current_target)
+                review_actions.require_linked_fault_target(current_target, feedback=outcome == 'feedback')
             elif 'receiver' in fields:
                 receivers = linked_change_receivers(shown, current_members, current_target)
                 receiver = change_browser.action_receiver(receivers, outcome, words)

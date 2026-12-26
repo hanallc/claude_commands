@@ -311,6 +311,13 @@ class ListPageTests(ListPageFixture):
 
         first = send("a" * 32, {}).delivery
         assert isinstance(first, change_page.MessageDelivery)
+        from scripts.message.send import RELAY_FAILED
+        failures = [OSError("Owner unavailable."), change_page.FinalSendFailure(RELAY_FAILED)]
+        with (patch.object(change_page, "send_to_staff", side_effect=failures),
+              patch.object(status, "send_pending_alerts"), patch.object(change_page, "alert_delivery_failures")):
+            failed = change_page.deliver_with_outcome(first, status)
+        assert isinstance(failed, change_page.FailedDelivery)
+        self.assertEqual(failed.last_error, "Owner unavailable.")
         status.release_owned_claims((first.attempt,))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.state, saved.eta, first.recipients),
@@ -559,9 +566,10 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(send.call_count, 2)
         self.assertEqual(list_records.load(MORTY.id, item.id), saved)
 
-    def test_change_feedback_recovers_between_the_change_and_item_writes(self) -> None:
+    def test_change_feedback_sends_once_to_the_new_owner_who_also_produces(self) -> None:
         item, page, status = self.linked_change_records()
         key, words = "sdlc/C1", "Keep the label visible."
+        self.move_linked_changes(item, page)
         snapshot = review_page.build_snapshot(status.root)
         change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
         target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
@@ -571,31 +579,51 @@ class ListPageTests(ListPageFixture):
         request = uuid4().hex
         store = list_records.item_store(MORTY.id)
         the_list.save_item(store, replace(list_records.load(MORTY.id, item.id), owner=MORTY.id))
-        with (patch.object(change_review, "_commit"),
-              patch.object(the_list, "save_change_feedback", side_effect=OSError("stop before item")),
-              self.assertRaisesRegex(OSError, "stop before item")):
-            _ = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
-        status = change_page.DeliveryStatus(status.root)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
-            change_page.recover_pending(status)
+            first = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
+            assert isinstance(first.delivery, change_page.MessageDelivery)
+            _ = change_page.deliver_with_outcome(first.delivery, status)
             saved = list_records.load(MORTY.id, item.id)
             self.assertEqual((saved.state, saved.eta), (list_records.ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
             repeated = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
             self.assertIsInstance(repeated.delivery, change_page.NoMessageDelivery)
             self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
         self.assertEqual(list_records.load(MORTY.id, item.id), saved)
-        row = change_page.answer_row(replace(page, rows=("C1",)), "C1")
+        row = item_changes.cells(saved, key)
         self.assertEqual([event.words for event in review_events.decode(row["Review log"])], ["feedback: " + words])
+
+    def test_linked_change_refusals_name_the_action(self) -> None:
+        item = the_list.add(MORTY.id, "Check the filters", owner=OWNER.id, source="nate", changes={
+            "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the result."),
+        })
+        target = change_page.LinkedChange(MORTY.id, item.id, OWNER.id, MORTY.id)
+        unassigned = replace(target, owner=staff.StaffId(""))
+        for feedback, assign, start in (
+            (True, "Assign an owner before sending feedback.", "Send feedback after the item starts."),
+            (False, "Assign an owner before saving Does not work.", "Save Does not work after the item starts."),
+        ):
+            for change, text in ((unassigned, assign), (target, start)):
+                with self.assertRaises(question_record.AnswerRefused) as error:
+                    review_actions.require_linked_fault_target(change, feedback=feedback)
+                self.assertEqual(str(error.exception), text)
 
     def test_feedback_orders_end_with_the_first_finish_time(self) -> None:
         item, page, status = self.linked_change_records()
         with patch.object(change_review, "_commit"):
+            _ = change_review.record_verdict(page.review_list, "C3", "works", NOW.date(), page.production)
             change_review.record_review_log(page.review_list, "C1", "feedback: Old words.", page.production,
                                             feedback_request_id="old", event_time=NOW)
         self.move_linked_changes(item, page)
         store = list_records.item_store(MORTY.id)
         members = staff.snapshot()
         first, second = the_list.question_wait_minutes()
+
+        def team_line() -> bool:
+            detail = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+            row = detail.get("detail_html", "").split('data-studio-change="sdlc/C3"', 1)[1].split("</summary>", 1)[0]
+            return "Your feedback is with the team." in row
+
         words = "Keep the filters."
         orders: list[tuple[staff.StaffId, str, bool]] = []
 
@@ -620,6 +648,10 @@ class ListPageTests(ListPageFixture):
             if number == 2:
                 continue
             text = f"nate sent feedback on a change of {item.id} and the item has no finish time. Set one now.\n{message}"
+            if number == 3:
+                self.assertTrue(team_line())
+            if number == 4:
+                _ = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
             run(due - timedelta(seconds=1))
             self.assertEqual(orders, [])
             run(due)
@@ -635,7 +667,8 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(orders, expected)
             orders.clear()
             if number == 3:
-                _ = self.press_change(item, status, number, "works", "")
+                _ = self.press_change(item, status, number, "not works", "The filters reset.")
+                self.assertFalse(team_line())
                 run(due + timedelta(days=1))
                 self.assertEqual(orders, [(OTHER.id, text.replace(words, "Earlier words."), True)])
                 orders.clear()
@@ -4106,6 +4139,27 @@ class ListPageTests(ListPageFixture):
         with self.studio_linked_changes_fixture() as (item, _page, _status, deliveries):
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
             self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const undos=()=>[...document.querySelectorAll('[data-send-undo] button')];
+ const teamLine=n=>change(n).querySelector('summary .change-feedback')?.textContent==='Your feedback is with the team.';
+ for(const [first,last] of [[2,3],[3,2]]){
+  const controls={};
+  for(const n of [2,3]){
+   await openChange(n);
+   const before=undos();
+   press(n,'feedback','Keep the label on C'+n);
+   await ready(()=>undos().some(button=>!before.includes(button)),'Undo for C'+n);
+   controls[n]=undos().find(button=>!before.includes(button));
+   check(teamLine(n),'C'+n+' shows the line before the save.');
+  }
+  controls[first].click();
+  check(state()==='Working' && row(1).dataset.feedbackPending==='true','One press still holds Working.');
+  check(!teamLine(first) && teamLine(last),'Only the active change keeps the line.');
+  controls[last].click();
+  check(state()==='Delivered' && !row(1).dataset.feedbackPending,'The last Undo restores Delivered.');
+  check(!teamLine(last),'The last Undo restores the title.');
+  await ready(()=>[2,3].every(n=>!change(n).dataset.changeSaving) && !undos().length,'both confirmed Undo presses');
+ }
  document.querySelector('[data-filter-row="show"] [data-filter-value="delivered"]').click();
  await openRow(row(1));
  await openChange(1);

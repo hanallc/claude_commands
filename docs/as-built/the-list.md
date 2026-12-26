@@ -337,7 +337,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
   If the owner is unavailable, the List producer gets the first order.
   The job uses the List question rules for the second agent, including when one agent has both roles.
   The job keeps receipts in `.question-reminders` and adds no Late mark.
-  A parked item gets no order.
+  A queued item still gets orders. A parked item gets no order.
   A date or time for the ETA ends the orders for that press, even if the team clears the ETA later.
   Delivery, closure, a verdict or withdrawal also ends the orders.
   Feedback without an item receipt causes no state change and no order.

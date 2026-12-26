@@ -4313,7 +4313,10 @@ Words that the action does not send also keep the row. A row that stays keeps it
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
 - A question on a linked change leaves the change in its place.
 - **Send feedback** on a linked change shows **Working** at once and takes the item out of **Delivered**.
-  The open item window keeps the item. Undo or a failed save restores the earlier state.
+  The open item window keeps the item.
+  Undo or a failed save restores the previous feedback line for that change.
+  The item stays Working while another press is active or if any press saves.
+  If no press saves, the last Undo or failure restores the original item state.
   A failed save shows the reason.
 - An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
   After a saved Later in the item window, the row stays away until the refresh after the window closes.
@@ -5912,12 +5915,15 @@ The notice says “Sent to <owner> and <producer>. The change comes back to you 
 If one agent has both roles, the notice names that agent once.
 The whole item returns to **Working** with **No ETA yet**, even if other changes need review.
 Feedback saves no verdict and selects no thumb.
-The line “Your feedback is with the team.” appears below the title until delivery, closure, a verdict or withdrawal.
+The line “Your feedback is with the team.” appears below the title at the press.
+Delivery, closure, a later verdict or withdrawal ends the line. An earlier verdict has no effect.
 A later return to Working does not restore the line.
 The item receipt identifies the press. Feedback without that receipt shows no line.
 For a moved change, one item write saves the feedback, conversation, receipt and state.
 For a separate change log, the server saves the words there first.
-After a stop, delivery recovery uses the request ID in that log to complete the item write before sending.
+If a recipient still needs a retry, the server keeps the delivery pending even if another relay used all its attempts.
+Without an owner, the page says “Assign an owner before sending feedback.”
+For a scheduled item, the page says “Send feedback after the item starts.”
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.

@@ -6046,10 +6046,7 @@ def feedback_with_team(receipt: PageRequest, row: Mapping[str, str]) -> bool:
             later = events[index + 1:]
             if any(e.words.startswith(change_review.WITHDRAWAL_PREFIX) for e in later):
                 return False
-            # A prior Works verdict can still occupy the cell when nate sends feedback.
             if row.get("Verdict") == change_review.WITHDRAWN:
-                return False
-            if row.get("Verdict") and not any(e.words == row["Verdict"] for e in events[:index]):
                 return False
             return not change_review.current_verdict({"Review log": review_events.encode(later)}).words
     return False
@@ -9118,7 +9115,7 @@ def _feedback_orders(store: record_store.NumberedRecords, members: staff.StaffSn
 
     receipts = _question_receipts(store.folder())
     for identity, fields in headers.items():
-        if (fields.get("state") != ItemState.WORKING or fields.get("parked_until")
+        if (fields.get("state") in (ItemState.DELIVERED, ItemState.CLOSED) or fields.get("parked_until")
                 or "/" not in fields.get("reviews", "") or fields.get("eta") != EtaStatus.NO_ETA_YET):
             continue
         operation_deadline.check()

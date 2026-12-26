@@ -303,11 +303,13 @@ def file_linked_change_reply(root: Path, item: review_items.ReviewItem, members:
     answer_sources._file_live(reload, members, item.key)  # pyright: ignore[reportPrivateUsage]
 
 
-def require_linked_fault_target(target: change_page.LinkedChange) -> None:
+def require_linked_fault_target(target: change_page.LinkedChange, *, feedback: bool) -> None:
     if not target.fault_recipients:
-        raise question_record.AnswerRefused('Assign an owner before saving Does not work.')
+        raise question_record.AnswerRefused('Assign an owner before sending feedback.' if feedback else
+                                            'Assign an owner before saving Does not work.')
     if list_records.load(target.keeper, target.item).state is list_records.ItemState.SCHEDULED:
-        raise question_record.AnswerRefused('Save Does not work after the item starts.')
+        raise question_record.AnswerRefused('Send feedback after the item starts.' if feedback else
+                                            'Save Does not work after the item starts.')
 
 
 def record_superseded(item: review_items.ReviewItem, action: str, *,
@@ -981,7 +983,7 @@ def linked_change_feedback(item: review_items.ReviewItem, words: str, status: ch
             target = linked_change_target(keeper, current, item)
             if target is None:
                 raise ReviewActionChanged('The change is no longer on this List item.')
-            require_linked_fault_target(target)
+            require_linked_fault_target(target, feedback=True)
             team = target.fault_recipients
 
             def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
@@ -1750,9 +1752,7 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
             _ = status.request_attempts.pop(attempt, None)
             if studio:
                 status.discard_studio_delivery(page, row)
-            # Keep the claim if a stop can leave the change log ahead of the item.
-            if not (team and row.startswith("change-feedback-")):
-                status.write_slots(previous_page, source.rows[0], previous_slots)
+            status.write_slots(previous_page, source.rows[0], previous_slots)
             raise
         page = replace(page,saved={**page.saved,'saved':True})
         status.mark_review_saved(page, row, slots, intent)

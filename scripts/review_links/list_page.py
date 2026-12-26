@@ -3568,6 +3568,9 @@ def on_main_cell(merged: str, main: change_review.MainReader) -> str:
     return ON_MAIN if main.on_main(merged) else NOT_ON_MAIN
 
 
+CHANGE_FEEDBACK_LINE = '<small class="change-feedback">Your feedback is with the team.</small>'
+
+
 class ChangeSummary(NamedTuple):
     title: str
     identity: str
@@ -3580,7 +3583,7 @@ def review_disclosure(row: ChangeSummary | investigation.Investigation, content:
     feedback = ""
     if isinstance(row, ChangeSummary):
         if row.feedback:
-            feedback = '<small class="change-feedback">Your feedback is with the team.</small>'
+            feedback = CHANGE_FEEDBACK_LINE
         anchor = f' id="change-{row.identity}"'
         title_class = ' class="change-closed"' if row.closed else ''
         label = row.marker
@@ -11507,17 +11510,58 @@ const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 // A verdict shows at the press. A card that loads during the save shows the same verdict.
 const pendingChangeVerdicts=new Map();
+const feedbackRows=new Map();
+const changeFeedbackLine=''' + json.dumps(CHANGE_FEEDBACK_LINE) + r''';
+function syncFeedbackRows(item,action,saved=false){
+ if(!action.sendsFeedback) return;
+ const key=action.itemKey;
+ const active=[...pendingChangeVerdicts.values()].some(press=>
+  press.itemKey===key && press.sendsFeedback && !press.undone);
+ let group=feedbackRows.get(key);
+ if(!group){
+  if(!active) return;
+  group={before:new Map(),saved:false};
+  feedbackRows.set(key,group);
+ }
+ group.saved ||= saved;
+ if(active){
+  for(const row of new Set([item,rowIn(content,key),...studioCopies(key)])){
+   if(!row || group.before.has(row)) continue;
+   const {state,marks,needsMe}=row.dataset;
+   group.before.set(row,{state,marks,needsMe});
+   row.dataset.feedbackPending='true';
+   row.dataset.needsMe='false';
+   showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
+  }
+ }else{
+  feedbackRows.delete(key);
+  for(const [row,{state,marks,needsMe}] of group.before){
+   delete row.dataset.feedbackPending;
+   if(group.saved) continue;
+   if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
+   showListState(row,state,marks);
+  }
+ }
+ tableView.applyAction();
+}
 const changeVerdictAction=button=>button.dataset.changeVerdict ?? button.dataset.changeOpen;
 function changeVerdictBeforePress(card){
  const pressed=card.querySelector('.change-verdicts [aria-pressed=true]');
  return {pressed:pressed && changeVerdictAction(pressed),closed:!!card.querySelector('summary .change-closed'),
-         checking:!!card.querySelector('.change-check-pending')};
+         feedback:!!card.querySelector('summary .change-feedback'),checking:!!card.querySelector('.change-check-pending')};
 }
 function showPendingVerdict(card,action){
  setChangeSaving(card,true);
- if(action.stored) showChangeVerdict(card,action);
+ if(action.stored || action.sendsFeedback && !action.undone) showChangeVerdict(card,action);
 }
-function showChangeVerdict(card,{outcome,before},restoring=false){
+function showChangeVerdict(card,{outcome,before,sendsFeedback},restoring=false){
+ if(sendsFeedback){
+  const title=card.querySelector('summary .list-chevron+span');
+  const line=title.querySelector('.change-feedback');
+  if(restoring && !before.feedback) line?.remove();
+  else if(!line) title.insertAdjacentHTML('beforeend',changeFeedbackLine);
+  return;
+ }
  const buttons=[...card.querySelectorAll('.change-verdicts button')];
  const selected=buttons.find(button=>changeVerdictAction(button)===outcome);
  if(!selected) return;
@@ -11640,55 +11684,32 @@ function bindLinkedChange(card,view){
   const itemKey=item.dataset.key;
   const action={itemKey,outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const shownReplies=answerRequest(itemKey,item);
-  const sendsFeedback=action.outcome==='feedback' && !data.has('feedback_retry');
-  const previous=new Map();
-  const showWorking=()=>{
-   if(!sendsFeedback) return;
-   for(const row of new Set([item,rowIn(content,itemKey)])){
-    if(!row || previous.has(row)) continue;
-    previous.set(row,{state:row.dataset.state,marks:row.dataset.marks,needsMe:row.dataset.needsMe});
-    row.dataset.feedbackPending='true';
-    row.dataset.needsMe='false';
-    showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
-   }
-   tableView.applyAction();
-  };
-  const restoreItem=()=>{
-   if(!previous.size) return;
-   for(const [row,{state,marks,needsMe}] of previous){
-    delete row.dataset.feedbackPending;
-    if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
-    showListState(row,state,marks);
-   }
-   previous.clear();
-   tableView.applyAction();
-  };
+  action.sendsFeedback=action.outcome==='feedback' && !data.has('feedback_retry');
   const updateNotes=()=>{if(action.outcome==='question') showClosedNotes(item);};
   let refresh=false,saved=false;
   const showAll=(stored=true)=>{
-   showWorking();
    action.stored=stored;
    action.undone=false;
    pendingChangeVerdicts.set(key,action);
+   syncFeedbackRows(item,action);
    updateNotes();
    for(const shown of changeCards(key)) showPendingVerdict(shown,action);
   };
   const restoreVerdict=()=>{
-   restoreItem();
-   if(!action.stored) return;
+   if(!action.stored && !action.sendsFeedback) return;
    for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
    action.stored=false;
   };
   const endPending=()=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
+   syncFeedbackRows(item,action,saved);
    // A saved question keeps its line until the new row arrives.
    if(!saved){updateNotes();restoreVerdict();}
-   else for(const row of previous.keys()) delete row.dataset.feedbackPending;
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
    action.undone=true;
-   answer.undo();restoreVerdict();updateNotes();
+   answer.undo();syncFeedbackRows(item,action);restoreVerdict();updateNotes();
    return ()=>{answer.repeat();showAll();};
   }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
