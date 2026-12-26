@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import runpy
+import shutil
 import stat
 import socket
 import subprocess
@@ -776,6 +777,68 @@ class StateRootTests(unittest.TestCase):
                     self.assertEqual(errors.getvalue(), "")
                     self.assertFalse(home.exists())
 
+    def test_release_finishes_when_the_home_disappears_after_inbox_creation(self) -> None:
+        from scripts.message import send
+
+        open_inbox = review_hold.release_inbox
+        for command in (["release-worker"], ["release-producer-batch", STAFF_ID]):
+            with self.subTest(command=command), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                home = Path(directory)
+                (home / ".local/state").mkdir(parents=True)
+                (home / "state").mkdir()
+
+                def remove_home_after_open() -> Path:
+                    inbox = open_inbox()
+                    shutil.rmtree(home)
+                    return inbox
+
+                with (mock.patch.dict(os.environ, {"HOME": directory, "XDG_STATE_HOME": str(home / "state")}),
+                      mock.patch.object(send, "STATE", home / "state/message"),
+                      mock.patch.object(review_hold, "release_inbox", remove_home_after_open),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(send.release_entry(command), 0)
+                    self.assertNotIn("Traceback", errors.getvalue())
+                    self.assertFalse(home.exists())
+
+    def test_late_release_error_leaves_the_removed_home_absent(self) -> None:
+        with (mock.patch.dict(os.environ), redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(review_hold, "release_log_directory", review_hold.message_state_directory)):
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                home = Path(directory)
+                os.environ.update(HOME=directory, XDG_STATE_HOME=str(home / "state"))
+                (home / "state").mkdir()
+                review_hold.report_release_error(STAFF_ID, "First error")
+                log = review_hold.message_state_directory() / "log.jsonl"
+                row = cast(review_hold.ReleaseWaitEntry, json.loads(log.read_text()))
+                self.assertEqual(row["detail"], "First error")
+            review_hold.report_release_error(STAFF_ID, "Late error")
+            self.assertIn("Late error", errors.getvalue())
+            self.assertFalse(home.exists())
+
+    def test_late_mailbox_retry_keeps_the_deadline_without_restoring_the_home(self) -> None:
+        from scripts.message import send
+
+        entry = "a" * 32
+        identity = staff.StaffId(send.POSTMASTER_CHECK + entry)
+        state = self.root / "state/message"
+        watch = state / "postmaster/outbox" / (entry + ".watch")
+        watch.parent.mkdir(parents=True)
+        _ = watch.write_text(json.dumps({"to": STAFF_ID, "text": "Pending report."}))
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state.parent), "USER_ZONE": "UTC"}),
+              mock.patch.object(send, "STATE", state)):
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                home = Path(directory)
+                os.environ["HOME"] = directory
+                (home / ".local/state").mkdir(parents=True)
+                retries: dict[staff.StaffId, float] = {}
+                send.release_kept_mailbox(identity, retries, ready=True)
+                retry = review_hold.kept_marker(identity).with_suffix(".retry")
+                self.assertEqual(float(retry.read_text().split()[0]), retries[identity])
+            retries.clear()
+            send.release_kept_mailbox(identity, retries, ready=True)
+            self.assertGreater(retries[identity], watch.stat().st_mtime)
+            self.assertFalse(home.exists())
+
     def test_late_pause_operations_leave_the_removed_home_absent(self) -> None:
         key = review_hold.BatchRecipientKey.director("recipient")
         operations: dict[str, Callable[[], AbstractContextManager[object]]] = {
@@ -785,6 +848,7 @@ class StateRootTests(unittest.TestCase):
             "mark_native_waiter": lambda: nullcontext(review_hold.mark_native_waiter(STAFF_ID, STAFF_ID)),
             "director_release_lock": lambda: review_hold.director_release_lock(STAFF_ID, key, wake_on_unlock=True),
             "wait_for_release_turn": lambda: nullcontext(review_hold.wait_for_release_turn(BATCH_KEY)),
+            "director release turn": lambda: nullcontext(review_hold.wait_for_release_turn(key)),
         }
         for name, operation in operations.items():
             with self.subTest(operation=name), mock.patch.dict(os.environ):

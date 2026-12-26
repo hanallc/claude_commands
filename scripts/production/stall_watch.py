@@ -1052,10 +1052,9 @@ def inspection_order(work: list[PaneInspection | PromptInspection]) -> list[Pane
 
 def retire_session_prompt(session_id: str) -> None:
     """Publish a cancellation request without taking the watcher lock or sending a message."""
-    if not STATE_DIR.is_dir():
-        return
     request = STATE_DIR / f"cancel-{uuid4().hex}.prompt.cancel.json"
-    write_text_atomic(request, json.dumps({"session_id": session_id, "at": time.time()}) + "\n")
+    with suppress(FileNotFoundError):
+        write_text_atomic(request, json.dumps({"session_id": session_id, "at": time.time()}) + "\n", make_folder=False)
 
 
 def matching_prompts(cancellation: PromptCancellation) -> tuple[list[tuple[Path, PromptWait]], bool]:

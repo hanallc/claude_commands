@@ -1034,13 +1034,7 @@ def try_director_release_locks(*, wait_for_message_state: bool = False) -> Gener
 
 @contextmanager
 def _file_lock(path: Path, mode: int) -> Generator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _lock_in_existing_folder(path, mode):
-        yield
-
-
-@contextmanager
-def _lock_in_existing_folder(path: Path, mode: int) -> Generator[None]:
+    _make_state_folder(_review_root().parent, path.parent)
     if mode == fcntl.LOCK_EX and _director_message_lock_wait.get() is not None:
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
@@ -1296,12 +1290,15 @@ def state_roots() -> set[Path]:
     return {message_state_directory().parent, _review_root().parent}
 
 
-def _make_state_folder(root: Path, folder: Path) -> None:
-    """Create each child separately so a late worker cannot restore the root."""
-    current = root
-    for part in folder.relative_to(root).parts:
-        current = current / part
-        current.mkdir(mode=0o700 if current == folder else 0o777, exist_ok=True)
+def _make_state_folder(root: Path, folder: Path, *, mode: int = 0o700) -> None:
+    """Create missing children without restoring a removed state root."""
+    try:
+        folder.mkdir(mode=mode, exist_ok=True)
+    except FileNotFoundError:
+        if root not in folder.parent.parents:
+            raise
+        _make_state_folder(root, folder.parent, mode=0o777)
+        folder.mkdir(mode=mode, exist_ok=True)
 
 
 def _pause_root() -> Path:
@@ -1356,7 +1353,7 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
                 if descriptor is None:
                     raise TimeoutError("deadline passed while waiting for the conversation lock")
             elif timeout == math.inf:
-                _ = locks.enter_context(_lock_in_existing_folder(path, fcntl.LOCK_EX))
+                _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
             elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
                 error = "deadline passed while waiting for the conversation lock"
                 if _director_message_lock_wait.get() is not None:
@@ -1405,6 +1402,13 @@ def mark_kept(identity: StaffId) -> None:
     path = kept_marker(identity)
     _make_state_folder(_review_root().parent, path.parent)
     path.touch()
+
+
+def write_kept_retry(path: Path, deadline: float, delay: float) -> None:
+    """Keep the retry in memory if the pause state root disappears."""
+    with suppress(FileNotFoundError):
+        _make_state_folder(_review_root().parent, path.parent)
+        write_text_atomic(path, f"{deadline} {delay}", make_folder=False)
 
 
 _result_wakes: ContextVar[dict[StaffId, Callable[[], object]]] = ContextVar("result_wakes", default={})
@@ -2174,7 +2178,9 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
-        repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+        _make_state_folder(directory.parent, directory, mode=0o777)
+        with (directory / "log.jsonl").open("a+b", buffering=0) as log:
+            repeat_guard.write_jsonl_row(log.fileno(), entry)
     except OSError as error:
         _lost_release_rows += 1
         repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
