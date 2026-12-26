@@ -1651,7 +1651,9 @@ def _workers_head_blocked(entry: next_moves.WorkersMove, reason: BlockedHeadReas
 def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason, now: datetime,
                           source: str = "", happened: str = "the queued move did not start.") -> None:
     left_out = ""
-    if source.startswith("claude"):
+    label = note_file.parse_account_label(source)
+    if isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude":
+        # basedpyright reports an import cycle with a plain import of refusal_watch.
         send_fault = cast(Callable[[str, str, str, BlockedHeadReason, str], str],
                           import_module("scripts.accounts.refusal_watch").workers_move_fault)
         left_out = send_fault(source, target, entry_id, reason, happened)
