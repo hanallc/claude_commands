@@ -777,55 +777,6 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
-
-#### Saved answers that wait
-
-A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
-The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
-For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
-Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
-If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
-`save_fault.py` has one text for each reason:
-
-| Cause | Reason in the text |
-| --- | --- |
-| The browser has no network. | "because this device has no network" |
-| The server does not reply. | "because the Studio does not answer" |
-| An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
-| The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
-| The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
-| Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
-
-After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
-After a server restart, a press that failed shows "a fault in the Studio" until its next try.
-Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
-When the save ends, each tab removes the text at once.
-While a press of the page is not saved, the page refreshes all other items (List 6338).
-The item of the press keeps its row, its words and its text, and shows its other changes after the save.
-A page with such a press does not reload for a new script before the save ends.
-The text of a row follows the state of the answer without a reload.
-An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
-`waiting_presses.py` joins two sources:
-
-- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
-- The browser lists the answers in its own save outbox.
-
-The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
-If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
-This applies to these presses, under each filter:
-
-- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
-- Tell, Ask, the answer to a question and **Later**
-- **Start now**, **Schedule**, the end of a schedule and **Clear**
-
-A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
-A press that is only in one browser does not show on a different device before the server has it.
-If the server refuses the answer, the item goes back to its place with its buttons.
-The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
-The Needs me chip, the total line and the Studio menu count leave out the saved answers.
-`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -906,6 +857,60 @@ The entry marks a retained count as stale.
 A partial count stays visible only until the next read result.
 The browser saves only confirmed counts for this console origin.
 A zero count hides the entry even if the count is stale.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
+For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
+Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
+`save_fault.py` has one text for each reason:
+
+| Cause | Reason in the text |
+| --- | --- |
+| The browser has no network. | "because this device has no network" |
+| The server does not reply. | "because the Studio does not answer" |
+| An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
+| The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
+| The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
+| Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
+
+After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
+After a server restart, a press that failed shows "a fault in the Studio" until its next try.
+Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+When the save ends, each tab removes the text at once.
+While a press of the page is not saved, the page refreshes all other items (List 6338).
+The item of the press keeps its row, its words and its text, and shows its other changes after the save.
+A page with such a press does not reload for a new script before the save ends.
+The text of a row follows the state of the answer without a reload.
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
+If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+This applies to these presses, under each filter:
+
+- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Tell, Ask, the answer to a question and **Later**
+- **Start now**, **Schedule**, the end of a schedule and **Clear**
+
+A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
+A damaged press file is an exception after a restart of the server. The server cannot read the press, so its list does not have the answer.
+Other browsers then show the item with its buttons. The browser that holds the press still shows the saved answer.
+The producer gets one alert for the damaged file. See “Receipts for held saves”.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
+
+#### Other console parts
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -3400,6 +3405,9 @@ If the server saves the words of the answer but refuses the answer, the reason s
 That box does not keep the item in Questions to me when nate answers its last open question.
 A question that is still open then returns with the next refresh.
 **Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
+A Tell and a mockup answer also show this reason and keep their words.
+If another page already read the result, the card behaves as after a normal save when the server proves the save. Without this proof, the card keeps the words and shows the same reason.
+The check clears only words that are equal to the saved words. Newer words stay in the box.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -3692,6 +3700,7 @@ The server reads a date as midnight in the user zone.
 The writer checks a new parking time against the current time under the List lock.
 The writer checks a Park retry against the parking condition in the receipt or the event with the same request ID.
 After an unconfirmed Park save, the List retries once with the same request ID, token, and deadline.
+If the reply is “The server did not confirm the save.”, the List does not retry. It reads the item for the receipt.
 The List uses `frame_retry_seconds` for the retry delay and `page_request_timeout_seconds` for each request.
 A new preset click uses a fresh request ID and calculates the deadline at the time of the click.
 **Retry words** sends the saved words without changing the parking time.
@@ -4219,6 +4228,7 @@ A Go, No or choice press removes the request and updates the count before the se
 In Needs me, the row leaves with its last request. Under a different filter, the row stays and only the count changes.
 The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
+If the page cannot confirm the save, the row and the item show only “The server did not confirm the save.”
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The same write saves a pending notice with the request ID `<ask id>-no`.
@@ -4646,6 +4656,7 @@ Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Close receipt keeps the draft and reports that the save is unconfirmed.
 When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+It does not retry after “The server did not confirm the save.”
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Close, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
@@ -6562,20 +6573,34 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal under `console-refused:<id>` until a page takes it. The Accounts page, Tell and Ask use it.
+With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. The Accounts page, Tell and Ask use it.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
-The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+All the fields of the New item dialog are also off during that wait.
+Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
+The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+In Review and Mockups, the text goes away when you press Undo, before the reply.
+A Mockups card leaves when the server accepts the send, so it shows the text only until then.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
+`[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
+During a New item Retry, Close and Cancel still work.
 After a refusal, the box is open again with the same words.
 After a lost connection, the outbox sends the same request again with the same request ID.
 The box stays closed until the server replies, and the outage page names the press.
 The wanted vCPU amounts do not use the outbox. After a lost connection, their fields open at once with the same amounts.
-A refused Kill keeps its words. The next Kill dialog of that run shows them.
+The Kill dialog stores its words for each run in the `sessionStorage` of the browser tab.
+The next Kill dialog of that run shows typed words, and the words of a Kill that was refused, undone or has no reply.
+This is also true after a reload. The dialog of another run does not show them.
+An accepted Kill removes its sent words. Other stored words stay until the tab closes.
+A returned picture goes back only to the dialog of its own run. When the box holds another run, the picture waits for the next dialog of its run.
+A reload removes a waiting picture.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.
@@ -6627,7 +6652,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. If the reply proved the save, the file also keeps its short facts. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6650,10 +6675,29 @@ The server writes the browser delay once before it records confirmation.
 A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
 A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
-Another tab uses the stored reply or reports success without details. It does not send the action again.
+If the file has the facts of the reply, both also have `reply`. It has the state, `words_saved` and the delivery state with its key, but no words.
+For a Review save, the server adds the fields from the record of the save.
+The delivery state can be old. For a pending delivery, the page uses the key to read the present result. It shows no success before the delivery.
+The facts of a press that did not apply include its reason. The reason can name an earlier answer choice. The page shows it, and the save log does not have it.
+A reply with status 202, the state `pending`, `send_failure`, `words_receipt: false` or lost words gives no facts. An old confirmation mark also has none.
+Another tab uses its stored reply, or `reply`. Without them, the page says “The server did not confirm the save.” and keeps the words. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
-The sweep keeps each file that the server cannot read.
+The sweep keeps each file that the server cannot read, and a refusal beside such a file.
+The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
+The action possibly ran before the damage, so the server checks its receipt first and gives no Undo time for that POST.
+Only for such a POST, the server reads the save log for the request ID. The log then decides what the server does:
+
+- Stored: the receipt check uses the first stored time. If it finds no receipt, the action runs.
+- Applied or kept, or confirmed with no result line: the action does not run again.
+  If the check finds no receipt or only a refusal, the server writes a confirmation mark. It copies the facts of the reply from the log line.
+  An old line, a `kept by rule 3` line and a missing result line have no facts, so they do not prove that the words are saved.
+- Undone: the server writes an Undo mark, and the action does not run.
+- Refused, no line, or a line for a different item or action: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
+
+If the server cannot read the log, the POST gets HTTP 503 and the damaged file stays. The browser tries again.
+If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
+The producer gets one alert for a damaged file. See “Receipts for held saves”.
 
 ### Pictures after the words
 
@@ -6738,6 +6782,7 @@ The browser uses Unix milliseconds for the first press. It measures the delay th
 Only the first confirmation of a released hold records `pressed_ms` and the browser delay in `delay_seconds`.
 The server accepts a confirmation for a missing hold without a log entry.
 A 4xx response records `refused`. The log excludes the words and the page token.
+An `applied` line has the short facts of the reply in `reply` if they prove the save.
 If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
 The token stays the same after a restart, so an open page can save and a held New item can leave.
@@ -7144,6 +7189,15 @@ An applied save with a missing picture also uses `save.receipt_alert_minutes`. T
 That alert names the item and gives the count of the pictures that arrived.
 It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
 With no known owner, it goes to the holder of `unrouted_alert_recipient`.
+A damaged press file also uses `save.receipt_alert_minutes`. The limit starts at the last write of the file.
+The server finds the item, the action and the last state of the request in `.review-link-save-log.jsonl`.
+That alert gives these three values, the time of the file and its full path.
+It asks the producer to apply the press for nate if the item does not have it. The browser can send the press again.
+It goes to the producer of the item. With no known item, it goes to the holder of `unrouted_alert_recipient`.
+Only the natedev server gives this alert.
+A file with incomplete fields is also damaged. A temporary read fault is not.
+`.review-link-holds-damaged.json` beside the hold folder keeps the state of these alerts, so a restart and the sweep do not remove it.
+The server removes the state of a file that is gone or readable. It never writes to the damaged file for an alert.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
