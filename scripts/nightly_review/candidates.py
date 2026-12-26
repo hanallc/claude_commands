@@ -191,12 +191,12 @@ def _saved(keeper: staff.StaffId, item: list_records.ListItem, key: str) -> List
                          owner, keeper, review, item.closing_words)
 
 
-def list_candidates(identity: str = "") -> Iterator[ListCandidate]:
+def list_candidates(only_items: frozenset[str] | list_records.AllItems = list_records.AllItems.INCLUDED) -> Iterator[ListCandidate]:
     """Read each candidate from its report. Keep the ledger order for equal gains on the same night."""
     if not moved():
         return
-    rows = (list_records.scan_list_records(only_items=frozenset((identity,))) if identity
-            else list_records.scan_list_records(naming=(KEY_START,)))
+    rows = (list_records.scan_list_records(naming=(KEY_START,)) if only_items is list_records.AllItems.INCLUDED
+            else list_records.scan_list_records(only_items=only_items))
     found: list[ListCandidate] = []
     for row in rows:
         for report in list_records.item_reports(row.item):
@@ -217,9 +217,10 @@ def efficiency_item(identity: str, ledger: Path | None = None) -> ListCandidate:
     if match := EFFICIENCY_ID.fullmatch(identity):
         path = ledger if ledger and not new_records.list_path(ledger) else state_root() / "ledger.md"
         key = f"efficiency/{path}/{int(match['number']) - 1}"
-    only = number if re.fullmatch(r"L[1-9][0-9]*", number) else ""
-    for saved in list_candidates(only):
-        if saved.key == key or only and not identity.startswith("efficiency/"):
+    is_list_id = bool(re.fullmatch(r"L[1-9][0-9]*", number))
+    only_items = frozenset({number}) if is_list_id else list_records.AllItems.INCLUDED
+    for saved in list_candidates(only_items):
+        if saved.key == key or is_list_id and not identity.startswith("efficiency/"):
             return saved
     raise OutcomeRefused(f"{identity}: no efficiency on the List")
 

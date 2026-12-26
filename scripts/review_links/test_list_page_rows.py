@@ -2742,13 +2742,13 @@ const savedStudioTop=""", 1)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn(sent, text(without_role_colors(markup)))
-        self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
+        self.assertIn("Go request is running", text(without_role_colors(markup)))
         # List 6185: a Go whose action did not start waits for its start again, with no new request for nate.
         _ = the_list.return_go(MORTY.id, item.id, ask.ask_id, "0" * 32, reason="The session stopped.", caller=merge)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
-        self.assertIn("Go request A1 is given — natemerge: The session stopped.", text(without_role_colors(markup)))
+        self.assertIn("Go request is given — natemerge: The session stopped.", text(without_role_colors(markup)))
         self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=list_records.AskKind.GO, target=merge.id, what="Merge.",
@@ -2771,7 +2771,7 @@ const savedStudioTop=""", 1)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
         self.assertEqual(list_page.go_rows(root), ())
-        self.assertIn("Ask A1 withdrawn", markup)
+        self.assertIn("Ask withdrawn", markup)
         self.assertIn("The merge is complete.", markup)
         with self.assertRaisesRegex(list_records.ListError, "This ask is no longer open"):
             _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, entry["go_id"], source="nate")

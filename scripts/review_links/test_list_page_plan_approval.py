@@ -26,13 +26,13 @@ from scripts.review_links import change_page, list_page, question_record, send_h
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, OTHER, OWNER as PAGE_OWNER
 
 
-def form(plan: ListItem, text: str, button: str = "Work on now") -> dict[str, str]:
+def form(plan: ListItem, text: str, button: str = "Work on now", *, root: Path | None = None) -> dict[str, str]:
     revision = hashlib.sha256(text.encode()).hexdigest()
     path = plan_approval.approved_text(KEEPER, revision)
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(text, encoding="utf-8")
     request, token = list_page.signed_item_request(list_page.ListRecord(KEEPER, plan),
-                                                   list_page.form_secret(Path.home() / "reviews"))
+                                                   list_page.form_secret(root or Path.home() / "reviews"))
     return {"keeper": KEEPER, "id": plan.id, "request": request, "token": token,
             "action": "approve-plan", "revision": revision, "words": button, "until": ""}
 

@@ -1715,6 +1715,7 @@ If publication fails, the server retains the current snapshot and requests a ful
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
 A close command or an answer from nate that closes a question gives Works to each active linked change without a verdict.
 A withdrawal leaves the verdicts unchanged.
+Feedback that closes a Question records no verdict. Its linked changes stay open for nate to check.
 The change log shows `nate` for a page answer and `nate, recorded by <agent name>` for an answer that an agent records.
 If a verdict or cleanup fails, the writer reports the cause and continues with the next change.
 A Change verdict uses the current staff assignment to select the production and the recipients.
@@ -2969,7 +2970,7 @@ A question item has the type Question or comes from a saved question exchange (i
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
 1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
-2. Answering holds items that wait for the producer's answer. A saved Tell puts an item there before its delivery.
+2. Answering holds items that wait for the producer's answer. A saved Tell puts a work item there before delivery.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
 A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
@@ -2981,7 +2982,8 @@ New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
 The row and both searches read the shown marks from `row_marks` in Python and `rowMarks` in the script.
 The Answering label stays while another question waits for a reply.
-Delivered holds completed questions after Mark read clears the last reply.
+When Mark read or Tell closes a Question, the pill and the Show filter both say Closed.
+An Answered Question with no unread reply or open request keeps its label and counts under Delivered.
 For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
 Only these items can appear under both Needs me and Question.
 A question of nate takes the item out of Needs me until the answer arrives (List 410).
@@ -4411,7 +4413,7 @@ An accepted click does these steps in this order:
 
 The green line stays while the Go ask is given, also after a reload.
 When the target runs the Go check, the ask becomes running and the line goes away.
-The log then shows “Go request A1 is running — <agent>”, and later “Go request A1 is done: <result>” or refused.
+The Log shows “Go request is running — <agent>”. It then shows “Go request is done — <agent>: <result>” or the refusal.
 The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
@@ -4459,7 +4461,7 @@ It marks the ledger record not used first. Then the List returns the running req
 After a stop between the two writes, the List still has the request as running, so a check refuses the Go.
 The same command then completes the return.
 An older Go has no running state. After the same stop it is valid again, but the log has no row with the reason.
-The card shows the green line again. The log shows “Go request A1 is given — <agent>: <reason>”.
+The card shows the green line again. The Log shows “Go request is given — <agent>: <reason>”.
 The return sends nothing to nate.
 
 Risks:
@@ -5037,10 +5039,11 @@ The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
+When nate asks a follow-up on an **Answered** Question, Studio saves **Working** and shows **Answering**.
+The row names the recipient while nate waits for a reply.
 A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
+An unread reply puts a question item under **Answered** unless a follow-up keeps it under **Answering**.
 This includes **Closed** questions and questions with the **Needs me** mark.
 **Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
 An answered question leaves the page and the counts at once and stays hidden until the next refresh brings its saved state.
@@ -5053,8 +5056,17 @@ It names the available item owner or the List producer.
 **Mark read** with words and **Tell** use the same recipient.
 Studio shows each saved question time and answer time once.
 The follow-up heading shows “Question from nate” and the time before and after the reply.
-It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
-When the action closes the question, its tooltip says “Mark read closes this question.”
+**Mark read** and **Tell** can close an **Answered** Question with “Read by nate”.
+An open agent question or an unseen reply prevents the close.
+**Mark read** closes a Question from nate even when he sends words.
+For a Question to nate, **Mark read** saves **Working** while a question waits for an answer.
+It also saves **Working** if a new ask or park came after the shown update.
+Otherwise it closes the Question, even with words.
+**Tell** alone keeps the state while a question or ask waits or a park remains active.
+An expired park permits the close.
+**Tell** also keeps the state if Studio cannot confirm that the page showed all linked replies.
+Other actions that mark replies as read keep their own state changes, even when nate sends words.
+A new unread reply reopens a **Closed** Question under **Answered** with **New answer**.
 Studio refuses **Mark read** with words if the owner changed after the form opened.
 Studio keeps the request while it waits for confirmation.
 Studio checks the save receipt. It reports a save fault when the server confirms that the save failed.
@@ -6286,7 +6298,7 @@ Saved words keep the line `Image: <path>`, so the recipient gets the path. The p
   The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
 - A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
   after its type if the title has one, for example "Enhancement: Picture".
-- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+- The saved log entry links a later picture to its question by ID. `the_list.shown_questions` adds the picture lines to the words
   for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
   Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
   of a change card do not contain these lines. The Log shows such a line with its question, not a second time.

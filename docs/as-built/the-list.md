@@ -1001,6 +1001,9 @@ The List keeps these questions in `agent_questions`, separate from Go and approv
 The writer omits the field when the item has no questions.
 Each item numbers its questions from W1.
 The log records each question, answer and withdrawal.
+The Log entries of a question, an ask and a Go request show no question or ask ID.
+They show “<agent> asked · <words>”, “You answered · <answer>”, “Question withdrawn · <reason>” and “Ask withdrawn”.
+The reply box uses “Your words” as its placeholder and accessible name.
 
 - `the_list.py question L42 --words "Which page?" --work waits --request r1` asks a question.
 - Use `--work continues` if the work can continue.
