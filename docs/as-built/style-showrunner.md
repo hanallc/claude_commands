@@ -405,9 +405,11 @@ They do not run after a failed commit or a rollback. A decision stays open when 
 
 This order has four more limits. The first three concern these List changes.
 - Another command can file a finding between the last check and the close. The closed decision then has an unbuilt finding.
-- If the close of one decision fails, the closes after it do not run. The next refill runs them:
-  `style_proposals.complete` closes each approved decision with all findings built or waived. The selector reads the withdrawn
-  findings again and closes each open decision that has no other finding. `style_proposals.py complete` does the first part by hand.
+- If the close of one decision fails, the closes after it do not run.
+  The next refill closes each approved decision with all findings built or waived. `style_proposals.py complete` does this by hand.
+  It does not close a decision that has only withdrawn findings. The selector closes that decision
+  if the reason of the withdrawal is valid, but only when it reaches the check of the decisions.
+  A refill that continues an assigned ticket stops before this check, so the decision can stay open for more than one refill.
 - Two refreshes of one decision can end in the wrong order. The decision then shows the older count and examples until its next refresh.
 - A unit can start a new run while `ticket drop` waits for the lock. The ledger then saves the old run,
   and the cleanup can miss an open phase of the new run.
