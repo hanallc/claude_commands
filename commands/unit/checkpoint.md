@@ -313,6 +313,9 @@ Loop/verbose only:
    phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
    ```
 
+   The command lists each reservation of this session that stays active in this checkout and releases none of them.
+   Run the printed command when that work is complete.
+
    If Berth already released the reservation, the command ends the record and releases nothing.
    The command does the same for an outstanding reservation whose protected tip is in HEAD.
    That reservation stays open. Berth protects the work up to its tip until the merge.
