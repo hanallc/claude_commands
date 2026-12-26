@@ -20,7 +20,7 @@ from scripts.list_stop import admission, list_stop
 from scripts.nightly_review import candidates
 from scripts.production import family_move, list_exchange, list_records, list_settings, next_item, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
-from scripts.review_links import change_page, decision_items, decision_store, efficiency_reviews, moved_saves
+from scripts.review_links import change_page, decision_items, decision_store, efficiency_reviews, list_page, moved_saves
 from scripts.review_links import review_events, review_items, review_page, send_hold
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
 
@@ -332,6 +332,36 @@ class EfficiencyMoveTests(ListPageFixture):
         rows = list_records.scan_list_records()
         with patch.object(list_records, "scan_list_records", return_value=rows):
             self.assertEqual(list(candidates.list_candidates()), found)
+
+    def test_a_delivered_item_has_no_review_for_nate(self) -> None:
+        items = self.sources([SHORT, LONG], 2)
+        _ = self.approve_map()
+        self.move()
+        deferred = items[1]
+        _ = self.command("outcome", deferred.id, "deferred", "--waiting-why", REASON)
+
+        def summary(index: int) -> tuple[review_items.ReviewState, str]:
+            card, = review_items.records_by_key(self.root / "reviews", self.key(index), staff.snapshot())
+            current = list_records.load(MORTY.id, items[index].id)
+            return card.state, list_page.review_summary(current, {card.key: card}, NOW)
+
+        for index, before, text in ((0, review_items.ReviewState.OPEN, "1 review for you"),
+                                    (1, review_items.ReviewState.WAITING, "1 review waiting on others")):
+            with self.subTest(before=before):
+                identity = items[index].id
+                state, shown = summary(index)
+                self.assertEqual(state, before)
+                self.assertIn(text, shown)
+                _ = the_list.update(MORTY.id, identity, {"state": ItemState.WORKING}, source="morty")
+                self.assertEqual(summary(index)[0], before)
+                _ = the_list.update(MORTY.id, identity, {"state": ItemState.DELIVERED, "next_step": "Nothing is open."},
+                                    source="morty")
+                state, shown = summary(index)
+                self.assertEqual(state, review_items.ReviewState.DONE)
+                self.assertIn(list_page.REVIEWS_DONE, shown)
+                self.assertNotIn(identity, [row.identity for row in candidates.ordered([])])
+                _ = self.command("outcome", identity, "done")
+                self.assertIs(list_records.load(MORTY.id, identity).state, ItemState.CLOSED)
 
     def test_stored_line_of_an_evening_opens(self) -> None:
         evening = STORED.replace(" menu:", "-evening menu:", 1)
