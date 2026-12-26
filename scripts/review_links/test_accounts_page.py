@@ -34,6 +34,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.review_links.accounts_move_test_support import ProgramMove, program_move
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
@@ -7282,7 +7283,7 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[], timedSaves=new Set();
-let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now', canMove=true, failPreview='';
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 let accountReplyGate=null, releaseAccountReply;
@@ -7306,7 +7307,7 @@ function getRows({scope,target}){
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
-   eligible:true,reason:'',revision:'fixture-revision',
+   eligible:canMove,reason:'',revision:'fixture-revision',change_start:changeStart,
   }));
  // The server gives one role row when no session moves with the role.
  return rows.length || !scope.role ? rows : [{member_id:'role:'+scope.role,name:scope.role,actual_profile:'',
@@ -7330,6 +7331,7 @@ window.fetch=async(path,options)=>{
  const request=JSON.parse(options.body);
  requests.push(request);
  if(request.action==='preview'){
+  if(failPreview) throw new Error(failPreview);
   const data={preview_id:'preview-'+requests.length,members:getRows(request),...previewFields};
   if(delayPreview) return new Promise(resolve=>previews.push(()=>resolve(reply(data))));
   return reply(data);
@@ -7418,7 +7420,7 @@ window.fetch=async(path,options)=>{
   row().querySelector('button').click();await flush();
   const model=field('[data-pilot-model]');model.click();
   const options=field('[role=listbox]').innerText;
-  check(options.includes('opus') && !options.includes('gpt-'),'Show only Claude models.');
+  check(options.includes('opus') && options.includes('gpt-'),'Show the models of both programs.');
   model.blur();
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='claude1,claude2,claude3,',
    'Show Claude accounts and Keep current account.');
@@ -7521,9 +7523,13 @@ window.fetch=async(path,options)=>{
   codexCapacity.shift();
   for(const unavailable of ['full','unknown']){
    if(unavailable==='unknown') fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
-   await refresh(false);
-   check(workerRow().innerText.includes('Remove') && !workerRow().querySelector('[data-move-profile-entry=change]'),
-    'Keep only Remove when the workers account is '+unavailable+'.');
+   await refresh(false);openWorker();
+   check(dialog.open && !targets().length && visible(field('[data-move-capacity-note]')),
+    'Offer no Codex account when the workers account is '+unavailable+'.');
+   model.value='opus';model.dispatchEvent(new Event('input',{bubbles:true}));
+   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+   check(targets().join()==='claude1,claude2,claude3','Offer Claude when the workers account is '+unavailable+'.');
+   field('[data-move-cancel]').click();
   }
   codexCapacity.unshift(pool);
   await refresh(false);openWorker();
@@ -7540,6 +7546,142 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=claude1]').click();await flush();
   check(when().split(',').length===3 && field('[data-pilot-model]').value.startsWith('claude'),
    'A test worker can change family and schedule the move.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_each_live_member_can_change_its_program(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const model=field('[data-pilot-model]');
+ const pick=async words=>{
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ const targets=()=>[...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join();
+ const checked=()=>field('[name=target]:checked')?.value;
+ const profiles={claude:'claude:opus:high',codex:'codex:sol:high'}, names={claude:'opus',codex:'sol'};
+ try{
+  const producer=members.find(member=>member.id==='producer-1');
+  members.push({...producer,id:'showrunner-1',name:'sdlc',role:'showrunner',group:'showrunners'},
+   {...producer,id:'unit-1',name:'gomez',role:'unit',group:'units'});
+  releaseMoveData();await flush();
+  for(const [id,claude] of [['producer-1','claude3'],['showrunner-1','claude3'],['unit-1','claude1'],['worker-1','claude3']]){
+   const member=members.find(member=>member.id===id), worker=id==='worker-1';
+   for(const [source,other] of [['claude','codex'],['codex','claude']]){
+    const words=id+' '+source+' to '+other+': ', account=source==='claude' ? 'claude2' : 'codex2';
+    Object.assign(member,{profile:profiles[source],family:source,account,override:false});
+    document.dispatchEvent(new Event('visibilitychange'));await flush();
+    document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry=change]').click();await flush();
+    model.click();
+    const options=field('[role=listbox]').innerText;
+    check(options.includes('opus') && options.includes('gpt-'),words+'offer both programs.');
+    await pick(names[other]);
+    check(targets()===(other==='claude' ? 'claude1,claude2,claude3' : worker ? 'codex1' : 'codex1,codex2,codex3'),
+     words+'show only the accounts of the selected program, not '+targets()+'.');
+    check(checked()===(other==='claude' ? claude : 'codex1'),words+'select the account of the role, not '+checked()+'.');
+    await pick(names[source]);
+    check(checked()==='' && field('[data-move-hint]').textContent==='There are no changes to save.',
+     words+'keep the current account in the current program.');
+    await pick(names[other]);
+    check(!field('[data-move-submit]').disabled,words+'permit Save.');
+    field('[data-move-submit]').click();await flush();await flush();
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(
+  failures.length ? failures : submits.map(({scope,target})=>JSON.stringify({scope,target})))});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        [results] = firefox_probe_results(page.replace("</body>", probe + "</body>").encode())
+        expected = [program_move(group, member, profile, account)
+                    for group, member, claude in (("producers", "producer-1", "claude3"), ("showrunners", "showrunner-1", "claude3"),
+                                                  ("units", "unit-1", "claude1"), ("workers", "worker-1", "claude3"))
+                    for profile, account in (("codex:sol:high", "codex1"), ("claude:opus:high", claude))]
+        self.assertTrue(all(result.startswith("{") for result in results), results)
+        self.assertEqual([cast(ProgramMove, json.loads(result)) for result in results], expected)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_live_worker_without_a_task_gets_no_promise_of_now(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const shown=node=>node.getClientRects().length>0;
+ const note=()=>field('[data-move-task-note]'), hint=()=>field('[data-move-hint]').textContent;
+ const line='gomez/impl has no task now. Save makes the change, and its next task starts with it.';
+ const open=async(id,entry='change')=>{
+  document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry='+entry+']').click();await flush();
+ };
+ const pick=async words=>{
+  const model=field('[data-pilot-model]');
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ const promises=()=>shown(field('[data-move-when]')) || / now\./.test(hint());
+ try{
+  members.find(member=>member.id==='worker-1').override=true;
+  releaseMoveData();await flush();
+  const target=document.querySelector('[data-role-toggle=impl]');
+  if(target.getAttribute('aria-expanded')!=='true') target.click();
+  changeStart='next task';
+  await open('worker-1');
+  check(!promises(),'Promise no time before the preview.');
+  await pick('opus');
+  check(shown(note()) && note().textContent===line,'Say when the worker changes, not '+note().textContent);
+  check(note().getBoundingClientRect().top>=field('[data-move-accounts]').getBoundingClientRect().bottom,
+   'Show the line below the choices.');
+  check(!promises() && hint()==='Save moves gomez/impl to Claude · opus · high · claude3.','Do not promise now: '+hint());
+  field('[name=target][value=claude2]').click();await flush();
+  check(shown(note()) && !promises(),'Keep the line when the account changes.');
+  await pick('sol');
+  check(!shown(note()) && hint()==='There are no changes to save.','Remove the line for the current model: '+hint());
+  await pick('opus');
+  check(shown(note()),'Show the line again for a new model.');
+  field('[data-move-cancel]').click();
+  await open('worker-1','remove');
+  check(note().textContent===line && !promises(),'Show the line for Remove.');
+  field('[data-move-cancel]').click();
+  changeStart='not known';
+  await open('worker-1');await pick('opus');
+  check(!shown(note()) && !promises() && hint()==='Save moves gomez/impl to Claude · opus · high · claude3.',
+   'Promise no time for a worker that the server cannot read: '+hint());
+  field('[data-move-cancel]').click();
+  changeStart='now';
+  await open('producer-1');await pick('sol');
+  check(!shown(note()) && promises(),'A producer changes now.');
+  field('[data-move-cancel]').click();
+  await open('worker-1');await pick('opus');
+  check(!shown(note()) && promises(),'A worker with a task changes now.');
+  for(const start of ['now','next task']){
+   changeStart=start;
+   field('[name=target][value=claude1]').click();await flush();
+   check(shown(field('[data-move-when]'))===(start==='now') && shown(note())===(start==='next task'),'Show the start: '+start);
+   delayPreview=true;
+   await pick(start==='now' ? 'sonnet' : 'opus');
+   check(previews.length===1 && !field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
+    shown(note())===(start==='next task'),'Keep the start while a preview loads: '+start);
+   delayPreview=false;previews.pop()();await flush();
+   check(!field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
+    shown(note())===(start==='next task'),'Show the start of the new preview: '+start);
+   failPreview='Fixture preview failed.';
+   field('[name=target][value=claude2]').click();await flush();
+   check(shown(field('[data-move-error]')) && !shown(note()) && !promises(),'Promise no time after a failed preview: '+start);
+   failPreview='';
+  }
+  canMove=false;
+  field('[name=target][value=claude1]').click();await flush();
+  check(hint()==='No member can move.' && !shown(note()) && !shown(field('[data-move-when]')),
+   'Promise no start for a worker that cannot move: '+hint());
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -7631,19 +7773,26 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=claude2]').click();await flush();
   check(field('[data-move-preview]').hidden && !field('[data-move-submit]').disabled &&
    hint()==='Save sets showrunners to fable · medium on claude2 now.','A role without sessions changes only its default.');
-  const claudeOnly=async()=>{field('[data-pilot-model]').click();await flush();
-   return !field('[role=listbox]').innerText.includes('gpt-');};
-  check(await claudeOnly(),'Showrunners offer only Claude models.');
+  const bothPrograms=async()=>{field('[data-pilot-model]').click();await flush();
+   const models=field('[role=listbox]').innerText;return models.includes('gpt-') && models.includes('opus');};
+  check(await bothPrograms(),'Showrunners offer both programs.');
   field('[data-move-cancel]').click();
-  await open('producer');check(!await claudeOnly(),'Producers offer both programs.');
+  await open('unit');check(await bothPrograms(),'Units offer both programs.');
+  field('[data-move-cancel]').click();
+  await open('producer');check(await bothPrograms(),'Producers offer both programs.');
   await pick('astra');
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='codex1,codex2,codex3' &&
    hint()==='Choose an account that can run this model.','A different program changes the account list.');
   field('[data-move-cancel]').click();
+  const sameColor=(shown,name)=>{
+   const sample=document.createElement('i');sample.style.color='var(--'+name+')';shown.after(sample);
+   const same=getComputedStyle(shown).color===getComputedStyle(sample).color;sample.remove();return same;
+  };
   runs=[{scope:{role:'producer'},target:{profile:'claude:opus:high',account:'claude2'},request_id:'pending-role',
    state:'pending',reason:'bob: The resume waits.'}];
   await refreshMoves();
-  check(mark()?.textContent==='Pending: bob: The resume waits.','The role row shows the session that a move waits for.');
+  check(mark()?.textContent==='Pending: bob: The resume waits.' && sameColor(mark(),'warning'),
+   'The role row shows the session that a move waits for.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text opens the same choices.');
   field('[data-move-cancel]').click();
@@ -7655,6 +7804,39 @@ window.fetch=async(path,options)=>{
   check(field('[data-pilot-model]').value.includes('opus') && !hint().includes('sonnet'),
    'A new window shows the current default, not the target of an open move.');
   field('[data-move-cancel]').click();
+  const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
+   request_id:'open-member',state:'pending'};
+  const fullReason='producer-1: move pending: another operation holds this row. Run again: agents move producer-1 claude2';
+  runs=[{...openMove,reason:fullReason,short_reason:'Another operation uses this session now.'}];
+  receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
+  await refreshMoves();
+  document.querySelector('[data-role-toggle=producer]').click();
+  const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
+  check(memberMark()?.textContent==='Pending: Another operation uses this session now.' && memberMark().title===fullReason,
+   'The session row shows a short reason. Its title has the full reason.');
+  check(!sameColor(memberMark(),'error') && sameColor(memberMark(),'warning'),'A pending session row has the warning color.');
+  const weight=getComputedStyle(memberMark()).fontWeight;
+  const openRuns=runs, openReceipts=receipts;
+  runs=[{...openMove,state:'failed',reason:'The account is full.'}];
+  await refreshMoves();
+  check(memberMark()?.textContent==='Not moved: The account is full.' && memberMark().title==='The account is full.' &&
+   sameColor(memberMark(),'error') && getComputedStyle(memberMark()).fontWeight===weight,
+   'A failed session row has the error color and the same weight.');
+  const longReason='The path /'+'fixture'.repeat(40)+' is not available. '.repeat(8);
+  runs=[{...openMove,state:'failed',reason:longReason}];
+  await refreshMoves();
+  const lines=memberMark().getBoundingClientRect().height/parseFloat(getComputedStyle(memberMark()).lineHeight);
+  check(lines>2.5 && lines<3.2 && memberMark().scrollHeight>memberMark().clientHeight && memberMark().title===longReason,
+   'A long reason has three lines in the row. Its title has the full reason.');
+  runs=openRuns;receipts=openReceipts;
+  await refreshMoves();
+  const asked=requests.length;
+  memberMark().click();await flush();
+  check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text of a session opens the same choices.');
+  field('[data-move-submit]').click();await flush();
+  check(requests.length===asked+1 && submits.at(-1).request_id==='open-member' &&
+   submits.at(-1).preview_id==='open-member-preview','Save repeats the open move and starts no second move.');
+  await flush();
   receipts=[];
   previewFields={actual_account:'codex2'};
   await open('impl');
@@ -7703,7 +7885,7 @@ Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
  try{
   releaseMoveData();await flush();await flush();
   check(submits.length===2 && mark('producer')==='Saving' && mark('showrunner')==='Saving','Show the saves that wait.');
-  answers['timed-producer'](Response.json({state:'refused',reason:'The account is full.'},{status:409}));
+  answers['timed-producer'](Response.json({state:'refused',reason:'the account is full',short_reason:'The account is full.'},{status:409}));
   answers['timed-showrunner'](Response.json({state:'scheduled'}));
   await flush();await flush();
   check(mark('producer')==='Not moved: The account is full.','The row shows the reason of the server.');
@@ -7762,33 +7944,6 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
         page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
         first, last = page.split("</script>", 1)
         page = first + "</script>" + refuse + last
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_a_live_unit_or_showrunner_offers_only_claude_models(self) -> None:
-        probe = r"""<script>
-(async()=>{
- const failures=[],flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- try{
-  for(const role of ['unit','showrunner']) members.push({id:'live-'+role,name:'live '+role,live:true,role,group:role+'s',
-   profile:'claude:opus:high',family:'claude',account:'claude1',override:true});
-  releaseMoveData();await flush();
-  const dialog=document.querySelector('[data-move-dialog]');
-  for(const role of ['unit','showrunner']){
-   document.querySelector('[data-role-toggle='+role+']').click();
-   for(const row of ['[data-pilot-role='+role+'] [data-move-profile-entry=role]','[data-profile-member=live-'+role+'] [data-move-profile-entry=change]']){
-    document.querySelector(row).click();await flush();
-    dialog.querySelector('[data-pilot-model]').click();await flush();
-    const models=dialog.querySelector('[role=listbox]').innerText;
-    if(!models.includes('opus') || models.includes('gpt-')) failures.push(row+': '+models);
-    dialog.querySelector('[data-move-cancel]').click();
-   }
-  }
- }catch(error){failures.push(String(error));}
- await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

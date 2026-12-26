@@ -2,8 +2,10 @@
 
 import fcntl
 import json
+import re
 import secrets
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Generator
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast
 
-from scripts.lib.file_lock import LockAvailability, exclusive, probe_existing_exclusive
+from scripts.lib.file_lock import LockAvailability, exclusive, probe_existing_exclusive, wait_limit
 from scripts.list_copy.manifest import BaseSettings, PrivateStores, Store
 
 
@@ -38,13 +40,46 @@ class Base:
     def release(self, handle: TextIO) -> None:
         """Only the last holder removes the base. The caller holds bases.lock."""
         with handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            if self.path.exists():
-                shutil.rmtree(self.path)
-            self.lock.unlink()
+            if _take_exclusive(handle):
+                remove_locked(self.path)
+
+
+def _take_exclusive(handle: TextIO) -> bool:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def remove_locked(path: Path) -> None:
+    """The caller holds bases.lock and the exclusive lock of this base."""
+    if path.exists():
+        shutil.rmtree(path)
+    path.with_name(path.name + ".lock").unlink()
+
+
+def is_base(path: Path) -> bool:
+    return bool(re.fullmatch(r"base-[0-9a-f]{32}", path.name)) and not path.is_symlink() and path.is_dir()
+
+
+@contextmanager
+def lock_free_base(path: Path, seconds: float) -> Generator[None]:
+    """Test one base under the folder lock. Never create a missing lock file."""
+    folder_lock = path.parent / "bases.lock"
+    if not stat.S_ISREG(folder_lock.lstat().st_mode):
+        raise OSError(f"{folder_lock} is not a regular file")
+    with wait_limit(seconds), exclusive(folder_lock):
+        if not is_base(path):
+            raise OSError(f"{path} is no longer a base folder")
+        record = path.with_name(path.name + ".lock")
+        if not stat.S_ISREG(record.lstat().st_mode):
+            raise OSError(f"{record} is not a regular file")
+        with record.open("r", encoding="utf-8") as handle:
+            _ = handle.buffer.read(1)
+            if not _take_exclusive(handle):
+                raise OSError("a run holds the base lock")
+            yield
 
 
 def _available(settings: BaseSettings, stores: list[dict[str, object]], new_base: bool) -> Generator[Base]:

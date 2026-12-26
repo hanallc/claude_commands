@@ -595,6 +595,20 @@ class ProducerLifecycleTests(unittest.TestCase):
                     self.assertIn(f"No producer can be {action}: ", errors)
                     self.assertIn(cause, errors)
 
+    def test_rename_test_producer_skips_broadcast(self) -> None:
+        _ = self.list_producer()
+        folder = self.root / "documents" / "dwight"
+        folder.mkdir()
+        old = fixture_member("test_producer", name="dwight", doc=staff.LiveDoc("natedev", folder),
+                             worktree=staff.PresentWorktree("natedev", folder))
+        with patch.object(shutdown, "rename_repair_displays", return_value=True):
+            code, _, errors = command("rename", old.name, "new")
+        self.assertEqual(code, 0, errors)
+        row = staff.snapshot().by_id(old.id)
+        assert row is not None
+        self.assertEqual(row.name, "new")
+        self.assertEqual(self.notice_texts, [])
+
     def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
         _ = self.list_producer()

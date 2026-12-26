@@ -122,13 +122,18 @@ def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) ->
     return report
 
 
+def _accounts_failure(state: Literal["refused", "unknown"], reason: str) -> dict[str, object]:
+    """Give the full reason, and the text of the row for it."""
+    return {"state": state, "reason": reason, "short_reason": accounts.move_reason_sentence(reason)}
+
+
 def _accounts_error_reply(request: console.AccountsMoveRequest, error: Exception) -> profile_move_runs.MoveReply:
     reason = str(error) or "The Accounts move failed."
     print(f"review-links accounts POST: {reason}", file=sys.stderr)
     if not isinstance(error, (ValueError, staff.StaffRefused)):
-        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+        return profile_move_runs.MoveReply(503, _accounts_failure("unknown", reason))
     status = 409 if isinstance(request, console.AccountsMoveSubmission) else 400
-    return profile_move_runs.MoveReply(status, {"state": "refused", "reason": reason})
+    return profile_move_runs.MoveReply(status, _accounts_failure("refused", reason))
 
 
 def _accounts_move_error(request: console.AccountsMoveSubmission, error: Exception) -> profile_move_runs.MoveReply:
@@ -6303,7 +6308,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.staff_read_scope():
                 payload = console.accounts_move_data()
                 payload["moves"] = server.profile_moves.current(
-                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
+                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]),
+                    cast(list[dict[str, object]], payload["receipts"]))
                 registry = models_registry.registry_path()
                 try:
                     host = next_moves.profile_registry_host()
@@ -6364,10 +6370,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 request = console.accounts_move_request(fields)
         except (ValueError, RecursionError) as error:
-            self.accounts_post_failure(400, str(error), {"state": "refused", "reason": str(error)})
+            self.accounts_post_failure(400, str(error), _accounts_failure("refused", str(error)))
             return
         except OSError as error:
-            self.accounts_post_failure(503, str(error), {"state": "unknown", "reason": str(error)})
+            self.accounts_post_failure(503, str(error), _accounts_failure("unknown", str(error)))
             return
 
         server = cast(ReviewLinksServer, self.server)
@@ -8473,9 +8479,9 @@ class MacSendHolds(StudioSendHolds):
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
                   + "The Mac kept its words.", file=sys.stderr)
-        # The picture receipt reads the ID that natedev uses.
+        # The picture receipt reads the ID that natedev uses. Keep the state "applying": Undo must not succeed now.
         with self._turn(hold_id), self._lock:
-            self._active[hold_id] = {**saved, "request_id": held or hold_id}
+            self._active[hold_id] = {**self._active[hold_id], "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 

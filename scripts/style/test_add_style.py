@@ -37,7 +37,8 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.lib import conf_fixture
 from scripts.lib.atomic_file import create_text_atomic
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.git_test_support import (copy_fixture_file, fixture_git_environment, make_fixture_repository,
+                                          pack_fixture_repository)
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
 
 from scripts.worktree import worktree_records, worktrees
@@ -180,11 +181,7 @@ class AddStyleTests(unittest.TestCase):
         cls.initial_tip = fixture.initial_tip
 
     def prepare_repository(self) -> None:
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "--initial-branch=main")
-        _ = self.git("config", "user.name", "Style bootstrap tests")
-        _ = self.git("config", "user.email", "style-tests@example.invalid")
-        _ = self.git("config", "core.fsync", "none")
+        make_fixture_repository(self.repo, "Style bootstrap tests", "style-tests@example.invalid", env=self.env)
         _ = (self.repo / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
         (self.repo / "src").mkdir()
         _ = (self.repo / "src/lib.rs").write_text("pub fn value() -> u32 { 1 }\n")
@@ -194,6 +191,7 @@ class AddStyleTests(unittest.TestCase):
         _ = self.git("add", "--all")
         _ = self.git("commit", "-q", "-m", "Create sample repository")
         self.initial_tip = self.git("rev-parse", "HEAD")
+        pack_fixture_repository(self.repo, env=self.env)
 
     @override
     def setUp(self) -> None:
@@ -202,7 +200,7 @@ class AddStyleTests(unittest.TestCase):
         home = self.root / "home"
         self.checkout = home / "worktrees" / self.repo.name / self.merge_name / "integration-sample-style"
         self.doc = self.repo / "docs" / f"sample-style-production{LIVE_DOCUMENT_SUFFIX}"
-        _ = shutil.copytree(self.repository_seed, self.repo)
+        _ = shutil.copytree(self.repository_seed, self.repo, copy_function=copy_fixture_file)
         with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write("\n/*-production.md\n")
         config = home / ".claude/config"

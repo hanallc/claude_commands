@@ -142,6 +142,23 @@ class BaseTests(unittest.TestCase):
         self.assertEqual((first[0].source / "remove").read_text(), "keep")
         self.assertFalse((first[0].source / "note").exists())
 
+    def test_sweep_holds_both_locks_until_the_base_goes(self) -> None:
+        folder = self.settings.folder
+        path = folder / ("base-" + "a" * 32)
+        path.mkdir(parents=True)
+        record = path.with_suffix(".lock")
+        record.touch()
+        lock = folder / "bases.lock"
+        lock.touch()
+        with base.lock_free_base(path, 0):
+            for file in (lock, record):
+                with exclusive(file, wait=False) as result:
+                    self.assertIs(result, LockResult.BUSY)
+            base.remove_locked(path)
+        with exclusive(lock, wait=False) as result:
+            self.assertIs(result, LockResult.ACQUIRED)
+        self.assertEqual(list(folder.iterdir()), [lock])
+
     def test_killed_holder(self) -> None:
         child = """
 import os, signal, sys

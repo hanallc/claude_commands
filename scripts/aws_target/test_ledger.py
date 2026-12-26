@@ -47,6 +47,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
 from scripts.production import duty_alert, staff
 from scripts.production.staff_test_support import duty_holder_fixture
+from scripts.test_times import show
 
 COST_HOLDER = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES, "cost-holder")
 LIMIT_HOLDER = duty_holder_fixture(staff.Duty.AWS_NOTICES, "limit-holder")
@@ -1594,6 +1595,21 @@ class LedgerTests(CostFixture):
             state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(now, 'i-closed'))
         changed = ledger.gate_compute_intervals(reader.read_snapshot().evidence, now + 1, 60)
         self.assertEqual((first[0].usd, changed[0].usd), (Decimal('.25'), Decimal('.5')))
+
+        with self.subTest(launch='recovered after the billing stop'):
+            recovered = replace(booking, attempt='recovered', state=ledger.GateRunning('i-recovered'))
+            with self.book.transaction() as state:
+                state.gate_reservations.append(recovered)
+            self.book.record_gate_runtime(recovered.attempt, 'i-recovered', ledger.GateRuntimeObservation(now, 'shutting-down'))
+            store.append_line(self.book.launch_history_path, {'attempt': recovered.attempt, 'time': now + 398,
+                              'result': 'launched', 'instance_type': recovered.instance_type})
+            self.book.resolve_gate(recovered.attempt, ledger.GateTerminated(now + 398, 'i-recovered'))
+            priced = self.book.read_gate_booking(recovered.attempt)
+            assert priced is not None and isinstance(priced.state, ledger.GateTerminated)
+            with mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state):
+                cost = show.gate_costs()['gate-recovered']
+            assert isinstance(cost, Decimal)
+            self.assertEqual((priced.state.at - priced.at, cost), (0, Decimal(0)))
 
     def test_bill_change_restores_the_reconciliation_floor_for_the_daily_cap(self) -> None:
         self.costs({'daily_limit_usd': '20'})
@@ -3456,7 +3472,8 @@ class LedgerTests(CostFixture):
         self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
         ended = book.read_gate_booking(running.attempt)
         assert ended is not None
-        self.assertEqual(ended.state, outcome)
+        self.assertEqual(ended.state, replace(outcome, at=interrupted_at))
+        self.assertEqual(ended.termination_observed_at, outcome.at)
         self.assertEqual(ended.spot_interruption_observed_at, interrupted_at)
 
     def test_migration_refuses_source_live_and_existing_targets(self) -> None:

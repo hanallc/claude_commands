@@ -2081,13 +2081,13 @@ If two members have the same display name, the page shows their full staff paths
 Document jobs keep their saved profiles.
 
 1. Select **Move** beside a member.
-2. Select a model and effort within the current family.
-3. Select an account with capacity or **Keep current account**.
+2. Select a model and effort of Claude or Codex.
+3. Select an account with capacity. In the current program, you can also select **Keep current account**.
 4. Select **Save** to move the live member immediately.
 
-A live Codex worker can move to the workers account or keep its current account for a profile change.
-The window shows each choice only if that account has capacity for the selected model.
-The page shows **Move** if any Codex model has at least one choice.
+With a Codex model, a live worker can use only the workers account.
+A worker that runs on Codex can also keep its current account.
+The window shows each of these choices only if that account has capacity for the selected model.
 **Remove** stays available for a worker with its own profile.
 With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
 The server answers `200` and does the move on its own thread (`profile_move_runs.py`).
@@ -2100,8 +2100,23 @@ If the move fails, the row shows **Not moved:** and the reason.
 For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
-The row shows **Pending** while the controller has no final result.
-During this time the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
+After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
+**Pending:** has the warning color. **Not moved:** and **Not removed:** have the error color.
+The row shows the short reason of the result if the result has one. If not, it shows the full reason without the prefix `accounts:` or `next:`.
+The reason in the row starts with a capital and ends with a period. An account name or a command keeps its small letters.
+For a session on the other machine, the reply has the short reason in a separate field.
+The row shows a maximum of three lines. A longer text ends with "…".
+If two or more sessions of a move have a reason, the row shows their number, for example **Pending: 2 sessions wait.**
+Point to the reason to see the full text. The command line output always has the full text.
+Click the reason to repeat the same move. A timed move that is pending shows only **Pending**.
+For one session, the reason goes away in each of these cases:
+
+- The saved receipt has a final result.
+- The session has a newer receipt.
+- The row shows a profile or an account that is not the target.
+  It is also not the value at the first page read after the move became pending. For **Remove**, only the account counts.
+
+While the browser repeats the press, the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
@@ -3321,7 +3336,8 @@ The reader converts old Added, Updated, Parked, Closed, and feedback entries to 
 An old entry keeps its text if the reader cannot parse it.
 The reader requires the fields for each event.
 The reader applies the same field rules to log values and item values.
-Typed feedback and request receipts require the List page source.
+Studio feedback and request receipts require a List page source.
+A message with the origin `Owner move` requires the source `Owner move`.
 All entries use the same label column width.
 The log shows feedback words and delivery status.
 Answer and Mark read store explicit events.
@@ -3995,7 +4011,8 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
+It retries an alerted notice if the record lists missing recipients or sets `typed_words` to true.
+It also retries alerted Studio save notices, **Start now** messages and owner move messages.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4736,6 +4753,19 @@ The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.
+
+#### Messages from an owner move
+
+The item log shows one entry for the message to the former owner.
+The delivery result replaces the waiting state in that entry.
+For example, the log shows one of these lines before the message text.
+
+- Message for workqueue — Owner move
+- Message sent to workqueue — Owner move
+- Message could not reach workqueue — Owner move
+
+Studio excludes this message from **Retry words** and does not forward it to the producer as words of nate.
+The answer to the Plan check shows the time in the user zone in the same format as the log.
 
 #### Move question history on a copy
 
@@ -7344,8 +7374,18 @@ After `console_down.after_seconds` (10 seconds) of failures, the outage page cov
 Any HTTP 200 health reply clears the count, even if it arrives late.
 A slow server or a short restart can thus finish without an outage page.
 
-The page shows the outage time and tells the user that builds repairs the console.
-It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+The page shows the outage time. `data-cause` on the dialog selects the rest of the text. The last health result or a network event of the browser sets it.
+
+| `data-cause` | Fact | Text |
+| --- | --- | --- |
+| `console_down` | The health check answers HTTP 503 with `console_down`. | The console is down, and builds repairs it. |
+| `no_network` | No answer arrives, and `navigator.onLine` is false. | This device cannot reach the console, because it has no network. The Repair and Ask rows are hidden. |
+| `no_answer` | No answer arrives, and the device has a network. | This device cannot reach the console. If the console is down, builds repairs it. |
+
+The text changes while the page is open when the network state or the health result changes.
+A change to or from `console_down` on an open page starts the outage time again at that moment. A change between `no_network` and `no_answer` keeps it.
+A 5xx health reply without the code `console_down` clears the count before the outage page opens. It changes nothing on an open outage page.
+For `console_down` and `no_answer`, the page adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
 The page shows the button, item and time of the last press without a final reply, and whether it includes words.
 The last press comes from the browser store. A press that the browser cannot store comes from the open page, and a reload loses it.
 The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
