@@ -1173,7 +1173,8 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
         # A worker of this role changes its program now only if it has an open task.
         other = [row for row in rows if models_registry.member_family(row) not in ("assigned", settings.kind)]
         switched = worker_switch.with_open_task(other, record) if account else []
-        restarted = accounts.workers_to_restart(record, account, inherits) if account else ()
+        restarted = (accounts.workers_to_restart(record, account, inherits, same_account=account == current)
+                     if account else ())
         rows = [*(row for row in restarted if (account != current or row.id in inherits) and row not in switched), *switched]
     preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
                           for row in rows]
