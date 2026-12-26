@@ -145,6 +145,28 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def merge_checkout(self, repository: str, branch: str) -> staff.LiveDoc:
+        checkout = self.root / f"checkout-{repository}"
+        environment = fixture_git_environment(self.root)
+        for args in (["init", "-q", "-b", branch, str(checkout)],
+                     ["-C", str(checkout), "remote", "add", "origin", f"https://example.invalid/{repository}.git"]):
+            _ = subprocess.run(["git", *args], env=environment, check=True, capture_output=True,
+                               timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        doc = checkout / "production.md"
+        _ = doc.write_text("## Production Context\n")
+        return staff.LiveDoc(FIXTURE_MACHINE, doc)
+
+    def test_merge_repository_follows_the_document_when_a_production_name_is_reused(self) -> None:
+        owner = fixture_member("showrunner", name="sdlc", doc=self.merge_checkout("claude", "main"))
+        archive = self.merge_archive
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot((owner,))), "the tools in ~/.claude")
+        doc = self.merge_checkout("cargo-liner", "main")
+        members = staff.StaffSnapshot((replace(owner, doc=doc),))
+        self.assertEqual(archive.repository_label(owner.name, members), "cargo-liner")
+        doc.path.unlink()
+        self.assertEqual(archive.repository_label(owner.name, members), "an unknown repository")
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot(())), "an unknown repository")
+
     def test_merge_group_names_the_order_or_main_fix(self) -> None:
         group = self.merge_group_fixture(queued=True)
         row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
@@ -4940,15 +4962,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
         fixture.setUp()
         group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=shared_commit, queued=handoff)
         if repository:
-            checkout = fixture.root / "checkout"
-            environment = fixture_git_environment(fixture.root)
-            for args in (["init", "-q", "-b", group.pinned.merge_branch, str(checkout)],
-                         ["-C", str(checkout), "remote", "add", "origin", f"https://example.invalid/{repository}.git"]):
-                _ = subprocess.run(["git", *args], env=environment, check=True, capture_output=True,
-                                   timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            doc = checkout / "production.md"
-            _ = doc.write_text("## Production Context\n")
-            _ = fixture_member("showrunner", name=group.pinned.production, doc=staff.LiveDoc(FIXTURE_MACHINE, doc))
+            doc = fixture.merge_checkout(repository, group.pinned.merge_branch)
+            _ = fixture_member("showrunner", name=group.pinned.production, doc=doc)
         feeds: list[_MergeFeedRows] = []
         idle = captured_reading() if handoff else None
         if idle is not None:

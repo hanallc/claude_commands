@@ -2187,18 +2187,26 @@ class MergeArchive:
     def __init__(self) -> None:
         self._versions: dict[str, _ArchiveVersion] | None = None
         self._outcomes: dict[str, _MergeOutcomes] = {}
-        self._repositories: dict[str, str] = {}
+        self._repositories: dict[staff.LiveDoc | staff.WrappedDoc, str] = {}
 
     def repository_label(self, production: str, members: staff.StaffSnapshot) -> str:
-        """Cache successful reads only. Retry a missing repository on the next refresh."""
-        if production not in self._repositories:
-            try:
-                checkout = production_doc.read_production(production, members).checkout
-                word = build_folders.repo_word(checkout)
-            except (production_doc.Refusal, OSError, ValueError):
+        """A production name can move to another document. Cache successful reads by document."""
+        try:
+            owner = staff.showrunner_owner(production, members)
+            doc = owner.doc
+            if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)):
                 return UNKNOWN_MERGE_REPOSITORY
-            self._repositories[production] = "the tools in ~/.claude" if word == build_folders.TOOLS_REPOSITORY else word
-        return self._repositories[production]
+            if doc in self._repositories:
+                if doc.path.is_file() and os.access(doc.path, os.R_OK):
+                    return self._repositories[doc]
+                return UNKNOWN_MERGE_REPOSITORY
+            checkout = production_doc.read_production(owner).checkout
+            word = build_folders.repo_word(checkout)
+        except (production_doc.Refusal, OSError, ValueError):
+            return UNKNOWN_MERGE_REPOSITORY
+        label = "the tools in ~/.claude" if word == build_folders.TOOLS_REPOSITORY else word
+        self._repositories[doc] = label
+        return label
 
     def refresh(self) -> tuple[set[str], dict[str, _MergeOutcomes]]:
         folder = land_runs.state_dir() / "groups" / "done"
