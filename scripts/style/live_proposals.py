@@ -1,6 +1,6 @@
 """Give cargo style the live proposals when the List holds them.
 
-natedev holds the List. The Mac asks natedev for each read.
+natedev holds the List. The Mac can use one answer for several reads.
 Usage: live_proposals.py all | named [<proposal>...] | records [<proposal>...] | store <folder> <owner or ""> |
        find <owner or ""> <decisions as JSON>
 """
@@ -77,7 +77,7 @@ def named_proposals(issues: Iterable[Path]) -> LiveProposals:
 
 
 class ProposalReader:
-    """Read proposals by the paths that the ledger keeps. The Mac asks natedev one time for all the paths."""
+    """Read proposals by the paths that the ledger keeps. The Mac asks once for each nonempty group of paths."""
 
     def __init__(self, issues: Iterable[Path]) -> None:
         self._fields: Mapping[str, ProposalFields] | ProposalFiles = ProposalFiles.LIVE

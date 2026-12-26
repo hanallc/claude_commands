@@ -6206,7 +6206,7 @@ class Ledger:
                                                 recheck=recheck, follow=follow,
                                                 scope="batch" if changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
-        except (ChangedBeforeLock, CheckCouldNotRun):
+        except LedgerError:
             raise
         except style_reader.ReaderError as error:
             raise CheckCouldNotRun(f"cannot read cargo style finding declaration proofs: {error}") from error
@@ -6255,8 +6255,8 @@ class Ledger:
         at a path, and it is called again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
 
-        The Mac gives saved answers, so before a step builds a rename, it asks natedev again directly before the write
-        lock. When the caller already holds the write lock, the step does not ask, because other writers wait.
+        Before this step takes the write lock to build a rename, the Mac asks natedev again.
+        If selection holds the lock, the Mac uses the answers it got just before selection took the lock.
 
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
         validate checks the plan against a selection reply before each write attempt.

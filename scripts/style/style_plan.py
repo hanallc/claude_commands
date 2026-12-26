@@ -3285,13 +3285,15 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
 def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation,
                         proposals: LiveProposals, *, repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
-    context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
     digests = (style_next_adapter.DecisionDigests(ledger.database)
                if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
     # This List scan is slow, so do it before the write lock.
     current_proposals = live_proposals()
+    effects = style_next_adapter.reply_list(reply, "effects")
+    # Get fresh approvals last. Proposal writes can still contact natedev under the lock.
+    context = style_next_adapter.EffectContext(ledger, row.worktree, style_next_adapter.selection_proposals(ledger, effects))
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
@@ -3299,7 +3301,6 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             raise style_next_adapter.StaleSelection("stale selection: cargo style next omitted its decision reads")
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
-        effects = style_next_adapter.reply_list(reply, "effects")
         status = reply.get("status")
         changes = style_reader.json_object(reply.get("changed", {})).get("status")
         # At capacity, Rust can resume the first assigned ticket before it reads decisions.
@@ -3313,7 +3314,6 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        # The Mac asks natedev only before the write lock.
         moved = proposal_issue.moved() if staff.is_owner() else current_proposals is not ProposalFiles.LIVE
         if (proposals is ProposalFiles.LIVE) is moved:
             raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")

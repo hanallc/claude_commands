@@ -4852,7 +4852,8 @@ cat "$ANSWER"
             _, issue = self.renamed_parent(ledger)
             unanswered = proposal_issue.read_proposal(issue).fields
             self.approve(issue)
-            answer = proposal_issue.read_proposal(issue).fields
+            approved = proposal_issue.read_proposal(issue)
+            answer = approved.fields
             _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT.replace("Parent", "Renamed")})
             writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
             follow = ledger.follow_declarations
@@ -4863,7 +4864,8 @@ cat "$ANSWER"
                 # Another writer can take the ledger lock while the Mac waits for natedev.
                 with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
                     _ = other.execute("BEGIN IMMEDIATE")
-                return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+                record = live_proposals.supplied(approved) if arguments[0] == "all" else answer
+                return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): record}), "")
 
             def follow_after_the_approval_ends(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
                                                reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
@@ -4877,8 +4879,8 @@ cat "$ANSWER"
                 _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
             writes.assert_called_once()
             self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
-            # The second attempt plans no rename, so it does not ask again.
-            self.assertEqual(asked, ["records"] * 2)
+            # The second attempt plans no rename, so it does not ask again. The withdrawal plan reads all proposals.
+            self.assertEqual(asked, ["records", "records", "all"])
 
     def test_follow_refuses_and_builds_nothing_when_a_sync_renames_the_item_after_its_reading(self) -> None:
         with self.ledger() as ledger:

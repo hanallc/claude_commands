@@ -2139,22 +2139,23 @@ def _follow_message_field(field: FollowMessageField) -> str | int:
 
 def approved_decision(issue: Path) -> bool:
     """Whether issue is a decision file that the user approved."""
-    return _is_approved(issue, ProposalReader((issue,)))
+    return is_approved(issue, ProposalReader((issue,)))
 
 
-def _is_approved(issue: Path, proposals: ProposalReader) -> bool:
+def is_approved(issue: Path, proposals: ProposalReader) -> bool:
     return proposals.exists(issue) and isinstance(decision_answer(proposals.read(issue)), ApprovedDecision)
 
 
 def approval_check(issues: Iterable[Path]) -> Callable[[Path], bool]:
     """Tell which of these decisions the user approved. natedev reads the decision at each call.
 
-    The Mac asks natedev now and saves the answers. follow_declarations tells when it asks again.
+    The Mac saves the answers now. A separate follow step can ask again before it takes the lock.
+    Selection uses the answers it gets just before selection_write.
     """
     if staff.is_owner():
         return approved_decision
     paths = tuple(issues)
-    return SavedApprovals(lambda: partial(_is_approved, proposals=ProposalReader(paths)))
+    return SavedApprovals(lambda: partial(is_approved, proposals=ProposalReader(paths)))
 
 
 def filed_decisions(findings: Iterable[style_ledger.HeldFinding]) -> Iterator[Path]:
@@ -2213,29 +2214,10 @@ def _follow_plan(reading: style_ledger.DeclarationReading) -> _FollowPlan:
         raise style_ledger.LedgerError(f"invalid follow plan: {error}") from error
 
 
-def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFinding], *, dry_run: bool) -> FollowRun:
-    """Move each finding whose declaration moved to one other file there, build each renamed finding of an approved
-    decision, and withdraw each whose declaration is gone. Then close each open decision that has no finding left
-    and refresh each other one that holds such a finding.
-
-    Print one line per followed, built, withdrawn, left and kept finding and per closed decision; the caller prints
-    the totals. Before the first write, a decision with no generated body or no Parent line prints a skip line, and
-    the step writes none of its findings; the others go on. A renamed finding whose decision is not approved stays
-    filed with no line. A refresh keeps the parent that the decision names. A dry run prints the same lines and
-    writes nothing. The step refuses when the synced tip moves after its reading.
-    """
-    ledger = writer.ledger
-    findings = tuple(findings)
-    ids = tuple(finding.finding_id for finding in findings)
-    filed = frozenset(filed_decisions(findings))
-    del findings
-    approved = approval_check(filed)
-    with ledger.follow_outcomes():
-        planned = ledger.declaration_reading(ids, approved)
+def _follow_refusals(planned: style_ledger.DeclarationReading, inspect: tuple[Path, ...],
+                     proposals: ProposalReader) -> tuple[list[Path], set[str]]:
     skipped: list[Path] = []
-    actions = _follow_plan(planned)
-    proposals = ProposalReader(actions.inspect)
-    for issue in actions.inspect:
+    for issue in inspect:
         if not open_decision(issue, proposals):
             continue
         try:
@@ -2255,6 +2237,39 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
             print_finding_waits(issue, waiting)
     refused = {outcome.finding.finding_id for outcome in planned.outcomes
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
+    return skipped, refused
+
+
+def selection_follow_ids(ledger: style_ledger.Ledger, ids: tuple[str, ...], approved: Callable[[Path], bool],
+                         proposals: ProposalReader) -> tuple[str, ...]:
+    """Check the findings without planning proposal writes. The Mac uses the answers from before the lock."""
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved)
+    _, refused = _follow_refusals(planned, _follow_plan(planned).inspect, proposals)
+    return tuple(item.finding.finding_id for item in planned.outcomes if item.finding.finding_id not in refused)
+
+
+def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFinding], *, dry_run: bool) -> FollowRun:
+    """Move each finding whose declaration moved to one other file there, build each renamed finding of an approved
+    decision, and withdraw each whose declaration is gone. Then close each open decision that has no finding left
+    and refresh each other one that holds such a finding.
+
+    Print one line per followed, built, withdrawn, left and kept finding and per closed decision; the caller prints
+    the totals. Before the first write, a decision with no generated body or no Parent line prints a skip line, and
+    the step writes none of its findings; the others go on. A renamed finding whose decision is not approved stays
+    filed with no line. A refresh keeps the parent that the decision names. A dry run prints the same lines and
+    writes nothing. The step refuses when the synced tip moves after its reading.
+    """
+    ledger = writer.ledger
+    findings = tuple(findings)
+    ids = tuple(finding.finding_id for finding in findings)
+    filed = frozenset(filed_decisions(findings))
+    del findings
+    approved = approval_check(filed)
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved)
+    actions = _follow_plan(planned)
+    skipped, refused = _follow_refusals(planned, actions.inspect, ProposalReader(actions.inspect))
     # Built means approved and in the code, so follow_declarations gets a new answer before it builds a rename.
     # The first step after the approval builds it.
     reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
