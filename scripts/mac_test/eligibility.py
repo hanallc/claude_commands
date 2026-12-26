@@ -232,9 +232,18 @@ UNREACHABLE_WAIT_KEY = "unreachable_wait_seconds"
 SERVER_ALIVE_INTERVAL_SECONDS = 15
 
 
+def _server_alive_count(wait_seconds: float) -> int:
+    return math.ceil(wait_seconds / SERVER_ALIVE_INTERVAL_SECONDS)
+
+
+def caller_wait_including_sleep(wait_seconds: float) -> int:
+    # SSH ends one interval after the last check. The last sign can precede the last answer by one interval.
+    return (_server_alive_count(wait_seconds) + 2) * SERVER_ALIVE_INTERVAL_SECONDS
+
+
 def server_alive_options(unreachable_wait_s: int) -> tuple[str, ...]:
     """The SSH keepalive options: a session with no answer ends after the unreachable wait, on each route."""
-    count = math.ceil(unreachable_wait_s / SERVER_ALIVE_INTERVAL_SECONDS)
+    count = _server_alive_count(unreachable_wait_s)
     return ("-o", f"ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECONDS}", "-o", f"ServerAliveCountMax={count}")
 
 
@@ -269,7 +278,7 @@ class MacOutageWindow:
 
 def mac_outage_window(seconds: int, at: float, now: float, *, keepalive_expired: bool = False) -> MacOutageWindow:
     """Use the unanswered SSH keepalives as elapsed time in the outage wait."""
-    elapsed = (math.ceil(seconds / SERVER_ALIVE_INTERVAL_SECONDS) * SERVER_ALIVE_INTERVAL_SECONDS
+    elapsed = (_server_alive_count(seconds) * SERVER_ALIVE_INTERVAL_SECONDS
                if keepalive_expired else 0)
     return MacOutageWindow(at - elapsed, now + seconds - elapsed)
 

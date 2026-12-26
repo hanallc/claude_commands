@@ -323,6 +323,39 @@ class OffloadCommandTests(MacCommandFixture):
     def test_busy_mirror_process_with_a_lost_clear_order_names_the_check(self) -> None:
         self.check_busy_mirror_process(cut_link=True)
 
+    def test_live_claim_blocks_a_second_holder_after_the_first_holder_exits(self) -> None:
+        claimed = self.state_command("claim", "--pid", str(os.getpid()), "--what", "first tests",
+                                     "--worktree", str(self.repository), "--remote", self.config["host"],
+                                     "--claim-id", "first", "--episode", "first", "--attempt", "attempt",
+                                     "--identity", "--session", self.environment["CLAUDE_SESSION_NAME"],
+                                     "--mac-repository", json.dumps(self.mac_repository().record()))
+        self.assertEqual(claimed.returncode, 0, claimed.stdout + claimed.stderr)
+        claim = claim_state.read_run(self.claim_file)
+        assert not isinstance(claim, claim_state.NoRun)
+        self.assertEqual(claim.get("remote_host"), self.config["host"])
+        scope = claim_state.claim_fence_scope_key(self.claim_file, claim)
+        state = offload.fixed_folder_record(claim_state.claim_identity(claim), "mac", scope).path
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac", "hana", "verify", str(state)])
+        holder = self.stub_directory / "fixed-folder-holder"
+        first = RUN_SUBPROCESS([str(holder), command], input="+", text=True, capture_output=True,
+                               env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        record = Path(self.environment["HOME"]) / state
+        marker = build_folders.copy_keep_file(Path(record.read_text().strip()))
+        paths = (self.claim_file, marker, record, record.with_suffix(".lock"))
+
+        def saved_state() -> list[tuple[int, bytes]]:
+            return [(path.stat().st_ino, path.read_bytes()) for path in paths]
+
+        before = saved_state()
+        with mock.patch.object(offload, "remote_fixed_folder", wraps=offload.remote_fixed_folder) as start:
+            result = self.command(assigned_adapter=True)
+            start.assert_not_called()
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "busy")
+        self.assertEqual(self.wire_result().get("holder"), "first tests")
+        self.assertEqual(saved_state(), before)
+
     def test_fixed_mac_holder_reports_held_when_ssh_exits_zero(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
         identity = claim_state.ClaimIdentity("old", "episode", "attempt")

@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import time
 import unittest
 from contextlib import AbstractContextManager, ExitStack, chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -1999,6 +2001,72 @@ if "scripts.mac_test.offload" in sys.modules:
                         "build_folder=" + json.dumps(str(self.checkout)), confirmed, "build_folder_cleared"])
                     self.assertFalse((Path.home() / "state/attempt.folder").exists())
                     self.assertFalse(build_folders.copy_keep_file(self.checkout).exists())
+
+    def test_caller_wait_counts_sleep_and_reads_queued_bytes_first(self) -> None:
+        class MacClock:
+            CLOCK_MONOTONIC: int = 1
+            awake: float = 0
+            asleep: float = 0
+            sent: bool = False
+            sleep_clock: int = CLOCK_MONOTONIC
+
+            def read(self, value: float) -> float:
+                if event == "first read":
+                    self.asleep = sleep
+                return value
+
+            def monotonic(self) -> float:
+                return self.read(self.awake)
+
+            def clock_gettime(self, clock: int) -> float:
+                if event == "expiry" and self.awake == 15 and not self.sent:
+                    _ = caller.write(queued)
+                    self.sent = True
+                return self.read(self.awake + self.asleep if clock == self.sleep_clock else self.awake)
+
+        class LinuxClock(MacClock):
+            CLOCK_BOOTTIME: int = 2
+            sleep_clock: int = CLOCK_BOOTTIME
+
+        for platform in (MacClock, LinuxClock):
+            for event, sleep, queued, later, expected, elapsed in (
+                ("wait", 0, b"", (), "", 600),
+                ("wait", 616, b"", (), "", 15),
+                ("wait", 615, b"", (), "", 15),
+                ("wait", 614, b"", ((15.5, b"."), (605, b"+")), "+", 605),
+                ("wait", 700, b".", ((605, b"+"),), "+", 605),
+                ("wait", 700, b"\n", (), "\n", 15),
+                ("expiry", 700, b"+", (), "+", 15),
+                ("expiry", 700, b".", ((605, b"+"),), "+", 605),
+                ("first read", 700, b"", (), "", 0),
+            ):
+                with self.subTest(platform=platform.__name__, event=event, sleep=sleep, queued=queued):
+                    clock = platform()
+                    events: list[tuple[float, bytes]] = list(later)
+                    reader, writer = os.pipe()
+                    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as caller:
+                        def wait(inputs: list[int], outputs: list[int], errors: list[int],
+                                 timeout: float) -> tuple[list[int], list[int], list[int]]:
+                            ready = select.select(inputs, outputs, errors, 0)
+                            if ready[0] or timeout == 0:
+                                return ready
+                            if clock.awake == 0:
+                                clock.asleep = sleep
+                                if event == "wait" and queued:
+                                    _ = caller.write(queued)
+                            if events and events[0][0] <= clock.awake + timeout:
+                                clock.awake, message = events.pop(0)
+                                _ = caller.write(message)
+                            else:
+                                clock.awake += timeout
+                            # The wait can expire as the Mac wakes with input already in the pipe.
+                            return ready
+
+                        with (mock.patch.object(sys, "stdin", source),
+                              mock.patch.object(mac_queue_worker, "time", clock),
+                              mock.patch.object(mac_queue_worker, "select", SimpleNamespace(select=wait))):
+                            self.assertEqual(mac_queue_worker.read_caller_order(600), expected)
+                        self.assertEqual(clock.awake, elapsed)
 
     def test_holder_of_a_lost_connection_ends_and_the_next_step_gets_the_folder(self) -> None:
         records = [offload.fixed_folder_record(claim_state.ClaimIdentity(name, "episode", "attempt"), "mac", "scope").path

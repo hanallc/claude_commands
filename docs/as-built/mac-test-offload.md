@@ -1078,7 +1078,9 @@ Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
 The coordinator sends one byte at each SSH keepalive interval when the holder confirms `caller_wait`.
-The holder releases the fixed lease on a clear order, closed input or `unreachable_wait_seconds` without a byte.
+The holder releases the fixed lease when it receives a clear order or the input closes.
+If no byte arrives, the holder releases the lease after `unreachable_wait_seconds` of awake time.
+It releases the lease sooner if the time since the last byte, including sleep, reaches the SSH keepalive limit plus two intervals.
 
 The native Mac coordinator requests a private temporary folder with `MAC_HOLD_RUN_TEMP`.
 The holder removes any previous folder under the new dispatch fence and the fixed lease.

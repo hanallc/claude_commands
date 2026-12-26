@@ -121,14 +121,26 @@ def run_smoke_copy(command: list[str]) -> int:
 
 def read_caller_order(wait_seconds: float) -> str:
     """Read the next order. An empty order means that the input closed or the caller sent no sign of life."""
+    from scripts.mac_test.eligibility import SERVER_ALIVE_INTERVAL_SECONDS, caller_wait_including_sleep
     from scripts.mac_test.offload_folder_record import CALLER_ALIVE
 
     descriptor = sys.stdin.fileno()
-    while select.select([descriptor], [], [], wait_seconds)[0]:
+    clock_including_sleep = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+    total_wait = caller_wait_including_sleep(wait_seconds)
+    while True:
+        total_deadline = time.clock_gettime(clock_including_sleep) + total_wait
+        awake_deadline = time.monotonic() + wait_seconds
+        while True:
+            remaining = min(awake_deadline - time.monotonic(),
+                            total_deadline - time.clock_gettime(clock_including_sleep))
+            timeout = max(0, min(remaining, SERVER_ALIVE_INTERVAL_SECONDS))
+            if select.select([descriptor], [], [], timeout)[0]:
+                break
+            if remaining <= 0:
+                return ""
         order = os.read(descriptor, 1)
         if order != CALLER_ALIVE:
             return order.decode("ascii", errors="replace")
-    return ""
 
 
 def hold_offload_folder(machine: str, repository_request: str, unit: str, state: Path) -> int:
