@@ -3467,6 +3467,9 @@ The store keeps the unread update if the read write fails or a newer update exis
 Tell shows only the fading Undo message, which names the producer.
 Tell applies the current filters.
 Tell with empty words changes no record.
+If the server refuses a Tell, the draft keeps the words.
+If the item has no text box, the row and the item dialog show the draft at the end of the detail.
+The read-only field has the label **Your unsaved words**.
 Ask question saves an open question in the item record under the List lock.
 List and Mockups share the code that saves and sends a question.
 Ask saves the current producer as the question recipient.
