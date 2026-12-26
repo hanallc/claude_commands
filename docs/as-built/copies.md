@@ -219,19 +219,28 @@ Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove -
 The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
 When HEAD is on `origin/main`, the command refuses its hash.
 
-Also name each commit in these groups that no shared ref reaches.
+Also name each of the following commits that no shared ref reaches, unless Git proves equal changes on `origin/main`.
 
-- Commits from `logs/HEAD` that the copy made. The check skips checkout entries and the initial entry without a message.
-  A later entry without a message counts. The check skips a commit if the repository no longer contains its object.
-- When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
+- The new commit in each entry of `logs/HEAD`. This includes the first entry, checkout entries and entries without a message.
+  The check skips a commit if the repository no longer contains its object.
+- All ancestors of these commits and of a HEAD outside `origin/main`. The hash of a commit does not discard its ancestors.
+
+The proof covers the commit and all its ancestors outside `origin/main`.
+Git must reproduce each merge without a conflict and with the same tree.
+If the proof fails or exceeds the time limit, the commit still needs a hash.
+Its unshared ancestors then get no proof of their own, so the refusal also lists each ancestor that no other proof covers. After the owner names each such commit, the check tries a proof for its ancestors.
+The command also accepts the hash of an unshared commit with equal changes.
+Equal changes never remove the requirement to name HEAD outside `origin/main`.
 
 The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
 After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
 The refusal names the short hashes and the unit that owns the copy.
-If the owner gives a hash that is not in this list, the refusal names only that extra hash.
+If the owner gives an unknown hash, the refusal names only that extra hash.
 The owner can save these commits on a branch instead. All other checks still apply.
 The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
-Retired copies have a separate rescue procedure.
+The sweep and the hand commands use the same reflog check.
+The sweep also checks the reflog before it rescues HEAD for a retired unit.
+Git status and the file list check use `--no-optional-locks` to keep the index unchanged.
 The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
 `worktrees.py finish --discard` can read the HEAD reflog to verify a switch from the recorded branch to another branch.
 Neither operation uses the numbered copy check for commits in the reflog.
@@ -335,7 +344,8 @@ A scratch retry keeps the intent if it cannot prove that the recorded Git regist
 
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
-In report mode, the two-day sweep lists idle numbered copies with expired use stamps.
+In report mode, the two-day sweep lists idle numbered copies.
+It checks the use stamp and the modification times of `target` and its direct entries.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
 
 `RemoteMirror` records the owner, repository, host, mirror path, and holder session.

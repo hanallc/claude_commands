@@ -580,6 +580,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual([(kept["state"], kept.get("approval_since"), kept.get("approval_alert"), kept.get("approval_route"))
                           for kept in sent], [("applying", 5.0, "sent", route)] * 2)
 
+    def test_mac_undo_after_natedev_saved_a_press_says_already_sent_when_the_result_write_fails(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+        write = atomic_file.write_text_atomic
+
+        def start_late(identity: str, _seconds: float) -> None:
+            # The retry must not write the result before the Undo.
+            timer(identity, 60)
+
+        def refuse_result(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if cast(dict[str, object], json.loads(text))["state"] == "released":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(path, text, new_file_mode=new_file_mode)
+
+        reply = (200, [("Content-Type", "application/json")], b"{}")
+        with (patch.object(mac.forward, "send", return_value=reply) as send, redirect_stderr(StringIO()),
+              patch.object(holds, "_start_timer", side_effect=start_late),
+              patch.object(send_hold, "write_text_atomic", refuse_result)):
+            unsent = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=unsent", 60)["hold"]
+            self.assertIs(holds.undo(unsent), send_hold.UndoResult.UNDONE)
+            send.assert_not_called()
+            key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+            self.assertTrue(holds.send_now(key))
+            self.assertIsInstance(holds.result(key, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+            self.assertIs(holds.undo(key), send_hold.UndoResult.ALREADY_SENT)
+            send.assert_called_once()
+
     def test_mac_starts_no_index_repair_and_no_answer_recovery(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
         for forward, starts in ((mac.forward, False), (None, True)):
