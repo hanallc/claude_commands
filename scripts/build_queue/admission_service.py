@@ -99,7 +99,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import (GATE_SCRIPTS, GATE_STEPS, StepNames, command_program, gate_job_from_process,
+from scripts.lib.build_steps import (GATE_SCRIPTS, GATE_STEPS, MEMORY_CHART_STEPS, StepNames, command_program, gate_job_from_process,
                                      gate_trace_arguments, read_step_names)
 
 from scripts.build_queue.scope_activity import (
@@ -1053,6 +1053,14 @@ def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
     return repository_name
 
 
+def gate_trace_shape(host: str, repo: str, step: str, job: StepJob | GateJobNotRecorded,
+                     argv: tuple[str, ...], command: tuple[str, ...]) -> memory_trace.GeneralTraceShape:
+    if isinstance(job, StepJob):
+        step = job.step
+        argv = gate_trace_arguments(job, command)
+    return memory_trace.GeneralTraceShape(host, repo, step, argv)
+
+
 def profile_repository_name(profile: records.StepProfile | records.ProgramProfile) -> str:
     """Get the repository name used by the run limits."""
     if isinstance(profile.repository, records.RepositoryIdentity):
@@ -1616,12 +1624,10 @@ class OperatingSystemReader:
             step = record.step
             if step in GATE_STEPS:
                 repo = record.repo_identity or gate_repository_name(step, record.repo, record.worktree)
-                if isinstance(record.gate_job, StepJob):
-                    step = record.gate_job.step
-                    argv = gate_trace_arguments(record.gate_job, command)
+                shape = gate_trace_shape(host, repo, step, record.gate_job, argv, command)
             else:
                 repo = record.repo_identity or record.worktree or record.repo
-            shape = memory_trace.GeneralTraceShape(host, repo, step, argv)
+                shape = memory_trace.GeneralTraceShape(host, repo, step, argv)
         worker.start(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
                                              wall, self.clock.monotonic(), record.trace_sampling))
 
@@ -2434,14 +2440,7 @@ def hana_gpu_samples(sidecar: Path, consumed_at: float
     use = remote_use.read(sidecar)
     if isinstance(use, remote_use.RemoteUse) and use.at < consumed_at:
         use = remote_use.NoRemoteUse("the remote use record predates the GPU launch")
-    counter = progress.NoCounter()
-    try:
-        written = progress.progress_path(sidecar, "json").stat()
-    except OSError:
-        return counter, use
-    if progress.written_since(written, consumed_at):
-        return progress.read_counter(sidecar), use
-    return counter, use
+    return remote_use.current_counter(sidecar, consumed_at), use
 
 
 def hana_gpu_region_busy_reason(region: Pinned) -> str:
@@ -6373,13 +6372,7 @@ class AdmissionServer:
             guest = is_mac_linux_guest(assignment.destination)
             holder = saved.holder
             identity = self._placement_identity(request)
-            job = identity.job
-            kind = request.constraints.command_kind
-            if isinstance(job, GateJobNotRecorded):
-                if isinstance(identity.verify, records.VerifyCall):
-                    job = StepJob(identity.verify.verb)
-                elif isinstance(kind, str):
-                    job = StepJob(kind)
+            job = self._placement_job(request)
             project = gate.step_project(request.profile.repo)
             # The process that holds the remote claim also reserves memory for local preparation.
             if (assignment.destination.provider == "ssh" and not guest
@@ -6443,6 +6436,7 @@ class AdmissionServer:
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
                 assignment_key=key if hana_gpu else "",
+                trace_id=worker.remote_id(assignment.attempt) if consumed and (worker := self._trace_worker()) else "",
                 remote_claim=(saved.provider if assignment.destination.target == "mac" or hana_gpu
                               else placement.NoProviderClaim()),
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
@@ -8343,6 +8337,7 @@ done
         for saved in self.assignments.values():
             if saved.assignment.episode not in ended:
                 continue
+            self._end_remote_trace(saved, abandoned=True)
             if saved.assignment.destination.provider == "scaler":
                 ended_scaler = True
             # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
@@ -10430,6 +10425,77 @@ done
             return True
         return False
 
+    @staticmethod
+    def _placement_job(request: wire.PlacementRequest) -> StepJob | GateJobNotRecorded:
+        identity = request.identity
+        job = identity.job
+        kind = request.constraints.command_kind
+        if isinstance(job, GateJobNotRecorded):
+            if isinstance(identity.verify, records.VerifyCall):
+                job = StepJob(identity.verify.verb)
+            elif isinstance(kind, str):
+                job = StepJob(kind)
+        return job
+
+    def _trace_worker(self) -> memory_trace.TraceWorker | None:
+        if isinstance(self.system_reader, OperatingSystemReader):
+            worker = self.system_reader.traces
+            if isinstance(worker, memory_trace.TraceWorker):
+                return worker
+        return None
+
+    def _start_remote_trace(self, saved: records.SavedPlacementAssignment, request: wire.PlacementRequest,
+                            *, resumed: bool) -> None:
+        assignment = saved.assignment
+        destination = assignment.destination
+        scaler = destination.provider == "scaler"
+        local = request.local
+        worker = self._trace_worker()
+        if (worker is None or not isinstance(saved.permission, placement.PermissionConsumed)
+                or not isinstance(local, wire.LocalAdmissionContext) or not local.sidecar):
+            return
+        profile = request.profile
+        step = profile.step
+        job = self._placement_job(request)
+        if scaler:
+            if step not in GATE_STEPS or not isinstance(job, StepJob) or job.step not in records.GATE_CHART_JOBS:
+                return
+        elif not is_hana_gpu_destination(destination) or step not in MEMORY_CHART_STEPS:
+            return
+
+        def shape(vcpus: int) -> memory_trace.GeneralTraceShape:
+            host = f"{destination.target}/{vcpus}"
+            repo = (profile.repository.name if isinstance(profile.repository, records.RepositoryIdentity)
+                    else gate_repository_name(step, profile.repo, profile.worktree))
+            if scaler:
+                return gate_trace_shape(host, repo, step, job, local.argv, request.constraints.command)
+            return memory_trace.GeneralTraceShape(host, repo, step, local.argv)
+
+        start = memory_trace.TraceResumed(self.clock.now()) if resumed else memory_trace.TraceAtLaunch()
+        worker.start(memory_trace.RemoteTraceGrant(assignment.attempt, Path(local.sidecar),
+                     saved.permission.consumed_at, shape, scaler, start))
+
+    def _end_remote_trace(self, saved: records.SavedPlacementAssignment, *, abandoned: bool = False) -> None:
+        worker = self._trace_worker()
+        destination = saved.assignment.destination
+        if (worker is None or not isinstance(saved.permission, placement.PermissionConsumed)
+                or destination.provider != "scaler" and not is_hana_gpu_destination(destination)):
+            return
+        report = saved.terminal_report
+        status: int | memory_trace.ExitStatusUnavailable = memory_trace.ExitStatusUnavailable()
+        if isinstance(report, placement.TerminalAttemptReport):
+            wall = report.received_at
+            if not abandoned and isinstance(report.outcome, placement.AttemptCompleted):
+                status = report.outcome.status
+        else:
+            wall = self.clock.now()
+        worker.release(saved.assignment.attempt, wall, status)
+
+    def _save_terminal_report(self, key: str, saved: records.SavedPlacementAssignment) -> None:
+        self.assignments[key] = saved
+        if self.current_assignments.get(saved.assignment.episode) == key:
+            self._end_remote_trace(saved)
+
     def _consume_permission(self, request: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
         assignment = request.assignment
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
@@ -10555,6 +10621,7 @@ done
                 saved = replace(saved, permission=placement.PermissionConsumed(observed_at), provider=reference,
                                 holder=request.holder, guest_proof_required=is_mac_linux_guest(destination) and request.guest_proof_required)
                 self.assignments[key] = saved
+            self._start_remote_trace(saved, submitted, resumed=False)
             # A speculative copy repeats a step of the run, so it is not a step of its own.
             if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
                 from scripts.aws_target.hana_placement_adapter import gpu_local_lint
@@ -10626,6 +10693,7 @@ done
     def _close_placement(self, saved: records.SavedPlacementAssignment, reason: str,
                          retry: placement.RetryDecision, *, persist_change: bool = True) -> None:
         self._schedule_pass()
+        self._end_remote_trace(saved)
         assignment = saved.assignment
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
         current = self.current_assignments.get(assignment.episode) == key
@@ -10789,7 +10857,7 @@ done
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
             saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
                             aws_refusal="worker" if isinstance(refusal, placement.AttemptCancelled) else saved.aws_refusal)
-            self.assignments[key] = saved
+            self._save_terminal_report(key, saved)
         if isinstance(settlement, placement.DispatchPathPending):
             settled_holder = holder
 
@@ -10830,7 +10898,7 @@ done
             key = execution_identity.attempt_key(saved.assignment.episode, saved.assignment.attempt)
             saved = replace(saved, terminal_report=placement.TerminalAttemptReport(placement.AttemptCancelled(reason),
                 placement.DispatchPathPending(AWS_CANCEL_PENDING), self.clock.now()))
-            self.assignments[key] = saved
+            self._save_terminal_report(key, saved)
         return self._settle_aws_dispatch(saved, persist_change=False)
 
     def _request_settlement(self, request: wire.SettlementRequest) -> wire.Ok | wire.Refused:
@@ -10866,7 +10934,7 @@ done
             return saved
         saved = replace(saved, terminal_report=report,
                         guest_settlement_requested_by_coordinator=guest_requested_by_coordinator)
-        self.assignments[key] = saved
+        self._save_terminal_report(key, saved)
         self.persist()
         self._schedule_pass()
         return saved
@@ -11333,7 +11401,7 @@ done
                                                         self._decline_wait_seconds(), "temporary")
                 if assignment.destination.provider == "scaler":
                     refused = replace(refused, retry=retry)
-                    self.assignments[key] = refused
+                    self._save_terminal_report(key, refused)
                     if not self._settle_aws_dispatch(refused):
                         self.persist()
                     self._schedule_pass()
@@ -11406,8 +11474,8 @@ done
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
                         retry = self._retry_declined_placement(assignment, outcome.reason, terminal.received_at,
                                                                self._decline_wait_seconds(), outcome.decline_kind)
-                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
-                                                    retry=retry, aws_refusal=aws_refusal)
+                    self._save_terminal_report(key, replace(saved, terminal_report=terminal, provider=request.claim,
+                                                            retry=retry, aws_refusal=aws_refusal))
                     unit = self._lint_step_unit(assignment)
                     if isinstance(outcome, placement.AttemptCompleted):
                         # List 2681: systemd gives the status of a local lint step; the reported status proves nothing.
@@ -13381,6 +13449,12 @@ done
                       if isinstance(self.trace_policy, memory_trace.MemoryTracePolicy) else self.trace_policy)
             self.system_reader = OperatingSystemReader(plan, initial, self.readings, self.proc, self.clock,
                                                        self.reading_events, traces=traces)
+            for episode, key in self.current_assignments.items():
+                saved = self.assignments.get(key)
+                request = self.placement_requests.get(episode)
+                if (saved is not None and request is not None and isinstance(saved.state, placement.CurrentAssignment)
+                        and isinstance(saved.terminal_report, placement.NoTerminalReport)):
+                    self._start_remote_trace(saved, request, resumed=True)
             for descriptor, watch in list(self.watchers.items()):
                 if isinstance(watch, ScopeWatch):
                     self._unwatch(descriptor)
