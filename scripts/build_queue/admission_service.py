@@ -10448,38 +10448,45 @@ done
                             *, resumed: bool) -> None:
         assignment = saved.assignment
         destination = assignment.destination
-        scaler = destination.provider == "scaler"
-        local = request.local
         worker = self._trace_worker()
-        if (worker is None or not isinstance(saved.permission, placement.PermissionConsumed)
-                or not isinstance(local, wire.LocalAdmissionContext) or not local.sidecar):
+        if worker is None or not isinstance(saved.permission, placement.PermissionConsumed):
             return
         profile = request.profile
         step = profile.step
-        job = self._placement_job(request)
-        if scaler:
-            if step not in GATE_STEPS or not isinstance(job, StepJob) or job.step not in records.GATE_CHART_JOBS:
-                return
-        elif not is_hana_gpu_destination(destination) or step not in MEMORY_CHART_STEPS:
-            return
 
-        def shape(vcpus: int) -> memory_trace.GeneralTraceShape:
-            host = f"{destination.target}/{vcpus}"
-            repo = (profile.repository.name if isinstance(profile.repository, records.RepositoryIdentity)
+        def repository() -> str:
+            return (profile.repository.name if isinstance(profile.repository, records.RepositoryIdentity)
                     else gate_repository_name(step, profile.repo, profile.worktree))
-            if scaler:
-                return gate_trace_shape(host, repo, step, job, local.argv, request.constraints.command)
-            return memory_trace.GeneralTraceShape(host, repo, step, local.argv)
 
+        if destination.provider == "mac":
+            if step not in MEMORY_CHART_STEPS:
+                return
+            shape = memory_trace.GeneralTraceShape(destination.target, repository(), step, request.constraints.command)
+            source = memory_trace.MacRunSamples(f"{assignment.episode}/{assignment.attempt}", shape)
+        else:
+            local = request.local
+            if not isinstance(local, wire.LocalAdmissionContext) or not local.sidecar:
+                return
+            argv = local.argv
+            if destination.provider == "scaler":
+                job = self._placement_job(request)
+                if step not in GATE_STEPS or not isinstance(job, StepJob) or job.step not in records.GATE_CHART_JOBS:
+                    return
+                source = memory_trace.AwsGateSamples(Path(local.sidecar), lambda vcpus: gate_trace_shape(
+                    f"{destination.target}/{vcpus}", repository(), step, job, argv, request.constraints.command))
+            elif is_hana_gpu_destination(destination) and step in MEMORY_CHART_STEPS:
+                source = memory_trace.HanaGpuSamples(Path(local.sidecar), lambda vcpus: memory_trace.GeneralTraceShape(
+                    f"{destination.target}/{vcpus}", repository(), step, argv))
+            else:
+                return
         start = memory_trace.TraceResumed(self.clock.now()) if resumed else memory_trace.TraceAtLaunch()
-        worker.start(memory_trace.RemoteTraceGrant(assignment.attempt, Path(local.sidecar),
-                     saved.permission.consumed_at, shape, scaler, start))
+        worker.start(memory_trace.RemoteTraceGrant(assignment.attempt, saved.permission.consumed_at, source, start))
 
     def _end_remote_trace(self, saved: records.SavedPlacementAssignment, *, abandoned: bool = False) -> None:
         worker = self._trace_worker()
         destination = saved.assignment.destination
         if (worker is None or not isinstance(saved.permission, placement.PermissionConsumed)
-                or destination.provider != "scaler" and not is_hana_gpu_destination(destination)):
+                or destination.provider not in ("mac", "scaler") and not is_hana_gpu_destination(destination)):
             return
         report = saved.terminal_report
         status: int | memory_trace.ExitStatusUnavailable = memory_trace.ExitStatusUnavailable()

@@ -295,7 +295,8 @@ class MemoryTraceTests(unittest.TestCase):
         end = traces.TraceEnd(NOW_MS, 5000, 0, traces.WholeRun())
         with self.assertRaises(OSError):
             _ = writer.seal(end)
-        self.assertEqual(self.whole_runs(), [])
+        with self.assertRaises(NotADirectoryError):
+            _ = self.whole_runs()
         with self.assertRaises(FileExistsError):
             _ = self.store.start(writer.header)
         finished.unlink()

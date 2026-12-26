@@ -1098,13 +1098,19 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertTrue(page["ok"])
         self.assertNotIn("read_error", page)
         charts: dict[str, Path] = {}
+        if any(step.mac_placement for step in remote):
+            self.assertEqual({row["pid"]: row.get("program_memory") for row in page["walk"] if row.get("kind") == "mac-build"},
+                             {801: "program_memory/native.json", 802: "program_memory/native.json"})
         for row in page["walk"]:
             if "program_memory" not in row:
                 continue
             path = self.output / row["program_memory"]
             pid = row["pid"]
-            if row.get("scaler_run"):
-                step, = remote
+            if row.get("kind") == "mac-build":
+                step, = (step for step in remote if step.mac_placement)
+                expected = step.trace_id
+            elif row.get("scaler_run"):
+                step, = (step for step in remote if not step.mac_placement)
                 expected = step.trace_id
             else:
                 assert isinstance(pid, int)
@@ -1127,22 +1133,49 @@ class MemoryFeedTests(MemoryFeedFixture):
         folder = self.output / "program_memory"
         shape = memory_trace.GeneralTraceShape("claude-aws/16", "fixture", "test-all", ())
         store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        now = CHART_STARTED + 600
+        gate_start = now - 10
+        mac_start = now - 100
         gate_writer = store.start(memory_trace.TraceHeader("aws", memory_trace.shape_key(shape),
-                                  CHART_STARTED * 1000, 7000, 0, shape))
+                                  gate_start * 1000, 7000, 0, shape))
         _ = gate_writer.append(memory_trace.CompileSample(5000, 13, memory_trace.CargoProgressUnavailable(),
                                                          memory_trace.CompilingCrateUnavailable()))
         candidate = placement.CandidateEligibility(placement.PlacementDestination(
             "scaler", "claude-aws", "claude-aws", RepositoryScope("fixture")), placement.AllowedHost())
         step = admission_records.RunningStep("gate-session", "fixture", "gate", "/fixture", 0,
             admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
-            started_at=CHART_STARTED, assignment_host="claude-aws", assignment_target="claude-aws",
+            started_at=gate_start, assignment_host="claude-aws", assignment_target="claude-aws",
             placement_candidates=(candidate,), job=StepJob("test-all"), trace_id="aws")
-        charts = self.publish_charts(*names, remote=(step,))
-        self.assertEqual(set(charts), {*names, "aws"})
+        mac_shape = memory_trace.GeneralTraceShape("mac", "fixture", "nextest", ("cargo", "nextest", "run"))
+        mac_writer = store.start(memory_trace.TraceHeader("native", memory_trace.shape_key(mac_shape),
+                                 mac_start * 1000, 30000, 0, mac_shape))
+        _ = mac_writer.append(memory_trace.CompileSample(30000, 20, memory_trace.CargoProgressUnavailable(),
+                                                        memory_trace.CompilingCrateUnavailable()))
+        _ = mac_writer.append(memory_trace.TestStarted(60000, memory_trace.TestReserveUnavailable()))
+        mac = admission_records.RunningStep("mac-session", "fixture", "nextest", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=mac_start, assignment_host="mac", assignment_target="mac",
+            mac_placement="episode/native", trace_id="native")
+        builds = [queue_view.MacBuild(pid, "/fixture", mac_start, "cargo nextest run", resident_bytes=10,
+                  gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=mac.mac_placement) for pid in (801, 802)]
+        _ = (self.root / "mac-builds.json").write_text(json.dumps({"read_at": now,
+            "builds": [queue_view.mac_build_record(build) for build in builds]}))
+        with mock.patch.object(time, "time", return_value=now):
+            charts = self.publish_charts(*names, remote=(step, mac))
+        self.assertEqual(set(charts), {*names, "aws", "native"})
         self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        native = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("native").read_text()))
+        self.assertNotIn("whole_machine", native)
+        self.assertEqual((native["compile_reserve"], native["part_name"], native["live"]["compile"]["peak"]),
+                         (None, "Compile", [30000, 20]))
+        self.assertEqual(native["live"]["compile"]["duration_ms"], 60000)
+        tests = native["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["state"], tests["duration_ms"]), ("no_samples", 40000))
         aws = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("aws").read_text()))
         self.assertEqual((aws.get("whole_machine"), aws["compile_reserve"], aws["part_name"],
                           aws["live"]["compile"]["peak"]), (True, None, "Test", [5000, 13]))
+        self.assertEqual(aws["live"]["compile"]["duration_ms"], 10000)
         for name, path in charts.items():
             with self.subTest(name=name):
                 view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
@@ -1150,6 +1183,16 @@ class MemoryFeedTests(MemoryFeedFixture):
                 self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
                 self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
         written = charts["run-0"].stat()
+        _ = mac_writer.append(memory_trace.TestSample(90000, 15))
+        with mock.patch.object(time, "time", return_value=now):
+            updated = self.publish_charts(*names, remote=(step, mac))
+        tests = cast(program_memory_feed.ProgramMemoryView, json.loads(updated["native"].read_text()))["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["duration_ms"], tests["peak"]), (40000, [30000, 15]))
+        with mock.patch.object(time, "time", return_value=now + 3):
+            later = self.publish_charts(*names, remote=(step, mac))
+        gate_view = cast(program_memory_feed.ProgramMemoryView, json.loads(later["aws"].read_text()))
+        self.assertEqual(gate_view["live"]["compile"]["duration_ms"], 13000)
         # The other runs ended. The chart of the last run did not change, so the feed does not write it.
         kept = self.publish_charts("run-0")["run-0"].stat()
         self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))

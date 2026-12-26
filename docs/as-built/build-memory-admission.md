@@ -3336,20 +3336,41 @@ Admission adds a row for each local trace at the grant. It updates the row at th
 Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
 The release keeps the end time and the exit status in the row.
 Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
-The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
-For AWS gate tests and Hana GPU steps, admission adds a trace row when the caller consumes launch permission.
+The thread samples each running step every `sample.seconds`. A Mac test counter can start a trace before its first memory sample.
+Admission starts a remote trace when the caller consumes launch permission for an eligible Mac step, AWS gate test or Hana GPU step.
+
+For Mac placements, the thread shares each version of `mac-builds.json` across all attempts.
+It matches the placement label and the episode and attempt IDs. It excludes CI builds.
+Each sample sums the resident bytes of all matching build roots at `read_at`.
+The thread skips missing files, failed readings, repeated timestamps and empty matches.
+It reads a malformed file once per version. The next valid reading continues the trace.
+If any matching root lacks a memory value, the thread skips the memory sample and keeps the first test counter.
+The interval comes from `mac_activity_refresh_seconds`.
+The chart groups runs by Mac target, repository, step and command arguments from the placement constraints.
+All rows for one attempt share one chart without a reserve.
+Mac nextest changes from Compile to Test at the first `test:` counter on a matching root.
+Other steps in `MEMORY_CHART_STEPS` have one Compile part.
+
+For AWS gate tests and Hana GPU steps, the sample covers the whole machine.
 The trace thread reads `<sidecar>.remote-use.json` and records whole machine use from each new timestamp since permission.
 The first sample supplies the vCPU count. The chart groups past runs by target, vCPU count, repository, step or job, and arguments.
 The expected interval includes the log or progress interval and the result poll interval from `cloud_gate.conf`.
 The gate chart has one Test part. Hana GPU nextest changes from Compile to Test at the first test counter.
 Other eligible GPU steps have one Compile part. AWS charts have no memory reserve.
+
+For an active remote part, Now and Elapsed use the time from the part start to the current feed refresh.
+The feed uses one time for all remote charts, even when it reuses an admission snapshot.
+This rule includes Test before its first sample. Each point keeps its sample time.
 The feed uses the attempt ID in `RunningStep.trace_id` to read the same trace store as local charts.
 Admission ends the trace when it records the terminal report, even if settlement continues.
-The trace thread reads the sidecar once more. It ignores samples after the report time.
+The trace thread checks the sample source once more. It ignores samples after the report time.
 A trace without an exit status cannot supply a peak run. A Spot retry or a change in vCPU count also excludes the run.
 After a restart, the thread saves the old segment and starts a new one with the same attempt ID and permission time.
 The feed shows the chart again after the first new sample with a timestamp later than the restart.
 Neither segment can supply a peak run.
+If recovery removes a cached peak within the age limit, the feed reads all eligible files for that shape again.
+If the folder scan fails, the feed reports the error and shows no peak for that refresh.
+It keeps the cached history and retries the scan on the next refresh.
 
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.

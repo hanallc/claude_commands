@@ -938,7 +938,10 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 Hover over a running step with a memory trace to see its chart.
 The chart fills the width of the tooltip at the normal text size.
 On natedev, the chart shows program memory without the file cache for steps in `MEMORY_CHART_STEPS` and gate runs that run tests.
-Mac runs have no chart.
+
+On the Mac, the chart shows the sum of the memory that the processes of the test run use.
+Mac test runs have no reserve.
+The chart shows one point every 30 seconds, so it can miss a short peak.
 
 On AWS, gate test runs and Hana GPU runs show memory use for the whole machine.
 The tooltip shows **Memory** with the value **whole machine** directly above **Reading age**.
@@ -962,7 +965,9 @@ A run without a reserve has no dashed line, **Reserved** key or **Reserved** row
 Before nextest starts the tests, the Test part shows the test reserve of the peak run if available.
 The parts share one time scale, but each part is at least 64 px wide.
 While nextest runs tests, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
-The **Now** line is at the last sample of the part that runs. A trace that ends before its step has no **Now** line.
+The **Now** line marks the elapsed time of the part that runs.
+On the Mac, the last point can be to the left of this line.
+A trace that ends before its step has no **Now** line.
 Each peak has a dot and its value in GiB.
 A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
 The table shows Elapsed and Now for each part. It also shows Reserved for runs with a reserve. Only the part that runs has a value for Now.

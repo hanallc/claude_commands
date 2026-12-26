@@ -2623,7 +2623,9 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const verify = row.verify;
   const stepFields = verify ? [field('Step', verify.total > 1
     ? `${verify.step} (${verify.position} of ${verify.total})` : verify.step)] : [];
-  const unavailable = row.kind === 'mac-unavailable' || (!waiting && !recorded(row.used) && (row.used || row.program_memory))
+  const macChart = macRow(row) && row.program_memory;
+  const unavailable = row.kind === 'mac-unavailable'
+    || (!waiting && !recorded(row.used) && (row.used || (row.program_memory && !macChart)))
     || (waiting && row.kind !== 'cloud' && row.head_room?.unavailable);
   const wholeMachine = !waiting && wholeMachineChart(row);
   const missingMemory = !waiting && !wholeMachine && row.kind !== 'cloud' && !recorded(row.used)
@@ -2643,7 +2645,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     `${programAmount(download.size_bytes)} · ${awsMoney(awsCents(download.usd))}`));
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...spotPriceFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
-  const unavailableLocation = placed ? placedFields : [...spotPriceFields, ...folderFields];
+  const unavailableLocation = placed ? placedFields : macChart ? runningLocation : [...spotPriceFields, ...folderFields];
   const namesGuest = row.targets?.includes('mac-linux');
   const targetNames = row.runs_on || row.targets?.join(' or ');
   const namedTargets = !waiting && (placed || namesGuest) && targetNames ? [targetsField(targetNames)] : [];
@@ -2680,7 +2682,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     detailFields.push(field('Mac build', row.gate_label));
   }
   if (unavailable) return [...rows, ...ownerFields(row), ...detailFields, ...stepFields, ...unavailableLocation,
-    ...(!waiting && !placed && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
+    ...(!waiting && !placed && !macChart && hasGateReasons(row) ? [machineField('Runs on', machine)] : []),
     ...namedTargets, ...runningReasons,
     ...(missingMemory ? [field('Memory', MISSING_MEMORY_LABEL)] : []),
     ...(machineWaitTable.length ? machineWaitTable : [...candidateReasons,
@@ -3284,36 +3286,38 @@ const PROGRAM_VALUES = [
   ['Elapsed', ({live}) => live.state !== 'not_started' && programSeconds(live.duration_ms)],
   ['Now', programNow],
 ];
-function programPhaseValues(phases, wholeMachine) {
-  const noReserve = wholeMachine || phases[0]?.reserve === null;
+function programPhaseValues(phases, neverReserved) {
+  const noReserve = neverReserved || phases[0]?.reserve === null;
   const values = noReserve ? PROGRAM_VALUES.slice(1) : PROGRAM_VALUES;
   const rows = values.map(([label, valueFor]) => `<tr><th scope="row">${label}</th>` +
     phases.map(phase => `<td>${esc(valueFor(phase) || '—')}</td>`).join('') + '</tr>');
   return `<table class="program-phase-values"><thead><tr><th></th>${phases.map(({name}) => `<th scope="col">${esc(name)}</th>`).join('')}</tr></thead>
-    <tbody${noReserve && !wholeMachine ? ' class="no-reserve"' : ''}>${rows.join('')}</tbody></table>`;
+    <tbody${noReserve && !neverReserved ? ' class="no-reserve"' : ''}>${rows.join('')}</tbody></table>`;
 }
 // "May 28" is the longest date form, so no peak run has a longer entry.
 const PROGRAM_LONGEST_START = new Date(Date.UTC(2026, 4, 28, 12));
-function programKeysHtml(entries, wholeMachine) {
+function programKeysHtml(entries, neverReserved) {
   const key = (kind, spans, attributes = '') => `<div class="${kind}"${attributes}>${spans.map(([series, html]) =>
     `<span>${programSwatch(series)}${html}</span>`).join('')}</div>`;
   return `<dd class="program-memory program-keys">${key('program-key', [['live', 'This run (live)'], ...entries])}${
     key('program-key room', [['live', 'This run (live)'], ['past', `Peak run · ${programPeakStart(PROGRAM_LONGEST_START)}`],
-      ...(wholeMachine ? [] : [['reserve', 'Reserved']])], ' aria-hidden="true"')}</dd>`;
+      ...(neverReserved ? [] : [['reserve', 'Reserved']])], ' aria-hidden="true"')}</dd>`;
 }
 // Before the first data, and after a failed first read, the tooltip has an empty chart area of the final height.
-function programEmptyHtml(failed, wholeMachine) {
+function programEmptyHtml(failed, row) {
+  const neverReserved = chartNeverHasReserve(row);
   const width = programChartWidth;
-  return programKeysHtml([], wholeMachine) + `<dd class="program-memory group"><section class="program-phase empty">
+  return programKeysHtml([], neverReserved) + `<dd class="program-memory group"><section class="program-phase empty">
     ${programChartSvg(width, 0, failed ? 'Chart not available.' : 'Memory by elapsed time', failed
       ? `<text x="${width / 2}" y="${PROGRAM_CHART_HEIGHT / 2}" text-anchor="middle">Chart not available.</text>` : '')}
-    ${programPhaseValues([], wholeMachine)}
+    ${programPhaseValues([], neverReserved)}
   </section></dd>`;
 }
-function programMemoryHtml(memory) {
+function programMemoryHtml(memory, row) {
+  const neverReserved = chartNeverHasReserve(row);
   const width = programChartWidth;
   const cached = programMemoryMarkup.get(memory);
-  if (cached?.width === width && cached.zone === awsZone) return cached.html;
+  if (cached?.width === width && cached.zone === awsZone && cached.neverReserved === neverReserved) return cached.html;
   const {live, past, peak_run: peakRun, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const peakStart = peakRun && new Date(peakRun.started_at_ms);
   const memoryMax = GIB * Math.ceil(Math.max(GIB, compileReserve?.bytes ?? 0, compileReserve && testReserve ? testReserve.bytes : 0,
@@ -3322,11 +3326,11 @@ function programMemoryHtml(memory) {
     ...(peakStart ? [['past', `Peak run · <time datetime="${peakStart.toISOString()}">${programPeakStart(peakStart)}</time>`]] : []),
     ...(past ? [] : [['past', 'Past run · none recorded']]),
     ...(compileReserve ? [['reserve', 'Reserved']] : []),
-  ], memory.whole_machine) + `<dd class="program-memory group"><section class="program-phase">
+  ], neverReserved) + `<dd class="program-memory group"><section class="program-phase">
     ${programRunChart(memory, memoryMax, width)}
-    ${programPhaseValues(programPhases(memory), memory.whole_machine)}
+    ${programPhaseValues(programPhases(memory), neverReserved)}
   </section></dd>`;
-  programMemoryMarkup.set(memory, {width, zone:awsZone, html});
+  programMemoryMarkup.set(memory, {width, zone:awsZone, neverReserved, html});
   return html;
 }
 let displayedQueue = null;
@@ -3373,9 +3377,12 @@ function pageTooltipHtml(key, data) {
 }
 // memory.json gives the path of the chart file of each run. programChart holds the chart of the last open tooltip.
 let programChart = null;
-// Only AWS gate and GPU runs have a remote chart. Set its layout before the file arrives.
+// AWS charts show the whole machine. Mac charts show the run. Set the layout before the file arrives.
 function wholeMachineChart(row) {
   return !!row.program_memory && !!(row.scaler_run || row.assignment_target);
+}
+function chartNeverHasReserve(row) {
+  return macRow(row) || wholeMachineChart(row);
 }
 function programChartPath(key, data) { return key?.startsWith('row:') ? stepRow(key, data)?.program_memory : undefined; }
 function buildsTooltipHtml(key, data) {
@@ -3383,7 +3390,7 @@ function buildsTooltipHtml(key, data) {
   const row = key.startsWith('row:') && stepRow(key, data);
   if (!row?.program_memory) return html;
   const {memory, failed} = programChart?.path === row.program_memory ? programChart : {};
-  const chart = memory ? programMemoryHtml(memory) : programEmptyHtml(failed, wholeMachineChart(row));
+  const chart = memory ? programMemoryHtml(memory, row) : programEmptyHtml(failed, row);
   return html.slice(0, -5) + chart + '</dl>';
 }
 const currentBuildsTooltip = key => latest ? buildsTooltipHtml(key, latest) : "";
