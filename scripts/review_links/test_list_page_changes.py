@@ -2727,8 +2727,14 @@ class ListPageTests(ListPageFixture):
  const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  itemWords().value='The window closes too soon.';
  itemWords().dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(1,'not works').dataset.sendReceiver='sdlc and morty';
  thumb(1,'not works').click();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','the verdict');
+ check([...document.querySelectorAll('[data-report-receipt] span')].some(text=>text.textContent==='Sent to builds and morty.'),
+       'The receipt names the current owner and producer.');
+ check(sendReceiver(thumb(1,'not works'))==='builds and morty','The quick button names the current recipients.');
+ await openChange(1);
+ check(sendReceiver(button(1,'not works'))==='builds and morty','The card names the current recipients.');
  check(!change(1).querySelector('.change-verdict-text'),'The Verdict cell shows only the buttons.');
  check(heading()==='Changes · 0 of 5 closed','The saved fault leaves the count at zero.');
  check(itemWords().value==='','The confirmed verdict clears the item box.');

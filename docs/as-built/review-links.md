@@ -6478,7 +6478,8 @@ A Review Question revision includes the owner name, the answer relay, and its na
 Review checks the legacy Question route under the owner lock and uses it for delivery.
 For a Mockups answer with a linked List item, the toast names the owner and the producer who receive the words.
 A Studio change form stays valid when only the owner or the producer of its item changes.
-For **Does not work**, the form includes the recipient IDs, and Review refuses a stale recipient and keeps the words.
+For **Does not work**, Review sends the words to the owner and the producer of the item at the time of the save.
+If the names differ from the names on the button, the receipt shows the current names.
 Mockups checks all pending recipients at release.
 For a new linked answer, Mockups checks the producer under the List lock before it saves the answer.
 A retry uses the producer saved with the answer.
