@@ -23,7 +23,7 @@ from typing import cast, override
 from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
+from scripts.accounts import accounts, moves, next_moves, pane_moves, role_map, test_accounts
 from scripts.agents import detached_results, detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
@@ -2292,6 +2292,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         source = self.worker("claude")
         with self.connected(source):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
+            pending = stop_resume.ProfileSwitchPending("Destination unavailable.")
+            with self.subTest("Resume reason"), patch.object(stop_resume, "switch_profile", return_value=pending):
+                _ = self.resume(source.name)
+                [saved] = moves.profile_submissions()
+                self.assertEqual(saved.reason, pending.reason)
+                self.assertFalse(saved.result)
             with self.codex_refuses():
                 self.check_resume_gives_the_old_session_back(source)
 
@@ -3071,6 +3077,166 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(moves.member_pin(row.id, moves.member_group(row), test_member=False),
                          note_file.NumberedAccountLabel("claude", int(account.removeprefix("claude"))))
         self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
+
+    def worker_move_data(self) -> dict[str, object]:
+        with (patch.object(worker_panes, "observe_worker", side_effect=AssertionError),
+              patch.object(worker_panes, "worker_id_lock", side_effect=AssertionError),
+              patch.object(moves, "claim_lock", side_effect=AssertionError),
+              patch.object(accounts, "claude_status_labels", return_value=set()),
+              patch.object(accounts, "codex_status_labels", return_value=set()),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            return console.accounts_move_data()
+
+    def worker_receipts(self) -> list[dict[str, object]]:
+        return cast(list[dict[str, object]], self.worker_move_data()["receipts"])
+
+    def apply_worker_save(self, member: str, target: moves.ProfileMoveTarget, request: str = "interrupted") -> None:
+        scope = moves.ProfileMoveScope("workers", member)
+        ready = accounts.PickReason(target.account or "codex2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready.label, (ready,))):
+            preview = accounts.preview_move(scope, target, request)
+            _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+
+    def test_interrupted_worker_save_on_the_page(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row):
+            self.close_pane(row)
+            with patch.object(moves, "pin_member", side_effect=SystemExit), self.assertRaises(SystemExit):
+                self.apply_worker_save(row.name, moves.ProfileMoveTarget(account="claude2"))
+            [saved] = moves.profile_submissions()
+            self.assertFalse(saved.result)
+            with patch.object(next_moves, "read_profile_next_moves", return_value=(Mock(controller_request=saved.request_id),)):
+                self.assertEqual(self.worker_receipts()[0]["state"], "pending")
+            with patch.object(next_moves, "read_profile_next_moves", side_effect=OSError("Queue unavailable.")), redirect_stderr(StringIO()):
+                self.assertEqual(self.worker_receipts()[0]["state"], "pending")
+            with self.subTest("route without a pin"):
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                    role_map.claude_workers_route("claude2"), "Fixture route.", datetime.now(timezone.utc).isoformat()))
+                self.assertEqual(member_launch.configured_launch(row.id).account.label, "claude2")
+                self.assertIsInstance(moves.member_pin(row.id, "showrunners", test_member=False), moves.FollowMemberGroup)
+                self.assertEqual(self.worker_receipts()[0]["state"], "failed")
+            request = moves.MemberMoveRequest(saved.operation_id, "revision", "claude2")
+            with self.subTest("expired claim"):
+                _ = write_config_fixture(self.fixture.root / "conf/accounts.conf", "move.admitted_claim_lease_seconds=30\n")
+                _ = moves.queue_member_move(row.id, request)
+                claim = moves.admit_member_move(row.id, request, request.revision)
+                assert isinstance(claim, moves.MemberMoveClaim)
+                _ = moves.bind_authority_member_move(row.id, claim, 7)
+                action = "role:" + saved.log_id
+                data = self.worker_move_data()
+                self.assertEqual(cast(list[dict[str, object]], data["receipts"])[0]["state"], "pending")
+                self.assertIn('data-move-state="pending"', str(data["role_history"]))
+                self.assertIsInstance(console.clear_moves(action), accounts_page.Refused)
+                os.utime(moves.member_move_claim_folder() / moves.native_row_key(row.id), (1, 1))
+                with patch.object(moves, "ordered_profile_submissions", wraps=moves.ordered_profile_submissions) as read:
+                    data = self.worker_move_data()
+                    read.assert_called_once()
+                [receipt] = cast(list[dict[str, object]], data["receipts"])
+                page = str(data["role_history"])
+                self.assertIn(f'Not moved.</strong> {receipt["reason"]}', page)
+                self.assertIn(f'data-clear-move="{action}"', page)
+                self.assertEqual((receipt["state"], receipt["reason"]),
+                                 ("failed", "The save did not finish. Select Move and save again."))
+                preview, key = self.post_account(row, "claude2", "again", {"action": "preview"})
+                self.assertTrue(preview["eligible"])
+                with patch.object(moves, "finish_authority_member_move", return_value=True) as finish:
+                    reply, _ = self.post_account(row, "claude2", "again", {"action": "submit", "preview_id": key})
+                    finish.assert_called_once_with(row.id, saved.operation_id, 7)
+                self.assertEqual(reply["state"], "saved", reply)
+                self.assert_account_saved(row, "claude2")
+                older, newer = self.worker_receipts()
+                self.assertEqual((older["request_id"], newer["request_id"], newer["state"]), ("interrupted", "again", "saved"))
+                self.assertEqual(moves.profile_submission_for_request(saved.request_id), saved)
+            with (self.subTest("remote pin"), patch.object(next_moves, "read_profile_next_moves", return_value=()),
+                  patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "read_role_map", side_effect=AssertionError)):
+                with patch.object(role_map, "ssh_role_map", side_effect=OSError("Pin unavailable.")) as remote, redirect_stderr(StringIO()):
+                    self.assertEqual(self.worker_receipts()[0]["state"], "pending")
+                    remote.assert_called_once_with(("member-pin-read", row.id, "showrunners"), record_timeout=False)
+                with patch.object(role_map, "ssh_role_map", return_value="claude2"):
+                    self.assertEqual(self.worker_receipts()[0]["state"], "saved")
+            with (self.subTest("submitted continuation"), self.new_split(),
+                  patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch)):
+                _ = moves.queue_member_move(row.id, request)
+                claim = moves.admit_member_move(row.id, request, request.revision)
+                assert isinstance(claim, moves.MemberMoveClaim)
+                intent = moves.record_member_move_continuation(row.id, claim, "Continue.")
+                _ = moves.record_member_move_submission(row.id, intent)
+                os.utime(moves.member_move_claim_folder() / moves.native_row_key(row.id), (1, 1))
+                _, key = self.post_account(row, "claude2", "repeat", {"action": "preview"})
+                reply, _ = self.post_account(row, "claude2", "repeat", {"action": "submit", "preview_id": key})
+                self.assertEqual(reply["state"], "proved", reply)
+                self.assertEqual(len(self.fixture.world.requests), 1)
+
+        for target in (moves.ProfileMoveTarget(account="codex2"), moves.ProfileMoveTarget("gpt-test", "high", "codex2"),
+                       moves.ProfileMoveTarget(remove_override=True)):
+            with self.subTest(target=target), ExitStack() as stack:
+                case = set_up_fixture(stack.callback, WorkerSwitchCommandTests())
+                source = case.worker("claude" if target.model or target.remove_override else "codex", open_task=False)
+                with case.connected(source):
+                    case.close_pane(source)
+                    case.set_workers_role("codex2")
+                    _ = write_registry(case.registry, {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
+                    with patch.object(moves, "finish_profile_submission", side_effect=OSError("Receipt write failed.")), self.assertRaises(OSError):
+                        case.apply_worker_save(source.id, target)
+                    [saved] = moves.profile_submissions()
+                    self.assertEqual(saved.reason, "Receipt write failed.")
+                    alias = case.registry.with_suffix(".link")
+                    alias.symlink_to(case.registry)
+                    with patch.object(moves, "ordered_profile_submissions", return_value=[(1, replace(saved, registry=str(alias)))]):
+                        data = case.worker_move_data()
+                        self.assertIn('data-move-state="saved"', str(data["role_history"]))
+                        [receipt] = cast(list[dict[str, object]], data["receipts"])
+                        self.assertEqual((receipt["state"], receipt["reason"]), ("saved", ""))
+                    self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
+
+    def test_worker_save_reasons_and_retry(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row):
+            self.close_pane(row)
+            reason = "The destination account changed."
+            with patch.object(accounts, "move_profile_account", return_value=accounts.SessionMoveRefused(row.id, reason)):
+                reply = self.submit_account(row, "claude2", "refusal")
+            with (patch.object(accounts, "move_profile_account", side_effect=RuntimeError("Fixture failure. user@example.org")),
+                  self.assertRaisesRegex(RuntimeError, "Fixture failure")):
+                _ = self.submit_account(row, "claude2", "exception")
+            with (patch.object(next_moves, "read_profile_next_moves", return_value=()) as queue,
+                  patch.object(staff, "initial_snapshot", wraps=staff.initial_snapshot) as read):
+                data = self.worker_move_data()
+                refused, failed = cast(list[dict[str, object]], data["receipts"])
+                self.assertIn('Not moved.</strong> Fixture failure. [account identity].', str(data["role_history"]))
+                queue.assert_called_once()
+                read.assert_called_once()
+            self.assertIn(reason, str(reply["reason"]))
+            self.assertEqual((refused["state"], refused["reason"]), ("failed", reply["reason"]))
+            self.assertEqual((failed["state"], failed["reason"]), ("failed", "Fixture failure. [account identity]"))
+            _, saved = moves.profile_submissions()
+            with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview) as running:
+                self.assertEqual(running.reason, "")
+                self.assertEqual(self.worker_receipts()[-1]["state"], "pending")
+                self.assertIsInstance(console.clear_moves("role:" + saved.log_id), accounts_page.Refused)
+            action = "role:" + saved.log_id
+            self.assertIsInstance(console.clear_moves(action), accounts_page.Saved)
+            self.assertNotIn(action, str(self.worker_move_data()["role_history"]))
+            self.save_account(row, "claude2", saved.request_id)
+            self.assertIn(action, str(self.worker_move_data()["role_history"]))
+            self.assert_account_saved(row, "claude2")
+            for hold in HOLDS:
+                _ = staff.set_hold(row.id, hold)
+                self.assertEqual(self.worker_receipts()[0]["state"], "saved")
+
+    def test_worker_profile_receipts_keep_the_queue_and_resume(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row):
+            self.close_pane(row)
+            _ = staff.set_hold(row.id, HOLDS[0])
+            with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture stop.")), self.assertRaises(OSError):
+                self.apply_worker_save(row.id, moves.ProfileMoveTarget("opus", "medium", "claude2"), "paused")
+            staged = moves.paused_profile_publication(row.id, "showrunners")
+            assert staged is not None
+            self.assertEqual(self.worker_receipts()[0]["state"], "pending")
+            accounts.replay_paused_profile(row.id, "showrunners", staged)
+            self.assertEqual((self.worker_receipts()[-1]["state"], self.fixture.world.requests), ("saved", []))
 
     def test_an_account_save_that_an_assignment_interrupts_opens_no_pane(self) -> None:
         row = self.worker("claude", open_task=False)

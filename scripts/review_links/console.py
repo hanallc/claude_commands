@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import hashlib
@@ -21,7 +21,7 @@ from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.accounts import accounts, moves, pane_moves, refusals
+from scripts.accounts import accounts, moves, next_moves, pane_moves, refusals, role_map
 from scripts.accounts.pane_moves import ChangeStart
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
@@ -416,6 +416,78 @@ def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str
                                request_id=request.request_id, target=request.target, scope=request.scope)
 
 
+def _worker_save_state(saved: moves.ProfileSubmission, member: moves.ProfileMemberResult, target: moves.ProfileMoveTarget,
+                       row: staff.StaffRow | None, snapshot: models_registry.ReadOnlyProfileSnapshot) -> bool:
+    """Compare stored settings without changing the receipt."""
+    if row is not None and isinstance(row.role, staff.KnownWorkerRole):
+        claim = moves.read_member_move_claims(row.id).admitted
+        if (isinstance(claim, moves.MemberMoveClaim) and claim.request.operation == saved.operation_id
+                and not moves.member_move_claim_expired(row.id)):
+            member["reason"] = saved.reason or member["reason"]
+            return False
+        desired = member["profile"]
+        switch = member["actual_profile"]["family"] != desired["family"]
+        edit = bool(target.model) or target.remove_override
+        check_account = switch or not edit or bool(target.account) and target.account != member.get("actual_account")
+        family = "codex" if desired["family"] == "codex" else "claude"
+        matches = True
+        if edit:
+            try:
+                profile = models_registry.resolve_profile("worker", row.name, "", row.id, row.role.value, snapshot,
+                                                          kind=row.kind, requested_family=family)
+                matches = (models_registry.is_named_profile_key(profile.key, "worker") != target.remove_override
+                           and profile.settings[:3] == (family, desired["model"], desired["effort"]))
+            except models_registry.MissingRoleModel:
+                matches = False
+        if check_account or isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending):
+            pin = moves.stored_worker_pin(row, "workers" if family == "codex" else "showrunners")
+            if matches and check_account:
+                account = pin.label if isinstance(pin, NumberedAccountLabel) else ""
+                if not account and (family == "codex" and not switch or target.remove_override and not target.account):
+                    account = accounts.profile_preview_account(role_map.read_authoritative_role_map(), family, "showrunners",
+                                                               claude_worker=True, test_role=is_test_kind(row.kind)).label
+                matches = bool(account) and account == member["account"]
+        if matches:
+            member.update(status="scheduled", reason="")
+            return True
+    member.update(status="rolled back", reason=saved.reason or "The save did not finish. Select Move and save again.")
+    return True
+
+
+@dataclass
+class WorkerSaveRead:
+    record: staff.StaffSnapshot | None = None
+    snapshot: models_registry.ReadOnlyProfileSnapshot | None = None
+    queued: set[str] | None = None
+    queue_read: bool = False
+
+    def resolve(self, saved: moves.ProfileSubmission, report: moves.ModelPreview, target: moves.ProfileMoveTarget) -> bool:
+        """Use one queue read for the page or Clear. Keep requests pending if a read fails."""
+        try:
+            if moves.profile_submission_is_running(saved):
+                return False
+            if self.snapshot is None:
+                self.snapshot = models_registry.preview_snapshot()
+            if saved.registry and Path(saved.registry).resolve() != self.snapshot.path.resolve():
+                return False
+            if not self.queue_read:
+                self.queue_read = True
+                self.queued = {entry.controller_request for entry in next_moves.read_profile_next_moves()}
+            if self.queued is None or saved.request_id in self.queued:
+                return False
+            if self.record is None:
+                self.record = staff.initial_snapshot()
+            [item] = report.get("members", [])
+            row = self.record.by_id(staff.StaffId(item["owner"]))
+            if _worker_save_state(saved, item, target, row, self.snapshot):
+                report["status"] = item["status"]
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+                staff.StaffRefused, subprocess.SubprocessError) as error:
+            print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
+        return False
+
+
 @dataclass(frozen=True)
 class RoleMoveReceipt:
     scope: moves.ProfileMoveScope
@@ -424,18 +496,30 @@ class RoleMoveReceipt:
     ended_ns: int | None
 
 
-def _role_move_receipt(saved: moves.ProfileSubmission, modified: int) -> RoleMoveReceipt:
-    """The log and both Clear actions require the same proof."""
+def _role_move_receipt(saved: moves.ProfileSubmission, modified: int, zone: tzinfo, workers: WorkerSaveRead) -> RoleMoveReceipt:
+    """Use the same completion time for the log and both Clear actions."""
     scope, target = saved.request_target()
     key = (f"{scope.role}.{registry_rows.encode_component(scope.member)}"
            if scope.role in DOCUMENT_PROFILE_ROLES and scope.member else "")
     report = _move_report(saved)
+    for item in (report, *report.get("members", ())):
+        for profile in (item["actual_profile"], item["profile"]):
+            if not all(type(value) is str for value in (profile["family"], profile["model"], profile["effort"])):
+                raise ValueError("Invalid move profile.")
+        if type(item["account"]) is not str:
+            raise ValueError("Invalid move account.")
+    resolved = (not saved.result and scope.role in ("worker", "workers") and bool(scope.member)
+                and workers.resolve(saved, report, target))
     reply = accounts_move_reply(report, profile_key=key, admitted=True, target=target,
                                 preview=_read_move_report(saved.preview), scope=scope)
     rows = cast(list[dict[str, object]], reply["members"])
     ended = None
-    if saved.result and rows and reply["state"] == "saved":
+    if saved.result or resolved:
         ended = saved.ended_ns if saved.ended_ns is not None else modified
+        try:
+            _ = datetime.fromtimestamp(ended // 10**9, zone)
+        except (OverflowError, OSError) as error:
+            raise ValueError("Invalid local move time.") from error
     return RoleMoveReceipt(scope, report, rows, ended)
 
 
@@ -448,7 +532,9 @@ def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | acc
     else:
         return accounts_page.clear_moves(batch)
     try:
-        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified).ended_ns)
+        zone = user_zone()
+        workers = WorkerSaveRead()
+        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified, zone, workers).ended_ns)
     except moves.ActiveMoveNotCleared as error:
         return accounts_page.Refused(str(error))
     except (OSError, ValueError):
@@ -456,12 +542,26 @@ def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | acc
     return accounts_page.Saved()
 
 
-def _move_receipts(member_names: dict[staff.StaffId, str]) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+def _open_role_failures(progress: str, rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Read completed failures from role progress. Other moves store different progress data."""
+    try:
+        members = _read_move_report(progress).get("members", [])
+        failures = {item["owner"]: item for item in members if item["status"] == "rolled back"}
+        return [dict(row, reason=item["reason"], short_reason=accounts.move_reason_sentence(item.get("short_reason", "")))
+                for row in rows if (item := failures.get(str(row["member_id"]))) is not None and type(item["reason"]) is str]
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return []
+
+
+def _move_receipts(member_names: dict[staff.StaffId, str], zone: tzinfo | None = None,
+                   workers: WorkerSaveRead | None = None) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+    workers = workers or WorkerSaveRead()
+    zone = zone or user_zone()
     history: list[accounts_page.RoleMove] = []
     receipts: list[dict[str, object]] = []
     for modified, saved in moves.ordered_profile_submissions():
         try:
-            receipt = _role_move_receipt(saved, modified)
+            receipt = _role_move_receipt(saved, modified, zone, workers)
             receipts.extend(receipt.rows)
             if saved.cleared_order_ns is not None:
                 continue
@@ -474,16 +574,36 @@ def _move_receipts(member_names: dict[staff.StaffId, str]) -> tuple[list[dict[st
                 name = member_names.get(owner, str(rows[0]["name"]) or member)
                 if items := report.get("members"):
                     before, after, destination = items[0]["actual_profile"], items[0]["profile"], items[0]["account"]
-            state = "pending" if ended is None else "failed"
-            issue = next((row for row in rows if row["state"] == state), None)
-            reason = ""
-            if saved.result:
-                if issue:
-                    reason = str(issue.get("short_reason") or issue["reason"])
-                reason = reason or accounts.move_reason_sentence(report["reason"])
-            moved = ended is not None and issue is None and report.get("status") != "rolled back" and not report.get("exit_code")
+            failed = [row for row in rows if row["state"] == "failed"]
+            pending = [row for row in rows if row["state"] == "pending"]
+            if ended is None:
+                state = "pending"
+                if saved.progress:
+                    failed = _open_role_failures(saved.progress, rows) or failed
+            elif pending or not rows or report.get("status") == "pending":
+                state = "unconfirmed"
+            elif failed or report.get("status") == "rolled back" or report.get("exit_code"):
+                state = "failed"
+            elif any(row["state"] == "saved" for row in rows):
+                state = "saved"
+            else:
+                state = "proved"
+            reason = title = ""
+            if failed or state in ("failed", "unconfirmed"):
+                issues = failed or pending
+                title = str(issues[0]["reason"] if issues else "") or report["reason"]
+                short = issues[0].get("short_reason") if issues else ""
+                reason = str(short or accounts.move_reason_sentence(title))
+                if not reason:
+                    reason = "The page cannot confirm the selected model and account."
+                if failed and len(rows) > 1:
+                    names = [member_names.get(staff.StaffId(str(row["member_id"])), str(row["name"])) for row in failed]
+                    reason = f'{len(names)} did not move ({", ".join(names)}). {reason}'
+                    title = "\n".join(f'{name}: {row["reason"]}' for name, row in zip(names, failed))
+            elif state == "saved" and role in DOCUMENT_PROFILE_ROLES and not member:
+                reason = report["reason"]
             history.append(accounts_page.RoleMove(saved.log_id, ended, name, before, after,
-                                                   destination, moved, reason))
+                                                   destination, state, reason, title))
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
     return receipts, history
@@ -602,7 +722,8 @@ def accounts_move_data() -> dict[str, object]:
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
-    receipts, history = _move_receipts(member_names)
+    zone = user_zone()
+    receipts, history = _move_receipts(member_names, zone, WorkerSaveRead(record, snapshot))
     model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
                       if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
                       and isinstance(key := receipt.get("profile_key"), str))
@@ -624,7 +745,7 @@ def accounts_move_data() -> dict[str, object]:
         capacity = {}
         capacity_error = "The account capacity could not be read."
     return dict(members=members, accounts=account_rows, profiles=profiles, receipts=receipts,
-                role_history=accounts_page.role_move_history(history, user_zone(), labels),
+                role_history=accounts_page.role_move_history(history, zone, labels),
                 roles=role_defaults, model_labels=labels, capacity=capacity, capacity_error=capacity_error)
 
 
