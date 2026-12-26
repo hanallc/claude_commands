@@ -628,7 +628,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         berth.assert_called_once_with(path, "release", "r1", session_key="fixture-key")
         self.assertTrue(report.called)
 
-    def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
+    def enroll_merge_checkout(self) -> Path:
         _ = self.git(self.repository, "switch", "main")
         doc = self.repository / "docs/fixture-production-live.md"
         enrolled_document(doc, self.merge_tree)
@@ -638,6 +638,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         cast(dict[str, object], runner["doc"])["path"] = str(doc)
         runner["showrunner_log"] = "docs/fixture-log.md"
         _ = staff_file.write_text(json.dumps(fields))
+        return staff_file
+
+    def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
+        staff_file = self.enroll_merge_checkout()
         _ = self.commit(self.merge_tree, "landed.txt", "landed\n")
         self.publish(self.merge_tree, "integration")
         record = self.record_path(self.merge_tree)
@@ -671,10 +675,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
     def test_finish_ends_a_landed_test_unit_worktree_outside_the_merge_checkout(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.trees}\n")
-        doc = self.repository / "docs/fixture-production-live.md"
-        enrolled_document(doc, self.merge_tree)
-        _ = self.bind_showrunner_document(doc)
-        use_test_production(Path(self.environment["STAFF_FILE"]))
+        use_test_production(self.enroll_merge_checkout())
         tree = self.trees / "landed"
         self.make(tree, "landed")
         _ = self.on_main(tree, "landed")

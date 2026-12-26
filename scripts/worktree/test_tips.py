@@ -595,9 +595,12 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
                                                 datetime.now(UTC).isoformat())
         with mock.patch.object(worktrees, "checkout_record", return_value=saved):
             self.assertEqual(worktrees.branch_keep_reason(self.checkout, "unused", staff.StaffSnapshot(rows)), "")
-        for kind in ("showrunner", "test_showrunner"):
+        runner, = members.find(kind="showrunner")
+        for kind, unit_kind in (("showrunner", "unit"), ("test_showrunner", "test_unit")):
             with self.subTest(kind=kind):
-                team = tuple(replace(row, kind=kind) if row.kind == "showrunner" else row for row in rows)
+                team = tuple(replace(row, kind=kind) if row.id == runner.id
+                             else replace(row, kind=unit_kind) if row.parent == staff.ReportsTo(runner.id)
+                             else row for row in rows)
                 with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(team)) as read:
                     status, output, error = self.command("landed", "--list")
                 self.assertEqual((status, error), (0, ""))

@@ -1066,17 +1066,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         old = self.add_linked_tree(main, self.trees / "source", "source")
         new = self.trees / "origin/fixture-unit/source"
         move = worktrees.WorktreeMove(old, new, "origin", "fixture-unit", "source", worktrees.MoveOutput.LIVE_UNIT)
-        doc = old / "docs/production.md"
-        _ = doc.write_text("# Fixture production\n")
-        _ = self.bind_showrunner_document(doc)
-
+        staff_file = Path(self.environment["STAFF_FILE"])
+        original = staff_file.read_text()
         for kind in ("showrunner", "test_showrunner"):
             with self.subTest(kind=kind):
-                if kind == "test_showrunner":
-                    use_test_production(Path(self.environment["STAFF_FILE"]))
+                _ = staff_file.write_text(original)
                 with patch.dict(os.environ, self.environment, clear=True):
                     journal = worktrees._open_move(move)  # pyright: ignore[reportPrivateUsage]
                     record = worktrees.move_file(old)
+                doc = old / "docs/production.md"
+                _ = doc.write_text("# Fixture production\n")
+                _ = self.bind_showrunner_document(doc)
+                if kind == "test_showrunner":
+                    use_test_production(staff_file)
                 command = self.migration_command("--all")
                 for flags in (["--dry-run"], []):
                     result = self.command(self.root, [*command, *flags])

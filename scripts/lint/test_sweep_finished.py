@@ -1683,6 +1683,15 @@ class FinishedWorktreeTests(unittest.TestCase):
         landed = write_worktree_record(records, units / "landed", self.source, output_folder / "landed")
         landed.unlink()
         landed.symlink_to("missing")
+        staff_file = Path(os.environ["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        runner_id, owner_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        runner = staff.StaffRow(runner_id, "test_showrunner", "trial", staff.StaffRoot(), current_session=runner_id)
+        owner = staff.StaffRow(owner_id, "test_unit", "trial-unit", staff.ReportsTo(runner_id), current_session=owner_id)
+        _ = staff_file.write_text(replace(snapshot, rows=(*snapshot.rows, runner, owner)).encode())
+        trial = units / "trial"
+        self.git(self.source, "worktree", "add", "-q", "-b", "trial", str(trial), "origin/main")
+        worktrees.write_record(worktrees.new_record(trial, "trial", self.source, "", owner.name, "main"))
         printed = self.sweep("report")
         for path, reason in (
                 (self.workspace / "other", f"{self.base / 'rust/other'}: no main checkout for 'other'"),
@@ -1690,6 +1699,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                 (units / "fresh", "cannot read the Git data of the worktree: "),
                 (units / "ahead", f"the folder belongs to a different repository: {units / 'ahead/.git'}"),
                 (units / "synced", f"the worktree record names 'departed', and no unit with this name has a folder in {units.parent}"),
+                (trial, f"the worktree record names 'trial-unit', and no unit with this name has a folder in {units.parent}"),
                 (units / "changed", "cannot read the worktree record: "),
                 (units / "landed", "the worktree record is a link that names no file\n")):
             with self.subTest(path=path):
