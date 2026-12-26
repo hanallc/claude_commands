@@ -1033,8 +1033,8 @@ class GateBytecodeTests(unittest.TestCase):
                 _ = source.write_text("VALUE = 1\n")
                 _ = test.write_text("VALUE = 2\n")
                 if case == "syntax error":
-                    # The child reads the largest source first.
-                    _ = (folder / "broken.py").write_text("BROKEN_VALUE =\n")
+                    # The walk visits scripts before lib. All three sources share one chunk.
+                    _ = (repo / "scripts/broken.py").write_text("BROKEN_VALUE =\n")
                 prefix = Path(temporary) / "environment"
                 environment = {"PYTHONPYCACHEPREFIX": str(prefix)} if case == "environment prefix" else {}
                 previous = sys.pycache_prefix
@@ -1045,8 +1045,7 @@ class GateBytecodeTests(unittest.TestCase):
                     try:
                         _ = os.dup2(output.fileno(), 1)
                         _ = os.dup2(output.fileno(), 2)
-                        with mock.patch.object(os, "cpu_count", return_value=1) if case == "syntax error" else nullcontext():
-                            gate.compile_bytecode(repo)
+                        gate.compile_bytecode(repo)
                     finally:
                         for descriptor, original in enumerate(saved, 1):
                             _ = os.dup2(original, descriptor)
@@ -1100,6 +1099,40 @@ class GateBytecodeTests(unittest.TestCase):
                     # Flags 3 mark a file that checks the hash of its source at each import.
                     self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
                     self.assertEqual(header[8:], importlib.util.source_hash(sources[name].read_bytes()))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux gives each worker a parent death signal.")
+    def test_pool_workers_exit_when_the_compiler_receives_sigkill(self) -> None:
+        # The supervisor owns the compiler. Block each worker when it opens its first source.
+        setup = """
+import os, signal, sys
+os.environ["GATE_PARENT_PID"] = str(os.getppid())
+def block_source(event: str, args: tuple[object, ...]) -> None:
+    if event == "open" and args[0] in sys.argv[1:]:
+        print(os.getpid(), flush=True)
+        signal.pause()
+sys.addaudithook(block_source)
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / f"module{index}.py" for index in range(9)]
+            for path in paths:
+                _ = path.write_text("VALUE = 1\n")
+            with launch([sys.executable, "-I", "-S", "-c", setup + gate.COMPILE_BYTECODE, *map(str, paths)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) as compiler:
+                assert compiler.stdin is not None and compiler.stdout is not None
+                _ = compiler.stdin.write(b"\0".join(map(os.fsencode, paths)))
+                compiler.stdin.close()
+                self.assertTrue(select.select([compiler.stdout], [], [], 10)[0], "No worker opened a source.")
+                worker = int(cast(bytes, compiler.stdout.readline()))
+                workers = gate.process_tree({compiler.pid})[compiler.pid] - {compiler.pid}
+                self.assertIn(worker, workers)
+                descriptors = [os.pidfd_open(pid) for pid in workers]
+                try:
+                    compiler.kill()
+                    for descriptor in descriptors:
+                        self.assertTrue(select.select([descriptor], [], [], 3)[0], "A worker survived the compiler.")
+                finally:
+                    for descriptor in descriptors:
+                        os.close(descriptor)
 
     def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

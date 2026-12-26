@@ -56,7 +56,6 @@ from enum import Enum, StrEnum, auto
 import fcntl
 from functools import cache, partial
 import hashlib
-import heapq
 from importlib import import_module
 import importlib.util
 import json
@@ -163,12 +162,14 @@ MEMORY_SAMPLE_SECONDS = 0.25
 # Restore dispositions and the mask in every child, including types. The runner
 # defers cancellation until the child is registered for cleanup.
 _CHILD_BOOTSTRAP = """import ctypes, os, signal, sys
-if sys.platform == "linux":
+def stop_with_parent(parent: int) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "cannot set the gate parent death signal")
-    if os.getppid() != int(os.environ["GATE_PARENT_PID"]):
+    if os.getppid() != parent:
         os.kill(os.getpid(), signal.SIGKILL)
+if sys.platform == "linux":
+    stop_with_parent(int(os.environ["GATE_PARENT_PID"]))
 for disposition in signal.valid_signals():
     if disposition not in (signal.SIGKILL, signal.SIGSTOP):
         signal.signal(disposition, signal.SIG_DFL)
@@ -1841,68 +1842,21 @@ def _bytecode_is_current(source: str) -> bool:
     return header == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little") + source_hash
 
 
-# A NUL separates paths because a file name can contain a newline.
-_COMPILE_BYTECODE = _CHILD_BOOTSTRAP + r"""
-import compileall, py_compile
-for path in sys.stdin.buffer.read().split(b"\0"):
-    compileall.compile_file(os.fsdecode(path), force=True, quiet=2,
-                            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+# compile_dir(workers=0) in the gate is slower because each worker imports gate.py again.
+COMPILE_BYTECODE = _CHILD_BOOTSTRAP + r"""
+import compileall, multiprocessing, py_compile
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+
+paths = [os.fsdecode(path) for path in sys.stdin.buffer.read().split(b"\0")]
+compile_source = partial(compileall.compile_file, force=True, quiet=2,
+                         invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+linux = sys.platform == "linux"
+with ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, (len(paths) + 7) // 8),
+                         mp_context=multiprocessing.get_context("fork" if linux else "spawn"),
+                         initializer=partial(stop_with_parent, os.getpid()) if linux else None) as pool:
+    list(pool.map(compile_source, paths, chunksize=8))
 """
-
-
-def _compile_groups(root: Path) -> list[list[bytes]]:
-    """Assign the largest remaining source to the processor with the least work."""
-    pending: list[tuple[int, str]] = []
-    for directory, folders, names in os.walk(root):
-        if "__pycache__" in folders:
-            folders.remove("__pycache__")
-        for name in names:
-            if not name.endswith(".py"):
-                continue
-            path = os.path.join(directory, name)
-            with suppress(OSError):
-                info = os.stat(path)
-                if stat.S_ISREG(info.st_mode) and not _bytecode_is_current(path):
-                    pending.append((info.st_size, path))
-
-    count = min(os.cpu_count() or 1, len(pending))
-    groups: list[list[bytes]] = [[] for _ in range(count)]
-    loads = [(0, index) for index in range(count)]
-    for size, path in sorted(pending, reverse=True):
-        total, index = loads[0]
-        groups[index].append(os.fsencode(path))
-        _ = heapq.heapreplace(loads, (total + max(1, size), index))
-    return groups
-
-
-def _compile_in_parallel(groups: list[list[bytes]]) -> None:
-    """Leave failed groups for Python to compile at import."""
-    environment = dict(os.environ, GATE_PARENT_PID=str(os.getpid()))
-    children: list[subprocess.Popen[bytes]] = []
-    with ExitStack() as cleanup:
-        try:
-            with cancellation.deferred_stops():
-                for group in groups:
-                    cancellation.check()
-                    with suppress(OSError):
-                        with cancellation.defer_cleanup_signals():
-                            child = cleanup.enter_context(subprocess.Popen(
-                                [sys.executable, "-I", "-S", "-c", _COMPILE_BYTECODE], env=environment,
-                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-                            children.append(child)
-                        assert child.stdin is not None
-                        with suppress(OSError):
-                            _ = cancellation.interruptible(partial(child.stdin.write, b"\0".join(group)))
-                        cancellation.interruptible(child.stdin.close)
-                for child in children:
-                    cancellation.check()
-                    _ = cancellation.interruptible(child.wait)
-        finally:
-            with cancellation.defer_cleanup_signals(), cancellation.deferred_stops():
-                for child in children:
-                    cancellation.check()
-                    if child.returncode is None:
-                        child.kill()
 
 
 def compile_bytecode(repo: Path) -> None:
@@ -1929,11 +1883,22 @@ def compile_bytecode(repo: Path) -> None:
     previous = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        groups = _compile_groups(repo / "scripts")
+        paths = [os.fsencode(path) for path in (repo / "scripts").rglob("*.py")
+                 if "__pycache__" not in path.parts and path.is_file() and not _bytecode_is_current(str(path))]
     finally:
         sys.pycache_prefix = previous
-    if groups:
-        _compile_in_parallel(groups)
+    if not paths:
+        return
+    with suppress(OSError), cancellation.deferred_stops(), ExitStack() as cleanup:
+        with cancellation.defer_cleanup_signals():
+            child = subprocess.Popen([sys.executable, "-I", "-S", "-c", COMPILE_BYTECODE],
+                                     env=dict(os.environ, GATE_PARENT_PID=str(os.getpid())), start_new_session=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _ = cleanup.callback(process_group.stop_process_group, child)
+        assert child.stdin is not None
+        _ = cancellation.interruptible(partial(child.stdin.write, b"\0".join(paths)))
+        cancellation.interruptible(child.stdin.close)
+        cancellation.interruptible(partial(process_group.wait_for_group_leader_exit, child))
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
