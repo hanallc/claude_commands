@@ -2296,10 +2296,55 @@ def refresh_cargo_berth(controller: ProcessController, socket_path: Path) -> str
 
 
 offload_mirror_root: ContextVar[MacMirrorRoot | None] = ContextVar("offload_mirror_root", default=None)
+
+
+@dataclass(frozen=True)
+class InheritedRunTemp:
+    """The guest or an earlier holder uses its own environment."""
+
+
+@dataclass(frozen=True)
+class RunTempFailure:
+    reason: str
+
+
 @dataclass(frozen=True)
 class HeldOffloadFolder:
     """The active SSH holder protects this checkout."""
     path: Path
+    temporary: Path | RunTempFailure | InheritedRunTemp = InheritedRunTemp()
+
+    @classmethod
+    def confirmed(cls, path: Path, confirmation: bytes) -> HeldOffloadFolder:
+        value = confirmation.removeprefix(folder_record.TEMP_CONFIRMATION).decode().removesuffix("\n")
+        if value.startswith("failed "):
+            return cls(path, RunTempFailure(value.removeprefix("failed ")))
+        if not Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError("the remote temporary folder name is invalid")
+        return cls(path, Path(value))
+
+
+RUN_TEMP_CHANGED = "mac_test: temporary folder changed"
+
+
+def run_temp_check() -> str:
+    """Check the folder again under the dispatch fence before the program starts."""
+    held = offload_fixed_folder.get()
+    if isinstance(held, HeldOffloadFolder) and isinstance(held.temporary, Path):
+        temp = shlex.quote(str(held.temporary))
+        return f"{{ test -d {temp} && test ! -L {temp} || {{ echo {shlex.quote(RUN_TEMP_CHANGED)} >&2; false; }}; }}"
+    return ""
+
+
+def run_temp_environment() -> str | RunTempFailure:
+    held = offload_fixed_folder.get()
+    if isinstance(held, HeldOffloadFolder):
+        if isinstance(held.temporary, RunTempFailure):
+            return held.temporary
+        if isinstance(held.temporary, Path):
+            temp = shlex.quote(str(held.temporary))
+            return f"TMPDIR={temp} TMP={temp} TEMP={temp} "
+    return ""
 
 
 @dataclass(frozen=True)
@@ -2390,7 +2435,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    command = (f"{folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} "
+    temporary = f"{folder_record.TEMP_REQUEST}=1 " if target != "mac-linux" else ""
+    command = (f"{folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} {temporary}"
                + "~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
                + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
@@ -2457,8 +2503,11 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                         _, confirmation = next(replies, (RunStream.RUNNER, b""))
                     except TimeoutError as error:
                         raise MacFolderReceiptUnavailable("the remote build folder confirmation timed out") from error
-                if confirmation not in (folder_record.FOLDER_CONFIRMED,
-                                        folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
+                if confirmation.startswith(folder_record.TEMP_CONFIRMATION) and confirmation.endswith(b"\n"):
+                    held = HeldOffloadFolder.confirmed(path, confirmation)
+                elif confirmation in (folder_record.FOLDER_CONFIRMED, folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
+                    held = HeldOffloadFolder(path)
+                else:
                     if not confirmation.endswith(b"\n"):
                         # The runner sends no command before the confirmation, so a time limit is a lost link.
                         try:
@@ -2470,10 +2519,10 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     raise ValueError("the remote host did not confirm the build folder lease")
                 # An old holder reads each byte as an order.
                 signs = (caller_signs_of_life(holder.stdin)
-                         if confirmation == folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT else nullcontext())
+                         if confirmation != folder_record.FOLDER_CONFIRMED else nullcontext())
                 copies.record_remote_holder(folder)
                 _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
-                token = offload_fixed_folder.set(HeldOffloadFolder(path))
+                token = offload_fixed_folder.set(held)
                 try:
                     with signs:
                         yield folder
@@ -3565,6 +3614,14 @@ def remote_test_command(
     environment = "".join(
         f"{name}={remote_home_path(f'{folder}/{place}') if (place := request.named.mac_place(value)) else shlex.quote(value)} "
         for name, value in request.environment)
+    if check := run_temp_check():
+        preparation.append(check)
+    temporary = run_temp_environment()
+    if isinstance(temporary, RunTempFailure):
+        reason = shlex.quote("mac_test: cannot prepare the temporary folder: " + temporary.reason)
+        preparation.append(f"{{ echo {reason} >&2; false; }}")
+    else:
+        environment += temporary
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
     mac_placement = ""
@@ -3975,6 +4032,7 @@ def recover_fixed_offload_folder(record: folder_record.SavedOffloadFolder, check
             if isinstance(lease, build_folders.HeldFixedFolderCleanup):
                 if recovery is SavedFolderRecovery.CLEAR:
                     folder_record.check_fixed_folder_clearance(folder.path)
+                folder_record.remove_run_temp(folder.path, record.path)
                 lease.clear_keep()
             record.path.unlink(missing_ok=True)
         if isinstance(recovery, SavedFolderRecovery):
@@ -4122,6 +4180,9 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     ledger = transfer_bytes.active_transfers.get()
     if isinstance(ledger, transfer_bytes.TransferLedger):
         ledger.observe("ssh_cleanup", [*prefix, script], result.stdout, result.stderr)
+    for line in result.stderr.splitlines():
+        if line.startswith("mac_trim="):
+            print(line, file=sys.stderr, flush=True)
     # The run log keeps each process that a Mac cleanup ended, and each one that did not end.
     for line in result.stdout.splitlines():
         if line.startswith((run_token.KILLED_PREFIX, UNENDED_PREFIX)):

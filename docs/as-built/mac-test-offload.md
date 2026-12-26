@@ -1078,13 +1078,26 @@ It also carries the repository scope.
 Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
-The holder keeps the fixed build folder until the coordinator sends the clear order on its open input.
-A lost network does not close that input.
-So the coordinator sends one byte at each SSH keepalive interval, and its command names `unreachable_wait_seconds`.
-A holder that gets no byte for that time ends, as it does for a closed input.
-Its record and its dispatch fence stay, so the next step first proves that the remote work ended.
-The holder confirms with `build_folder_confirmed caller_wait` when it reads these bytes.
-A caller or a holder of an older version works without them.
+The coordinator sends one byte at each SSH keepalive interval when the holder confirms `caller_wait`.
+The holder releases the fixed lease on a clear order, closed input or `unreachable_wait_seconds` without a byte.
+
+The native Mac coordinator requests a private temporary folder with `MAC_HOLD_RUN_TEMP`.
+The holder removes any previous folder under the new dispatch fence and the fixed lease.
+It creates the folder and adds `temp=<path>` to its confirmation.
+If either end lacks this protocol, the command uses the inherited environment.
+The command sets `TMPDIR`, `TMP` and `TEMP` to the same folder after the caller's assignments.
+Hand-made Mac runs include these variables in the clean program environment.
+If preparation fails, the runner reports the cause before any test or hand-made program starts.
+
+Clearance removes the temporary folder after a pass, a failure or a stop from Builds.
+If a child still holds the fence, the holder refuses the clear order.
+Recovery or the next run then removes the folder.
+After a lost connection, the holder waits for the last program to close descriptor 8.
+It then removes the temporary folder and leaves the dispatch fence and saved result for recovery.
+If the holder dies or the Mac loses power, the next run checks the fence and checkout for live work.
+It removes the previous temporary folder only after both checks pass.
+If removal fails, the holder logs one `mac_trim=` line and keeps the verdict. The next run retries removal.
+
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.

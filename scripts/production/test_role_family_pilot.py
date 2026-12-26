@@ -709,9 +709,11 @@ status.accounts.age_limit_seconds=45
             self.assertEqual(args[2:], [f"{prefix}:{source.current_session}", "--since-compaction"])
             output = Path(command[2].removesuffix("."))
             self.assertTrue(output.parent.is_dir(), output)
-            self.assertEqual(output.parent.parent, self.root / "sessions")
-            self.assertEqual(session_folder.folder_for(self.root / "sessions", destination), output.parent)
-            record = session_folder.read_record(output.parent)
+            folder = session_folder.folder_for(self.root / "sessions", destination)
+            assert folder is not None
+            self.assertEqual(folder.parent, self.root / "sessions")
+            self.assertEqual(output.parent, session_folder.temp_folder(folder))
+            record = session_folder.read_record(folder)
             assert record is not None
             self.assertEqual(record["session_id"], destination)
             with output.open("w", encoding="utf-8") as history:

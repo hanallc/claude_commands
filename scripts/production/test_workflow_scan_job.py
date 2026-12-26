@@ -237,6 +237,8 @@ class WorkflowScanJobTests(unittest.TestCase):
         self.assertNotEqual(number, reserved)
         self.assertEqual(self.numbers(ItemType.QUESTION), {number})
         question = r.load(KEEPER, f"L{number}")
+        metadata = update_registration.read_question_metadata(question.id, question.question_registration)
+        self.assertEqual(metadata.fields["review_id"], question.id)
         self.assertEqual([entry.direction for entry in the_list.question_item_exchanges(question)],
                          [list_exchange.Direction.QUESTION_TO_NATE])
         self.fire(31)

@@ -24,7 +24,7 @@ import time
 import unittest
 from collections.abc import Buffer, Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextvars import Context
+from contextvars import Context, ContextVar
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
@@ -3761,6 +3761,7 @@ class StopResumeTests(unittest.TestCase):
         self.signal_guard = patch.object(stop_resume, "_signal_process", self.kill)
         self.wait = Mock()
         self.start = Mock(return_value="")
+        self.real_seed = pane_record.seed
         self.seed = Mock(return_value=0)
         self.detach = Mock()
         self.confirm = Mock(side_effect=confirmed_fixture_move)
@@ -4644,6 +4645,47 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(result, stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "", "claude3", pid=123))
         opened.assert_not_called()
         self.start.assert_not_called()
+
+    def test_producer_stop_checks_the_source_program_only_during_a_profile_change(self) -> None:
+        pane, session = self.entry["pane_id"], self.entry["session_id"]
+        member = fixture_member("producer", name="alpha", runtime_id=session,
+                                worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        self.seed.side_effect = self.real_seed
+        fault = f"stop: launch note anomaly: {pane}: replacement launch does not match the proved resume"
+        cases = (("claude", "claude", "codex:gpt-test:high", True),
+                 ("codex", "codex", "claude:opus:high", True),
+                 ("claude", "claude", "codex:gpt-test:high", False),
+                 ("codex", "claude", "claude:opus:high", True))
+        for program, kind, profile, switching in cases:
+            home = self.root / (".claude3" if kind == "claude" else ".codex1")
+            source = staff.set_home(member.id, staff.SessionHome(home))
+            set_producer_profile(profile)
+            pane_record.save("agents", {pane: self.entry})
+            environment = {"HERDR_SESSION": "agents", "HERDR_PANE_ID": pane,
+                           "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME": str(home)}
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(session), "generation-1", environment)
+            owner = (pane_reader.ProvedClaudeForeground(123, [kind], str(self.root)) if kind == "claude" else
+                     pane_reader.ProvedCodexForeground(123, [kind], str(self.root), ()))
+            context = ContextVar("profile_stop_source", default=source if switching else None)
+            with (self.subTest(program=program, observed=kind, switching=switching),
+                  patch.object(stop_resume, "_profile_stop_source", context),
+                  patch.object(stop_resume, "_stop", return_value=stop_resume.Stopped(session, 123)),
+                  patch.object(pane_reader, "foreground_pane_owner", return_value=owner),
+                  patch.object(pane_reader, "native_process", return_value=native),
+                  patch.object(pane_reader, "read_foreground_pane_owner", return_value=native),
+                  patch.object(pane_record, "_process_environment", return_value=environment),
+                  patch.object(pane_record, "_account_local_conversation", return_value=session),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(stop_resume.stop(session, program), stop_resume.Stopped(session, 123))
+                saved = pane_record.read("agents")[pane]
+                if switching and kind == program:
+                    self.assertEqual(errors.getvalue(), "")
+                    self.assertTrue(saved.get("producer_binding"))
+                    self.assertEqual(saved.get("staff_id"), member.id)
+                    self.assertEqual(saved.get("proc_start"), native.started)
+                else:
+                    self.assertIn(fault, errors.getvalue())
+                    self.assertFalse(saved.get("producer_binding"))
 
     def test_seed_reads_only_the_selected_session_pane(self) -> None:
         self.add_beta()

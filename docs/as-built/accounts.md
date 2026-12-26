@@ -1028,8 +1028,10 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-A page save or a hand move of one idle worker saves the account without a claim, even without a pane.
-If the idle worker already runs on that account, the move saves it for the next task and keeps the pane open.
+A page save or a hand move saves the account of an idle worker even without a pane.
+If the worker already runs on the selected account, the save keeps the pane open and the task continues.
+The save needs no new claim unless it replaces a move to another account.
+In that case, it replaces the claim, saves the account and ends the new claim without a prompt.
 A group move leaves the account selection unchanged unless the worker has a pause or exit.
 A role restart with an operation ID takes a claim before it closes an idle pane.
 Without a pane, the role restart saves no account for an idle worker that can run.
@@ -1041,8 +1043,9 @@ The next assignment resumes the conversation only for the same run and phase.
 A paused or exited worker stays stopped.
 Without a live session, it needs a conversation to resume before the move can save its account.
 A group move of a paused or exited worker takes a claim and saves the account even without a task or pane.
-A live session or an open task on a paused or exited worker requires a claim.
-The move stops the live session.
+A save on the account of a live session keeps the session open and preserves the pause or exit.
+Otherwise, a live session or an open task on a paused or exited worker requires a claim.
+The move then stops the live session.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
 An active or refused pass receives resume text through the shared target check.
@@ -1103,7 +1106,7 @@ The move reads the pause and the exit from the staff owner each time it gets the
 
 - It saves the target as the account of the worker, as for a worker that it starts. Then it closes its claim and sends no prompt.
 - If the session still runs on another account, the move stops the session and does not start it again. The conversation stays saved.
-- If the session already runs on the target, the move changes nothing.
+- If the session already runs on the target, the session stays open. A page save or a hand move stores the account.
 - It closes the claim of an earlier move that did not finish.
 - If the new session of a move does not start and the worker paused or exited in that time, the old session does not start. The move fails with the reason of the start.
 - If the move cannot read the pause and the exit after it stopped a session, the old session starts again. If the second read also fails, the worker stays stopped, and the move fails with the first reason.
@@ -1632,7 +1635,7 @@ An active producer records a dated start from a native hook only when its staff 
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 
-A move of one idle worker needs no claim to save its account.
+A save for one idle worker needs no new claim unless it replaces a move to another account on an open pane.
 A move that needs a claim saves it in `member-move-claims/<native_row_key>` beside the role map.
 Each latest request includes a `generation`. The reader uses an empty string if the value is absent or is not text.
 The claim records `hand_move` for a native hand move.

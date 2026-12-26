@@ -262,7 +262,7 @@ def _stop_live_session(move: WorkerMove) -> bool:
 
 
 def _close_claim_without_prompt(move: WorkerMove, claim: moves.MemberMoveClaim) -> None:
-    """Close the claim of a paused or exited worker. Its next resume sends its own message.
+    """Close a claim when the worker needs no prompt.
 
     `_finish_worker_authority` closes a claim that the role map host also has."""
     if (isinstance(claim.continuation, moves.WorkerContinuationIntent)
@@ -477,7 +477,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         source = running.account
         if source == move.target and (not move.restart or _restarted(move)):
             current = replace(running, session_id=move.row.id)
-            if without_work and move.idle_pin in (IdlePin.HAND, IdlePin.SAVE):
+            if move.idle_pin in (IdlePin.HAND, IdlePin.SAVE):
                 return WorkerMoveNeedsPin(move, current)
             return current
     else:
@@ -515,6 +515,14 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
 class WorkerMoveNeedsAdmission:
     move: WorkerMove
     source: str
+
+
+def _claim_needs_no_restart_prompt(move: WorkerMove, claim: moves.MemberMoveClaim) -> bool:
+    """A restart on the same account writes a request before it stops the session. A save does not."""
+    return (claim.source_account == move.target
+            and isinstance(claim.continuation, moves.NoWorkerContinuationIntent)
+            and not any(entry["kind"] == "requested" and entry["move_id"] == claim.request.operation
+                        and entry["subject"] == move.row.id for entry in moves.read_moves()))
 
 
 def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *,
@@ -556,7 +564,7 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
                     and claim.request.account == move.target):
                 if isinstance(prepared, moves.NoAdmittedMemberMove):
                     claim_renewals.enter_context(moves.keep_member_move_claim_fresh(move.row.id, claim))
-                if staff.is_paused_or_exited(move.row):
+                if staff.is_paused_or_exited(move.row) or _claim_needs_no_restart_prompt(move, claim):
                     _close_claim_without_prompt(move, claim)
                 elif not _continue_pass(move, opened, claim.source_account, move.target, claim=claim):
                     return accounts.SessionMoveRefused(move.row.id, accounts.UnconfirmedMove.CONTINUATION)
@@ -586,11 +594,19 @@ def _worker_move_revision(move: WorkerMove, test_member: bool) -> str:
 
 def _prepare_worker_move(needed: WorkerMoveNeedsPin | WorkerMoveNeedsAdmission, claim_renewals: ExitStack
                          ) -> moves.MemberMoveClaim | moves.NoAdmittedMemberMove | accounts.SessionMoveRefused:
-    """Save the target account. Only a session move needs a claim before the write."""
+    """Replace a move to another account before the save can take effect."""
     move = needed.move
     member = move.row.id
     test_member = development_roles.is_test_kind(move.row.kind)
     superseded = accounts.SessionMoveRefused(member, moves.MoveSuperseded(member).reason)
+    if isinstance(needed, WorkerMoveNeedsPin) and isinstance(needed.preview, stop_results.ClaudeUp):
+        previous = moves.read_member_move_claims(member).admitted
+        if isinstance(previous, moves.MemberMoveClaim) and previous.request.driver is not moves.ProfileFamilyMove.SWITCH:
+            if previous.request.account != move.target:
+                needed = WorkerMoveNeedsAdmission(move, needed.preview.account)
+            elif previous.request.driver is moves.PaneWorkerMove.PANE and not role_map.is_role_map_host():
+                # A stop can leave the local claim without the generation of the authority.
+                needed = WorkerMoveNeedsAdmission(replace(move, operation=previous.request.operation), needed.preview.account)
     if isinstance(needed, WorkerMoveNeedsAdmission):
         claim = _admit_worker_move(needed, claim_renewals, test_member)
         if isinstance(claim, moves.NoAdmittedMemberMove):
@@ -880,6 +896,10 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
                 except (OSError, ValueError, accounts.AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
                     return accounts.SessionMoveRefused(row.id, str(error).replace("\n", " "))
                 move = replace(move, row=current, run=run, idle_pin=IdlePin.SAVED)
+                if isinstance(prepared, moves.MemberMoveClaim):
+                    if moves.read_member_move_claims(row.id).admitted != prepared:
+                        return accounts.SessionMoveRefused(row.id, moves.MoveSuperseded(row.id).reason)
+                    move = replace(move, operation=prepared.request.operation)
             else:
                 move = _with_current_hold(replace(move, idle_pin=IdlePin.LEAVE))
             result = _move_locked(move, hold, claim_renewals, prepared=prepared)

@@ -847,7 +847,7 @@ A producer, showrunner or unit director changes between Claude and Codex through
 3. Record the owner on the staff row. Save the switch journal, the open run and the restart hold.
 4. Publish the model row and any selected account pin.
 5. Fence the staff row. For a Codex source, save the [unread messages](message-clarity.md) of its queue.
-6. Stop the source session. The change does not wait for the end of a turn.
+6. Stop the source session. For a producer, check the start record against the source program before saving it. The change does not wait for the end of a turn.
 7. Start the new session in a new tab and prove it.
 8. Publish the new session and the account home on the staff row.
 9. Send the first prompt.

@@ -148,6 +148,8 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     else:
         read_order = partial(read_caller_order, float(wait))
         confirmation = offload_folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT
+    private_temp = (machine != "mac-linux" and wait is not None
+                    and os.environ.get(offload_folder_record.TEMP_REQUEST) == "1")
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
@@ -193,13 +195,21 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
                 return 1
             write_text_atomic(record, str(checkout.resolve()) + "\n", new_file_mode=0o600)
             write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
+            if private_temp:
+                confirmation = offload_folder_record.prepare_run_temp(checkout, record)
         # Keep the fixed build lease. The receiver and test take their own holds.
         # An early end keeps the record and the fence, so the next attempt first proves that the work ended.
         setup.close()
-        print(confirmation.decode(), end="", flush=True)
-        if read_order() != "\n":
+        clear = False
+        try:
+            print(confirmation.decode(), end="", flush=True)
+            clear = read_order() == "\n"
+        finally:
+            lease.close()
+            if private_temp and not clear:
+                offload_folder_record.finish_disconnected_run(checkout, record)
+        if not clear:
             return 1
-        lease.close()
         clear_fixed_folder_record(SavedOffloadFolder(record))
         print("build_folder_cleared", flush=True)
         return 0

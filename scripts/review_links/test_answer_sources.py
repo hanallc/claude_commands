@@ -193,6 +193,28 @@ class AnswerSourceTests(unittest.TestCase):
                           answer_sources.ExchangeAnswer("Ten minutes.", SECOND_REPLY, answer_sources.AnswerRead.UNREAD)))
         self.assertEqual(original.direction, answer_sources.Direction.QUESTION_TO_NATE)
 
+    def test_question_filing_keeps_the_review_source(self) -> None:
+        list_settings.write_model(list_records.folder(KEEPER.id), list_settings.Model.NEW)
+        for number, source in enumerate((list_records.PAGE_SOURCE, "nate via New item"), 1):
+            with self.subTest(source=source):
+                submission = origin(f"r6-{str(number) * 32}-question-{OWNER.id}")
+                if source != list_records.PAGE_SOURCE:
+                    folder = review_submissions.image_folder(submission).parent
+                    folder.mkdir(parents=True)
+                    _ = (folder / "list-filing.json").write_text(json.dumps({
+                        "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": source,
+                    }))
+                path = the_list.allocate_question(OWNER.id, MEMBERS)
+                record = update_registration.QuestionRecord(path, OWNER.id, OWNER.id, {
+                    "since": FILED, "text": "Choose a plan", "question": "Which plan?", "review_id": f"Q{number}",
+                    "asked_by": OWNER.id, "review_submission": new_item_dialog.stored_submission(submission),
+                    "followup": {"text": "Which plan?", "sent": FILED},
+                }, "open")
+                answer_sources.create_question(record, MEMBERS)
+                item = list_records.load_question_item(path)
+                self.assertEqual([entry.source for entry in item.log if isinstance(entry.what, list_records.FieldChange)],
+                                 [source, list_records.PAGE_SOURCE])
+
     def test_sent_question_keeps_all_replies_even_while_a_followup_waits(self) -> None:
         log = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: The first answer."),
                ReviewLog(READ, "nate", "Marked read"),
