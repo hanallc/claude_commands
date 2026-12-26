@@ -698,8 +698,9 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         _ = self.review(marks={"Repeat delivery": AddOnKeep(same_as=queue_key),
                                "Repeat phase": AddOnKeep(same_as="L1")})
         with (self.plans / "mail.md").open("a") as stream:
-            _ = stream.write("\n## Phase 2 — Archive\n**Goal:** Store the receipt.\n\n"
-                             + "### Item format\nInclude the date.\n\n```\n### Example\n```\n")
+            _ = stream.write("\n## Phase 2 — Archive\n    ### Item example\n\n**Goal:** Store the receipt.\n\n"
+                             + "### Item format\nInclude the date.\n\n```\n### Example\n```\n\n"
+                             + "#### Work Order\nSave the receipt.\n")
         report = self.move()
         self.end("release")
         rows = {row.entry.words: row for row in report.entries}
@@ -707,6 +708,8 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         with self.subTest(source="items"):
             self.assertEqual([self.item(number).title for number in document.numbers], ["Send mail", "Archive"])
         with self.subTest(source="plan"):
+            self.assertIn("\n    ### Item example\n", document.lines[-1].body)
+            self.assertIn("\n#### Work Order\n", document.lines[-1].body)
             self.assertIn("Store the receipt.", document.lines[-1].body)
             self.assertIn("#### Item format\nInclude the date.", document.lines[-1].body)
             self.assertIn("```\n### Example\n```", document.lines[-1].body)
