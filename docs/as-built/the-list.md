@@ -349,6 +349,7 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
+If no open item holds the change or its check request, Review files a new item and the Closed item keeps the change.
 On the source route, a close records a decline for an open Efficiency or Proposal report.
 A new owner records an approval. A failed record write leaves the saved item intact and prints a warning.
 On the moved proposal route, a close and an owner change affect only the List item.
