@@ -3075,9 +3075,11 @@ function installCardTransport(view){
             self.assert_studio_report(after, key, page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': key}))
 
     def test_delivered_efficiencies_share_list_reads(self) -> None:
-        def full_scans(reads: Mock) -> int:
+        def check_reads(reads: Mock, expected_full: int) -> None:
             all_items = list_records.AllItems.INCLUDED
-            return sum(call.kwargs.get("only_items", all_items) is all_items for call in reads.call_args_list)
+            selections: list[object] = [call.kwargs.get("only_items", all_items) for call in reads.call_args_list]
+            self.assertEqual(sum(ids is all_items for ids in selections), expected_full)
+            self.assertEqual([ids for ids in selections if ids is not all_items], [holders] if holders else [])
 
         keeper = fixture_member("producer", name="morty").id
         list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.EFFICIENCY: list_settings.Route.MOVED})
@@ -3087,13 +3089,15 @@ function installCardTransport(view){
         before = review_page.build_snapshot(self.root)
         index = the_list.handoff_index_path()
         keys: list[str] = []
-        counts: list[tuple[int, int]] = []
+        holders: set[str] = set()
+        _ = the_list.add(keeper, "Other work", owner=keeper, source="test", changes={})
         for count in (0, 1, 4):
             pending = [candidates.ledger_candidate(f"- 2026-11-01 tests: Faster check {n} — proposed")
                        for n in range(len(keys), count)]
             with redirect_stdout(io.StringIO()):
                 filed = decision_items.file_new_efficiencies(ledger, self.root / "report.md",
                                                              pending, before.members)
+            holders.update(filed)
             for identity in filed:
                 _ = the_list.update(keeper, identity, {"state": list_records.ItemState.WORKING}, source="morty")
                 item = the_list.update(keeper, identity, {"state": list_records.ItemState.DELIVERED,
@@ -3104,15 +3108,15 @@ function installCardTransport(view){
             with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as reads:
                 refreshed = review_page.refresh_list_handoffs(
                     before, {index: review_page.source_stamp(index)}, review_root=self.root)
-                refresh_reads = full_scans(reads)
+                with self.subTest(count=count, build="refresh"):
+                    check_reads(reads, 0)
                 reads.reset_mock()
                 full = review_page.build_snapshot(self.root)
-                full_reads = full_scans(reads)
-                counts.append((refresh_reads, full_reads))
+                with self.subTest(count=count, build="full"):
+                    check_reads(reads, 1)
             for snapshot in (refreshed, full):
                 for key in keys:
                     self.assertEqual(snapshot.list_detail_records[key].state, review_items.ReviewState.DONE)
-        self.assertEqual(counts, [(0, 1), (1, 2), (1, 2)])
 
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")

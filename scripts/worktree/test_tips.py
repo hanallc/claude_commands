@@ -595,17 +595,23 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
                                                 datetime.now(UTC).isoformat())
         with mock.patch.object(worktrees, "checkout_record", return_value=saved):
             self.assertEqual(worktrees.branch_keep_reason(self.checkout, "unused", staff.StaffSnapshot(rows)), "")
-        with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)) as read:
-            status, output, error = self.command("landed", "--list")
-        self.assertEqual((status, error), (0, ""))
-        read.assert_called_once_with()
-        self.assertIn("0 can go, 3 stay", output)
-        for name, reason in (("unit", "example has a present worktree on this branch"),
-                             ("production", "sample uses this production merge branch"),
-                             ("linked", f"worktree {self.root / 'linked'} uses this branch")):
-            with self.subTest(name=name):
-                self.assertTrue(any(line.startswith(f"stays\t{name}\t") and line.endswith(reason)
-                                    for line in output.splitlines()), output)
+        runner, = members.find(kind="showrunner")
+        for kind, unit_kind in (("showrunner", "unit"), ("test_showrunner", "test_unit")):
+            with self.subTest(kind=kind):
+                team = tuple(replace(row, kind=kind) if row.id == runner.id
+                             else replace(row, kind=unit_kind) if row.parent == staff.ReportsTo(runner.id)
+                             else row for row in rows)
+                with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(team)) as read:
+                    status, output, error = self.command("landed", "--list")
+                self.assertEqual((status, error), (0, ""))
+                read.assert_called_once_with()
+                self.assertIn("0 can go, 3 stay", output)
+                for name, reason in (("unit", "example has a present worktree on this branch"),
+                                     ("production", "sample uses this production merge branch"),
+                                     ("linked", f"worktree {self.root / 'linked'} uses this branch")):
+                    with self.subTest(name=name):
+                        self.assertTrue(any(line.startswith(f"stays\t{name}\t") and line.endswith(reason)
+                                            for line in output.splitlines()), output)
 
     def test_landed_list_protects_copies_and_checkpoints(self) -> None:
         _ = self.stub_peer()

@@ -416,6 +416,22 @@ class SweepTests(unittest.TestCase):
 
 
 class NextestFormTests(unittest.TestCase):
+    def test_stress_failed(self) -> None:
+        passed = "     Summary [ 159.173s] 20/20 stress run iterations: 20 passed"
+        failed = "     Summary [ 159.173s] 20/20 stress run iterations: 17 passed, 3 failed"
+        for text, expected in (
+            (passed, False),
+            (failed, True),
+            (failed.replace("3 failed", "\x1b[31m3\x1b[0m failed"), True),
+            (failed + "\n" + passed, True),
+            ("Summary [  10.012s] 4 stress run iterations: 3 passed, 1 failed", True),
+            ("Summary [   0.001s] 1 stress run iteration: 0 passed", True),
+            ("Summary [   2.001s] 3/20 stress run iterations: 2 passed; cancelled due to test failure", True),
+            ("Summary [   1.002s] 4 tests run: 3 passed, 1 failed", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse.stress_failed(text), expected)
+
     def test_logs_without_test_results_do_not_require_the_nextest_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary)

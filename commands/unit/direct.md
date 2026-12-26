@@ -170,9 +170,12 @@ The completion hook closes a worker pane after DONE. Shutdown retains the worker
 Restore resumes only conversations with active dispatches through `worker.py restore`. Idle workers stay closed until their next assign.
 Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
-An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
-An idle worker's next assign starts it on the current role account.
-A closed worker with no active dispatch has nothing to move.
+An account move closes the pane of an idle worker after the close check.
+A move resumes any other open worker, and a stopped worker with an active dispatch, on the new account in the same pane.
+A paused or exited worker stays stopped, and the move saves its account.
+The next assign starts the worker on the current role account, or on the account saved for that worker.
+A group move has nothing to do for a closed worker without an active dispatch.
+A move of one such worker from Accounts saves the account for its next assignment.
 `agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
 The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
 A worker with no open pass changes its program at its next assign.

@@ -2452,18 +2452,21 @@ def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParen
     return removal_guard.Removed(f"{removed.detail}. {detail}" if removed.detail else detail)
 
 
+def full_sweeps() -> dict[str, str]:
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep
+
+    return {picture_sweep.REASON: "picture", base_sweep.REASON: "base",
+            aws_package_sweep.REASON: aws_package_sweep.LABEL}
+
+
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
-    from scripts.lint import base_sweep, picture_sweep
-
     if (kind := row_kind(row)) is None:
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
-    if row.reason == base_sweep.REASON:
-        return removal_guard.Kept("only the full base sweep can remove this folder")
-    if row.reason == picture_sweep.REASON:
-        return removal_guard.Kept("only the full picture sweep can remove this folder")
+    if label := full_sweeps().get(row.reason):
+        return removal_guard.Kept(f"only the full {label} sweep can remove this folder")
     if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
                  else removal_approval.approval_fault(kind)):
         return removal_guard.Kept(fault)
@@ -6069,7 +6072,7 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import base_sweep, outside_sweep, picture_sweep, session_sweep, tmp_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, outside_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     return {kinds.OUTSIDE: outside_sweep.RULE,
@@ -6079,11 +6082,13 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.IDLE_COPY: IDLE_COPY_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+            kinds.ASTRA_REVIEW: tmp_sweep.astra_sweep.RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
             kinds.LEFT_LIST_BASE: base_sweep.RULE,
             kinds.UNUSED_PICTURE: picture_sweep.RULE,
+            kinds.AWS_TEST_PACKAGE: aws_package_sweep.RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
             **FINISHED_WORKTREE_RULES}
 
@@ -6130,7 +6135,7 @@ CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import base_sweep, picture_sweep, session_sweep, tmp_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
@@ -6148,6 +6153,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
+        if row.reason == tmp_sweep.astra_sweep.REASON:
+            return kinds.ASTRA_REVIEW
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
@@ -6155,6 +6162,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.LEFT_LIST_BASE
     if row.tool is removal_guard.Tool.BUILD and row.reason == picture_sweep.REASON:
         return kinds.UNUSED_PICTURE
+    if row.tool is removal_guard.Tool.BUILD and row.reason == aws_package_sweep.REASON:
+        return kinds.AWS_TEST_PACKAGE
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -6175,6 +6184,7 @@ FULL_SWEEP_REPORT = "newest-full-sweep"
 # The tmp sweep publishes its own list.
 TEMPORARY_KINDS = frozenset({
     removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE,
+    removal_approval.RemovalKind.ASTRA_REVIEW,
     removal_approval.RemovalKind.ENDED_WORK_FOLDER,
     removal_approval.RemovalKind.RETIRED_UNIT_RUN,
 })
@@ -7400,7 +7410,6 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
-    from scripts.production import removal_yes
 
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
@@ -7435,7 +7444,10 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                 status = assess_unused_folders(dry_run, now, scope, notices, judge_all=judge_all)
                 if not dry_run:
                     notices.publish()
-                    removal_yes.report_broken()
+                    if removal_approval.needs_yes_report():
+                        from scripts.production import removal_yes
+
+                        removal_yes.report_broken()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
@@ -7961,7 +7973,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices, *, judge_all: bool = False) -> int:
-    from scripts.lint import base_sweep, picture_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep
 
     steps = StepTimes()
     root = build_folders.build_root()
@@ -7972,12 +7984,16 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     remove_copies = (removing and IDLE_COPY_RULE.proved()
                      and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
     # A finished worktree can cause the first publication.
+    separate = full_sweeps()
+    packages: list[removal_guard.ListedEntry] = []
     bases: list[removal_guard.ListedEntry] = []
     pictures: list[removal_guard.ListedEntry] = []
     if sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
         pictures = picture_sweep.picture_rows(plan, stop_requested, steps.step("pictures"))
         if not stop_requested():
             bases = base_sweep.base_rows(plan, stop_requested)
+        if not stop_requested():
+            packages = aws_package_sweep.package_rows(plan, cutoff, stop_requested, steps.step("AWS packages"))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)
@@ -8006,7 +8022,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # A clone can have the same layout as a repository with a worktree named target/debug.
     if isinstance(plan, removal_guard.RemovalList):
         for path in tuple(plan.rows):
-            if plan.rows[path].reason not in (picture_sweep.REASON, base_sweep.REASON) and copy_record.in_build_clone(path):
+            if plan.rows[path].reason not in separate and copy_record.in_build_clone(path):
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
@@ -8049,7 +8065,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                         select=lambda row: row.reason not in (
                             finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
                             FINISHED_WORKTREE_EQUAL_REASON, BERTH_STAGE_REASON, GIT_STAGE_REASON,
-                            UNPROVED_STAGE_REASON, picture_sweep.REASON, base_sweep.REASON),
+                            UNPROVED_STAGE_REASON, *separate),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):
@@ -8075,6 +8091,9 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             if bases and not stop_requested():
                 with steps.step("bases"):
                     status |= base_sweep.remove_base_rows(bases, stop_requested)
+            if packages and not stop_requested():
+                with steps.step("AWS packages"):
+                    status |= aws_package_sweep.remove_package_rows(packages, cutoff, stop_requested)
         judged = JudgedOutputs() if judge_all else JudgedOutputs.read()
         with steps.step("parts"):
             try:

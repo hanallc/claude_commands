@@ -2347,7 +2347,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS, 0)
+        links = list_page.AnswerLinks(keeper.id, list_page.ListLinks.empty(keeper.id), 0)
         details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
@@ -3834,6 +3834,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         _ = efficiency_reviews.path(ledger).write_text(json.dumps(stored))
 
         snapshot = review_page.build_snapshot(self.root)
+        self.assertIn('<span>Marked read <small>', retained_body(snapshot, 'page-owner/C4').decode())
         late_event, = [entry for entry in snapshot.records['page-owner/C10'].log
                        if entry.feedback_request_id == question_path.answer_log_id(request.question_id)]
         self.assertEqual(late_event.time, before)

@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 import fcntl
 from functools import cache, cached_property, partial
+import gc
 from hashlib import sha256
 from heapq import heapreplace
 from importlib.metadata import packages_distributions
@@ -48,7 +49,7 @@ from scripts.production.source_facts import (
     AbsolutePathRoot, ExtractionResult, ImportedRoot, IndexedSource, InvalidPython,
     OutsideRepository, ParameterRoot, RepositoryScan, ScanCall, ScanPath, ScanPattern,
     ScanScope, SourceBindings, SourceFacts, SourceFileRoot, SourceGraph, UnrootedPath,
-    ValidPython, extract_facts, extract_slice, path_tokens,
+    ValidPython, extract_facts, extract_slice, fixture_texts, path_tokens,
 )
 from scripts.style.git_process import GitBlob, TreeEntry, parse_status_z, read_batch_blob
 
@@ -274,8 +275,8 @@ def git_output(repo: Path, *arguments: str, env: Mapping[str, str] | None = None
 
 
 # Bump the extractor version whenever source-fact semantics change.
-CACHE_FORMAT_VERSION = 4
-EXTRACTOR_VERSION = 11
+CACHE_FORMAT_VERSION = 5
+EXTRACTOR_VERSION = 12
 FACT_CACHE_NAME = f"affected-module-facts-{CACHE_FORMAT_VERSION}-{EXTRACTOR_VERSION}.sqlite"
 
 
@@ -438,9 +439,15 @@ def decoded_facts(value: object) -> SourceFacts:
                 or not all(isinstance(name, str) for name in cast(list[object], names))):
             raise ValueError("invalid source import fields")
         decoded.append((level, module, tuple(cast(list[str], names))))
+    fixtures: list[tuple[str, frozenset[str]]] = []
+    for suffix, values in scan_rows(row.get("fixture_tokens"), 2):
+        if not isinstance(suffix, str):
+            raise ValueError("invalid fixture suffix")
+        fixtures.append((suffix, frozenset(scan_strings(values))))
     syntax = InvalidPython(syntax_error) if isinstance(syntax_error, str) else ValidPython()
     return SourceFacts(tuple(decoded), frozenset(cast(list[str], tokens)), frozenset(cast(list[str], config_reads)),
-                       syntax, decoded_scan_scopes(row.get("scan_scopes"), row.get("scan_paths"), row.get("scan_bindings")))
+                       syntax, decoded_scan_scopes(row.get("scan_scopes"), row.get("scan_paths"), row.get("scan_bindings")),
+                       tuple(fixtures))
 
 
 def read_fact_cache(path: Path) -> dict[str, SourceFacts] | None:
@@ -476,6 +483,7 @@ def fact_digest(blob: str, payload: bytes) -> bytes:
 def fact_row(blob: str, facts: SourceFacts) -> tuple[str, bytes, bytes]:
     scopes, paths, bindings = encoded_scans(facts.scan_scopes)
     payload = json.dumps({"imports": facts.imports, "tokens": sorted(facts.tokens),
+                          "fixture_tokens": [(suffix, sorted(tokens)) for suffix, tokens in facts.fixture_tokens],
                           "config_reads": sorted(facts.config_reads),
                           "scan_scopes": scopes, "scan_paths": paths, "scan_bindings": bindings,
                           "syntax_error": facts.syntax.message if isinstance(facts.syntax, InvalidPython) else None},
@@ -1071,57 +1079,6 @@ def imports_other_helpers(facts: SourceFacts) -> bool:
     return direct
 
 
-def fixture_text(text: str, source: str) -> str:
-    """Exclude sample imports and sender doubles. Keep other occurrences in the same file."""
-    data = bytearray(text, "utf-8")
-    offsets = [0]
-    for line in data.splitlines(keepends=True):
-        offsets.append(offsets[-1] + len(line))
-
-    def omit(node: ast.expr) -> None:
-        if node.end_lineno is not None and node.end_col_offset is not None:
-            start = offsets[node.lineno - 1] + node.col_offset
-            end = offsets[node.end_lineno - 1] + node.end_col_offset
-            data[start:end] = b" " * (end - start)
-
-    for node in ast.walk(ast.parse(text)):
-        if isinstance(node, ast.Call) and node.args:
-            function = ast.unparse(node.func)
-            first = node.args[0]
-            if function == "self.write" and source.endswith("/test_affected_modules.py") and len(node.args) == 2:
-                content = node.args[1]
-                values = (content.body, content.orelse) if isinstance(content, ast.IfExp) else (content,)
-                for value in values:
-                    if (isinstance(value, ast.Constant) and isinstance(value.value, str)
-                            and value.value.startswith(("from scripts.", "import scripts."))):
-                        omit(value)
-            elif function == "subprocess.CompletedProcess" and ast.unparse(first) == "['send.py']":
-                omit(first)
-            elif function == "subprocess.TimeoutExpired" and ast.unparse(first) == "'send.py'":
-                omit(first)
-            elif function in ("patch", "mock.patch") and ast.unparse(first).endswith(".session_send_argv'"):
-                for keyword in node.keywords:
-                    if keyword.arg == "return_value" and ast.unparse(keyword.value) == "['send.py']":
-                        omit(keyword.value)
-            elif function == "self.executable" and ast.unparse(first) == "self.bin / 'send.py'":
-                omit(first)
-            elif function == "mock.patch.object" and len(node.args) == 3 and ast.unparse(node.args[1]) == "'SEND_SCRIPT'":
-                if ast.unparse(node.args[2]) == "self.bin / 'send.py'":
-                    omit(node.args[2])
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
-            if (ast.unparse(node.targets[0]) == "self.env['MERGE_CHECKPOINT_SEND']"
-                    and ast.unparse(node.value) == "str(self.bin / 'send.py')"):
-                omit(node.value)
-        elif (isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple)
-              and any("self.write(self.bin / name, PY_TOOL_STUB" in ast.unparse(stmt) for stmt in node.body)):
-            for item in node.iter.elts:
-                if isinstance(item, ast.Constant) and item.value == "send.py":
-                    omit(item)
-    if source.endswith("/gate_test_support.py"):
-        data = data.replace(b'if name == "send.py":', b'if name == "":')
-    return data.decode()
-
-
 def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
                     cached: dict[str, SourceFacts], *, worktree: bool, run: SelectionRun | None = None,
                     processes: int = 1, input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION,
@@ -1181,10 +1138,8 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
         if isinstance(facts.syntax, InvalidPython) and is_test_module(path):
             raise SyntaxError(f"{facts.syntax.message} ({path})")
         if worktree:
-            tokens[path] = facts.tokens
-            if ("send.py" in facts.tokens and isinstance(facts.syntax, ValidPython)
-                    and (is_test_module(path) or path.endswith("_test_support.py"))):
-                tokens[path] = path_tokens(fixture_text(read_source(path), path))
+            tokens[path] = (facts.tokens_for_fixture(path) if is_test_module(path) or path.endswith("_test_support.py")
+                            else facts.tokens)
             config_reads[path] = facts.config_reads
         scan_facts[path] = facts
         dependencies: set[str] = set()
@@ -1237,11 +1192,10 @@ MODULE_HISTORY_SQL = (
 )
 
 
-NEWEST_FULL_RUN_SQL = """
-    SELECT id, epoch_microseconds(started_at) AS started FROM gate_runs AS eligible
+ANCESTOR_FULL_RUNS_SQL = """
+    SELECT id, epoch_microseconds(started_at) AS started FROM gate_runs
     WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND is_ancestor(sha)
-      AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = eligible.id AND content_reads_set IS NOT NULL)
-    ORDER BY started DESC, id DESC LIMIT 1
+    ORDER BY started DESC, id DESC
 """
 
 
@@ -1262,8 +1216,10 @@ def latest_module_reads(repo: Path, limit_hours: int, now: datetime) -> LatestRe
         connection.create_function("is_ancestor", 1, ancestors.__contains__, deterministic=True)
         connection.create_function("epoch_microseconds", 1, index.epoch_microseconds, deterministic=True)
         _ = connection.execute("BEGIN")
-        row = cast(tuple[str, int | None] | None,
-                   connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+        candidates = cast(Iterator[tuple[str, int | None]], connection.execute(ANCESTOR_FULL_RUNS_SQL, (MAC_LINUX_TARGET,)))
+        # Check module records only after SQLite sorts the runs.
+        has_reads = "SELECT 1 FROM gate_modules WHERE run_id = ? AND content_reads_set IS NOT NULL LIMIT 1"
+        row = next((run for run in candidates if connection.execute(has_reads, (run[0],)).fetchone()), None)
         if row is None or row[1] is None:
             return LatestReads({}, NoFullRunRecord(limit_hours))
         newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[1])
@@ -1770,9 +1726,7 @@ class AffectedEvidence:
             if evidence is SKIP_EVIDENCE:
                 return True
             evidence.append(SelectionMatch(EvidenceKind.CHANGED_MODULE, path, path, ""))
-        if self.changed_runner_files:
-            if evidence is SKIP_EVIDENCE:
-                return True
+        if evidence is not SKIP_EVIDENCE and self.changed_runner_files:
             evidence.extend(SelectionMatch(EvidenceKind.TEST_RUNNER_FILE, target, path, "")
                             for target in self.changed_runner_files)
         if self.removed and (historical := self.old_imports.get(path, set()) & self.removed):
@@ -1909,7 +1863,11 @@ class AffectedEvidence:
 def sibling_matches(module: Path, patterns_by_path: Mapping[str, re.Pattern[str]]) -> Iterator[str]:
     text = module.read_text(encoding="utf-8")
     if module.name == "test_affected_modules.py" or "send.py" in text:
-        text = fixture_text(text, module.as_posix())
+        patterns_by_path = {path: pattern for path, pattern in patterns_by_path.items() if pattern.search(text)}
+        if not patterns_by_path:
+            return
+        path = module.as_posix()
+        text = next(filtered for suffix, filtered in fixture_texts(text, ast.parse(text)) if path.endswith(suffix))
     for path, pattern in patterns_by_path.items():
         if pattern.search(text):
             yield path
@@ -1932,6 +1890,17 @@ def selection_inputs(repo: Path, base: CertifiedBase, modules: Sequence[Path], c
     names = sorted(module.relative_to(repo).as_posix() for module in modules)
     scans = [(path, sorted(roots)) for path, roots in sorted(declarations.items())]
     return sha256(json.dumps([tree, base.commit, names, sorted(changed), scans, reads]).encode()).hexdigest()
+
+
+@contextmanager
+def pause_collection() -> Generator[None]:
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
@@ -1986,9 +1955,11 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
         if isinstance(early, EarlySelection) and early.inputs == inputs and inputs and not explain:
             return AffectedSelection(base, tuple(sorted(changed)), tuple(repo / name for name in early.modules),
                                      run, records=records, inputs=inputs)
+        if not explain and not changed.isdisjoint(TEST_RUNNER_FILES):
+            return AffectedSelection(base, tuple(sorted(changed)), tuple(modules), run, records=records, inputs=inputs)
         paths, blobs = files(repo, dirty)
         processes = settings.value("affected_tests.extract.processes", conf.positive_whole)
-        with fact_cache(state_dir, run) as cached:
+        with pause_collection(), fact_cache(state_dir, run) as cached:
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}

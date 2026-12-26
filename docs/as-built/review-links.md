@@ -313,6 +313,8 @@ A repeated Send of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
 The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
+For a Plan conversion during an owner move, the log shows **Owner move** and omits the request ID.
+The log omits an **Updated** entry if the page supports none of its saved fields.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -934,6 +936,7 @@ Two open windows can each show the same refusal.
 A refused title or description keeps its own draft and reason through each reload.
 When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
 A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
+The menu of the field stays closed then, so it does not cover the reason. It opens again when nate types or clicks in the field, or presses the down arrow.
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
@@ -1179,6 +1182,7 @@ Saved positions and exchange IDs identify copies in the display.
 Review keeps the legacy history when it cannot identify a copy.
 Review, the question count and `/next` interpret legacy local times in the user's zone.
 Mark read removes the mark.
+Review and Studio show “Marked read” for a change. The saved receipt keeps the question ID.
 Mark read also works when the Question owner is unavailable.
 An active Later value continues to apply after Mark read.
 A decision that still requires an action stays in Open after Mark read if Later does not hide it.
@@ -1716,6 +1720,7 @@ If publication fails, the server retains the current snapshot and requests a ful
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
 A close command or an answer from nate that closes a question gives Works to each active linked change without a verdict.
 A withdrawal leaves the verdicts unchanged.
+Feedback that closes a Question records no verdict. Its linked changes stay open for nate to check.
 The change log shows `nate` for a page answer and `nate, recorded by <agent name>` for an answer that an agent records.
 If a verdict or cleanup fails, the writer reports the cause and continues with the next change.
 A Change verdict uses the current staff assignment to select the production and the recipients.
@@ -2975,7 +2980,7 @@ A question item has the type Question or comes from a saved question exchange (i
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
 1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
-2. Answering holds items that wait for the producer's answer. A saved Tell puts an item there before its delivery.
+2. Answering holds items that wait for the producer's answer. A saved Tell puts a work item there before delivery.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
 A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
@@ -2987,7 +2992,8 @@ New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
 The row and both searches read the shown marks from `row_marks` in Python and `rowMarks` in the script.
 The Answering label stays while another question waits for a reply.
-Delivered holds completed questions after Mark read clears the last reply.
+When Mark read or Tell closes a Question, the pill and the Show filter both say Closed.
+An Answered Question with no unread reply or open request keeps its label and counts under Delivered.
 For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
 Only these items can appear under both Needs me and Question.
 A question of nate takes the item out of Needs me until the answer arrives (List 410).
@@ -3271,7 +3277,13 @@ Automatic refreshes keep the Plan open in the current filter until nate closes i
 The Plan row version includes the file stamps of the document and the latest press, and the revision and Parked state of each item that the panel lists.
 The server reads the press on each detail load, including a reload after a restart.
 
-The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.
+The Items table follows Description. It lists the members of the Plan.
+If the latest press is complete, the table also includes its items.
+The server reads the Plan document once for each detail view.
+The table and the active approval buttons use the same revision.
+The table shows these items in Plan document order. Items that the document omits follow in number order.
+If the document is absent or the page cannot read it as UTF-8, the table shows all items in number order.
+When the press completes, the Result column names the button and the local completion time with its zone.
 Each item shows its saved result, including its queue rank and unfinished predecessors at completion when applicable.
 If the queue rank is unknown, the page shows the configured word for the present state of the item.
 An item that cannot start shows the reason. An item that already has the requested state shows **No change**.
@@ -3570,6 +3582,7 @@ The row, the top-priority band, and the Org chart show `No ETA yet` for Working 
 A Paused item shows a dash in each of these places.
 
 [List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In the new model, the Plan card uses the same calculated state as the row for its badge, color and completed step.
 In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
 The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
@@ -3603,6 +3616,7 @@ A change saves through `start-delay`.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
+A change in the calculated state of a Plan changes the Sequence version even when only a member outside the Sequence changes.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -4421,7 +4435,7 @@ An accepted click does these steps in this order:
 
 The green line stays while the Go ask is given, also after a reload.
 When the target runs the Go check, the ask becomes running and the line goes away.
-The log then shows “Go request A1 is running — <agent>”, and later “Go request A1 is done: <result>” or refused.
+The Log shows “Go request is running — <agent>”. It then shows “Go request is done — <agent>: <result>” or the refusal.
 The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
@@ -4469,7 +4483,7 @@ It marks the ledger record not used first. Then the List returns the running req
 After a stop between the two writes, the List still has the request as running, so a check refuses the Go.
 The same command then completes the return.
 An older Go has no running state. After the same stop it is valid again, but the log has no row with the reason.
-The card shows the green line again. The log shows “Go request A1 is given — <agent>: <reason>”.
+The card shows the green line again. The Log shows “Go request is given — <agent>: <reason>”.
 The return sends nothing to nate.
 
 Risks:
@@ -4728,6 +4742,7 @@ If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
 The Bash command saves nate's words in the item log.
+In the new model, `the_list.py top-priority` shows the same calculated Plan state as the row.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.
@@ -5052,10 +5067,11 @@ The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
+When nate asks a follow-up on an **Answered** Question, Studio saves **Working** and shows **Answering**.
+The row names the recipient while nate waits for a reply.
 A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
+An unread reply puts a question item under **Answered** unless a follow-up keeps it under **Answering**.
 This includes **Closed** questions and questions with the **Needs me** mark.
 **Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
 An answered question leaves the page and the counts at once and stays hidden until the next refresh brings its saved state.
@@ -5068,8 +5084,17 @@ It names the available item owner or the List producer.
 **Mark read** with words and **Tell** use the same recipient.
 Studio shows each saved question time and answer time once.
 The follow-up heading shows “Question from nate” and the time before and after the reply.
-It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
-When the action closes the question, its tooltip says “Mark read closes this question.”
+**Mark read** and **Tell** can close an **Answered** Question with “Read by nate”.
+An open agent question or an unseen reply prevents the close.
+**Mark read** closes a Question from nate even when he sends words.
+For a Question to nate, **Mark read** saves **Working** while a question waits for an answer.
+It also saves **Working** if a new ask or park came after the shown update.
+Otherwise it closes the Question, even with words.
+**Tell** alone keeps the state while a question or ask waits or a park remains active.
+An expired park permits the close.
+**Tell** also keeps the state if Studio cannot confirm that the page showed all linked replies.
+Other actions that mark replies as read keep their own state changes, even when nate sends words.
+A new unread reply reopens a **Closed** Question under **Answered** with **New answer**.
 Studio refuses **Mark read** with words if the owner changed after the form opened.
 Studio keeps the request while it waits for confirmation.
 Studio checks the save receipt. It reports a save fault when the server confirms that the save failed.
@@ -6301,7 +6326,7 @@ Saved words keep the line `Image: <path>`, so the recipient gets the path. The p
   The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
 - A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
   after its type if the title has one, for example "Enhancement: Picture".
-- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+- The saved log entry links a later picture to its question by ID. `the_list.shown_questions` adds the picture lines to the words
   for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
   Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
   of a change card do not contain these lines. The Log shows such a line with its question, not a second time.
@@ -6480,6 +6505,9 @@ If the List fails during this check, the server repeats the save.
 Review files an answer on the List after it releases the save lock. The next try files an answer that the List missed.
 The filing reads only the List rows that name the question, its linked row and its reserved row.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
+A server on a copy of the List keeps the fault and sends no message, because the copy can hold real addresses.
+Its save fault alerts are off, and it keeps each delivery alert, so it does not try them again. The journal gets one line for each program.
+`session_send.send_words` refuses each send when `SHOWRUNNER_STATE_DIR` names a folder other than the normal one. A test run has its own guard.
 The server tries the first alert immediately.
 It includes the page, time, a safe card ID and its action when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
