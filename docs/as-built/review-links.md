@@ -1655,6 +1655,7 @@ A change to another entry in the same folder still triggers a check.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
 Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
+Feedback that closes a Question records no verdict. Its linked changes stay open for nate to check.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.

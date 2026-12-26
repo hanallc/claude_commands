@@ -9377,6 +9377,30 @@ window.fetch=()=>new Promise(resolve=>{
                     change = review_page.read_linked_changes(status.root, {"sdlc/C1"}, staff.snapshot(), zone=user_zone())
                     self.assertIsNotNone(review_page.linked_change_answer(change["sdlc/C1"]))
 
+    def test_only_mark_read_gives_works_to_the_linked_changes_of_a_question(self) -> None:
+        answered = self.answered_list_question()
+        store = list_records.item_store(MORTY.id)
+        for action, words, verdict in (("tell", "The menu is too wide.", change_review.ChangeVerdictKind.NONE),
+                                       ("read", "", change_review.ChangeVerdictKind.WORKS),
+                                       ("read", "The menu fits.", change_review.ChangeVerdictKind.WORKS)):
+            with self.subTest(action=action, words=words):
+                with store.locked():
+                    the_list.save_item(store, answered)
+                _, page, status = self.linked_change_records(answered)
+                item = list_records.load(MORTY.id, answered.id)
+                numbers = {key.partition("/")[2] for key in item.reviews}
+                self.assertTrue(numbers)
+                _, fields = self.cut_question_form(item, status)
+                with (patch.object(change_review, "_commit"),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                    list_page.deliver(list_page.submit(status.root, urlencode({
+                        **fields, "action": action, "words": words, "until": ""}), status))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
+                self.assertEqual({row["#"]: change_review.current_verdict(row).kind
+                                  for row in change_review.review_rows(page.review_list) if row["#"] in numbers},
+                                 dict.fromkeys(numbers, verdict))
+
     def test_a_later_reply_reopens_a_read_question(self) -> None:
         for item in (self.answered_team_question(), self.answered_list_question()):
             with self.subTest(kind=item.question_kind):

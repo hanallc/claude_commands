@@ -6136,16 +6136,18 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             review_keys: tuple[str, ...] = (), review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN,
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-            refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False) -> ListEdit:
+            refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
+            keep_changes_open: bool = False) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
+    `keep_changes_open` closes the item without a verdict for its linked changes.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence)
-    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
+    if (not keep_changes_open and isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review
         change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
@@ -12934,7 +12936,9 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
             return _close_read_question(item, moment, PAGE_SOURCE)
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 
-    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
+    # Only feedback closes the item here. The feedback can say that a linked change does not work.
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff,
+                   keep_changes_open=True).item
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
