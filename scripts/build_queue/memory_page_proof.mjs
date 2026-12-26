@@ -6065,7 +6065,8 @@ try {
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
                 machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
-                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
+                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'},
+                download:{size_bytes:10415295693,usd:'0.20830591386'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
             tokenReview.tokens={kind:'TokenPool',total:31,free:4,memory_floor_bytes:12*2**30,paused:false};
@@ -6182,7 +6183,7 @@ try {
                   [cell.textContent,cell.nextElementSibling.textContent]);
                 const regionIndex=costFields.findIndex(([label])=>label==='AWS region');
                 const costHover={ownTip:cost.hasAttribute('data-tip'),key:tips.key(),
-                  awsFields:costFields.slice(regionIndex,regionIndex+2),
+                  awsFields:costFields.slice(regionIndex,regionIndex+3),
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
@@ -6361,7 +6362,7 @@ try {
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
-              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr']],priceLines:1});
+              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr'],['Download','9.7 GiB · $0.21']],priceLines:1});
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
@@ -8311,7 +8312,8 @@ try {
               rows:tooltipRows(${JSON.stringify(key)},latest)};
           })()`);
           const {rows, labels, values} = shape;
-          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,2,1,true,true],name);
+          // The box of a running row has a third column for its status. The other boxes have two columns.
+          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,name==='running' ? 3 : 2,1,true,true],name);
           assert.ok(labels.every(([align,left])=>align==='left' && left===labels[0][1]),name);
           assert.ok(values.every(([align,right])=>align==='right' && right===values[0][1]),name);
           assert.ok(rows.every(({label,value})=>!label.includes(':') && !/[.!?]$/.test(value)),name);

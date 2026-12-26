@@ -2837,6 +2837,10 @@ The guard also judges these places:
 
 For a caller with no private `TMPDIR`, both refusals name `scratch.py new` in place of `$TMPDIR/<name>`.
 A folder or file that one of our programs makes does not pass the hook.
+Two rare forms of a command can get a wrong refusal:
+
+- A redirect after a group that changes the folder, for example `{ cd /tmp; } > file`. The guard uses the folder after the group for the file.
+- A background list with `${x}` or `$( )` in it. The guard loses the start of the list, so a `cd` before the `&` can count for the next command.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
@@ -3911,6 +3915,9 @@ The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+The row box shows `Spot price`, then `Download` with the size of the input files and the price to bring them to the box (List 2208, Nate approved 2026-12-03).
+The feed reads both `Download` values from `download` in the box's `request.json`. Only GPU rows have this line.
+Inputs in the region of the box cost `$0.00`, but the first booking after a regional copy has the price of that copy. A request with no known size shows no `Download` line.
 
 Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
 For an older saved gate command, the feed can show its box type.

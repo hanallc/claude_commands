@@ -2914,6 +2914,35 @@ def is_gpu_bucket_region(region: str) -> bool:
     return re.fullmatch(r'(eu|us)-[a-z0-9-]+-[0-9]+', region) is not None
 
 
+def bundle_input_names(online: dict[str, object]) -> list[str]:
+    names = ['closure.export', 'payload.tar']
+    if 'cargo_home_sha256' in online:
+        names += ['source.tar', 'cargo-home.tar']
+    return names
+
+
+def home_download_size(online: dict[str, object], mode: HanaGpuRequest | GpuSizeComparison) -> int | None:
+    """Add the sizes of the files that a box in the region of the inputs downloads. Give None when a size is not known."""
+    sizes_bytes = mapping(online.get('bundle_sizes', {}))
+    names = [*bundle_input_names(online), *([HANA_ARCHIVE_NAME] if isinstance(mode, GpuSizeComparison) else [])]
+    if any(name not in sizes_bytes for name in names):
+        return None
+    size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in names)
+    # An archive run also gets the stored test archive. It always runs in the region of the inputs.
+    if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, ArchiveRunStep):
+        size_bytes += mode.step.archive.archive_bytes
+    return size_bytes
+
+
+def gpu_download_fields(size_bytes: int | None,
+                        transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer) -> dict[str, object]:
+    """Give the download size and price that the Builds page shows. The price is the transfer price of the booking."""
+    if size_bytes is None:
+        return {}
+    price = transfer.usd if isinstance(transfer, ledger.GpuBundleTransfer) else Decimal(0)
+    return {'download': {'size_bytes': size_bytes, 'usd': format(price, 'f')}}
+
+
 def gpu_input_bucket(online: dict[str, object]) -> GpuTrialBucket:
     return GpuTrialBucket(ledger.text(online, 'bucket'), ledger.text(online, 'bucket_region'))
 
@@ -5264,6 +5293,20 @@ class GpuTrialWorker:
                     'region': region, 'availability_zone': zone,
                 }, gate_job=StepJob('gpu-size-trial', unit=unit))
 
+    def remote_download_size(self, online: dict[str, object], bucket: GpuTrialBucket, *, comparison: bool) -> int:
+        """Add the sizes of the files that a box in another region downloads from the bucket."""
+        if 'bundle_sizes' not in online:
+            raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
+        sizes_bytes = mapping(online['bundle_sizes'])
+        size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_input_names(online))
+        if not comparison:
+            return size_bytes
+        if HANA_ARCHIVE_NAME in sizes_bytes:
+            return size_bytes + ledger.nonnegative_integer(sizes_bytes, HANA_ARCHIVE_NAME)
+        metadata = self.gates.regional_api(bucket.region).call('head-object', '--bucket', bucket.name,
+            '--key', gpu_trial_input_key(online, HANA_ARCHIVE_NAME), service='s3api')
+        return size_bytes + ledger.nonnegative_integer(metadata, 'ContentLength')
+
     def run_boxes(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object],
                   mode: HanaGpuRequest | GpuSizeComparison, online: dict[str, object],
                   allowed_types: tuple[str, ...], *, ranked_offers: Sequence[EligibleHanaGpuOffer],
@@ -5458,21 +5501,7 @@ class GpuTrialWorker:
             size_bytes = 0
             transfer_rate = Decimal(0)
             if region != bucket.region:
-                if 'bundle_sizes' not in online:
-                    raise ValueError('The uploaded GPU bundle has no saved sizes. Prepare a new trial for this region.')
-                sizes_bytes = mapping(online['bundle_sizes'])
-                bundle_names = ['closure.export', 'payload.tar']
-                if 'cargo_home_sha256' in online:
-                    bundle_names += ['source.tar', 'cargo-home.tar']
-                size_bytes = sum(ledger.nonnegative_integer(sizes_bytes, name) for name in bundle_names)
-                if comparison:
-                    if HANA_ARCHIVE_NAME in sizes_bytes:
-                        size_bytes += ledger.nonnegative_integer(sizes_bytes, HANA_ARCHIVE_NAME)
-                    else:
-                        key = gpu_trial_input_key(online, HANA_ARCHIVE_NAME)
-                        metadata = self.gates.regional_api(bucket.region).call(
-                            'head-object', '--bucket', bucket.name, '--key', key, service='s3api')
-                        size_bytes += ledger.nonnegative_integer(metadata, 'ContentLength')
+                size_bytes = self.remote_download_size(online, bucket, comparison=comparison)
             elif regional_copy and not (isinstance(copied := regional_copy.get('attempt'), str)
                                         and self.gates.book.read_gate_booking(copied) is not None):
                 size_bytes = ledger.nonnegative_integer(regional_copy, 'size_bytes')
@@ -5493,6 +5522,8 @@ class GpuTrialWorker:
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'unit': gate.aws_run_unit(admission_records.request_owner("")),
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
+            request.update(gpu_download_fields(
+                home_download_size(online, mode) if region == bucket.region else size_bytes, transfer))
             extra_cost = reservation.allowance_usd
             if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, (ArchiveStep, ArchiveRunStep)):
                 bills = self.gates.book.read_bills()

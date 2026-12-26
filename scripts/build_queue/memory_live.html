@@ -2638,6 +2638,9 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const regionFields = awsRegion ? [field('AWS region', awsRegion)] : [];
   const spotPrice = displayedAws?.spotPrice;
   const spotPriceFields = spotPrice ? [field('Spot price', `$${spotPrice.usd_per_hour} / hr`)] : [];
+  const download = !waiting && row.download;
+  if (download) spotPriceFields.push(field('Download',
+    `${programAmount(download.size_bytes)} · ${awsMoney(awsCents(download.usd))}`));
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...spotPriceFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : [...spotPriceFields, ...folderFields];
