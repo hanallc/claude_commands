@@ -10534,6 +10534,23 @@ function studioCopies(key){
  return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item,
   activeDialogCard?.previousList?.card.item])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
 }
+// A request can outlive the window that sent it. A row and a window can also send at the same time.
+const waitingForWords=new Set();
+function drawWordsWait(key,form,question=''){
+ const waiting=[...waitingForWords].some(send=>send.key===key && send.question===question);
+ const selector=question ? '[data-studio-question-card="'+CSS.escape(question)+'"] [data-review-form]' : '[data-feedback-form]';
+ const copies=studioCopies(key).map(item=>recordDetails(item).querySelector(selector));
+ for(const copy of new Set([form,...copies])){
+  const line=copy?.querySelector('[data-save-wait]');
+  if(line) showActionFailure(line,waiting ? heldFetch.closedText : '');
+ }
+}
+function startWordsWait(key,form,question=''){
+ const send={key,question};
+ waitingForWords.add(send);
+ drawWordsWait(key,form,question);
+ return ()=>{waitingForWords.delete(send);drawWordsWait(key,form,question);};
+}
 function returnStudioWords([id,sent,kind],message){
  const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
  const copies=studioCopies(key);
@@ -10673,7 +10690,7 @@ const repairRequests=(()=>{
   save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields});
   return {payload,resume:false};
  }
- async function send(key,url,hold,resume,onStored,wordsStatus){
+ async function send(key,url,hold,resume,onStored){
   const record=records.get(key),id=record.payload.request;
   if(active.has(key)) throw new Error('This Not fixed request is still sending.');
   active.add(key);
@@ -10739,7 +10756,7 @@ const repairRequests=(()=>{
    const hasWords=Boolean(record.payload.words.trim());
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
     group:'item/'+key,itemName:listItemName(key),buttonName:'Not fixed',hasWords,
-    closedStatus:hasWords ? wordsStatus : undefined,allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
+    allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -11613,6 +11630,7 @@ async function loadStudioQuestion(item,card,view){
 }
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
+ drawWordsWait(item.dataset.key,form,questionKey);
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
  showNotice(reviewDrafts.get(questionKey)?.message || tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
@@ -11684,11 +11702,18 @@ function bindStudioQuestion(item,card,form,view){
     await refreshRefusedListOverlay(item,view,{questionKey});
    }
   };
+  let endWait;
+  const feedback=data.get('feedback'),choice=card.querySelector('input[name=choice]:checked');
+  const typed=action==='answer' && !button?.hasAttribute('data-refusal-answer') &&
+   feedback!==choice?.value && saveOutbox.hasTypedWords(feedback);
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
    sending:stored=>{
     setCardSubmitting(form,true);
-    if(!stored) return;
+    if(!stored){
+     if(typed) endWait=startWordsWait(key,form,questionKey);
+     return;
+    }
     if(staysInPlace) showAnswer();
     else{hold.hide();preview?.hide();}
    },
@@ -11720,6 +11745,7 @@ function bindStudioQuestion(item,card,form,view){
     await refuse(reason);
    },
    finished:(_conflict,result)=>{
+    endWait?.();
     // The normal end of a save starts from the state after the press.
     if(saved) endUnsaved?.();
     answer.finish(result,saved && (result?.applied!==false || result?.words_saved===true));
@@ -12658,6 +12684,7 @@ function bindAgentReply(form,item,view){
 function bindFeedbackForm(form,view=tableView){
   let item=recordFromDetail(form);
   const key=item.dataset.key;
+  drawWordsWait(key,form);
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
   showActionFailure(notice,view.actionNotice(item));
@@ -12994,6 +13021,7 @@ function bindFeedbackForm(form,view=tableView){
   // A refusal can return words to the draft while the form is not on the page.
   form.readDraft=()=>{const latest=drafts.get(key);if(latest) form.restoreWords(latest);};
   form.restoreWords=latest=>{
+   drawWordsWait(key,form);
    draftStamp=latest.stamp;
    showWords(words,latest.words);
    syncUnsavedWords();
@@ -13567,10 +13595,9 @@ function bindFeedbackForm(form,view=tableView){
     }
     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
    };
-   const wordsStatus=form.querySelector('[data-save-wait]');
    const post=async()=>{
     if(repair){
-     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave,wordsStatus);
+     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      // The normal end of a save starts from the state after the press. A refusal keeps the item back.
@@ -13583,7 +13610,8 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data,keepRefusal:action==='tell' || asksQuestion,onRequestId:id=>{
+    const tellOrAsk=action==='tell' || asksQuestion;
+    const options={method:'POST',body:data,keepRefusal:tellOrAsk,onRequestId:id=>{
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
@@ -13591,12 +13619,17 @@ function bindFeedbackForm(form,view=tableView){
     }};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
+    let endWait;
+    const onStored=stored=>{
+     if(!stored && tellOrAsk && saveOutbox.hasTypedWords(data.get('words'))) endWait=startWordsWait(key,form);
+     previewSave(stored);
+    };
     const hasWords=Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim());
 ''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
-'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
+'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
-     hasWords,closedStatus:hasWords && action!=='approve-plan' ? wordsStatus : undefined,
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     hasWords,
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver).finally(()=>endWait?.());
     if(response.ok) endUnsaved?.();
     applied=response.ok;
     if(!questionRead){

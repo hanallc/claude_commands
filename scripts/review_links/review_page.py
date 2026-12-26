@@ -3052,7 +3052,6 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         receiver = receivers.get('answer', page_frame.SendWithoutName.UNAVAILABLE)
         question_receiver = receivers.get('question', page_frame.SendWithoutName.UNAVAILABLE)
         composer = ('<div data-refusal-editor hidden>' + words_field('words-' + item.key, 'feedback', words_rows)
-                    + (page_frame.SAVE_WAIT if studio_answer else '')
                     + page_frame.send_button('Send question', question_receiver, 'name="outcome" value="question"')
                     + '</div>')
         later_receiver = html.escape(change_browser.receiver_field(
@@ -3124,7 +3123,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
-        if studio_answer:
+        if inline and studio_answer:
             words += page_frame.SAVE_WAIT
     showrunner = (names.showrunner_kind(source.assignment.owner.showrunner_recipients)
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
@@ -5107,8 +5106,7 @@ async function saveReviewAction(data,{
   const shownReceiver=later ? undefined : button && sendReceiver(button);
   if(shownReceiver!==undefined) data.set('receiver',shownReceiver ?? '');
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
-  const closedStatus=data.get('feedback')?.trim() ? form.querySelector('[data-save-wait]') : undefined;
-  const options={onStored:sending,closedStatus,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
+  const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
   if(edit?.draft.feedback && edit.draft.feedback===data.get('feedback')){

@@ -8,7 +8,19 @@ LONG_REFUSAL = "The server refused the save. The browser had no space for the re
 # The List page puts the words of a refused Tell or Ask back in their box. An Accounts save has no words.
 KEPT_WORDS = " Your words are still in the box."
 
+IMAGE_PREFIX = "Image: "
+IMAGE_LINES = "const PREFIX = " + repr(IMAGE_PREFIX) + r""";
+const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
+const pictureOnly = PREFIX.trimEnd();
+function imageLine(line) {
+ return line.startsWith(PREFIX) && NAME.test(line.slice(PREFIX.length).trim());
+}
+"""
+
 SCRIPT = r'''window.saveOutbox || (() => {
+''' + IMAGE_LINES + r''' function hasTypedWords(value){
+  return (value ?? '').split('\n').some(line=>line.trim() && line.trim()!==pictureOnly && !imageLine(line));
+ }
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
@@ -428,7 +440,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
   const headers=reply.headers.filter(([name])=>name.toLowerCase()==='content-type');
   // The box does not show the line of a picture, so a picture without words gets no text about words.
-  const typed=/^(?!Image:).*\S/m.test(new URLSearchParams(entry.body).get('words') ?? '');
+  const typed=hasTypedWords(new URLSearchParams(entry.body).get('words'));
   const reason=LONG_REFUSAL+(typed ? KEPT_WORDS : '');
   // In a full browser store, the refusal takes the space of its press. The words with the short reason are smaller than the press.
   for(const kept of [reply,{...reply,headers},{status:reply.status,headers,body:JSON.stringify({reason})}])
@@ -649,7 +661,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,hasTypedWords,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

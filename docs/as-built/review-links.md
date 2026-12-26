@@ -6561,7 +6561,12 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. If the reason of the refusal is too long for that space, the record has the words and a short fixed reason, `LONG_REFUSAL`. For a Tell or an Ask with typed words, `KEPT_WORDS` adds that the words are still in the box. The Accounts page, Tell and Ask use it.
+The Accounts page, Tell and Ask use `keepRefusal`.
+The outbox keeps a refusal or an unconfirmed reply under `console-refused:<id>` until a page takes it.
+In a full browser store, this record replaces the record of the press.
+If the reason is too long, the outbox keeps the words and the short reason `LONG_REFUSAL`.
+For a Tell or an Ask with typed words, `KEPT_WORDS` adds that the words are still in the box.
+The picture marker `Image:` and picture paths do not count as words. Ordinary text such as “Image: use the wide layout.” counts as words.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
@@ -6572,16 +6577,19 @@ The agent question box on the List, the Review and Mockups answer boxes and the 
 The AWS page does the same for the wanted vCPU amounts.
 The New item dialog disables all fields.
 These boxes, except the vCPU fields, show "Sending your words. Keep this page open."
-The List item composer and the question card of an item show the same line for typed words.
-A press without words shows no line.
-An Ask closes the item at the press. If you open the item before the reply, the composer shows the line.
-Go, Approve, choice answers and the rows at the top of Needs me leave at the press without a line.
+The List item composer shows this line only for a Tell or an Ask with typed words.
+An Ask closes the item at the press. If you open it again before the reply, the composer shows the line.
+A question card in a List item shows the line only for a typed answer that differs from the selected choice.
+A picture alone shows no line. A separate Studio question page shows no line.
+Go, Approve, choices in `[data-go-form]` and the rows at the top of Needs me leave at the press without a line.
 After a failed attempt, the reason replaces the line.
-The final reply or Undo removes the line. The box shows a refusal at its usual error location.
+The final reply or Undo removes the line from each copy. A refusal restores the words and buttons and shows its reason.
 A save that the browser stores shows no line.
 In Review and Mockups, the text goes away when you press Undo, before the reply.
 A Mockups card leaves when the server accepts the send, so it shows the text only until then.
-`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the List item composer, question card and Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`.
+Review and Mockups use `[data-save-wait]`. The Kill dialog uses `#kill-closed`. The New item dialog uses its saved line.
+The List tracks each unstored request and updates `[data-save-wait]` in each copy, including copies that open during the wait.
 The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
 `[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
