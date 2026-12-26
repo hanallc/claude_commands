@@ -19,12 +19,14 @@ from scripts.lib.user_zone import shown_time
 from scripts.list_copy import box, full_run, list_copy, manifest, validation
 from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
+from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Page
+from scripts.list_copy.wait import Failed
 from scripts.list_copy.validation_actions import PRODUCER
 from scripts.list_copy.validation_list import FIRST
 from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport
 from scripts.list_copy.validation_result import OperationResult, compare, write_report
-from scripts.production import cutover, staff
+from scripts.production import cutover, owner_mapping, owner_transfer, staff, test_the_list, unit_queue_map
 from scripts.production.cutover_proof import IndependentServer
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
@@ -117,6 +119,41 @@ class FullRunTests(unittest.TestCase):
         filed = replace(WORKING, log=(ItemChange(START, "Added", PRODUCER),))
         found = full_run.find_test_records([filed], [], clock.with_name("absent"))
         self.assertEqual(found, ["The copy holds the test item 1."])
+
+    def test_the_owner_move_checks_the_original_words(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        title = "Read the page"
+        words = title + " - " + "Check the Description. " * 10 + "Finish."
+        entry = owner_mapping.Entry("next-1", owner_mapping.Source.NEXT, fixture.root / "next.md", 1, words)
+        mapping = owner_mapping.OwnerMapping(RUNNER.id, (owner_mapping.Reviewed(entry, owner_mapping.Keep()),),
+                                             {entry.key: owner_mapping.NewProposal()}, (), ())
+        report = fixture.root / "move.json"
+
+        def tool(role: ScriptedRole, command: str, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            if command == "run":
+                item = fixture.add(made_title, changes={"description": description, "producer": OTHER.id})
+                _ = report.write_text(json.dumps({"entries": [{"entry": {"key": entry.key, "words": made_title},
+                                                               "items": [item.number], "made": True}]}))
+            return subprocess.CompletedProcess([str(program), command, *arguments], 0, stdout=role.row.name)
+
+        with (patch.object(staff, "list_keeper_id", return_value=test_the_list.MORTY.id),
+              patch.object(unit_queue_map, "moved", return_value=False), patch.object(owner_mapping, "load", return_value=mapping),
+              patch.object(owner_transfer, "report_path", return_value=report), patch.object(ScriptedRole, "tool", tool),
+              redirect_stdout(io.StringIO())):
+            run = full_run.BoxRun("revision", (), ())
+            for made_title, description, error in ((title, words, ""), ("Wrong title", words, "L2"),
+                                                   (title, "Wrong Description", "L3")):
+                with self.subTest(item=error):
+                    if error:
+                        with self.assertRaises(Failed) as failure:
+                            _ = run.move(RUNNER)
+                        self.assertIn(error, str(failure.exception))
+                        self.assertIn("Wrong", str(failure.exception))
+                        self.assertIn(title, str(failure.exception))
+                    else:
+                        self.assertEqual(run.move(RUNNER), 1)
 
     def test_the_box_gets_a_file_outside_the_home(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
