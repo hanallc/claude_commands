@@ -10,7 +10,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -2997,6 +2997,7 @@ def linked_numbers(item: list_records.ListItem) -> tuple[int, ...]:
 # Keep the indexes from the latest published page. Each request adds its own holds and layout.
 _published_links: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
 _link_lock = threading.Lock()
+_folder_loads: defaultdict[Path, threading.Lock] = defaultdict(threading.Lock)
 
 
 @dataclass(frozen=True)
@@ -3100,15 +3101,19 @@ class ListLinks:
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
         """Read the links and reference fields for a single item."""
         folder = list_records.list_folder_identity(keeper)
+        # A detail can arrive while the server prepares this folder. Share the first read.
         with _link_lock:
-            saved = _published_links.get(folder)
-        if saved is not None and saved[0] == the_list.list_link_version(folder):
-            index = saved[1]
-        else:
-            index, version = the_list.folder_projection_links(keeper)
-            if version is not None:
-                with _link_lock:
-                    _published_links[folder] = version, index
+            load = _folder_loads[folder]
+        with load:
+            with _link_lock:
+                saved = _published_links.get(folder)
+            if saved is not None and saved[0] == the_list.list_link_version(folder):
+                index = saved[1]
+            else:
+                index, version = the_list.folder_projection_links(keeper)
+                if version is not None:
+                    with _link_lock:
+                        _published_links[folder] = version, index
 
         @cache
         def read(number: int) -> list_records.ListItem | list_records.ListSummary | None:

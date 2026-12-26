@@ -39,7 +39,7 @@ from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.lib import urgency
 from scripts.review_links import family_routes, item_details
-from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
+from scripts.review_links import card_links, change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.nightly_review import candidates
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
@@ -629,7 +629,7 @@ class ReviewSnapshot:
     list_detail_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
-    item_targets: item_links.LinkTargets | item_links.CardLinks = item_links.NO_ITEM_TARGETS
+    item_targets: item_links.LinkTargets | card_links.CardLinks = item_links.NO_ITEM_TARGETS
     saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
     list_view: record_store.ListView = field(default_factory=record_store.list_view)
 
@@ -2239,7 +2239,7 @@ class ReviewSnapshotCache:
                  ) -> ReviewSnapshot:
         """Use the publication when available. Keep an early read local to this request."""
         if isinstance(self.published(), ReviewSnapshot):
-            return self.get()
+            return self.retained()
         # The List decision readers do not capture a stamp before they read the item.
         if re.fullmatch(r'(?:efficiency|proposal)/[^/]+/L[1-9][0-9]*', key):
             raise SnapshotNotReady()
@@ -2273,7 +2273,7 @@ class ReviewSnapshotCache:
             details = project_list_details(links, snapshot.records, members, zone, sources, index)
             completed = tuple(item for item in copies if item.state is ReviewState.DONE)
             return replace(snapshot, numbered_reviews=numbered, completed_copies=completed,
-                           list_detail_records=details, item_targets=item_links.CardLinks(members))
+                           list_detail_records=details, item_targets=card_links.CardLinks(members))
 
     def read_news(self) -> None:
         """Wait for the check that ends a quiet period. Only one request at a time waits for the first build."""

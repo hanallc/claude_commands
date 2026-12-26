@@ -4,8 +4,7 @@ import heapq
 import html
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from functools import cached_property
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -15,7 +14,7 @@ from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
 from scripts.production.list_destination import ListDestination
-from scripts.production import item_changes, record_store, staff, list_records, the_list
+from scripts.production import item_changes, record_store, staff, list_records
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -179,38 +178,6 @@ class LinkTargets:
 
     def target(self, number: int) -> ItemLinkTarget | None:
         return self.items.get(number)
-
-
-def named_items(numbers: set[int], members: staff.StaffSnapshot) -> dict[int, ItemLinkTarget]:
-    """Resolve the named numbers across all List folders."""
-    aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_references(numbers, aliases=aliases)
-    found = (item_target(keeper, item) for keeper, item in items)
-    return item_link_targets(found, members, folder_aliases=aliases)
-
-
-@dataclass
-class CardLinks:
-    """Read each target once when the card text names it."""
-
-    members: staff.StaffSnapshot
-    items: dict[int, ItemLinkTarget] = field(default_factory=dict)
-    missing: set[int] = field(default_factory=set)
-
-    def target(self, number: int) -> ItemLinkTarget | None:
-        if number not in self.items and number not in self.missing:
-            self.items.update(named_items({number}, self.members))
-            if number not in self.items:
-                self.missing.add(number)
-        return self.items.get(number)
-
-    @property
-    def tags(self) -> frozenset[str]:
-        return self.known_tags
-
-    @cached_property
-    def known_tags(self) -> frozenset[str]:
-        return the_list.known_tags()
 
 
 NO_ITEM_TARGETS = LinkTargets(MappingProxyType({}), frozenset())

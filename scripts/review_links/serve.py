@@ -1192,6 +1192,11 @@ class ServerMode(Enum):
     LIST_FIXTURE = "List fixture"
 
 
+class CardRequest(Enum):
+    PAGE = "page"
+    ATTACHMENT = "attachment"
+
+
 class ListSignature(Enum):
     NOT_REQUIRED = "not required"
     CHECKED = "checked"
@@ -4785,12 +4790,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def read_card[Result](self, key: str, read: Callable[[review_page.ReviewSnapshot], Result], *,
                           saved_link: bool = False, body: bool = True, address: str = '',
-                          pasted: bool = False) -> Result:
+                          pasted: bool = False, request: CardRequest = CardRequest.PAGE) -> Result:
         """Leave the item read before asking the first build to resolve an uncertain link."""
         server = cast(ReviewLinksServer, self.server)
         cache = server.review_cache
+        published = cache.retained if request is CardRequest.ATTACHMENT else cache.get
         if isinstance(cache.published(), review_page.ReviewSnapshot):
-            return read(cache.get())
+            return read(published())
         if not (saved_link and self.may_open_document()):
             with (server.studio_cache.readers.start_order.item_read(), item_changes.named((key,)),
                   list_records.held_list_items()):
@@ -4807,7 +4813,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     raise
                 except (OSError, ValueError, LookupError, update_registration.RegistrationFailure):
                     pass
-        return read(self.ready_review_cache(body=body).get())
+        _ = self.ready_review_cache(body=body)
+        return read(published())
 
     def review_attachment(self, route: SplitResult) -> BinaryIO | None:
         """Serve an image named by a saved record."""
@@ -4857,7 +4864,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     raise FileNotFoundError()
                 return origin, image
 
-            origin, image = self.read_card(key, attachment)
+            origin, image = self.read_card(key, attachment, request=CardRequest.ATTACHMENT)
             folder = review_submissions.image_folder(origin)
             path = folder / image.id / image.file
             media = ATTACHMENT_MEDIA[image.file]
@@ -8882,6 +8889,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         START_STEPS.end("Delivered cleanup")
         if mode is ServerMode.LIVE and local:
             try:
+                _ = self.start_background_thread("List links", self.prepare_list_links)
+            except (OSError, RuntimeError) as error:
+                journal_line(f"List links worker: {error}")
+            try:
                 with list_admission.operation(wait=False) as entered:
                     defer_moves = entered is list_admission.Admission.STOPPED
                     if not defer_moves:
@@ -9019,6 +9030,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
             try:
+                if not self.studio_cache.readers.start_order.wait_quiet():
+                    return
                 self.send_holds.wait_for_recovery()
                 if defer_moves:
                     recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
@@ -9039,10 +9052,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
                 held=self.list_request_held))
             recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
-        startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
-        startup_recovery.start()
-        self._startup_workers.append(startup_recovery)
-        START_STEPS.end("recovery thread")
+
         if initialize_review:
             self.source_watcher = studio_cache.SourceWatcher.open()
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
@@ -9050,14 +9060,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
         START_STEPS.end("source watcher")
         inherit_studio_page(self.studio_cache)
         START_STEPS.end("kept Studio page")
+        self._startup_workers.append(self.start_background_thread("Review startup recovery", recover_pending))
+        START_STEPS.end("recovery thread")
         self.review_cache.start()
         START_STEPS.end("Review cache")
         self.studio_cache.start()
         START_STEPS.end("Studio cache")
         try:
-            capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)
-            capture_recovery.start()
-            self._startup_workers.append(capture_recovery)
+            self._startup_workers.append(self.start_recovery_thread("Capture recovery", self.recover_page_captures))
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
@@ -9066,7 +9076,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.start_snapshot_sweep()
         START_STEPS.end("Snapshot sweep thread")
         if self.review_cache.reply_proof_check_due:
-            self.reply_proof_check = self.start_recovery_thread("Reply proof check", self.check_reply_proofs)
+            self.reply_proof_check = self.start_background_thread("Reply proof check", self.check_reply_proofs)
         START_STEPS.end("Reply proof thread")
 
     def list_request_held(self, request: str) -> bool:
@@ -9220,8 +9230,15 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         return self.start_recovery_thread(name, run)
 
+    def start_recovery_thread(self, name: str, operation: Callable[[], object]) -> threading.Thread:
+        def run() -> None:
+            if self.studio_cache.readers.start_order.wait_quiet():
+                _ = operation()
+
+        return self.start_background_thread(name, run)
+
     @staticmethod
-    def start_recovery_thread(name: str, operation: Callable[[], object]) -> threading.Thread:
+    def start_background_thread(name: str, operation: Callable[[], object]) -> threading.Thread:
         thread = threading.Thread(target=operation, name=name, daemon=True)
         thread.start()
         return thread
@@ -9449,6 +9466,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
         return linked_review_reads.LinkedReviewAnswer(content.encode())
+
+    def prepare_list_links(self) -> None:
+        """Prepare the first item detail without delaying the server start or stop."""
+        try:
+            with self.list_store_access(), self.staff_read_scope(), record_store.shared_record_folders():
+                folders = studio_cache.ListFolders.read(record_store.list_root())
+                for owner, _, _ in sorted(folders.owners):
+                    if self._stopping.is_set():
+                        return
+                    try:
+                        _ = list_page.ListLinks.loaded(staff.StaffId(owner))
+                    except Exception as error:
+                        journal_line(f"List links for {owner}: {' '.join(str(error).splitlines())}")
+        except Exception as error:
+            journal_line(f"List links: {' '.join(str(error).splitlines())}")
 
     def item_detail_build(self, key: str) -> item_details.ItemDetail | item_details.MissingItem:
         """Render the detail of one List item from its current file."""
@@ -9860,7 +9892,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.studio_cache.readers.start_order.finish(StartJob.SWEEP)
 
         if not self._stopping.is_set() and (self.snapshot_sweep is None or not self.snapshot_sweep.is_alive()):
-            self.snapshot_sweep = self.start_recovery_thread("Snapshot sweep", sweep)
+            self.snapshot_sweep = self.start_background_thread("Snapshot sweep", sweep)
 
     def check_reply_proofs(self) -> None:
         """Move a legacy proof that came back in a note after the last complete move."""
