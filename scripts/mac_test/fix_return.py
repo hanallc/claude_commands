@@ -876,7 +876,8 @@ def copy_entries(tree: Path) -> Generator[tuple[Path, os.stat_result]]:
             yield path, status
 
 
-def unsaved_files(root: Path, tree: Path, sent: dict[str, FileStat]) -> list[str]:
+def unsaved_files(root: Path, tree: Path, sent: dict[str, FileStat], listed_ns: int = 0) -> list[str]:
+    """Read each file that changed after the copy. A fix can set the modification time back, but not the change time."""
     missing: set[str] = set()
     pending: dict[str, tuple[bytes, bytes]] = {}
     deleted = set(sent)
@@ -884,7 +885,8 @@ def unsaved_files(root: Path, tree: Path, sent: dict[str, FileStat]) -> list[str
         name = str(path.relative_to(tree))
         deleted.discard(name)
         before = sent.get(name)
-        if before and (before[0], before[1], before[3]) == (status.st_size, status.st_mtime_ns, status.st_mode):
+        if (before and status.st_ctime_ns <= listed_ns
+                and (before[0], before[1], before[3]) == (status.st_size, status.st_mtime_ns, status.st_mode)):
             continue
         mode = checkout_mode(root, name)
         if stat.S_ISREG(status.st_mode):
@@ -919,7 +921,8 @@ def judge_lint_copy(root: Path, folder: Path) -> SavedLintCopy | KeptLintCopy:
         missing = sorted(set(os.listdir(folder)) - LINT_COPY_NAMES)
         # make_copy writes the list before it starts the fix, and a removal deletes the list first.
         if checkout_mode(folder, SENT_NAME):
-            missing += unsaved_files(root, folder / TREE_NAME, read_sent(folder))
+            sent = read_sent(folder)
+            missing += unsaved_files(root, folder / TREE_NAME, sent, (folder / SENT_NAME).lstat().st_mtime_ns)
         elif not pid:
             missing += unsaved_files(root, folder / TREE_NAME, {})
         if missing:

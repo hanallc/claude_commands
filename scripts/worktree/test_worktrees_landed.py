@@ -690,7 +690,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         before = self.repository_state()
         unsaved = "holds changes that are in no other place: "
         unreadable = "cannot be read: "
-        for case in ("changed", "deleted", "live", "unreadable", "damaged", "legacy", "beside", "late", "git"):
+        for case in ("changed", "time", "deleted", "live", "unreadable", "damaged", "legacy", "beside", "late", "git"):
             with self.subTest(case=case), ExitStack() as stack:
                 folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=package, prefix="verify-lint-copy-")))
                 file = self.lint_file(folder, "original")
@@ -701,6 +701,12 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     _ = file.write_text("unique fix")
                     _ = (file.parent / "new.txt").write_text("new file")
                     reason += ", new.txt"
+                elif case == "time":
+                    # The fix keeps the size and sets the modification time back.
+                    modified = file.stat().st_mtime_ns
+                    _ = file.write_text("the  fix")
+                    os.utime(file, ns=(modified, modified))
+                    os.utime(sent, ns=(modified, modified))
                 elif case == "deleted":
                     file.unlink()
                 elif case == "live":
