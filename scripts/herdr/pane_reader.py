@@ -1243,6 +1243,8 @@ class CodexProcessScan:
     paths: list[Path]
     unknown: list[tuple[int, str] | str]
     daemons: dict[Path, list[codex_daemon.DaemonSession] | codex_daemon.DaemonUnreadable] = field(default_factory=dict)
+    # The live threads that an earlier check of the same scan proved.
+    live: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     @cached_property
     def client_claims(self) -> tuple[dict[Path, dict[int, str]], list[str]]:

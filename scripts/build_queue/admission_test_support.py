@@ -1262,7 +1262,7 @@ def queue_decision(available: int, total: int | records.UnknownHostTotal, need: 
                    and not isinstance(memory.promise, records.NoPromise) else 0)
         step = records.RunningStep(str(index), "fixture", "check", "/fixture", promise, memory, pid=index)
         steps.append(step)
-        if gate.running_has_reservation(step):
+        if records.running_has_reservation(step):
             reservations.append(fixture_reservation(index, promise))
     slots = () if reservations else (blocking_slot(NOW),)
     row: records.Waiter = {"pid": 1000, "start_time": "1000", "need": need, "since": NOW}

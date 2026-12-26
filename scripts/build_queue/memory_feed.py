@@ -95,9 +95,9 @@ from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, production_doc, staff, list_records
 from scripts.lib import (
-    agent_program, background_read, code_version, conf, journal_files, process_start, showrunner_state, waits,
+    agent_program, background_read, build_folders, code_version, conf, journal_files, process_start, showrunner_state, waits,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
@@ -117,7 +117,7 @@ if TYPE_CHECKING:
 # These function-level imports also belong to the fixed source list.
 FUNCTION_IMPORT_MODULES = (
     "scripts.buildlog.record", "scripts.buildlog.holds", "scripts.build_targets.target_config",
-    "scripts.production.production_doc", "scripts.build_hold.override_guard",
+    "scripts.build_hold.override_guard",
     "scripts.production.change_routing",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
@@ -373,7 +373,8 @@ def page_document(interval_seconds: float) -> str:
             .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
-    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    # The Kill dialog reads the outcome of its sent words after a reload.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}{page_frame.SENT_WORDS_SCRIPT}</script>'
     return page.replace('</head>', staff_names.script({}) + held_send + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 
@@ -1879,8 +1880,8 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
-# The land line serves only this repository (nate via the producer, Dec 12, List 2696: the hover names it).
-MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+# The hover names the repository of each merge group (List 2696).
+UNKNOWN_MERGE_REPOSITORY = "an unknown repository"
 
 
 class MergeTest(TypedDict):
@@ -2131,7 +2132,7 @@ def _merge_group_part(group: merge_group_record.GroupRecord, tested: int) -> Lit
 
 
 def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, list_records.ScannedListRow], *,
-                      waiting: bool) -> MergeGroup:
+                      waiting: bool, repository: str = UNKNOWN_MERGE_REPOSITORY) -> MergeGroup:
     """Show the current subset and the outcome of each member."""
     counts = group.counts
     active = set(group.active)
@@ -2156,7 +2157,7 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
     rounds, tests = _merge_tests(group, members, waiting=waiting)
     since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
     return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
-            "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
+            "units": len({member.row.unit for member in group.members}), "repository": repository, "now": "",
             "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
@@ -2182,11 +2183,31 @@ type _ArchiveVersion = tuple[int, int, int]
 
 
 class MergeArchive:
-    """Track archive changes between Builds refreshes."""
+    """Keep merge history and repository names between Builds refreshes."""
 
     def __init__(self) -> None:
         self._versions: dict[str, _ArchiveVersion] | None = None
         self._outcomes: dict[str, _MergeOutcomes] = {}
+        self._repositories: dict[staff.LiveDoc | staff.WrappedDoc, str] = {}
+
+    def repository_label(self, production: str, members: staff.StaffSnapshot) -> str:
+        """A production name can move to another document. Cache successful reads by document."""
+        try:
+            owner = staff.showrunner_owner(production, members)
+            doc = owner.doc
+            if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)):
+                return UNKNOWN_MERGE_REPOSITORY
+            if doc in self._repositories:
+                if doc.path.is_file() and os.access(doc.path, os.R_OK):
+                    return self._repositories[doc]
+                return UNKNOWN_MERGE_REPOSITORY
+            checkout = production_doc.read_production(owner).checkout
+            word = build_folders.repo_word(checkout)
+        except (production_doc.Refusal, OSError, ValueError):
+            return UNKNOWN_MERGE_REPOSITORY
+        label = "the tools in ~/.claude" if word == build_folders.TOOLS_REPOSITORY else word
+        self._repositories[doc] = label
+        return label
 
     def refresh(self) -> tuple[set[str], dict[str, _MergeOutcomes]]:
         folder = land_runs.state_dir() / "groups" / "done"
@@ -2674,7 +2695,11 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
     visible = {key: group for key, group in groups.items()
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
-    views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
+    repositories = {name: merge_archive.repository_label(name, members.members)
+                    for name in {group.pinned.production for group in visible.values()}}
+    views = {key: _merge_group_view(group, linked_items, waiting=key not in running,
+                                    repository=repositories[group.pinned.production])
+             for key, group in visible.items()}
     urgents: dict[str, str] = {}
     for key, group in visible.items():
         if key in claimed - running:
@@ -2771,6 +2796,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    program_memory: NotRequired[str]
     item: admission_records.ItemRecord
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
@@ -4796,7 +4822,7 @@ class OutsideQueueScan:
         self.children: dict[int, list[int]] = {}
         for pid, process in processes.items():
             self.children.setdefault(process.parent, []).append(pid)
-        sources = [source for step in inputs.running if gate.running_has_reservation(step)
+        sources = [source for step in inputs.running if admission_records.running_has_reservation(step)
                                 and isinstance(step.measured, admission_records.MeasuredMemory)
                                 and isinstance(source := step.measured.anonymous_source, admission_records.ScopeSource)]
         self.admitted_scopes = {source.directory for source in sources}
@@ -5436,7 +5462,7 @@ def build_tool_ram(running: Sequence[admission_records.RunningStep], queued_use:
     charged: set[int] = set()
     for step in running:
         memory = step.measured
-        if isinstance(memory, admission_records.MeasuredMemory) and gate.running_has_reservation(step):
+        if isinstance(memory, admission_records.MeasuredMemory) and admission_records.running_has_reservation(step):
             source = memory.anonymous_source
             if isinstance(source, admission_records.ScopeSource):
                 excluded.add(source.directory)
@@ -5504,7 +5530,7 @@ def queue_tool_ram(room: admission_records.MemoryRoom, inputs: admission_records
                    waiters: Sequence[admission_records.RankedWaiter]) -> BuildToolRam:
     """Read build tools with the queued charges from the same pass."""
     running = inputs.running
-    reserved = (step for step in running if gate.running_has_reservation(step))
+    reserved = (step for step in running if admission_records.running_has_reservation(step))
     steps = {gate.reservation_owner(reservation, step): (step, reservation)
              for step, reservation in zip(reserved, inputs.reservations, strict=True)}
     ci = gate.ci_readings(step.measured for step in running)
@@ -5834,7 +5860,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     by_owner: dict[str, tuple[admission_records.RunningStep, admission_records.Reservation]] = {}
     steps_by_owner: dict[str, list[admission_records.RunningStep]] = {}
     trace_reservations: program_memory_feed.ReservationsByOwner = {}
-    reserved_steps = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
+    reserved_steps = (entry for entry in explanation.running if admission_records.running_has_reservation(entry.step))
     reservations = tuple(zip(explanation.decided_from.reservations, reserved_steps, strict=True))
     for reservation, entry in reservations:
         owner = gate.reservation_owner(reservation, entry.step)
@@ -5851,7 +5877,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
     reserved = gib(sum(run.bytes for run in captured.runs))
-    trace_owners: list[str] = []
+    trace_owners: list[str | admission_records.RunningStep] = []
+    trace_rows: list[list[RunRow | MacBuildRow]] = []
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
@@ -5966,12 +5993,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_owners.append(hold.memory.owner)
-    if program_memory is not None:
-        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
-            try:
-                walk[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
-            except OSError as error:
-                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
+            trace_rows.append([walk[-1]])
     if step_cpu is not None:
         for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
@@ -6133,6 +6155,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
                 replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
+            if program_memory is not None and step.trace_id and not step.mac_placement:
+                trace_owners.append(step)
+                trace_rows.append([remote_row])
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
@@ -6382,6 +6407,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     else:
         with staff.supplied_snapshot(staff_display.members):
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
+        mac_charts: dict[str, list[RunRow | MacBuildRow]] = {}
         mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         call_ids = {build.pid: call_id for build in mac_reading.builds
                     if not kill_action.mac_ci(build) and build.gate_placement not in mac_steps
@@ -6414,10 +6440,25 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
+                if program_memory is not None and placed.trace_id and not kill_action.mac_ci(build):
+                    if placed.trace_id not in mac_charts:
+                        mac_charts[placed.trace_id] = []
+                        trace_owners.append(placed)
+                        trace_rows.append(mac_charts[placed.trace_id])
+                    mac_charts[placed.trace_id].append(mac_row)
                 merge_notes = step_merge_fields(placed)
                 if "merge_group" in merge_notes:
                     mac_row["merge_group"] = merge_notes["merge_group"]
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
+    if program_memory is not None:
+        for index, reservation_id, view in program_memory.views(
+                trace_owners, trace_reservations, explanation.now, host_name(), refreshed_at=memory_now):
+            try:
+                chart_path = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
+                for chart_row in trace_rows[index]:
+                    chart_row["program_memory"] = chart_path
+            except OSError as error:
+                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]

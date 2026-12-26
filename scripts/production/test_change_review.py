@@ -1426,6 +1426,17 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(GRID.how(), "Run `hana` in a natedev terminal. You see: The grid lines fade out farther away")
         self.assertEqual(Visible("A", "Type `x`:", "B").how(), "Type `x`: You see: B")
 
+    def test_a_row_with_no_merge_date_uses_its_verdict_date(self) -> None:
+        verdict_day = datetime(2026, 11, 20)
+        for merged, day, since in (("", "2026-11-20", verdict_day),
+                                   ("4ed9960e42 on main", "2026-11-20", verdict_day),
+                                   ("4ed9960e42 on main", "", None),
+                                   ("", "", None),
+                                   ("2026-11-18 4ed9960e42", "2026-11-20", datetime(2026, 11, 18))):
+            with self.subTest(merged=merged, day=day):
+                entry, = change_review.row_entries([{"#": "C1", "Merged": merged, "Date": day}])
+                self.assertEqual(entry.since, since)
+
 
 class ListTest(unittest.TestCase):
     path: Path = Path()

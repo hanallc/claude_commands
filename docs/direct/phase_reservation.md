@@ -233,7 +233,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    An overlap does not stop the worker, and both changes stay in the file. The hook records no claim and no order.
    The notice names the paths, the holder, its branch and its reservation. The worker sends this to the director.
    The director decides the order with item 2, or with `cargo-berth claim --reservation` for an active phase.
-   The next shell command checks these paths again, so the notice repeats until the order is recorded.
+   The next shell command checks these paths again.
+   The notice comes again only for a new holder or a holder that released the path and took it again.
    `berth.foreign_held_files` names the changed files that other work protects now.
    The hook also checks such a file when an earlier command checked it, so a file that other work takes later gives a notice.
    An older cargo-berth does not state this list. Then a file that the hook checked before gives no notice.

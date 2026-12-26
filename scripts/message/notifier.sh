@@ -609,6 +609,30 @@ ensure_refused_actions() {
   cmd_new "$name" --every 1 --run "${(q)PY} -m scripts.production.refused_actions scan" >/dev/null
 }
 
+courier_check_due() {
+  local state=${XDG_STATE_HOME:-$HOME/.local/state}
+  local record=$state/message/courier-unread.told
+  local -a told=() pending missing
+  if [[ -s $record ]]; then
+    told=( "${(@f)$(<"$record")}" )
+    pending=( "$state/cargo-courier/mailboxes"/*/pending/*.json(N.:t:r) )
+    missing=( ${told:|pending} )
+    (( ${#missing} )) && return 0
+  fi
+
+  # Use the same 15 minutes as courier_unread.py. Read only files with new IDs.
+  local mail content
+  for mail in "$state/cargo-courier/mailboxes"/staff-*/pending/*.json(N.mm+14); do
+    (( ${told[(Ie)$mail:t:r]} )) && continue
+    content=$(<"$mail") || continue
+    if [[ $content =~ '"reason"[[:space:]]*:[[:space:]]*"service_notice"' &&
+          $content =~ '"priority"[[:space:]]*:[[:space:]]*"urgent"' ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 cmd_tick() {
   local tick_fd dir name fired
   local -a deferred_runs
@@ -651,6 +675,9 @@ cmd_tick() {
     local -a queues=("${XDG_STATE_HOME:-$HOME/.local/state}/message/queue"/*.jsonl(N))
     if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
       launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"
+    fi
+    if courier_check_due; then
+      launch_job "courier-unread" "$PY" "${SEND:h}/courier_unread.py" || log_error "courier alert check failed"
     fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi

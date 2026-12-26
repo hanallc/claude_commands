@@ -3074,8 +3074,13 @@ def _reservation_claim_run(root: Path, reservation: str) -> str:
 
 
 def _reservation_claim_runs(root: Path, reservations: set[str]) -> dict[str, str]:
-    """Read the coordination runs for the named claims in one journal pass."""
-    runs: dict[str, str] = {}
+    return {key: _string(_object(claim.get("actor")).get("run"))
+            for key, claim in _reservation_claims(root, reservations).items()}
+
+
+def _reservation_claims(root: Path, reservations: set[str]) -> dict[str, dict[str, object]]:
+    """Read the named claims in one pass through the journal."""
+    claims: dict[str, dict[str, object]] = {}
     result = _git_common_directory(root)
     if result.returncode == 0 and result.stdout.strip():
         journal = Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE
@@ -3087,12 +3092,12 @@ def _reservation_claim_runs(root: Path, reservations: set[str]) -> dict[str, str
                         continue
                     reservation = _string(event.get("reservation_id"))
                     if reservation in reservations:
-                        runs[reservation] = _string(_object(event.get("actor")).get("run"))
-                        if len(runs) == len(reservations):
+                        claims[reservation] = event
+                        if len(claims) == len(reservations):
                             break
         except (OSError, ValueError):
             pass
-    return runs
+    return claims
 
 
 def _repair_target_scopes(root: Path, target: str) -> tuple[ReservedScope, ...]:
@@ -4140,6 +4145,31 @@ def _require_adhoc_head(root: Path, checkpoint: str) -> None:
         raise StateRefused(f"{root}: checkpoint {checkpoint} is not HEAD. Use --commit with HEAD {head}.")
 
 
+def _report_active_reservations(root: Path) -> None:
+    """Name each reservation that this session still holds active in this checkout. Raise OSError when the board is not readable."""
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        if board.ledger_missing:
+            return
+        raise OSError(board.reason)
+    active = [entry for entry in _reservations_held_in(root, board) if entry.lifecycle == ACTIVE]
+    if not active:
+        return
+    claims = _reservation_claims(root, {entry.reservation_id for entry in active})
+    caller = staff.caller_identity()
+    for entry in active:
+        reservation = entry.reservation_id
+        claim = claims.get(reservation, {})
+        session = _string(_object(claim.get("resolved_session")).get("session_id"))
+        if session and session != caller:
+            continue
+        files = ", ".join(scope.removeprefix("tree:").rstrip("/") + "/" if scope.startswith("tree:")
+                          else scope.removeprefix("file:") for scope in entry.scopes)
+        note = "" if session else " (its session is not known)"
+        command = f"cd {shlex.quote(str(root))} && {shlex.join(['cargo-berth', 'release', reservation])}"
+        print(f"reservation {reservation} stays active: {files}{note}. If its work is complete, run `{command}`.")
+
+
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
     """Release the unit's ad hoc work at the checkpoint in this checkout, and remove its folder."""
     def read_board(reservation: str) -> tuple[dict[str, object], str]:
@@ -4577,7 +4607,13 @@ def _run_command(argv: list[str]) -> int:
                 raise StateRefused(f"{repo}: Git cannot read the checkpoint checkout")
             reservation = release_adhoc_edit(Path(cast(str, args.session_dir)), root, cast(str, args.commit))
             if reservation:
-                print(f"ended the record of ad hoc reservation {reservation}")
+                print(f"ended the record of ad hoc reservation {reservation}", flush=True)
+            try:
+                _report_active_reservations(root)
+            except (OSError, ValueError, RecursionError) as fault:
+                # The release is complete, so a damaged board or journal changes no exit code.
+                reason = " ".join(str(fault).splitlines())
+                print(f"Cannot read which reservations stay active in {root}: {reason}", file=sys.stderr)
             return 0
         if command == "migrate-work-names":
             staff_file = cast(Path | None, args.staff_file)

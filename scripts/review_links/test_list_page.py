@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    change_move, followers, delivery_state, family_move, investigation, item_changes, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
@@ -1251,6 +1251,7 @@ class ListPageTests(ListPageFixture):
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
   if(action==='question') check(!row.hidden && chip.dataset.filterCount==='1','Ask question back keeps the item.');
+  check(reply.querySelector('[role=alert]').hidden && reply.querySelector('[data-save-wait]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -1262,11 +1263,17 @@ class ListPageTests(ListPageFixture):
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
+ const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
+ check(closed(),'The closed box says why.');
+ const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
+ check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();
  check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(wait.hidden && !wait.textContent,'The line goes away at a refusal.');
  check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
  check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
  field.value='Use dark blue.';
@@ -1275,6 +1282,11 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+ submit('answer-question',reply);
+ check(closed(),'Each wait says why the box is closed.');
+ finishPost({});
+ await waitForAction(()=>!reply.isConnected);
+ check(notice.hidden && wait.hidden && !wait.textContent,'The line goes away at the reply.');
 """, add_item=False, open_number=item.number)
 
     def browser_answer_sequence(self, steps: str) -> None:
@@ -1899,10 +1911,10 @@ class ListPageTests(ListPageFixture):
         record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
         closes: list[Future[list_records.ListItem]] = []
 
-        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
             owner_locked.set()
             self.assertTrue(action_waits.wait(TEST_HANG_GUARD_SECS))
-            record_verdicts(keeper, identity, reviews)
+            record_verdicts(keeper, identity, reviews, closer)
 
         @contextmanager
         def lock_for_the_action(root: Path) -> Generator[None]:
@@ -1934,6 +1946,7 @@ class ListPageTests(ListPageFixture):
         self.assertEqual({number: change_review.current_verdict(row).kind for number, row in rows.items()},
                          {"C5": change_review.ChangeVerdictKind.NONE}
                          | {f"C{number}": change_review.ChangeVerdictKind.WORKS for number in range(1, 5)})
+        self.assertEqual({review_events.decode(rows[f"C{number}"]["Review log"])[-1].who for number in range(1, 5)}, {"nate"})
         self.assertFalse(list_page.signed_tag_request(status.root, MORTY.id, shown.id)["change_read"])
 
     def test_studio_can_end_a_refusal_when_its_source_is_missing_or_moved(self) -> None:
@@ -3202,7 +3215,7 @@ const fixtureFetch=window.fetch;
 window.fetch=(path,options)=>{
  if(path!==location.pathname) return Promise.resolve(Response.json({}));
  pageReads.push(new Headers(options.headers).get('If-None-Match'));
- return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+ return Promise.resolve(new Response(REPLY,{status:STATUS,headers:{ETag:'W/"first"'}}));
 };
 </script>"""
         probe = r"""<script>
@@ -3211,13 +3224,19 @@ addEventListener('load',async()=>{
  for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
  await new Promise(resolve=>setTimeout(resolve,200));
  if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ for(let i=0;i<500 && document.querySelector('[data-studio-old]');i++) await new Promise(resolve=>setTimeout(resolve,20));
+ if(document.querySelector('[data-studio-old]')) failures.push('The page that the server confirms still has the old mark.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 });
 </script>"""
-        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+        same_page = json.dumps(current).replace("</", "<\\/")
+        for state, markup, reads, status, reply in (
+                ("old, not changed", old, 1, 304, "null"), ("old, sent again", old, 1, 200, same_page),
+                ("current", current, 0, 304, "null")):
             with self.subTest(page=state):
-                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
+                self.browser_actions(markup, setup.replace("STATUS", str(status)).replace("REPLY", reply),
+                                     probe.replace("EXPECTED", str(reads)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_browser_studio_keeps_words_after_another_session_closes_the_item(self) -> None:
@@ -4051,6 +4070,61 @@ addEventListener('load',async()=>{
             self.studio_wait("reason()===''")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_answer_leaves_the_box_only_with_proof(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        script = list_page.SCRIPT.replace('const savedStudioTop=', 'window.testTable=tableView;\nconst savedStudioTop=', 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ // An answer closes the row at the press. Each call opens the closed row.
+ window.card=()=>{
+  if(!row(1)) return;
+  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+  const detail=recordDetails(row(1));
+  return detail?.querySelector('[data-old-detail]') ? undefined : detail?.querySelector('[data-studio-question-card]');
+ };
+ window.reason=()=>card()?.querySelector('[data-send-status]')?.textContent;
+ window.box=()=>card()?.querySelector('[name=feedback]')?.value;
+ window.confirmed=reply=>Promise.resolve(Response.json({hold_state:'confirmed',...(reply && {reply})},
+  {headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ // The facts of the first reply prove the save.
+ window.reply=confirmed({answer:'',delivery_pending:false,words_saved:true});
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait("!document.sendActive() && box()==='' && reason()===''")
+            # An old line of the save log has no facts.
+            self.studio_review_check("window.reply=confirmed();await ask(1,questionCard,'Which totals?','answer');")
+            self.studio_wait(f"reason()==={json.dumps(page_frame.UNCONFIRMED_SAVE)} && box()==='Which totals?'")
+            # A failed read of the item adds these words to the reason.
+            self.studio_review_check("""
+ testTable.showActionResult(row(1),undefined,'Item 1',{kind:'failure',questionKey:card().dataset.studioQuestionCard,
+  message:reason()+' The item could not refresh.'});
+ settle();
+""")
+            self.studio_wait("reason()==='' && box()===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_unproved_tell_does_not_say_that_its_words_were_not_sent(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.add("Check the chart", number=1)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ window.words=()=>recordDetails(row(1))?.querySelector(itemForm)?.elements.words.value;
+ window.notes=()=>[...(recordDetails(row(1))?.querySelectorAll('[data-send-status]') ?? [])].map(status=>status.textContent);
+ window.reply=Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ await ask(1,itemForm,'Which totals?','tell');
+""")
+            self.studio_wait(f"!document.sendActive() && notes().includes({json.dumps(page_frame.UNCONFIRMED_SAVE)}) && "
+                             + "words()==='Which totals?'")
+            self.assertIs(self.studio_evaluate("document.body.innerText.includes('Your words were not sent.')"), False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_action_removes_only_its_words_from_the_box(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
         actions = ("read", "park-until-delivered", "unpark", "top")
@@ -4080,8 +4154,12 @@ addEventListener('load',async()=>{
    while(!box(typed)) await new Promise(resolve=>setTimeout(resolve,25));
    box(typed).value='Newer words.';box(typed).dispatchEvent(new Event('input',{bubbles:true}));
   }
-  // The page gets this reply when the reply of the server is lost.
-  return lost ? Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true}) : response;
+  if(!lost) return response;
+  // Another page reads and confirms the result before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  return request(address,{cache:'no-store'});
  };
 """)
 
@@ -8268,42 +8346,142 @@ window.fetch=()=>new Promise(resolve=>{
         pending = change_review.review_snapshot(page.review_list).pending
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
 
-    def test_change_picture_sweep_needs_the_whole_list(self) -> None:
-        root = self.root / "reviews"
-        kept, unused = registered_fixture_image(root), registered_fixture_image(root)
-        for image in (kept, unused):
-            os.utime(root / image_store.CHANGE_FOLDER / image, (1, 1))
-        item = self.add("Check the picture")
-        store = list_records.item_store(MORTY.id)
-        fields, body = store.read(item.id)
-        fields["record_details"] = json.dumps({"sdlc/C1": {"image": kept}})
-        store.write(item.id, fields, body)
-        broken = store.path(self.add("Read the second item").id)
-        original = broken.read_bytes()
-        for fault, state in (("missing root", self.root / "missing"), ("broken item", self.root / "state")):
-            with self.subTest(fault=fault), patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)}):
-                if fault == "broken item":
-                    _ = broken.write_text("Incomplete item")
-                with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 0)
-                self.assertIn("review-links sweep:", errors.getvalue())
-                self.assertTrue(image_store.change_image(root, unused))
-        _ = broken.write_bytes(original)
-        self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 1)
-        self.assertTrue(image_store.change_image(root, kept))
-        self.assertFalse(image_store.change_image(root, unused))
+    def picture_repository(self, main_message: str) -> Path:
+        repo = self.root / "pictures-repo"
+        repo.mkdir()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
+        _ = self.enterContext(patch.object(worktree_records, "main_checkout_for_word", return_value=repo))
+        for arguments in (("init", "-q", "-b", "main"), ("commit", "--allow-empty", "-qm", main_message),
+                          ("update-ref", "refs/remotes/origin/main", "HEAD")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        return repo
 
-    def test_change_picture_sweep_stops_during_the_list_read(self) -> None:
+    def test_unclaimed_change_images(self) -> None:
+        from scripts.review_links import images
+
         root = self.root / "reviews"
-        unused = registered_fixture_image(root)
-        os.utime(root / image_store.CHANGE_FOLDER / unused, (1, 1))
+        pictures = root / image_store.CHANGE_FOLDER
+        detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
+            registered_fixture_image(root) for _ in range(9))
+        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {unused}")
+        for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
+            os.utime(pictures / identity, (1, 1))
+        os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
+        (pictures / "aaaaaaaaaaaa").symlink_to(pictures / unused)
+        (pictures / "other").mkdir()
+        item = self.add(f"Read the picture {text}")
+        done = self.add("Check the closed picture")
+        _ = the_list.close(MORTY.id, done.id, "Done.", source="nate")
+        store = list_records.item_store(MORTY.id)
+        for entry, image in ((item, detail), (done, closed)):
+            fields, body = store.read(entry.id)
+            fields["record_details"] = json.dumps({"sdlc/C1": {"image": image}})
+            store.write(entry.id, fields, body)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(
+            f"## To review\n\n| # | Image |\n| --- | --- |\n| C1 | {pending} |\n\n"
+            + f"## Reviewed\n\n| # | Image | Item |\n| --- | --- | --- |\n"
+            + f"| C2 | {linked} | {item.id} |\n| C3 | {reviewed} | |\n")
+        outside_list, doc = self.root / "outside.md", self.root / "production.md"
+        _ = outside_list.write_text(f"## To review\n\n| # | Image |\n| --- | --- |\n| C4 | {outside} |\n")
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{outside_list}`\n")
+        future = self.root / "future.md"
+        _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
+        owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
+                  replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
+        for selection in ((unused,), (text, unused), (pending, outside, unused)):
+            with self.subTest(selection=selection):
+                found = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=selection)
+                self.assertEqual(found.folders, (pictures / unused,))
+        _ = self.add(f"Use picture {unused}")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 9 picture folders have no name and are older than 14 days"])
+
+        first, second, planned = (registered_fixture_image(root) for _ in range(3))
+        for identity in (first, second, planned):
+            os.utime(pictures / identity, (1, 1))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(text, planned))
+        self.assertEqual(selected.folders, (pictures / planned,))
+        message = (f"Work in progress\n\nChange-Review: First | Open | Read | item L1 | image {first}\n"
+                   f"Change-Review: Second | Open | Read | item L2 | image {second}")
+        for arguments in (("checkout", "-qb", "topic"), ("commit", "--allow-empty", "-qm", message),
+                          ("checkout", "-q", "main")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        plans = root / ".change-publication"
+        plans.mkdir()
+        _ = (plans / "pending.json").write_text(json.dumps({"image": planned}))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(first, second, planned))
+        self.assertEqual(selected.folders, ())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 12 picture folders have no name and are older than 14 days"])
+
+    def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
+        from scripts.review_links import images
+
+        item = list_records.item_store(MORTY.id).path(self.add("Check the picture").id)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(change_review.BODY)
+        pictures = self.root / "reviews" / image_store.CHANGE_FOLDER
+        pictures.mkdir()
+        repo = self.picture_repository("Start")
+        main = repo / ".git/refs/remotes/origin/main"
+        plan = pictures.parent / ".change-publication/pending.json"
+        plan.parent.mkdir()
+        _ = plan.write_text("{}")
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{listing}`\n")
+        owner = replace(OWNER, doc=staff.WrappedDoc(local_machine(), doc))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
+        state = self.root / "state"
+        for fault, path, replacement in (
+                ("unreadable repository", main, "none"), ("missing production document", doc, "none"),
+                ("unreadable saved plan", plan, "broken"),
+                ("missing List root", state, "none"), ("empty List", state, "folder"),
+                ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
+                ("no review list", listing, "none"), ("unreadable review list", listing, "broken"),
+                ("missing staff record", self.root / "staff.json", "none"),
+                ("missing picture folder", pictures, "none"), ("picture symlink", pictures, "link")):
+            with self.subTest(fault=fault):
+                saved = path.rename(self.root / "saved")
+                if replacement == "folder":
+                    path.mkdir()
+                elif replacement == "broken":
+                    _ = path.write_bytes(b"\xff")
+                elif replacement == "link":
+                    path.symlink_to(saved)
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    code = images.main(["unclaimed"])
+                with self.assertRaises((OSError, ValueError, change_review.ChangeReviewError)):
+                    _ = images.unclaimed_change_images(pictures.parent, NOW.timestamp(), folder_names=("abcd01234567",))
+                if replacement == "folder":
+                    path.rmdir()
+                elif replacement != "none":
+                    path.unlink()
+                _ = saved.rename(path)
+                self.assertEqual(code, 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                if path in (main, doc, plan):
+                    self.assertIn(str(repo if path == main else path), errors.getvalue())
+
+    def test_stop_interrupts_the_list_scan(self) -> None:
         _ = self.add("Read the first item")
         with self.assertRaises(list_records.IncompleteListScan):
             _ = list_records.scan_list_records(stopping=lambda: True)
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(serve.sweep_change_images(root, NOW.timestamp(), stopping=lambda: True), 0)
-        self.assertEqual(errors.getvalue(), "")
-        self.assertTrue(image_store.change_image(root, unused))
 
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())
@@ -8341,11 +8519,6 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The check passed.', page.production,
                                                 validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            folder = status.root / image_store.CHANGE_FOLDER / image
-            if folder.is_dir():
-                expired = (NOW - timedelta(days=20)).timestamp()
-                os.utime(folder, (expired, expired))
-            _ = serve.sweep_change_images(status.root, NOW.timestamp())
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>thumb(1,'works').getAttribute('aria-pressed')==='true','Works');
@@ -9380,16 +9553,25 @@ window.fetch=()=>new Promise(resolve=>{
     def test_only_mark_read_gives_works_to_the_linked_changes_of_a_question(self) -> None:
         answered = self.answered_list_question()
         store = list_records.item_store(MORTY.id)
-        for action, words, verdict in (("tell", "The menu is too wide.", change_review.ChangeVerdictKind.NONE),
-                                       ("read", "", change_review.ChangeVerdictKind.WORKS),
-                                       ("read", "The menu fits.", change_review.ChangeVerdictKind.WORKS)):
-            with self.subTest(action=action, words=words):
+        cases = (("tell", "The menu is too wide.", change_review.ChangeVerdictKind.NONE),
+                 ("read", "", change_review.ChangeVerdictKind.WORKS),
+                 ("read", "The menu fits.", change_review.ChangeVerdictKind.WORKS))
+        for route, (action, words, verdict) in product(list_settings.Route, cases):
+            with self.subTest(route=route, action=action, words=words):
+                routes = {list_settings.Family.CHANGES: list_settings.Route.SOURCE}
+                list_settings.write_routes(list_records.folder(MORTY.id), routes)
                 with store.locked():
                     the_list.save_item(store, answered)
-                _, page, status = self.linked_change_records(answered)
+                item, page, status = self.linked_change_records(answered)
+                if route is list_settings.Route.MOVED:
+                    # The item itself keeps the change and its verdict.
+                    details = change_move.read("sdlc/C1", page.review_list, item, staff.snapshot()).changes[0].details
+                    list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: route})
+                    for number in range(1, 6):
+                        _ = item_changes.save(page.review_list, item.id, f"Check the window {number}", details.copy(),
+                                              False, key=f"sdlc/C{number}")
                 item = list_records.load(MORTY.id, answered.id)
-                numbers = {key.partition("/")[2] for key in item.reviews}
-                self.assertTrue(numbers)
+                self.assertTrue(item.reviews)
                 _, fields = self.cut_question_form(item, status)
                 with (patch.object(change_review, "_commit"),
                       patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
@@ -9397,9 +9579,11 @@ window.fetch=()=>new Promise(resolve=>{
                         **fields, "action": action, "words": words, "until": ""}), status))
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
-                self.assertEqual({row["#"]: change_review.current_verdict(row).kind
-                                  for row in change_review.review_rows(page.review_list) if row["#"] in numbers},
-                                 dict.fromkeys(numbers, verdict))
+                rows = {"sdlc/" + row["#"]: row for row in change_review.review_rows(page.review_list)}
+                if route is list_settings.Route.MOVED:
+                    rows = {key: item_changes.cells(saved, key) for key in item.reviews}
+                self.assertEqual({key: change_review.current_verdict(rows[key]).kind for key in item.reviews},
+                                 dict.fromkeys(item.reviews, verdict))
 
     def test_a_later_reply_reopens_a_read_question(self) -> None:
         for item in (self.answered_team_question(), self.answered_list_question()):

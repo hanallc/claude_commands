@@ -45,7 +45,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.review_links import (
     answer_sources, change_browser, change_page, question_record, for_you, page_frame, review_items, review_page, review_link,
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
-    review_later, review_submissions,
+    review_later, review_submissions, staff_names,
 )
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
@@ -1945,14 +1945,18 @@ function installCardTransport(view){
    if(options?.method==='POST') return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
    if(url==='/send-hold/'+hold){
     resultRead=true;
+    await until(()=>!row(key),'The row did not leave the page.');
+    await nextFrame(3);
     return Response.json({reason:'This send was undone.',hold_state:'undone'},{status:404,headers:{'X-Send-Hold-Outcome':'undone'}});
    }
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>resultRead && entry(key) && !currentForm(key)?.querySelector('[value="read"]')?.disabled,'Undo did not finish.');
-  check(filings.length===0 && noAlert() && currentForm(key)?.elements.feedback.value===words,
-   'A confirmed Undo keeps the words without a save failure or Bug report.');
+  await until(()=>resultRead && entry(key) && currentForm(key)?.querySelector('[value="read"]')?.disabled===false,
+   'Undo did not finish.');
+  check(filings.length===0,'A confirmed Undo files no Bug report.');
+  check(noAlert(),'A confirmed Undo shows no save failure alert.');
+  check(currentForm(key).elements.feedback.value===words,'A confirmed Undo restores the feedback words.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -2808,6 +2812,53 @@ function installCardTransport(view){
         self.assertEqual(detail.count(html.escape(item.title)), 1)
         self.assertNotIn('<h3>Item</h3>', detail)
         self.assertIn(html.escape(investigation_record.answer), detail)
+
+    def change_with_dates(self, merged: str, day: str, verdict: str = 'works') -> review_items.ReviewItem:
+        item = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
+        source = item.source
+        assert isinstance(source, review_items.ChangeSource)
+        row = {**source.row, 'Merged': merged, 'Date': day, 'Verdict': verdict}
+        return review_items.change_item(source.path, row, source.assignment, staff.snapshot(), item.queue,
+                                        source.path, source.slots, zone=user_zone())
+
+    def linked_card(self, item: review_items.ReviewItem) -> str:
+        snapshot = review_page.build_snapshot(self.root)
+        assets: dict[str, str] = {}
+        review_page.retain_asset(item, assets)
+        keeper = self.fixture.unit.id
+        return review_page.details(item, review_page.ReviewBodyInputs(
+            snapshot.browser, snapshot.members, snapshot.words_rows, assets, snapshot.zone, snapshot.names,
+            linked_change=change_page.LinkedChange(keeper, 'L1', keeper, keeper)))
+
+    def test_a_change_date_is_its_merge_date_or_its_verdict_date(self) -> None:
+        for merged, day in (('', 20), ('4ed9960e42 on main', 20), ('2026-11-18 4ed9960e42', 18)):
+            with self.subTest(merged=merged):
+                item = self.change_with_dates(merged, '2026-11-20')
+                self.assertEqual(item.times.filed, datetime(2026, 11, day, tzinfo=user_zone()))
+                self.assertEqual(item.undated_log, ())
+                for card in (self.card_details(item), self.linked_card(item)):
+                    self.assertIn(f'Nov {day} 00:00</time>', card)
+                    self.assertNotIn('1970', card)
+
+    def test_a_change_with_no_date_shows_no_date_and_no_age(self) -> None:
+        for verdict in ('works', ''):
+            with self.subTest(verdict=verdict):
+                item = self.change_with_dates('4ed9960e42 on main', '', verdict)
+                absent = review_items.NoReviewDate.ABSENT
+                self.assertEqual(item.times, review_items.ReviewTimes(absent, absent))
+                self.assertEqual(item.log, ())
+                members = staff.snapshot()
+                entry = review_page.card_entry(item, members, staff_names.StaffNames(members), user_zone())
+                self.assertEqual((entry['filed'], entry['updated']), (0, ''))
+                for card in (self.card_details(item), self.linked_card(item)):
+                    self.assertIn('Filed for your check', card)
+                    for text in ('1970', 'Jan 01', '<time'):
+                        self.assertNotIn(text, card)
+
+    def test_a_waiting_change_with_no_date_stays_before_a_dated_change(self) -> None:
+        undated = self.change_with_dates('4ed9960e42 on main', '', '')
+        dated = replace(self.change_with_dates('2026-11-18 4ed9960e42', '', ''), key='dated', queue_key='dated')
+        self.assertEqual(review_items.ordered([dated, undated], None, user_zone()), [undated, dated])
 
     def test_change_shows_its_title_once_when_the_proof_contains_it(self) -> None:
         item = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
@@ -4592,6 +4643,7 @@ function installCardTransport(view){
             original = review_page.build_snapshot(self.root)
         filed = original.records[proposal].times.filed
         report_filed = original.records[key].times.filed
+        assert isinstance(filed, datetime) and isinstance(report_filed, datetime)
         with patch.object(review_page, 'user_zone', side_effect=ValueError('Invalid live zone')):
             self.assertIn(filed.astimezone(ZoneInfo('UTC')).strftime('%b %d %H:%M').encode(), retained_body(original, proposal))
             self.assertIn(report_filed.astimezone(ZoneInfo('UTC')).strftime('%b %d %H:%M').encode(), retained_body(original, key))
@@ -4600,7 +4652,9 @@ function installCardTransport(view){
         self.assertNotEqual(updated.version, original.version)
         self.assertIn(filed.astimezone(ZoneInfo('Asia/Tokyo')).strftime('%b %d %H:%M').encode(), retained_body(updated, proposal))
         self.assertIn(report_filed.astimezone(ZoneInfo('Asia/Tokyo')).strftime('%b %d %H:%M').encode(), retained_body(updated, key))
-        self.assertEqual(updated.records[proposal].times.filed.replace(tzinfo=None), filed.replace(tzinfo=None))
+        updated_filed = updated.records[proposal].times.filed
+        assert isinstance(updated_filed, datetime)
+        self.assertEqual(updated_filed.replace(tzinfo=None), filed.replace(tzinfo=None))
 
     def test_snapshot_keeps_good_cards_and_opens_bad_cards_with_an_error(self) -> None:
         proposal, _ = self.decisions()

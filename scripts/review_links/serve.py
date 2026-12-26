@@ -1986,9 +1986,9 @@ def reap_children_from_previous_image() -> None:
 
 
 def sweep_snapshots(root: Path, now: float, *, stopping: Callable[[], bool] = lambda: False) -> int:
-    """Expire flat snapshots and legacy session snapshots without following symlinks."""
+    """Expire flat snapshots and legacy session snapshots without following symlinks. Keep each change picture."""
     retention = conf.read("review_links").number("snapshot_retention_seconds")
-    removed = sweep_change_images(root, now, stopping=stopping)
+    removed = 0
     if not root.exists():
         return removed
     try:
@@ -2026,68 +2026,6 @@ def sweep_snapshots(root: Path, now: float, *, stopping: Callable[[], bool] = la
                 continue
             except OSError as error:
                 print(f"review-links sweep: {folder}: {error}", file=sys.stderr)
-    return removed
-
-
-@item_changes.session
-def claimed_change_images(stopping: Callable[[], bool]) -> set[str]:
-    """Name each picture of a pending row, a linked reviewed row or a List item."""
-    def read_list() -> dict[str, list_records.ScannedListRow]:
-        return {f"{row.keeper}/{row.item.id}": row
-                for row in list_records.scan_list_records(require_root=True, stopping=stopping)}
-
-    claimed: set[str] = set()
-    for record in list_records.read_kept_items(read_list).values():
-        for details in record.item.record_details.values():
-            if isinstance(image := details.get("image"), str):
-                claimed.add(image)
-    for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md"):
-        snapshot = change_review.review_snapshot(path)
-        claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.pending)
-        claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.reviewed if row.get(change_review.ITEM))
-    return claimed
-
-
-def sweep_change_images(root: Path, now: float, *, stopping: Callable[[], bool] = lambda: False) -> int:
-    """Remove the old pictures that claimed_change_images does not name."""
-    folder = root / image_store.CHANGE_FOLDER
-    if folder.is_symlink() or not folder.is_dir():
-        return 0
-    removed = 0
-    try:
-        retention = conf.read("review_links").number("change_image_unclaimed_days") * 86400
-        unclaimed: set[str] = set()
-        for entry in folder.iterdir():
-            try:
-                if (image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir()
-                        and entry.stat().st_mtime < now - retention):
-                    unclaimed.add(entry.name)
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                print(f"review-links sweep: {entry}: {error}", file=sys.stderr)
-        # The first read of the List can be slow, so it does not hold the image lock that a save of a change row needs.
-        if unclaimed:
-            unclaimed -= claimed_change_images(stopping)
-        if not unclaimed or stopping():
-            return 0
-        # A save checks its picture and writes its row under this lock. The second read sees each earlier save,
-        # and a later save finds that the picture is gone. The read decodes only the items that changed.
-        with change_review.image_reference_lock():
-            for identity in sorted(unclaimed - claimed_change_images(stopping)):
-                if stopping():
-                    break
-                try:
-                    image_store.remove_change(root, identity)
-                    removed += 1
-                except FileNotFoundError:
-                    continue
-                except OSError as error:
-                    print(f"review-links sweep: {folder / identity}: {error}", file=sys.stderr)
-    # A ValueError is a List, a review list or a config that the sweep cannot read. The snapshots still expire.
-    except (OSError, ValueError, change_review.ChangeReviewError) as error:
-        if not stopping():
-            print(f"review-links sweep: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return removed
 
 
@@ -7819,7 +7757,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.held_response(held["hold"], result)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(held["hold"])
         elif not stopped:
             self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         elif self.accepts_html_without_metadata():
@@ -7982,7 +7920,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if review_attempt:
                                 review_attempt = send_hold.action_id(key)
                         if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                            self.confirmed_reply()
+                            self.confirmed_reply(key)
                             return
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
@@ -8010,8 +7948,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
-    def confirmed_reply(self) -> None:
-        self.json_response(404 if self.command == "GET" else 200, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+    def confirmed_reply(self, hold_id: str) -> None:
+        """Say that a page read the result. Add `reply` only if the facts of that result prove the save."""
+        server = cast(ReviewLinksServer, self.server)
+        fields: dict[str, object] = {"hold_state": "confirmed"}
+        facts = server.send_holds.confirmed_facts(hold_id)
+        if facts is not None and facts.get("review_save_record") is True:
+            try:
+                receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+            except (OSError, ValueError) as error:
+                print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
+                receipt = ReviewSaveAttemptState.UNKNOWN
+            facts = ({**{name: value for name, value in facts.items() if name != "review_save_record"}, **receipt.reply_fields()}
+                     if isinstance(receipt, SavedReviewAttempt) else None)
+        if facts is not None:
+            # A page that needs more than these facts reads the item again.
+            details: dict[str, object] = {} if "words_saved" in facts else {"detail_unavailable": True}
+            fields["reply"] = {"answer": "", "delivery_pending": False, **details, **facts}
+        self.json_response(404 if self.command == "GET" else 200, fields, hold_outcome="confirmed")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
@@ -8048,7 +8002,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 saved = {**saved, "save_applied": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING, fault=fault)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(hold_id)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
@@ -8064,6 +8018,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def held_response(self, hold_id: str, result: send_hold.HeldResponse) -> None:
         """Give the page the response of a released send."""
         server = cast(ReviewLinksServer, self.server)
+        if result.body == send_hold.CONFIRMED_BODY:
+            self.json_response(result.status, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+            return
         if result.body.startswith(b'{"review_save_record": true'):
             fields = cast(dict[str, object], json.loads(result.body))
             if fields.pop('review_save_record', False) is True:
@@ -8103,7 +8060,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fault = save_fault.of(sys.exception())
         if hold is send_hold.HoldHeader.HELD and isinstance(key := fields.get("hold"), str):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                self.confirmed_reply()
+                self.confirmed_reply(key)
                 return
         if hold is None:
             fields = self.save_answer_read(status, fields)
@@ -8349,7 +8306,7 @@ class StudioSendHolds(send_hold.Holds):
             if not send_hold.valid_hold_id(path.stem):
                 continue
             saved = self._saved(path)
-            if (saved is not send_hold.BadFile.UNREADABLE and saved["state"] == "released"
+            if (not isinstance(saved, send_hold.NoHold) and saved["state"] == "released"
                     and saved["status"] == LEGACY_INTERRUPTED_RESULT.status
                     and self.result(path.stem, wait=0) == LEGACY_INTERRUPTED_RESULT):
                 _ = self._record_outcome(path.stem, LEGACY_INTERRUPTED_RESULT)
@@ -8531,8 +8488,10 @@ class MacSendHolds(StudioSendHolds):
         except ValueError:
             answer = None
         if fields.get("x-send-hold-outcome") == "confirmed":
-            # A page of natedev already read this result. The press is saved.
+            # A page of natedev already read this result, so this is no refusal. Only its facts prove the save.
             status = 200
+            answer = cast(dict[str, object], answer).get("reply") if isinstance(answer, dict) else None
+            body = json.dumps(answer).encode() if isinstance(answer, dict) else send_hold.CONFIRMED_BODY
         # The hold address answers without the X-Save-Kept header.
         kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
         result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept,
@@ -8585,10 +8544,12 @@ class FixtureSendHolds(StudioSendHolds):
         with self._lock:
             other = self._undo_writes.get(hold_id)
             write: Future[send_hold.UndoResult] | None = None
-            if other is None and (timer := self._timers.pop(hold_id, None)) is not None:
+            saved = self._active.get(hold_id)
+            if (other is None and saved is not None and saved["state"] == "pending"
+                    and (timer := self._timers.pop(hold_id, None)) is not None):
                 if timer.finished.is_set():
                     # An early release already canceled the timer. Preserve its time if Undo fails.
-                    self._active[hold_id]["due"] = time.time()
+                    saved["due"] = time.time()
                 timer.cancel()
                 write = Future()
                 self._undo_writes[hold_id] = write
@@ -9219,7 +9180,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self._pending_action_words.add(path)
 
     def check_review_words(self) -> None:
-        """A List stop starts the time limit of each open save and each missing picture again."""
+        """A List stop starts the time limit of each open save, missing picture and damaged file again."""
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
                 receipt_alert.check_saves(self.send_holds, stopped=True)
@@ -9910,7 +9871,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 review_words_pending = bool(self._unapplied_retries or self._pending_action_words)
             if ((review_words_pending or self.delivery_status.has_first_messages()
                  or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves()
-                 or self.send_holds.picture_waits())
+                 or self.send_holds.picture_waits() or self.send_holds.damaged_files())
                     and (self.review_words_recovery is None or not self.review_words_recovery.is_alive())):
                 self.review_words_recovery = self.start_recovery_thread("Review words recovery", self.check_review_words)
 

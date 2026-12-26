@@ -62,13 +62,10 @@ def record_courier_prompt(prompt: SubmittedPrompt, at: datetime) -> None:
     if not prompt.typed:
         return
     try:
-        from scripts.lib import conf
+        from scripts.lib import time_limit
         from scripts.production import courier_index
 
-        with conf.diagnostics(report=False):
-            program = courier_index.find_courier()
-        from scripts.lib import time_limit
-
+        program = courier_index.find_courier()
         _ = time_limit.run(time.monotonic() + COURIER_PROMPT_SECONDS, 0, [
             program, "prompt", "record", "--native", f"session:{prompt.session}",
             "--at", at.isoformat().replace("+00:00", "Z")], output=time_limit.CommandOutput.DISCARD)

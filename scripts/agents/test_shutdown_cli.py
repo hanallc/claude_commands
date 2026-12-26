@@ -688,8 +688,8 @@ class NamedModelCommandTests(StaffTestCase):
         registry = write_registry(self.root / "models.conf", {"roles": {"producer": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            for role, selector, flags in (("astra-designer", "fixture-i1716-design-5", []),
-                                          ("astra-reviewer", "fixture-i1716-review-5", ["--dry-run"])):
+            for role, selector, flags in (("designer", "fixture-i1716-design-5", []),
+                                          ("reviewer", "fixture-i1716-review-5", ["--dry-run"])):
                 with self.subTest(role=role, selector=selector), redirect_stderr(io.StringIO()) as errors:
                     status = shutdown.main(["set-model", role, "opus", "high", "--member", selector, *flags])
                     self.assertEqual(status, 2)

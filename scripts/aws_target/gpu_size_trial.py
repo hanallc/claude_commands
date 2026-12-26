@@ -4841,15 +4841,16 @@ class GpuTrialWorker:
         if isinstance(sidecar, NoGpuProgressSidecar):
             return True
         published = True
+        # The trace reader uses the new memory timestamp to read the counter.
+        if isinstance(progress.counter, progress_profile.ProgressCounter):
+            try:
+                progress_profile.publish_counter(sidecar, progress.counter)
+            except OSError:
+                published = False
         if isinstance(progress.ram_used, int):
             try:
                 remote_use.publish(sidecar, remote_use.RemoteUse(self.gates.size_vcpus or remote_use.UnknownVcpus(),
                     progress.ram_used, remote_use.PidNotReported(), self.gates.clock(), region=region))
-            except OSError:
-                published = False
-        if isinstance(progress.counter, progress_profile.ProgressCounter):
-            try:
-                progress_profile.publish_counter(sidecar, progress.counter)
             except OSError:
                 published = False
         return published

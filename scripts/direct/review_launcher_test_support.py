@@ -142,7 +142,7 @@ class ReviewLauncherFixture(LauncherFixture):
             (
                 "unit_progress_interval_seconds=180",
                 "unit_compact_above_tokens=100000",
-                "routing_from_round=4", "astra_after_failed_fixes=2",
+                "routing_from_round=4", "review_after_failed_fixes=2",
                 "",
             ), MODELS_REGISTRY,
         )

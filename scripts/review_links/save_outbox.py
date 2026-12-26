@@ -2,6 +2,8 @@
 
 from scripts.review_links import save_fault, send_hold
 
+UNCONFIRMED_SAVE = "The server did not confirm the save."
+
 SCRIPT = r'''window.saveOutbox || (() => {
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
@@ -137,6 +139,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sendPictures(entry){
   entry.confirmed=true;
   update(entry);
+  // The words arrived, so the press does not wait now.
+  changed();
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
@@ -401,6 +405,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    else if(entry.leftAt && !document.hidden && window===window.top && !active.has(event.key)) void send(entry);
   }catch{}
  });
+ function finalReply(entry){return entry.final || read(entry.key)?.final || replies.get(entry.key);}
  // A window that closes writes to its entries. A visible window then continues their retries with the same request IDs.
  addEventListener('pagehide',()=>{
   for(const entry of active.values()){
@@ -409,15 +414,27 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }
  });
  function saved(entry){
-  const reply=entry.final || read(entry.key)?.final || replies.get(entry.key);
-  return reply ? new Response(reply.body,reply) :
-   Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  const reply=finalReply(entry);
+  // Without a reply, nothing proves that the server has the words. The page keeps them.
+  return reply ? new Response(reply.body,reply) : Response.json({reason:UNCONFIRMED_SAVE},{status:503});
  }
  // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
- function storeRefusal(entry){
+ function storeRefusal(entry,reply){
   const stored=read(entry.key);
-  if(!entry.stored || !stored || stored===unavailable || stored.final) return;
-  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:entry.final}));}catch{}
+  if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
+  const save=reply=>localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply}));
+  try{save(reply);}
+  catch{
+   // The browser store is full. The refusal takes the space of its press, which is larger.
+   try{
+    localStorage.removeItem(entry.key);
+    save({...reply,headers:reply.headers.filter(([name])=>name.toLowerCase()==='content-type')});
+   }catch{write(entry);}
+  }
+ }
+ async function replyFields(response){
+  return {status:response.status,headers:[...response.headers],
+   body:response.body===null ? null : await response.clone().text()};
  }
  function takeRefusals(path){
   let keys;
@@ -432,15 +449,22 @@ SCRIPT = r'''window.saveOutbox || (() => {
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
   if(outcome==='confirmed'){
-   mark(entry);
-   const reply=saved(entry);
-   if(!entry.pictures?.length) remove(entry);
-   else{
-    entry.accepted=true;
-    entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
-    void confirm(entry);
+   const proof=!finalReply(entry) && (await response.clone().json()).reply;
+   if(!proof){
+    mark(entry);
+    const reply=saved(entry);
+    // Nothing proves the save, so a page that did not wait for this reply gets the words back.
+    if(!finalReply(entry)) storeRefusal(entry,await replyFields(reply));
+    if(!entry.pictures?.length) remove(entry);
+    else{
+     entry.accepted=true;
+     entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
+     void confirm(entry);
+    }
+    return reply;
    }
-   return reply;
+   // The server proves the save, so this is the final reply of the press.
+   response=Response.json(proof);
   }
   entry.accepted=response.ok;
   const returned=!response.ok && returnPictures(entry);
@@ -454,10 +478,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
    return response;
   }
   entry.delay=Math.max(0,Date.now()-entry.pressedAt);
-  entry.final={status:response.status,headers:[...response.headers],
-   body:response.body===null ? null : await response.clone().text()};
+  entry.final=await replyFields(response);
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(!response.ok && outcome!=='undone') storeRefusal(entry,entry.final);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -625,4 +648,5 @@ SCRIPT = r'''window.saveOutbox || (() => {
  else resume();
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
-    "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER))
+    "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
+    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE))

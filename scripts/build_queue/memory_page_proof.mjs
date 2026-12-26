@@ -1320,6 +1320,28 @@ try {
   const outageView = killCellProof?.includes('S3') ? execFileSync(process.env.PYTHON || 'python3', ['-c',
     'from scripts.review_links.browser_test_support import outage_view_script; print(outage_view_script())'],
     {cwd:repo, encoding:'utf8'}) : '';
+  // The contrast ratio of a text or an outline on its background, as a page function.
+  const contrastRatio = `(foreground, background, opacity = 1) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const pixel = canvas.getContext('2d', {willReadFrequently:true});
+    const luminance = () => {
+      const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
+      const linear = channels.map(value => {
+        const s = value / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    };
+    pixel.fillStyle = background;
+    pixel.fillRect(0, 0, 1, 1);
+    const second = luminance();
+    pixel.fillStyle = foreground;
+    pixel.globalAlpha = opacity;
+    pixel.fillRect(0, 0, 1, 1);
+    const first = luminance();
+    return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+  }`;
   const killMessage = (step, pid) => `nate killed your run "${step}" (pid ${pid}) from the Builds page at ${killTime}.`;
   const killWarning = name => `The run stops at once and its work is lost. This message goes to ${name}:`;
   const killWordsLabel = 'Your own words, added to the message (optional)';
@@ -1606,10 +1628,10 @@ try {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
+    let debuggerError;
     try {
       let targetId;
       let ws;
-      let debuggerError;
       // Set when the proof tab is attached; the stop reads the page state through it.
       let readPageState;
       const pending = new Map();
@@ -1977,27 +1999,6 @@ try {
             machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
             progress:{kind:'NoProgress'}};
           const card = `document.querySelector('.running-card')`;
-          const contrast = `(foreground, background, opacity = 1) => {
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 1;
-            const pixel = canvas.getContext('2d', {willReadFrequently:true});
-            const luminance = () => {
-              const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
-              const linear = channels.map(value => {
-                const s = value / 255;
-                return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-              });
-              return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-            };
-            pixel.fillStyle = background;
-            pixel.fillRect(0, 0, 1, 1);
-            const second = luminance();
-            pixel.fillStyle = foreground;
-            pixel.globalAlpha = opacity;
-            pixel.fillRect(0, 0, 1, 1);
-            const first = luminance();
-            return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-          }`;
           const capHeight = `selector => {
             const style = getComputedStyle(document.querySelector(selector));
             const canvas = document.createElement('canvas').getContext('2d');
@@ -2026,7 +2027,7 @@ try {
             [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
           assert.deepEqual(testing, [true, true]);
           const metrics = await evaluate(`(() => {
-            const ratio = ${contrast};
+            const ratio = ${contrastRatio};
             const color = getComputedStyle(${card}).backgroundColor;
             const add = getComputedStyle(document.querySelector('.row-add'));
             const machine = getComputedStyle(document.querySelector('.walk-table .machine-icon.run'));
@@ -2055,7 +2056,7 @@ try {
             const tip = document.querySelector('#tip');
             const box = tip.getBoundingClientRect(), rows = runningRowBounds('row:' + ${JSON.stringify(gpu.key)});
             const machine = tip.querySelector('.machine[data-machine="hana-gpu"]:not(.machine-icon)');
-            const machineContrast = (${contrast})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
+            const machineContrast = (${contrastRatio})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
             return {title:tip.querySelector('dt.title')?.textContent, visible:tip.classList.contains('on'),
               clear:box.bottom <= rows.top || box.top >= rows.bottom || box.right <= rows.left || box.left >= rows.right,
               machineContrast};
@@ -2499,28 +2500,117 @@ try {
                 return;
               }
               if (row === 'R') {
-                // The browser stores the Kill, and the server refuses it. The next dialog shows the words again.
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
+                // Each reload reads the stored words. R1 refuses the Kill; R2 gives no reply before a reload; R3 accepts the Kill.
+                const words = 'Use the next slot.';
+                const openWords = run => evaluate(`(() => {
+                  document.querySelector('td[data-kill-ref="${run}"] .kill-run').click();
+                  return document.querySelector('#kill-words').value;
+                })()`);
+                const cancel = () => evaluate(`document.querySelector('#kill-cancel').click()`);
+                const shownWords = async run => {
+                  const shown = await openWords(run);
+                  await cancel();
+                  return shown;
+                };
+                const reload = async () => {
+                  await navigate('memory_live.html');
+                  await read();
+                };
+                const type = text => evaluate(`(() => {
+                  const box = document.querySelector('#kill-words');
+                  box.value = '${text}';
+                  box.dispatchEvent(new Event('input', {bubbles:true}));
+                })()`);
+                await openWords(killRef);
+                await type(words);
+                if (column === '1') {
+                  // Each restore records the run of the box that gets the pictures.
+                  await evaluate(`(() => {
+                    window.pictureRuns = [];
+                    window.selectPastedPictures = () => () => ({restore:() => pictureRuns.push(killWordsRun)});
+                    window.stagePastedPictures = (id, selection) => { window.returnPictures = selection().restore; };
+                  })()`);
+                }
+                if (column === '2') {
+                  await cancel();
+                  await reload();
+                  assert.equal(await openWords(killRef), words, 'A reload keeps the words that are not sent.');
+                }
                 const started = new Promise(resolve => server.once('kill-post', resolve));
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
                 assert.equal(await evaluate(`document.querySelector('#kill-dialog').open`), false, name);
-                killPostReply(refusal);
-                await evaluate('window.killSubmit');
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                assert.deepEqual(await evaluate(`[document.querySelector('#kill-words').value,
-                  document.querySelector('#kill-words').readOnly]`), ['Use the next slot.', false], name);
+                assert.equal(await evaluate(`document.querySelector('#kill-closed').hidden`), true, 'A stored Kill shows no reason.');
+                if (column === '2') {
+                  const firstReply = killPostReply;
+                  const again = new Promise(resolve => server.once('kill-post', resolve));
+                  await reload();
+                  await again;
+                  firstReply(stoppingResult);
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a Kill with no reply.');
+                  await openWords(killRef);
+                  await type('Newer words.');
+                  await cancel();
+                  killPostReply(stoppingResult);
+                  await evaluate(`new Promise(resolve => {
+                    const look = () => sentKillWords.length ? setTimeout(look, 20) : resolve(true);
+                    look();
+                  })`);
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'An accepted Kill keeps newer words.');
+                  await reload();
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'A reload keeps the newer words.');
+                  return;
+                } else {
+                  killPostReply(column === '1' ? refusal : stoppingResult);
+                  await evaluate('window.killSubmit');
+                }
+                if (column === '1') {
+                  assert.equal(await openWords(killRef), words, name);
+                  assert.equal(await evaluate(`document.querySelector('#kill-words').readOnly`), false, name);
+                  await cancel();
+                  await shownWords(outsideRef);
+                  await evaluate('returnPictures()');
+                  assert.deepEqual(await evaluate('pictureRuns'), [], 'The box of another run gets no pictures.');
+                  await openWords(killRef);
+                  assert.deepEqual(await evaluate('[...new Set(pictureRuns)]'), [killRef], 'The next dialog of the run gets its pictures.');
+                  await cancel();
+                  await reload();
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a refused Kill.');
+                  // An upload that ends after Cancel gives an input event to the closed box.
+                  await type(words + ' With a picture.');
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'The closed box keeps a late picture.');
+                  await reload();
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'A reload keeps the late picture.');
+                  assert.equal(await shownWords(outsideRef), '', 'The dialog of another run shows no words.');
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'The words stay with their run.');
+                  return;
+                }
+                // The page that sent the Kill shows no Kill button for the run now. A reload shows the button again.
+                await reload();
+                assert.equal(await shownWords(killRef), '', 'A reload shows no words of an accepted Kill.');
+                assert.equal(await evaluate(`sessionStorage.getItem('kill-words:' + location.pathname)`), null, name);
                 return;
               }
               if (row === 'S') {
                 // The browser stores no copy. S1 refuses the Kill; S2 accepts it; S3 loses each reply, and then refuses it.
                 await evaluate(`Storage.prototype.setItem = () => {throw new DOMException('Full', 'QuotaExceededError');}`);
+                // In this low window, the bottom of the dialog is at its limit before the reason makes the dialog taller.
+                const bottomSpace = () => evaluate(`innerHeight - document.querySelector('#kill-dialog').getBoundingClientRect().bottom`);
+                const setHeight = height => call('Emulation.setDeviceMetricsOverride', {width:1600,height,deviceScaleFactor:1,mobile:false});
                 await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                const dialogHeight = await evaluate(`document.querySelector('#kill-dialog').offsetHeight`);
+                await evaluate(`document.querySelector('#kill-cancel').click()`);
+                await setHeight(dialogHeight + 120);
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                const openSpace = await bottomSpace();
                 await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
                 const dialog = () => evaluate(`[document.querySelector('#kill-dialog').open,
                   document.querySelector('#kill-words').value, document.querySelector('#kill-words').readOnly,
                   document.querySelector('#kill-cancel').disabled, document.querySelector('#kill-submit').disabled]`);
+                const closedReason = () => evaluate(`(() => {
+                  const status = document.querySelector('#kill-closed');
+                  return status.hidden ? '' : status.textContent;
+                })()`);
                 const escape = async () => {
                   for (const type of ['keyDown', 'keyUp']) {
                     await call('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
@@ -2568,8 +2658,16 @@ try {
                 }
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
+                assert.equal(await closedReason(), 'Sending your words. Keep this page open.', name);
+                assert.ok(await evaluate(`[...document.querySelectorAll('.kill-buttons button')]
+                  .every(button => Number(getComputedStyle(button).opacity) < 1)`), 'The buttons look off.');
+                const waitSpace = await bottomSpace();
+                await setHeight(1200);
+                assert.ok(Math.abs(openSpace - 12) < 1, `The dialog opens at the bottom limit: ${openSpace}`);
+                assert.ok(waitSpace > 11, `The buttons stay in the window: ${waitSpace}`);
                 killPostReply(column === '2' ? stoppingResult : refusal);
                 await evaluate('window.killSubmit');
+                assert.equal(await closedReason(), '', 'The reason goes away at the reply.');
                 if (column !== '2') {
                   assert.deepEqual(await dialog(), [true, 'Use the next slot.', false, false, false], name);
                   await escape();
@@ -2701,6 +2799,8 @@ try {
                 killPostReply = undefined;
                 killHoldSeconds = 0;
                 killUndone = false;
+                // The page stores its words when it closes. Each cell starts with none.
+                await evaluate('killWords.clear(); sentKillWords.length = 0;');
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
@@ -2860,6 +2960,20 @@ try {
             assert.equal(confirmation.preview,killOffer.message);
             assert.equal(confirmation.warning,killWarning(killOffer.recipient_name));
             assert.equal(confirmation.wordsLabel,killWordsLabel);
+            const cancelRatios = await evaluate(`(() => {
+              const root = document.documentElement, cancel = getComputedStyle(document.querySelector('#kill-cancel'));
+              const ground = getComputedStyle(document.querySelector('#kill-dialog')).backgroundColor;
+              const ratio = () => (${contrastRatio})(cancel.color, ground, Number(cancel.opacity));
+              root.dataset.theme = 'contrast';
+              const on = ratio();
+              showKillWait({});
+              const off = ratio();
+              showKillWait(null);
+              delete root.dataset.theme;
+              return {on, off};
+            })()`);
+            assert.ok(cancelRatios.on >= 4.5, `The High contrast theme shows Cancel at ${cancelRatios.on}:1.`);
+            assert.ok(cancelRatios.off < cancelRatios.on, 'Cancel looks off while the page waits for the Kill.');
             killResults = [{...killedResult,stop:'Run already ended',delivery:''}];
             assert.deepEqual(await evaluate(`(async () => {
               await refreshKill();
@@ -4107,6 +4221,8 @@ try {
         // A tab left open would keep its page timers running in the shared Chrome.
         // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
         if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+        // This close also ends the requests that still wait. Their errors must not hide the fault that stopped the proof.
+        process.on('unhandledRejection', error => { if (!debuggerError || error !== debuggerError) throw error; });
         ws?.close();
       }
 
@@ -4370,7 +4486,7 @@ try {
         queueRefusal = busyRefusal;
         // The page sends the move again until the queue answers. Its Undo waits behind it.
         const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
-        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        while (queuePostCount < posts + 3) await new Promise(resolve => setTimeout(resolve, 20));
         const busy = await snapshot();
         assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
         assert.equal(queuePost.request_id, busyRefusal.requestId);
@@ -4892,8 +5008,37 @@ try {
         const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
         const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
           past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
-        const chartCases = {'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+        const modules = {...withoutTests, part_name:'Test'};
+        const awsRows = {
+          'program_memory/aws-gate.json':{machine:'claude-aws', scaler_run:{target:'claude-aws'}, verify:null,
+            title:{unit:'demo', step:'test all'}, targets:['claude-aws']},
+          'program_memory/aws-gpu.json':{machine:'hana-gpu', assignment_target:'hana-gpu', targets:[]},
+        };
+        awsRows['program_memory/aws-merge.json'] = {...awsRows['program_memory/aws-gate.json'],
+          merge_group:{repository:'demo', changes:2, units:2, merged:0, sent_back:0, pending:2, since:run.started_at}};
+        awsRows['program_memory/aws-unavailable.json'] = {...awsRows['program_memory/aws-gpu.json'],
+          used:{kind:'RemoteMemoryUnavailable'}, progress:null, read_at:null};
+        const macRows = {
+          'program_memory/mac-compile.json':{stage:{kind:'MacBuilding'}, progress:run.progress},
+          'program_memory/mac-test.json':{stage:{kind:'MacTesting'},
+            progress:{kind:'RowProgress', phase:'testing', done:7, total:10, percent:70, unit:'tests'}},
+        };
+        const macSamples = [[0, 1024 ** 3], [30000, 2 * 1024 ** 3]];
+        const macPhase = {state:'sampling', duration_ms:42000, segments:[macSamples], peak:macSamples[1]};
+        const macChart = {...chart, compile_reserve:null, test_reserve:null};
+        const gpuSamples = [[0, 1024 ** 3], [60000, 2 * 1024 ** 3]];
+        const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'mac-compile':{...macChart, live:{...chart.live, compile:macPhase}},
+          'mac-test':{...macChart, live:{...chart.live, compile:{...chart.live.compile, state:'complete'}, test:macPhase}},
+          'aws-gate':{...modules, whole_machine:true, compile_reserve:null, past:null, peak_run:null,
+            live:{...modules.live, compile:{...modules.live.compile, segments:[[modules.live.compile.peak]]}}},
+          'aws-gpu':{...chart, whole_machine:true, compile_reserve:null, test_reserve:null,
+            live:{...chart.live, compile:{...chart.live.compile, state:'complete'},
+              test:{state:'sampling', duration_ms:60000, segments:[gpuSamples], peak:gpuSamples[1]}}},
+          'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
           'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        chartCases['aws-merge'] = chartCases['aws-gate'];
+        chartCases['aws-unavailable'] = chartCases['aws-gpu'];
         for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
         const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
         async function checkChartArrival(width) {
@@ -4901,10 +5046,31 @@ try {
           for (const path of chartPaths) {
             let release;
             chartHold = new Promise(resolve => { release = resolve; });
-            const box = `(() => { const {left, top, width, height} = document.querySelector('#tip').getBoundingClientRect();
-              return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+            const aws = awsRows[path];
+            const mac = macRows[path];
+            const remote = mac ? {kind:'mac-build', machine:'mac', targets:['mac'], ...mac} : aws;
+            const box = `(() => { const card = document.querySelector('#tip');
+              const {left, top, width, height} = card.getBoundingClientRect();
+              const memory = [...card.querySelectorAll('dt')].filter(dt => dt.textContent === 'Memory');
+              const scope = memory.map(dt => {
+                const value = dt.nextElementSibling, next = value.nextElementSibling;
+                return [value.textContent, next.matches('.program-keys') ? 'chart' : next.textContent,
+                  dt.classList.contains('group'), next.classList.contains('group')];
+              });
+              const table = card.querySelector('.program-phase-values');
+              const keys = card.querySelector('.program-keys');
+              const labels = [...card.querySelectorAll('dt')];
+              const progress = labels.at(-1).nextElementSibling;
+              return {fields:labels.map(dt => dt.textContent).slice(-4),
+                belowProgress:keys.getBoundingClientRect().top >= progress.getBoundingClientRect().bottom,
+                reserveLines:card.querySelectorAll('polyline.program-reserve').length,
+                box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                scope, reserved:keys.textContent.includes('Reserved') || table.textContent.includes('Reserved'),
+                tableGap:table.getBoundingClientRect().bottom - table.rows[table.rows.length - 1].getBoundingClientRect().bottom,
                 empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
-            const before = await evaluate(`(() => { hideTip(); latest.walk[0].program_memory = '${path}';
+            const before = await evaluate(`(() => { hideTip();
+              Object.assign(latest.walk[0], {kind:null, stage:null, scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
+                ${JSON.stringify(remote ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...remote} : {})}, {program_memory:'${path}'});
               const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
               showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
             const read = chartReads;
@@ -4914,6 +5080,45 @@ try {
             const missing = path.includes('missing');
             assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
             if (missing) assert.equal(after.words, 'Chart not available.');
+            const next = ['program_memory/aws-merge.json', 'program_memory/aws-unavailable.json'].includes(path)
+              ? 'chart' : 'Reading age';
+            for (const state of [before, after]) {
+              assert.deepEqual(state.scope, aws ? [['whole machine', next, true, false]] : [], path);
+              if (mac) {
+                const progress = path === 'program_memory/mac-test.json' ? 'Testing' : 'Building';
+                assert.deepEqual(state.fields, ['Reading age', 'In queue cap', 'CPU used', progress], path);
+                assert.ok(state.belowProgress, path);
+              }
+              if (aws || mac) {
+                assert.equal(state.reserveLines, 0, path);
+                assert.equal(state.reserved, false, path);
+                assert.ok(state.tableGap < 2, path);
+              }
+            }
+            if (path === 'program_memory/aws-gate.json') {
+              const radius = await evaluate("document.querySelector('#tip .program-phase circle.live')?.r.baseVal.value");
+              assert.ok(radius > 0, 'Show the only gate sample as a dot.');
+            } else if (path === 'program_memory/aws-gpu.json') {
+              const points = await evaluate("document.querySelector('#tip .program-phase polyline.program-live-line:last-of-type')?.points.length");
+              assert.equal(points, 2, 'Connect the two GPU test samples with a straight line.');
+            }
+            if (path === 'program_memory/modules.json' || path === 'program_memory/no-reserve.json') {
+              const tip = await evaluate(`(() => {
+                const card = document.querySelector('#tip');
+                const labels = selector => [...card.querySelectorAll(selector)].map(node => node.textContent);
+                return {parts:labels('.program-phase-name'), columns:labels('.program-phase-values th[scope="col"]'),
+                  label:card.querySelector('.program-phase svg').getAttribute('aria-label'),
+                  words:card.innerText, lines:card.querySelectorAll('polyline.program-reserve').length};
+              })()`);
+              assert.deepEqual([tip.parts, tip.columns, tip.label], [['Test'], ['Test'], 'Test memory by elapsed time'], path);
+              if (path === 'program_memory/no-reserve.json') {
+                assert.doesNotMatch(tip.words, /Reserved/);
+                assert.equal(tip.lines, 0);
+              } else {
+                assert.match(tip.words, /Reserved/);
+                assert.equal(tip.lines, 1);
+              }
+            }
             assert.deepEqual([after.box, after.svg], [before.box, before.svg],
               `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
           }
@@ -8514,7 +8719,7 @@ try {
         console.log(JSON.stringify({pass:true,views:themes.length*widths.length,...(callerFolder ? {output:folder} : {})}));
       }
     } finally {
-      browser?.stdin.end();
+      browser?.stdin.end(debuggerError?.message);
       await browserEnded;
     }
   } finally {

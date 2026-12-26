@@ -7,6 +7,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -27,7 +28,8 @@ from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_records
+from scripts.agents.remote import local_machine
+from scripts.production import change_review, item_refs, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -607,7 +609,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>' + page_frame.SAVE_WAIT
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -1872,7 +1874,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
 # column keeps its full 680px while the index is 300px or narrower. 1108 = 32 + 300 + 64 + 680 + 32.
 # There a single card keeps 680px, and a pair card takes up to two of them: 1376 = 680 + 16 + 680.
 # A pair stacks, before on top, when its card is narrower than 600px.
-STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!important}
+STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + page_frame.ANSWER_HELP_STYLE + """[hidden]{display:none!important}
 [data-images] article{padding:24px 0;border-top:1px solid #8886}[data-images] article:first-child{border-top:0;padding-top:8px}
 [data-images] img{display:block;max-width:100%;height:auto;border:1px solid #8886;border-radius:6px}
 [data-images] article{container-type:inline-size}
@@ -1895,6 +1897,7 @@ border-radius:6px;background:var(--card);font-size:14px;line-height:1.4;overflow
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-saved-image-answer]+[data-saved-image-answer]{margin-top:12px}
 [data-image-form] .review-actions button{margin:0}
+[data-image-form] button:disabled{opacity:.45;cursor:default}
 .page-question p,.image-answer-words,[data-image-answer-pending],#image-action-failure{white-space:pre-wrap;overflow-wrap:anywhere}
 [data-images] .list-log-toggle{margin-top:4px}
 [data-images] .list-log-fold>.page-question+.page-question{margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
@@ -2556,12 +2559,12 @@ async function submit(event) {
   }
   showSavedWaits(list);
   saveDrafts();
-  const card = form.closest('article');
+  const card = form.closest('article'), saveWait = form.querySelector('[data-save-wait]');
   const hold = holdCard(card, hidden => {
     const video = card.querySelector('video');
     if (hidden && video) stopVideo(video);
     apply();
-  });
+  }, {undoPressed: () => showActionFailure(saveWait)});
   const submitted = form.closest('[data-image-draft]');
   // A saved answer or a linked picture stays; only the sent draft leaves it.
   const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
@@ -2580,7 +2583,7 @@ async function submit(event) {
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored, closedStatus: saveWait,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
       buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
       onRequestId: id => {
@@ -2595,9 +2598,9 @@ async function submit(event) {
     const saved = !question && (result?.saved === true || response.ok && result?.state === 'pending');
     if (!response.ok && !saved) {
       retryable = response.status >= 500;
-      const reason = result?.reason;
-      checkingSend = response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing';
-      throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
+      const reason = result?.reason, unproved = reason === """ + json.dumps(page_frame.UNCONFIRMED_SAVE) + r""";
+      checkingSend = !unproved && (response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing');
+      throw response.status < 500 || unproved ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
         : new Error(reason || 'HTTP ' + response.status);
     }
     const completed = question || saved || (response.status === 200 && result?.state === 'done');
@@ -2798,7 +2801,128 @@ VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
-@admitted
+@dataclass(frozen=True)
+class UnclaimedChangeImages:
+    days: float
+    total: int
+    folders: tuple[Path, ...]
+
+
+def _unmerged_images() -> Iterable[str]:
+    from scripts.worktree import worktree_records
+
+    words = (*worktree_records.built_repository_words(), *worktree_records.main_checkout_words())
+    seen: set[Path] = set()
+    for word in dict.fromkeys(words):
+        try:
+            repo = worktree_records.main_checkout_for_word(word)
+            if repo in seen:
+                continue
+            seen.add(repo)
+            log = change_review.git_step("-C", str(repo), "log", "--all", "--not", "refs/remotes/origin/main",
+                                         "--grep=^Change-Review:", "-z", "--format=%B")
+            if log.returncode:
+                raise ValueError(f"{repo}: {log.stderr.strip() or 'git log failed'}")
+        except (OSError, ValueError, worktree_records.Refused, change_review.ChangeReviewError) as error:
+            raise ValueError(f"{word}: {error}") from error
+        for message in log.stdout.split("\0"):
+            for entry in item_refs.entries(message):
+                if isinstance(entry, item_refs.Visible) and entry.image:
+                    yield entry.image
+
+
+def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, ...] = ()) -> UnclaimedChangeImages:
+    """List old pictures that no source names. An empty selection checks all folders."""
+    directory = root.absolute() / image_store.CHANGE_FOLDER
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError(f"{directory} must be a folder and cannot be a symlink.")
+    days = conf.read("review_links").number("change_image_unclaimed_days")
+    total = 0
+    candidates: set[str] = set()
+    for folder in directory.iterdir():
+        if folder_names and folder.name not in folder_names:
+            continue
+        if not image_store.IDENTITY.fullmatch(folder.name):
+            continue
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            if info.st_mtime < now - days * 86400:
+                _ = os.listdir(folder)
+                candidates.add(folder.name)
+            total += 1
+        except FileNotFoundError:
+            continue
+
+    # A row can move from a commit or plan to an item during the scan, never back.
+    candidates.difference_update(_unmerged_images())
+    # Picture names can overlap in a longer string of hexadecimal digits.
+    names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
+    try:
+        plans = list((root / ".change-publication").iterdir())
+    except FileNotFoundError:
+        plans = []
+    for plan in plans:
+        try:
+            candidates.difference_update(names.findall(plan.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        except UnicodeError as error:
+            raise ValueError(f"{plan}: {error}") from error
+
+    # The scanner checks for a stop at each item file before it filters by name.
+    has_items = False
+
+    def note_item_file() -> bool:
+        nonlocal has_items
+        has_items = True
+        return False
+
+    items = list_records.scan_list_records(require_root=True, naming=folder_names, stopping=note_item_file)
+    if not has_items:
+        raise ValueError("The List has no items.")
+    for record in items:
+        path = list_records.item_store(record.keeper).path(record.item.id)
+        candidates.difference_update(names.findall(path.read_text(encoding="utf-8")))
+
+    # The saved text of each item covers the changes on items. Read only the tables here.
+    reviews = change_review.lists_directory()
+    lists = {change_review.review_list_source(path) for path in reviews.iterdir()
+             if path.match(change_review.PREFIX + "*.md")}
+    if not lists:
+        raise ValueError(f"{reviews} has no review lists.")
+    here = local_machine()
+    for member in staff.snapshot().find(kind="showrunner"):
+        doc = member.doc
+        if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or not staff.same_worktree_host(doc.machine, here):
+            continue
+        try:
+            named = change_review.named_review_list(doc.path)
+        except UnicodeError as error:
+            raise ValueError(f"{doc.path}: {error}") from error
+        if isinstance(named, change_review.NoPublicationList):
+            continue
+        path = change_review.review_list_source(named)
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
+    for path in sorted(lists):
+        snapshot = change_review.source_snapshot(path)
+        # A missing source gives an empty template to callers that create review lists.
+        _ = path.stat()
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            candidates.discard(row.get(change_review.IMAGE, ""))
+    return UnclaimedChangeImages(days, total, tuple(directory / name for name in sorted(candidates)))
+
+
+UNCLAIMED_HELP = (
+    "This command only reads. A save can name a picture after the first read. "
+    "Before removal, read the names a second time under change_review.image_reference_lock. "
+    "Keep the lock and remove only pictures that still have no name."
+)
+
+
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
@@ -2822,6 +2946,7 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--design-run", help="the run that made the design for --list-item")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
+    _ = actions.add_parser("unclaimed", help=UNCLAIMED_HELP, description=UNCLAIMED_HELP)
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
     _ = clean.add_argument("--write", action="store_true", help="update the links")
     reply = actions.add_parser('answer', help='answer a question and return the image to the user')
@@ -2830,6 +2955,21 @@ def main(arguments: list[str]) -> int:
     _ = reply.add_argument('--text', required=True, help='the answer for the user')
     _ = reply.add_argument(new_item_answer.NEW_ITEM_OPTION, default='', help=new_item_answer.NEW_ITEM_HELP)
     args = parser.parse_args(arguments)
+    if cast(str, args.action) == "unclaimed":
+        try:
+            report = unclaimed_change_images(review_link.review_root().resolve(), time.time())
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"images: {' '.join(str(error).splitlines())}", file=sys.stderr)
+            return 1
+        print(f"{len(report.folders)} of {report.total} picture folders have no name and are older than {report.days:g} days")
+        for folder in report.folders:
+            print(folder)
+        return 0
+    return _run_admitted(args, parser)
+
+
+@admitted
+def _run_admitted(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         if cast(str, args.action) == "register":
             design_run = cast(str | None, args.design_run)

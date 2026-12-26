@@ -1540,7 +1540,13 @@ The month breakdown shows the amount outside the daily limit in the warning colo
 The monthly limit counts spend inside and outside the daily limit.
 Alert 21 on the Alerts page says until what time the daily or monthly limit applies.
 The run count includes each launch attempt once.
-Each tile with runs divides the unrounded total by its run count.
+Today counts gate runs that started after 00:00:00 UTC today and finished by the page time.
+It divides their machine cost by their count.
+It includes runs inside and outside the daily limit.
+For a past day, the page uses the machine cost from the bill so far, the settled bill or the estimate.
+It divides that cost by the larger of the total run count and the count outside the daily limit.
+Month to date adds the unrounded machine costs and divides by the sum of the corresponding run counts.
+The page omits the cost per run when the divisor is zero.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
 Both charts include Cost Explorer fees.
 The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
@@ -1943,6 +1949,8 @@ The publisher checks the saved mark and resumes at the saved byte offset when th
 A replacement, truncation, tail digest mismatch or missing mark causes a full read and an index rebuild.
 The publisher uses one SQLite read transaction for its launch queries.
 Spend days, measurement and billed hours share the saved account and overlapping bookings during a publication.
+The Spend card uses the ledger record and journal rows it reads, even when runs save new costs.
+If bills or Spot prices change, the page retries once. If they change again after calculation, the page shows the amounts without saving days.
 Settled bills supply the charges for counted gates that have no reserve or reconciliation adjustment to calculate.
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.

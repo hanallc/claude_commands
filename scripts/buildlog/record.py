@@ -92,6 +92,7 @@ from scripts.buildlog.repository import (
 
 if TYPE_CHECKING:
     from scripts.buildlog import parse, step_context
+    from scripts.lib.removal_approval import SweepCause
 
 
 __all__ = ["_target_hosts"]
@@ -1352,7 +1353,7 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
                cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
                              "finished worktree", "copy release", "leftover part", "session clone target",
-                             "ended session folder", "ended session scratch", "idle worktree output"],
+                             "ended session folder", "ended session scratch", "idle worktree output"] | SweepCause,
                at: float, *,
                outcome: Literal["intent", "failed"] | None = None) -> None:
     host = store.host_name()

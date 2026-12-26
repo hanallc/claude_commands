@@ -27,6 +27,7 @@ from scripts.aws_target import (
     plan_identity, quota_requests, run_cost, spot_table, teardown,
 )
 from scripts.aws_target import spend as aws_spend
+from scripts.aws_target.daily_limit import OutsideDailyLimit
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
@@ -233,6 +234,67 @@ class AwsPageHistoryTests(PageCostFixture):
         page = aws_page.publish(directory, PUBLISH_AT, self.root / 'page', settings_path=self.settings)
         raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
         return cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+
+    def test_publish_shows_spend_while_runs_save_costs(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        start = PUBLISH_AT - 3600
+        source = ledger.CostLedger(self.root / 'source')
+        with source.transaction() as state:
+            state.inventories.append(ledger.ResourceInventory(start, (), 'fixture', builder_removed=True))
+            for attempt in ('first', 'second'):
+                state.gate_reservations.append(ledger.GateReservation(
+                    attempt, start, PUBLISH_AT + 600, Decimal(1), Decimal(0), ledger.GateRunning('i-' + attempt),
+                    'c7a.8xlarge', region='us-east-2'))
+            state.gate_reservations.append(ledger.GateReservation(
+                'ended', start, start + 600, Decimal(1), Decimal(0), ledger.GateTerminated(start + 600, 'i-ended'),
+                'c7a.8xlarge', region='us-east-2'))
+
+        def today(directory: Path) -> tuple[str, int]:
+            spend = self.publish_data(directory)['spend']
+            self.assertEqual(spend['unavailable'], '')
+            tile = spend['tiles'][0]
+            readout = tile.get('readout')
+            assert readout is not None
+            return tile['usd'], readout['runs']
+
+        reconcile = ledger.CostLedger.reconcile_gpu_closure_copies
+        for mode in ('kept', 'full'):
+            with self.subTest(mode=mode):
+                directory = self.root / mode
+                source.stage_gate_start(directory, self.settings, PUBLISH_AT)
+                cloud_gate.append_launch(directory, {'attempt': 'ended', 'result': 'launched', 'time': start,
+                    'mode': 'gate', 'instance_type': 'c7a.8xlarge', 'region': 'us-east-2'}, gate_job=StepJob('test-all'))
+                if mode == 'kept':
+                    day = PUBLISH_AT - PUBLISH_AT % 86400 - 2 * 86400
+                    bill = ledger.ChargeRead('2026-01-13', PUBLISH_AT, day, day + 86400,
+                                             Decimal(1), Decimal(0), Decimal(0), ())
+                    ledger_test_support.write_settled_bill(directory, bill, self.settings)
+                before = today(directory)
+                attempts = iter(('first', 'second'))
+
+                def save_costs(book: ledger.CostLedger, evidence: ledger.LedgerEvidence, now: int) -> bool:
+                    # Only the full read already includes the ended booking at this point.
+                    full = any(row.attempt == 'ended' for row in evidence.gate_reservations)
+                    if full == (mode == 'full'):
+                        attempt = next(attempts)
+                        for name, result in (('new-' + attempt, 'launched'), (attempt, 'finished')):
+                            cloud_gate.append_launch(directory, {'attempt': name, 'result': result,
+                                'time': start + 600, 'mode': 'gate', 'instance_type': 'c7a.8xlarge',
+                                'region': 'us-east-2'}, gate_job=StepJob('test-all'))
+                        book.resolve_gate(attempt, ledger.GateTerminated(start + 600, 'i-' + attempt),
+                                          settings_path=self.settings)
+                    return reconcile(book, evidence, now)
+
+                with mock.patch.object(ledger.CostLedger, 'reconcile_gpu_closure_copies', new=save_costs):
+                    self.assertEqual(today(directory), before)
+                amount, runs = today(directory)
+                self.assertNotEqual(amount, before[0])
+                # Two finished runs used 10 minutes each. The open run has 70 minutes at $1 per hour.
+                machine = Decimal(2 * 10 + 70) / 60
+                # Only the kept case carries the fixed charge from the settled bill.
+                fixed = Decimal(1) if mode == 'kept' else Decimal(0)
+                self.assertEqual(amount, f'${machine + fixed:.2f}')
+                self.assertEqual(runs, before[1] + 1)
 
     def test_publish_reads_only_the_history_needed_by_the_page(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-2\n')
@@ -1016,6 +1078,14 @@ class AwsPageLaunchStateTests(PageCostFixture):
 class AwsPageSpendCardTests(unittest.TestCase):
     """nate's List 1023 picture 58b35fc5f5fd: each card splits the cost inside the daily limit and names the rest."""
 
+    def spend_with_finished_runs(self, today: ledger.DailySpend, costs: tuple[str, ...],
+                                 *past: ledger.DailySpend) -> aws_spend.Spend:
+        start = ledger_test_support.instant(today.day + 'T00:01:00Z')
+        charges = tuple(ledger.ChargedInterval(start, start + 300, Decimal(cost), f'gate:{index}', 'instance')
+                        for index, cost in enumerate(costs))
+        return aws_spend.Spend((replace(today, intervals=charges), *past), Decimal(10), Decimal(400),
+                               finished_gate_sources=frozenset(charge.source for charge in charges))
+
     def test_today_splits_used_fixed_and_booked_and_keeps_the_outside_line_at_zero(self) -> None:
         day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
                                 parts=ledger.SpendParts(Decimal('1.5'), Decimal('.2'), Decimal('.25')))
@@ -1033,12 +1103,12 @@ class AwsPageSpendCardTests(unittest.TestCase):
         split = replace(day, groups=(ledger.SpendGroupCost('compute', Decimal('45.408')),), runs=3,
                         parts=ledger.SpendParts(Decimal('45.408')),
                         outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('1.884')))
-        for row, inside, outside, total, per_run in (
-                (day, '$2.25', '$0.00', '$2.25', '$0.562'),
-                (small, '$0.00', '$0.00', '$0.00', '$0.008'),
-                (split, '$43.52', '$1.88', '$45.40', '$15.136')):
+        for row, costs, inside, outside, total, per_run in (
+                (day, ('.25', '.50', '.75'), '$2.25', '$0.00', '$2.25', '$0.500'),
+                (small, ('.004',), '$0.00', '$0.00', '$0.00', '$0.004'),
+                (split, ('21', '22.524', '1.884'), '$43.52', '$1.88', '$45.40', '$15.136')):
             with self.subTest(total=total):
-                shown = aws_page.day_tile('Today', row.day, aws_spend.Spend((row,), Decimal(10), Decimal(400)))
+                shown = aws_page.day_tile('Today', row.day, self.spend_with_finished_runs(row, costs))
                 self.assertEqual(shown['usd'], inside)
                 self.assertEqual(shown.get('outside'), {'usd': outside, 'label': 'outside the daily limit'})
                 outside_runs = row.outside_daily_limit.runs
@@ -1052,7 +1122,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
                                 outside_daily_limit=ledger.OutsideDailyLimitSpend(
                                     2, Decimal('1.25'), ('run the ten box trials', 'compare the box types')),
                                 parts=ledger.SpendParts(Decimal('1.5'), booked_outside=Decimal('.5')))
-        tile = aws_page.day_tile('Today', '2026-11-30', aws_spend.Spend((day,), Decimal(10), Decimal(400)))
+        tile = aws_page.day_tile('Today', '2026-11-30', self.spend_with_finished_runs(day, ('.10', '.15', '1.25')))
         self.assertEqual((tile['usd'], tile.get('outside')),
                          ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
         self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
@@ -1060,7 +1130,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
                                        + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
         self.assertEqual(tile.get('readout'), {'kind': 'day', 'inside_runs': 2, 'outside_runs': 2,
-                                           'runs': 4, 'total_usd': '$2.50', 'per_run': '$0.625'})
+                                           'runs': 4, 'total_usd': '$2.50', 'per_run': '$0.500'})
 
     def test_yesterday_shows_the_bill_so_far_and_the_highest_limit_of_that_day(self) -> None:
         day = ledger.DailySpend('2026-11-30', 'estimated from the newest bill',
@@ -1079,7 +1149,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
                                        + ' (the highest limit that day). 967 runs.')
         self.assertEqual(tile.get('readout'), {'kind': 'day', 'inside_runs': 967, 'outside_runs': 0,
-                                           'runs': 967, 'total_usd': '$37.62', 'per_run': '$0.039'})
+                                           'runs': 967, 'total_usd': '$37.62', 'per_run': '$0.037'})
         # Today keeps the estimate of the same day.
         self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
         self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
@@ -1102,13 +1172,14 @@ class AwsPageSpendCardTests(unittest.TestCase):
         current_with_read = replace(current, source='estimate',
                                     bill_so_far=ledger.BillSoFar(Decimal(10), Decimal(2)),
                                     parts=replace(current.parts, booked_outside=Decimal('.30')))
-        past_with_read = replace(past, source='estimate', bill_so_far=ledger.BillSoFar(Decimal('4.006'), Decimal('1.5')))
+        past_with_read = replace(past, source='estimate', parts=ledger.SpendParts(Decimal('1.9')),
+                                 bill_so_far=ledger.BillSoFar(Decimal('4.006'), Decimal('1.5')))
         small = (day('2026-12-02', '.004', '.004', '.004'), day('2026-12-01', '.004', '0'), previous_month)
-        for case, days, past_total, today_total, expected_parts, per_run in (
-            ('settled bills', (current, past, previous_month), '2', '3', ('2.5', '1.5', '0', '0', '1'), '$2.500'),
-            ('unsettled reads', (current_with_read, previous_month, past_with_read),
-             '4.01', '3.30', ('2.50', '3.51', '0', '0', '1.30'), '$3.653'),
-            ('subcent amounts', small, '0', '0', ('0', '0', '0', '0', '0'), '$0.004'),
+        for case, days, cost, past_total, today_total, expected_parts, per_run in (
+            ('settled bills', (current, past, previous_month), '2', '2', '3', ('2.5', '1.5', '0', '0', '1'), '$1.750'),
+            ('unsettled reads', (current_with_read, previous_month, past_with_read), '2',
+             '4.01', '3.30', ('2.50', '3.51', '0', '0', '1.30'), '$1.750'),
+            ('subcent amounts', small, '.004', '0', '0', ('0', '0', '0', '0', '0'), '$0.002'),
         ):
             with self.subTest(case=case):
                 card = aws_spend.month_card(days, today)
@@ -1117,7 +1188,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
                 self.assertEqual([(row.day, row.card.total()) for row in shown],
                                  [('2026-12-01', Decimal(past_total)), ('2026-12-02', Decimal(today_total))])
                 self.assertEqual(card.total(), sum((row.card.total() for row in shown), Decimal(0)))
-                spend = aws_spend.Spend(days, Decimal(20), Decimal(400))
+                spend = self.spend_with_finished_runs(days[0], (cost,), *days[1:])
                 today_tile, past_tile, month_tile = aws_page.spend_data(spend, now, 3)['tiles']
                 today_readout, past_readout = today_tile.get('readout'), past_tile.get('readout')
                 assert today_readout is not None and past_readout is not None
@@ -1278,6 +1349,51 @@ class AwsPageSpendCardTests(unittest.TestCase):
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
+    def test_finished_run_cost_stays_equal_through_the_first_utc_day(self) -> None:
+        self.replace("cost_explorer_interval_seconds", "1")
+        start = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(start - 86400, (), 'fixture', builder_removed=True))
+        bill = ledger.ChargeRead('2026-11-30', start + 1, start - 86400, start, Decimal(2), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('USE1-EBS:VolumeUsage.gp3', Decimal(2)),))
+        ledger_test_support.write_settled_bill(self.state, bill, self.settings)
+
+        def run(name: str, offset: int, seconds: int) -> ledger.GateReservation:
+            at = start + offset
+            return ledger.GateReservation(name, at, at + seconds, Decimal('3.60'), Decimal(0),
+                                          ledger.GateTerminated(at + seconds, 'i-' + name), region='us-east-1')
+
+        inside = run('inside', 60, 120)
+        _ = book.launch_history_path.write_text(json.dumps({
+            'attempt': inside.attempt, 'time': inside.at, 'instance_type': 'm7a.8xlarge', 'result': 'launched',
+        }) + '\n')
+        for case, clock, booked, runs in (
+            ('early booking', '00:10', '3.30', (replace(inside, at=start - 30),)),
+            ('early booking', '16:50', '0', (replace(inside, at=start - 30),)),
+            ('future end', '00:10', '3.30', (inside, run('later', 300, 301))),
+        ):
+            with self.subTest(case=case, clock=clock):
+                with book.transaction() as evidence:
+                    evidence.gate_reservations[:] = [
+                        run('yesterday', -120, 180), *runs,
+                        replace(run('outside', 120, 240), daily_limit=OutsideDailyLimit('compare machines')),
+                        replace(run('open', 300, 3600), state=ledger.GateRunning('i-open')),
+                    ]
+                now = ledger_test_support.instant(f'2026-12-01T{clock}:00Z')
+                spend = aws_spend.read_spend(self.settings, self.state, now, '2026-12-01')
+                assert isinstance(spend, aws_spend.Spend), spend
+                day = spend.days[0]
+                card = aws_spend.day_card(day, bill_so_far=False)
+                self.assertEqual((card.fixed, card.booked), (Decimal(2), Decimal(booked)))
+                self.assertEqual(sum(charge.usd for charge in day.intervals if charge.source == 'gate:yesterday'),
+                                 Decimal('.06'))
+                today, _, month = aws_page.spend_data(spend, now, 1)['tiles']
+                for tile in (today, month):
+                    readout = tile.get('readout')
+                    assert readout is not None
+                    with self.subTest(tile=tile['label']):
+                        self.assertEqual(readout['per_run'], '$0.180')
+
     def test_month_to_date_uses_past_bills_and_todays_estimate(self) -> None:
         self.replace('cost_explorer_interval_seconds', '1')
         self.replace('cost_explorer_lookback_days', '3')

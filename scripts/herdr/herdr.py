@@ -4635,6 +4635,8 @@ def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Truste
             if target.exists():
                 target.chmod(0o600)
             write_text_atomic(target, json.dumps(settings, indent=2), new_file_mode=0o600)
+    except file_lock.ClaudeLockRefused:
+        raise
     except (OSError, UnicodeError, ValueError) as error:
         return UnreadableTrustFile(folder, target, type(error).__name__)
     return Trusted(folder, target, project_key)
@@ -5430,12 +5432,31 @@ def loaded_threads(client: LoadedThreadClient, deadline: float) -> set[str]:
     raise ValueError("loaded-thread list timed out")
 
 
+_shared_codex_scans: ContextVar[list[pane_reader.CodexProcessScan] | None] = ContextVar("_shared_codex_scans", default=None)
+
+
+@contextmanager
+def share_codex_scan() -> Generator[None]:
+    """Read the Codex processes and daemons once for a group of checks that change nothing."""
+    token = _shared_codex_scans.set([])
+    try:
+        yield
+    finally:
+        _shared_codex_scans.reset(token)
+
+
 @observation_snapshot()
 def codex_conversations(*, wanted: str = "") -> CodexConversations:
     from scripts.message import codex_daemon
 
-    scan = pane_reader.codex_process_scan()
-    scan.daemons.update((read.owner.home, read.sessions) for read in codex_daemon.read_daemons(os.environ))
+    shared = _shared_codex_scans.get()
+    if shared:
+        scan = shared[0]
+    else:
+        scan = pane_reader.codex_process_scan()
+        scan.daemons.update((read.owner.home, read.sessions) for read in codex_daemon.read_daemons(os.environ))
+        if shared is not None:
+            shared.append(scan)
     with pane_reader.use_codex_scan(scan):
         return _codex_conversations(scan, wanted)
 
@@ -5443,6 +5464,8 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
 def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> CodexConversations:
     from scripts.message import codex_daemon
 
+    if wanted in scan.live:
+        return CodexConversations(scan.live, ())
     candidates = scan.candidates
     unknown: list[tuple[int, str] | str] = []
     process_root = scan.root
@@ -5538,6 +5561,7 @@ def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> Cod
                         continue
             if not runs_another_row(pid):
                 add_unknown(pid, "Codex thread unknown")
+    scan.live.update(live)
     if wanted in live:
         return CodexConversations(live, ())
 
