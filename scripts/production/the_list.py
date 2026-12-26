@@ -14480,6 +14480,13 @@ def image_answer_producer(item: ListItem, key: str) -> staff.StaffId:
     return item.producer if receipt is None else receipt.producer
 
 
+def _request_design_again(item: ListItem, fields: LogFields) -> ListItem:
+    changed = list_design.ask_again(item)
+    if changed.design != item.design:
+        fields["design"] = changed.design
+    return changed
+
+
 def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str, *,
                       image_id: str, approved: bool,
                       prepare: Callable[[staff.StaffId], None] | None = None) -> staff.StaffId:
@@ -14523,9 +14530,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         log = item.log
         fields: LogFields = {**changes, **_mark_log_fields(item, changed)}
         if not approved:
-            changed = list_design.ask_again(changed)
-            if changed.design != item.design:
-                fields["design"] = changed.design
+            changed = _request_design_again(changed, fields)
         if fields:
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), IMAGE_ANSWER_SOURCE))
         if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
@@ -14537,7 +14542,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
 
 
 def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) -> PageFeedback:
-    """Save pending feedback and any state change of a Tell or start message in one locked write."""
+    """Save pending feedback and its state, mark or design changes in one locked write."""
     if not feedback.words.strip() or feedback.state != "pending":
         raise ListError("Enter a new request with feedback words.")
     store = item_store(keeper)
@@ -14557,7 +14562,13 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             if item.state is ItemState.DELIVERED:
                 item = _start_working(item, moment, PAGE_SOURCE)
             elif ItemMark.NEEDS_ME in item.marks:
-                item = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+                item = with_marks(item, item.marks - {ItemMark.NEEDS_ME})
+        fields = _mark_log_fields(before, item)
+        if feedback.action == "tell" and item_type(item) is ItemType.PLAN:
+            item = _request_design_again(item, fields)
+        if fields:
+            event = ItemChange(moment, FieldChange("Updated", fields), PAGE_SOURCE)
+            item = replace(item, log=(*item.log, event))
         feedback = save_words_recipients(item, feedback)
         changed = replace(item, updated=moment, log=(*item.log, ItemChange(moment, feedback, PAGE_SOURCE)))
         if before.state is not changed.state:
