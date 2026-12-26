@@ -28,7 +28,7 @@ from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
-from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_tokens, review_events
+from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 from scripts.production.development_roles import base_kind
 
@@ -38,15 +38,16 @@ PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
 @dataclass(frozen=True)
 class ScopedWait:
     key: str
-    proof: reply_tokens.ReplyTokenProof = field(default_factory=reply_tokens.mint)
+    next_wait: reply_proofs.ReplyWaitRevision = field(default_factory=reply_proofs.new_reply_wait)
 
     def command(self) -> change_page.ScopedReplyCommand:
-        return {"key": self.key, "exchange": reply_tokens.exchange_id(self.proof.sha256)}
+        request_id = new_item_dialog.read_submission_key(self.key).request_id
+        return {"key": self.key, "exchange": reply_proofs.wait_exchange_id(request_id, self.next_wait)}
 
 
 @dataclass(frozen=True)
 class NoScopedWait:
-    pass
+    next_wait: reply_proofs.WriterChoosesReplyWait = reply_proofs.WRITER_CHOOSES_REPLY_WAIT
 
 
 NO_SCOPED_WAIT = NoScopedWait()
@@ -685,8 +686,7 @@ def sent_question_action(item: review_items.ReviewItem, record: update_registrat
             if verify_revision is not None:
                 _ = verify_revision()
             superseded = superseded_words(action) if item.state == review_items.ReviewState.WAITING else ""
-            proof = scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF
-            update_registration.review_sent_question(record, scope, action, words, proof, superseded=superseded)
+            update_registration.review_sent_question(record, scope, action, words, scoped.next_wait, superseded=superseded)
         if superseded:
             with review_items.after_store_write(item.key):
                 log_superseded(item, superseded, scope=scope)
@@ -1455,15 +1455,9 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             return SubmissionDeliveries(assignee=copy)
         if isinstance(intent, change_page.DeliveryIntent) and status.owns_live_claim(placeholder, row, intent.attempt):
             raise SubmissionDeliveryPending("This item is still sending.")
-        saved = review_submissions.renew_legacy_reply(located)
-        if not saved.awaiting_reply:
-            review_submissions.clear_initial_delivery(address)
-            return SubmissionDeliveries(assignee=copy)
-
-        proof = saved.details.reply_proof
-        if isinstance(proof, reply_tokens.MissingReplyProof):
-            raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
-        command: change_page.ScopedReplyCommand = {'key': saved.key, 'exchange': reply_tokens.exchange_id(proof.sha256)}
+        if review_submissions.reply_proof_waits_for_move(saved):
+            raise reply_tokens.UnavailableReplyWait("The item is not ready for delivery.")
+        command: change_page.ScopedReplyCommand = {'key': saved.key, 'exchange': saved.details.reply_exchange}
         saved_command = stored.saved.get('scoped_reply') if isinstance(stored, change_page.ReviewMessagePage) else None
         if (isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row
                 and saved_command is not None and saved_command['key'] == saved.key
@@ -1493,14 +1487,15 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             title_line = _summary_title_line(saved, saved.owner)
             message = (f'New {label} {_submission_reference(saved)}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
-            question = review_submissions.list_question_reply(saved.key)
+            reply = review_submissions.list_reply(saved.key)
+            # The assignee gets the command with its own message, so this one is for the owner of the record.
+            receiver = saved.owner if reply is None or saved.owner in reply.route else reply.receiver
             record: change_page.StoredReviewMessage = {
-                'source': str(path), 'row': row, 'saved': True,
-                'owner': question.receiver if question is not None else saved.owner,
+                'source': str(path), 'row': row, 'saved': True, 'owner': receiver,
                 'message': message, 'submission_request': row, 'scoped_reply': command,
             }
             page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
-            # A new proof changes the message. Give it a new delivery key.
+            # A new wait changes the message. Give it a new delivery key.
             intent = change_page.NoDelivery()
         if not isinstance(intent, change_page.DeliveryIntent):
             atomic_file.sync_folder(saved.path.parent)
@@ -1528,12 +1523,14 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     atomic_file.sync_folder(saved.path.parent)
     author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
     source = submission_delivery_path(saved, status, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX)
+    reply = review_submissions.list_reply(saved.key)
+    reply_text = reply.text if reply is not None and assignment.id in reply.route else ""
     return save_assignee_copy(source, saved.details.request_id, assignment.id, message, saved.words, status,
-                              author=author)
+                              author=author, reply_text=reply_text)
 
 
 def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, message: str, words: str,
-                       status: change_page.DeliveryStatus, *, author: str
+                       status: change_page.DeliveryStatus, *, author: str, reply_text: str = ""
                        ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the copy under the delivery lock before the first-message claim."""
     row = request + change_page.ASSIGNEE_ROW_SUFFIX
@@ -1549,7 +1546,8 @@ def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, mess
     else:
         record: change_page.StoredReviewMessage = {
             'source': str(path), 'row': row, 'saved': True, 'owner': assignee,
-            'message': new_item_dialog.append_feedback(message, words, author=author), 'submission_request': row,
+            'message': (new_item_dialog.append_feedback(message, words, author=author)
+                        + (f"\n\n{reply_text}" if reply_text else "")), 'submission_request': row,
         }
         page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
         intent = change_page.DeliveryIntent(secrets.token_hex(), 'verdict', recipients=(assignee,))
@@ -1751,12 +1749,12 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                 _ = investigation.review_action(
                     record.owner, record.id, action, words,
                     path=investigation.InvestigationReviewCopy(source.path, record), check=verify_revision,
-                    new_reply_proof=scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF,
+                    next_wait=scoped.next_wait,
                     feedback_key=delivery.key if isinstance(delivery, ReviewActionWordsDelivery) else '')
             except investigation.InvestigationReviewChanged as error:
                 raise ReviewActionChanged(str(error)) from error
         elif isinstance(scoped, ScopedWait):
-            _ = investigation.review_action(record.owner, record.id, action, words, new_reply_proof=scoped.proof, check=verify_revision)
+            _ = investigation.review_action(record.owner, record.id, action, words, next_wait=scoped.next_wait, check=verify_revision)
         elif waiting:
             investigation.change_waiting(record, action, words, check=verify_revision)
         elif action == 'read':
@@ -1883,8 +1881,7 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
             else:
                 _ = proposal_issue.record_review(issue, events, mark, day, check=verify_revision,
                                                  waiting_why=words if action == 'question' else '',
-                                                 new_reply_proof=scoped.proof if isinstance(scoped, ScopedWait)
-                                                 else reply_tokens.MINT_REPLY_PROOF)
+                                                 next_wait=scoped.next_wait)
             if waiting:
                 with review_items.after_store_write(item.key):
                     log_superseded(item, events[0])

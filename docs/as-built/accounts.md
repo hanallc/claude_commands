@@ -1028,21 +1028,23 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-A group move leaves an idle worker on its existing account selection.
+A page save or a hand move of one idle worker saves the account without a claim, even without a pane.
+If the idle worker already runs on that account, the move saves it for the next task and keeps the pane open.
+A group move leaves the account selection unchanged unless the worker has a pause or exit.
+A role restart with an operation ID takes a claim before it closes an idle pane.
+Without a pane, the role restart saves no account for an idle worker that can run.
 A worker without a saved account follows its group.
-A move of one idle worker saves the target account for its next assignment without a move claim.
-This also applies when the worker has no pane.
-The move checks the worker again after it saves the account.
-If a new task already runs on the target account, the move sends no prompt.
 A Codex worker uses the selected workers account.
-A profile edit or role restart with an operation ID takes a claim before it closes an idle pane.
-If the idle worker has no pane, that operation saves no account.
+After the save, the move checks the worker again.
+If a new task runs on the target account, the move sends no prompt and stops nothing.
 The next assignment resumes the conversation only for the same run and phase.
+A paused or exited worker stays stopped.
+Without a live session, it needs a conversation to resume before the move can save its account.
+A group move of a paused or exited worker takes a claim and saves the account even without a task or pane.
+A live session or an open task on a paused or exited worker requires a claim.
+The move stops the live session.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A worker without a pane reports `nothing to move` if it has no active dispatch or live detached run.
-A move of a paused or exited worker saves its account if the worker has a conversation to resume.
-Otherwise, the move reports `nothing to move`.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -1942,6 +1944,7 @@ A live member moves immediately. The move does not wait for the running step.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
 A live worker with no open task changes its account or its program at its next assignment.
 Its open pane takes a new model or effort of the same program at once.
+An account change alone is also saved for a worker that has no open pane.
 For a change that waits, the window does not show **When**.
 Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
 For a live worker, the window does not show **When** and does not say "now" in these cases:

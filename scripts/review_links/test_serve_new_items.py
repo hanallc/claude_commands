@@ -53,7 +53,8 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links import (
-    capture_profile, console_tune, for_you_page, item_details, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
+    capture_profile, console_tune, for_you_page, item_details, new_item_dialog, page_frame, reply_proofs, reply_tokens,
+    review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
     serve, settings_page, studio_page, workflow_page,
@@ -254,6 +255,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual((repeated.status, json.loads(repeated.body)), (400, {"error": "Pick a producer."}))
                 send.assert_not_called()
             self.assertEqual(cache.get().records, {})
+            unavailable = encoded({**asdict(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)),
+                                   'token': token})
+            with patch.object(review_submissions, 'submit',
+                              side_effect=reply_tokens.UnavailableReplyWait("Cannot find the note for this item.")):
+                refused = self.failed_new_item(unavailable)
+            self.assertEqual((refused.status, json.loads(refused.body)),
+                             (503, {"error": "Cannot find the note for this item. Try Send again."}))
+            self.assertEqual(self.repeat_new_item(unavailable).status, 400)
             with self.subTest(limit="new_item.max_bug_page_state_bytes"):
                 configuration = conf.path("review_links")
                 self.addCleanup(configuration.write_bytes, configuration.read_bytes())
@@ -376,6 +385,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 owner_writes = nate_filed and assignee == unit.id
                 asked = [not owner_writes, owner_writes] if assignee else [True]
                 self.assertEqual([command in message for message in messages], asked)
+                # The assignee answers first, so its copy has the command. The guide of a report is on the line before it.
+                if assignee:
+                    *guide, answer = messages[1].rpartition("\n\n")[2].splitlines()
+                    self.assertTrue(answer.startswith(
+                        f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {row.id} "), messages[1])
+                    guides = int(kind in tuple(new_item_dialog.SubmissionKind) and kind != new_item_dialog.SubmissionKind.QUESTION)
+                    self.assertEqual((len(guide), messages[1].count("Answer with the result or a decision.")), (guides, guides))
                 fix = kind in (new_item_dialog.SubmissionKind.BUG, "enhancement")
                 self.assertEqual(['Start with "Fix:"' in message for message in messages], [fix and ask for ask in asked])
 
@@ -489,8 +505,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(copy.args[0], f"staff:{assignee.id}")
                         message = cast(str, copy.args[2])
                         self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
-                        self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
-                        self.assertNotIn("Answer with", message)
+                        list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+                        assert list_reply is not None and list_reply.guide
+                        self.assertTrue(message.endswith(
+                            "\n\nNate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
+                            + the_list.question_answer_command(morty.id, row.id, saved["id"])), message)
+                        self.assertEqual(message.count("Answer with"), 1)
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
         case = self.review_fixture()
@@ -3683,7 +3703,14 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once_with(f"staff:{assignee.id}", change_page.SENDER, ANY)
             message = cast(str, send.call_args.args[2])
             self.assertEqual(message.count("the_list.py update"), 1)
-            self.assertTrue(message.endswith("Nate's words:\n" + request.words))
+            row, = the_list.records(morty.id)
+            saved_id = cast(dict[str, str], json.loads(filed.body))["id"]
+            assert isinstance(row.report, list_records.ListReport)
+            list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+            assert list_reply is not None and list_reply.guide
+            self.assertTrue(message.endswith("Nate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
+                                             + the_list.question_answer_command(morty.id, row.id, saved_id)), message)
+            self.assertEqual(message.count(list_reply.guide), 1)
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()
@@ -3740,12 +3767,12 @@ addEventListener('DOMContentLoaded', async () => {
             assert reply is not None
             prefix, separator, command = delivery.message.rpartition("\n")
             self.assertEqual(command, change_page.reply_command(reply["key"]))
-            proof = review_submissions.current_reply_proof(reply["key"])
-            token = reply_tokens.derive(proof)
-            self.assertNotIn(token, delivery.message)
+            exchange = review_submissions.current_reply_details(reply["key"]).reply_exchange
+            self.assertEqual(change_page.scoped_reply_exchange(reply), exchange)
+            self.assertNotIn(exchange, delivery.message)
             record = status.path(delivery.page, delivery.row).read_text(encoding="utf-8")
-            self.assertNotIn(token, record)
-            return prefix + separator + change_page.reply_command(reply["key"], token)
+            self.assertFalse(any(name in record for name in ("token_sha256", *reply_proofs.SUBMISSION_FIELDS)))
+            return change_page.scoped_reply_message(reply["key"], prefix + separator).text
 
         def capture_body(request: new_item_dialog.NewItemRequest, *, stage_legacy: bool = False) -> tuple[str, bytes]:
             capture_key = self.server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
@@ -4275,9 +4302,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
-        """An old message has the command with a reply code. The command still saves the answer."""
-        with patch.object(review_submissions, "list_question_reply", return_value=None):
-            self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
+        self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
 
     def test_f026_remote_owner_replies_to_bug_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.BUG)
@@ -4288,8 +4313,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
-        # A question that is not on the List keeps the reply code, as each other item type does.
-        _ = self.enterContext(patch.object(review_submissions, "list_question_reply", return_value=None))
+        # A New item with no List item has the full key command.
+        _ = self.enterContext(patch.object(review_submissions, "list_reply", return_value=None))
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -4330,12 +4355,6 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(record_store, "local_machine", return_value="mac"),
               patch.object(handler, "json_response", lose_response),
               patch.object(change_page, "deliver_with_outcome", side_effect=record_delivery)):
-            state = self.root / "state"
-            with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
-                overlap = self.failed_new_item(body)
-                self.assertEqual((overlap.status, json.loads(overlap.body)),
-                                 (503, {"error": "The reply key must be outside the served Review Links root. Try Send again."}))
-                self.assertFalse(state.exists())
             with self.assertRaises(RemoteDisconnected):
                 _ = self.new_item_http(body, finished=True)
             self.assertEqual(len(actual_deliveries), 1)
@@ -4350,30 +4369,12 @@ addEventListener('DOMContentLoaded', async () => {
 
             actual_deliveries.clear()
             _ = staff.record_path().write_text(replace(members, pending_retire=(owner.id,)).encode())
-            key_file = reply_tokens.path()
-            self.assertEqual(key_file, Path(os.environ["XDG_STATE_HOME"]) / "review-links" / "reply-token.key")
-            self.assertFalse(key_file.is_relative_to(self.root))
-            self.assertFalse(key_file.is_relative_to(case.root))
-            self.assertEqual(key_file.parent.stat().st_mode & 0o777, 0o700)
-            _ = (self.root / key_file.name).write_bytes(b"fixture key")
-            self.assertEqual(self.request("/" + key_file.name).status, 404)
-            original = key_file.read_bytes()
+            # A machine can still have the key of an old version. The server never sends that file.
+            _ = (self.root / reply_tokens.KEY_NAME).write_bytes(b"fixture key")
+            self.assertEqual(self.request("/" + reply_tokens.KEY_NAME).status, 404)
             outbound = change_page.outbound_review_message(first)
-            token = outbound.token
-            key_file.unlink()
-            failure = {"error": "The local reply key is missing. Try Send again."}
-            unavailable = self.repeat_new_item(body)
-            self.assertEqual((unavailable.status, json.loads(unavailable.body)), (503, failure))
-            for invalid, reason in ((b"short", "The local reply key must contain 32 bytes."),
-                                    (bytes(byte ^ 1 for byte in original), "The local reply key does not match the saved proof.")):
-                _ = key_file.write_bytes(invalid)
-                key_file.chmod(0o600)
-                unavailable = self.repeat_new_item(body)
-                self.assertEqual((unavailable.status, json.loads(unavailable.body)),
-                                 (503, {"error": f"{reason} Try Send again."}))
-                self.assertEqual(key_file.read_bytes(), invalid)
-            self.assertEqual(actual_deliveries, [])
-            _ = key_file.write_bytes(original)
+            check_receipt(self.new_item_http(body, finished=True))
+            self.assertEqual([delivery.attempt for delivery in actual_deliveries], [first.attempt])
 
             deliver_result = real_delivery
             transport_error = "Transport refused."
@@ -4402,23 +4403,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn("Tries: 1", alert)
             self.assertIn(f"Last error: {transport_error}", alert)
 
-            def lose_key_before_delivery(pending: change_page.MessageDelivery,
-                                         status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
-                key_file.unlink()
-                return real_delivery(pending, status)
-
-            deliver_result = lose_key_before_delivery
+            actual_deliveries.clear()
             with patch.object(change_page, "send_to_staff") as send:
-                check_receipt(self.new_item_http(body, finished=True))
-                send.assert_not_called()
-                recorded = case.status.failed_delivery(first.page, first.row)
-                assert isinstance(recorded, change_page.FailedDelivery)
-                self.assertEqual((recorded.attempt, recorded.last_error),
-                                 (first.attempt, "The local reply key is missing."))
-                _ = key_file.write_bytes(original)
-                key_file.chmod(0o600)
-                actual_deliveries.clear()
-                deliver_result = real_delivery
                 response = self.new_item_http(body, finished=True)
                 send.assert_called_once()
             self.assertIsInstance(case.status.failed_delivery(first.page, first.row), change_page.NoFailedDelivery)
@@ -4430,11 +4416,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(lost, [saved["key"]])
             record, = update_registration.question_records_for_owner(owner.id, strict=True)
             self.assertEqual(record.item.get("review_id"), saved["id"])
-            key_file.unlink()
             assert isinstance(first.page, change_page.ReviewMessagePage)
             command = first.page.saved.get("scoped_reply")
             assert command is not None
-            self.assertTrue(review_submissions.answer(command["key"], "The owner replied.", token))
+            self.assertTrue(review_submissions.answer(command["key"], "The owner replied.", owner.id))
 
             prepare = review_actions.prepare_submission_deliveries
             plans: list[review_actions.SubmissionDeliveries] = []
@@ -4455,7 +4440,7 @@ addEventListener('DOMContentLoaded', async () => {
             plan, = plans
             self.assertEqual(plan, review_actions.SubmissionDeliveries())
             self.assertEqual(actual_deliveries, [])
-            self.assertFalse(key_file.exists())
+            self.assertEqual(list(self.outside.parent.rglob(reply_tokens.KEY_NAME)), [self.root / reply_tokens.KEY_NAME])
 
     def test_f027_mac_question_send_uses_authoritative_retirement(self) -> None:
         case = self.review_fixture()
@@ -4489,7 +4474,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
-            # Each send reads the staff one time. With no active List producer the question keeps its reply code,
+            # Each send reads the staff one time. With no active List producer the question has its full key command,
             # so its delivery does not read the staff.
             self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
@@ -4522,9 +4507,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(item.state, review_items.ReviewState.WAITING)
             original = review_items.submission_origin(item)
             assert isinstance(original, new_item_dialog.ReviewSubmission)
-            assert isinstance(original.reply_proof, reply_tokens.ReplyTokenProof)
-            original_token = reply_tokens.derive(original.reply_proof)
-            self.assertTrue(original_token)
+            self.assertIs(original.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
             words = "Can you check the second case?"
             status, body = self.post(review_page.PAGE_PATH, case.card_body(snapshot, item.key, "question", words))
             self.assertEqual(status, 200, body)
@@ -4535,14 +4518,14 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn("question: " + words, [event.words for event in updated.log])
             details = review_items.submission_origin(updated)
             assert isinstance(details, new_item_dialog.ReviewSubmission)
-            assert isinstance(details.reply_proof, reply_tokens.ReplyTokenProof)
-            token = reply_tokens.derive(details.reply_proof)
-            self.assertTrue(token)
-            self.assertNotEqual(original_token, token)
-            self.assertNotEqual(original.reply_token_nonce, details.reply_token_nonce)
+            self.assertIs(details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+            self.assertNotEqual(original.reply_exchange, details.reply_exchange)
             delivery = cast(change_page.MessageDelivery, deliver.call_args.args[0])
-            self.assertNotIn(token, delivery.message)
-            self.assertIn("--question " + token + " --machine mac", change_page.outbound_review_message(delivery).text)
+            self.assertNotIn(details.reply_exchange, delivery.message)
+            text = change_page.outbound_review_message(delivery).text
+            self.assertNotIn(details.reply_exchange, text)
+            self.assertIn(f" answer-question --item submission/question/{owner.id}/", text)
+            self.assertTrue(text.endswith(" --machine mac --text '<your answer>'"), text)
 
     def test_page_capture_rejects_non_page_addresses_before_launch(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"
@@ -8034,7 +8017,7 @@ addEventListener('DOMContentLoaded', async () => {
                     origin = review_items.submission_origin(snapshot.records[str(saved['key'])])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     self.assertEqual(origin.evidence, evidence)
-                    self.assertNotIn(origin.reply_token.encode(), replies[0].body + snapshot.index_response() + snapshot.page)
+                    self.assertNotIn(origin.reply_exchange.encode(), replies[0].body + snapshot.index_response() + snapshot.page)
                     if kind == new_item_dialog.SubmissionKind.BUG:
                         self.assertNotIn(EVIDENCE.title.encode(), snapshot.index_response())
                         card = self.request(review_page.PAGE_PATH+'?'+urlencode({'body': saved['key']}))

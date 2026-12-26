@@ -78,14 +78,17 @@ def no_answer(done: subprocess.CompletedProcess[str] | str, unknown: str) -> str
     return f"{reason}. {result}" if result else reason
 
 
+def caller_prefix() -> str:
+    """Name the caller session for the remote command. Each value stays in its own variable, which tells the family."""
+    return "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
+                   for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"))
+
+
 def _owner_command(script: str, arguments: list[str], *, record: bool) -> str:
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
     if record:
-        # Each value stays in its own variable, because the name tells the session family.
-        command = "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
-                          for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")) + command
         # A relative path must not find a file of the natedev home folder.
-        command = "cd / && " + command
+        command = "cd / && " + caller_prefix() + command
     return command + shlex.join(arguments)
 
 
@@ -98,12 +101,15 @@ def read(script: str, arguments: list[str], *, ssh_program: str) -> subprocess.C
     return done
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
-    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False, returned: str = "") -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller.
+
+    The returned words follow the reason when natedev gives no answer.
+    """
     done = run_owner(_owner_command(script, arguments, record=record), ssh_program=ssh_program)
     unknown = "The result is not known. Read the record before you repeat the command." if record else ""
     if (failure := no_answer(done, unknown)) is not None:
-        print(f"{label}: {OWNER_MACHINE}: {failure}", file=sys.stderr)
+        print(f"{label}: {OWNER_MACHINE}: {failure}" + (f" {returned}" if returned else ""), file=sys.stderr)
         if isinstance(done, str):
             return 1
         print(done.stdout, end="")

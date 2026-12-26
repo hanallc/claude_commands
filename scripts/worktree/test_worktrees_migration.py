@@ -35,7 +35,7 @@ from scripts.lint.memory_test_support import require_prefix_before_legacy, write
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktree_lifecycle_test_support import ALL_WORKTREES, CHECKOUT, WORKTREES
-from scripts.worktree.test_worktrees import WorktreeLayoutFixture
+from scripts.worktree.test_worktrees import WorktreeLayoutFixture, use_test_production
 
 
 NO_PROBE_FDS: frozenset[int] = frozenset()
@@ -1066,25 +1066,31 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         old = self.add_linked_tree(main, self.trees / "source", "source")
         new = self.trees / "origin/fixture-unit/source"
         move = worktrees.WorktreeMove(old, new, "origin", "fixture-unit", "source", worktrees.MoveOutput.LIVE_UNIT)
-        with patch.dict(os.environ, self.environment, clear=True):
-            journal = worktrees._open_move(move)  # pyright: ignore[reportPrivateUsage]
-            record = worktrees.move_file(old)
-        doc = old / "docs/production.md"
-        _ = doc.write_text("# Fixture production\n")
-        _ = self.bind_showrunner_document(doc)
-
-        command = self.migration_command("--all")
-        for flags in (["--dry-run"], []):
-            result = self.command(self.root, [*command, *flags])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"keep {old}: Nate's go required; ", result.stdout)
-            self.assertIn("unit_move.py move-folder --unit ", result.stdout)
-            self.assertFalse(old.is_symlink())
-            self.assertFalse(new.exists())
-            if flags:
+        staff_file = Path(self.environment["STAFF_FILE"])
+        original = staff_file.read_text()
+        for kind in ("showrunner", "test_showrunner"):
+            with self.subTest(kind=kind):
+                _ = staff_file.write_text(original)
                 with patch.dict(os.environ, self.environment, clear=True):
-                    self.assertEqual(worktrees.read_move(record), journal)
-        self.assertFalse(record.exists())
+                    journal = worktrees._open_move(move)  # pyright: ignore[reportPrivateUsage]
+                    record = worktrees.move_file(old)
+                doc = old / "docs/production.md"
+                _ = doc.write_text("# Fixture production\n")
+                _ = self.bind_showrunner_document(doc)
+                if kind == "test_showrunner":
+                    use_test_production(staff_file)
+                command = self.migration_command("--all")
+                for flags in (["--dry-run"], []):
+                    result = self.command(self.root, [*command, *flags])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"keep {old}: Nate's go required; ", result.stdout)
+                    self.assertIn("unit_move.py move-folder --unit ", result.stdout)
+                    self.assertFalse(old.is_symlink())
+                    self.assertFalse(new.exists())
+                    if flags:
+                        with patch.dict(os.environ, self.environment, clear=True):
+                            self.assertEqual(worktrees.read_move(record), journal)
+                self.assertFalse(record.exists())
 
     def test_migration_dry_run_and_apply_replan_the_same_pending_source(self) -> None:
         self.layout_fixture()

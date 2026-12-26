@@ -29,7 +29,8 @@ from scripts.production import test_waiting_why as fixtures
 from scripts.review_links import answer_sources, moved_saves, reply_proofs, save_receipts
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, ReviewPageFixture
 from scripts.review_links.test_review_submissions import PNG
-from scripts.review_links import change_browser, change_page, list_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import change_browser, change_page, list_page, new_item_dialog, review_actions, review_items, review_page, review_submissions
+from scripts.review_links.old_reply_test_support import old_proof, put_old_proof_in_note, save_old_proof
 
 
 class MovedSubmissionTests(ReviewLinksServerFixture):
@@ -314,7 +315,7 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = self.staged_legacy_question(request)
         review_actions.ensure_submission_list_item(saved.address)
-        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
+        proof = put_old_proof_in_note(saved).proof
         original = saved.path.read_bytes()
         record = update_registration.read_question_record(saved.path)
         item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
@@ -633,8 +634,7 @@ class WaitingActionTests(unittest.TestCase):
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-question-{recipient.id}',
             new_item_dialog.SubmissionKind.QUESTION, recipient.id, 'What caused this?', new_item_dialog.NoEvidence())
         sent = review_submissions.submit(request)
-        original = sent.reply_token
-        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', original))
+        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', sent.owner))
 
         owner = self.fixture.fixture.unit.id
         for report_kind in investigation.InvestigationKind:
@@ -679,8 +679,8 @@ class WaitingActionTests(unittest.TestCase):
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-question-{recipient.id}',
             new_item_dialog.SubmissionKind.QUESTION, recipient.id, 'What caused this?', new_item_dialog.NoEvidence())
         sent = review_submissions.submit(request)
-        original = sent.reply_token
-        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', original))
+        original = save_old_proof(sent)
+        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', sent.owner))
         root = self.fixture.root
         item = next(item for item in review_items.read(root) if item.type == review_items.ReviewType.RESPONSE)
         browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
@@ -696,10 +696,13 @@ class WaitingActionTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)
         message = cast(str, send.call_args.args[2])
         command = split(message.splitlines()[-1])
-        token = command[command.index('--question') + 1]
-        self.assertTrue(token != original)
-        proof = review_submissions.current_reply_proof(sent.key)
-        self.assertTrue(reply_tokens.derive(proof) == token)
+        self.assertEqual(command[command.index('--question') + 1], new_item_dialog.read_submission_key(sent.key).item_id + '-2')
+        details = review_submissions.current_reply_details(sent.key)
+        self.assertFalse(new_item_dialog.matches_reply_reference(details, original))
+        current = review_submissions.submit(request)
+        self.assertEqual(current.details.reply_exchange, details.reply_exchange)
+        # The messages of an old version named the wait by the hash of its code.
+        token, proof = save_old_proof(current), old_proof(current)
         assert isinstance(delivery.page, change_page.UserQuestionPage)
         legacy: change_page.StoredUserAnswer = {
             **delivery.page.saved, "scoped_reply": {"key": sent.key, "token_sha256": proof.sha256},

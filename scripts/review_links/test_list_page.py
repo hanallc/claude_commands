@@ -47,6 +47,7 @@ from scripts.review_links import (
     review_link, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as_owner
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
@@ -56,8 +57,15 @@ from scripts.review_links.list_page_test_support import (
 from scripts.worktree import worktree_records, worktrees
 
 
+TYPE_IN_FIELD = r"""
+ window.type=(field,text)=>{
+  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
+  document.execCommand('insertText',false,text);
+ };
+"""
+
 # The read of the current detail of L1 waits for release(). The page shows the kept copy until then.
-FIELD_IN_USE = r"""
+FIELD_IN_USE = TYPE_IN_FIELD + r"""
  const released=new Promise(resolve=>{window.release=resolve;});
  const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
  window.fetch=async(url,options)=>{
@@ -69,10 +77,6 @@ FIELD_IN_USE = r"""
   return recordDetails(open);
  };
  window.old=()=>card().querySelector('[data-old-detail]');
- window.type=(field,text)=>{
-  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
-  document.execCommand('insertText',false,text);
- };
  window.pause=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000+500;
 """
 
@@ -5496,6 +5500,136 @@ addEventListener('load',async()=>{
                                  + """ && card().querySelector('[data-sequence-add="after"][aria-expanded="true"]')""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_filtered_answer_keeps_sequence_words(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        studio = self.studio_team_question()
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        linked = self.add('Check the linked card')
+        agent = self.add('Check the window')
+        self.add_after(studio, linked.number)
+        self.add_after(agent, linked.number)
+        _ = the_list.ask_question(MORTY.id, agent.id, OWNER, 'Which width?', waits=False, request='width')
+        with self.studio_review_server() as origin:
+            for item, action in ((agent, 'answer-question'), (studio, 'answer')):
+                with self.subTest(action=action):
+                    self.chrome().navigate("about:blank")
+                    self.check_filtered_answer(origin, item, action)
+
+    def linked_studio_question(self) -> list_records.ListItem:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        studio = self.studio_team_question()
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        linked = self.add('Check the linked card')
+        self.add_after(studio, linked.number)
+        _ = the_list.update(MORTY.id, linked.id, {'related_to': (studio.number,)}, source='morty')
+        return studio
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_hidden_sequence_words_do_not_keep_the_answer_dialog_open(self) -> None:
+        _ = self.linked_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(TYPE_IN_FIELD + """
+ window.card=()=>recordDetails(row(1));
+ await openRow(row(1));
+""" + WORDS_IN_ADD_BOX + """
+ row(1).querySelector('.list-toggle').click();
+ row(1).querySelector('[data-wait-answer]').click();
+ const choice=()=>dialog.querySelector('input[name=choice]');
+ await until(choice);
+ choice().click();
+ dialog.querySelector('[value=answer]').click();
+ await until(()=>!dialog.open,new Promise(done=>setTimeout(()=>done('The hidden words kept the answer dialog open.'),5000)));
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_dialog_answer_keeps_sequence_words_in_the_row(self) -> None:
+        studio = self.linked_studio_question()
+        with self.studio_review_server() as origin:
+            self.check_filtered_answer(origin, studio, 'answer', in_dialog=True)
+
+    def check_filtered_answer(self, origin: str, item: list_records.ListItem, action: str, *, in_dialog: bool = False) -> None:
+        selector = '[data-agent-reply]' if action == 'answer-question' else '[data-studio-question-card] [data-review-form]'
+        self.open_studio_review_fixture(origin, "#show=question")
+        self.studio_review_check(TYPE_IN_FIELD + f"""
+ window.itemRow=()=>row({item.number});
+ window.card=()=>recordDetails(itemRow());
+ window.reply=()=>card()?.querySelector('{selector} textarea');
+ check(!itemRow().hidden,'The filter must show the question.');
+ if(itemRow().hidden) return failures;
+ await openRow(itemRow());
+ await until(reply);
+ window.beforeAnswer=itemRow().dataset.listCardVersion;
+""" + WORDS_IN_ADD_BOX)
+        if in_dialog:
+            self.studio_review_check("""
+ card().querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const back=()=>dialog.querySelector('[data-sequence-number="1"] [data-list-linked-card]');
+ const limit=message=>new Promise(done=>setTimeout(()=>done(message),5000));
+ await until(back,limit('The linked card has no link to the question.'));
+ back().click();
+ window.reply=()=>dialog.querySelector('[data-number="1"] [data-studio-question-card] [data-review-form] textarea');
+ await until(reply,limit('The dialog does not show the question.'));
+""")
+        self.studio_review_check(f"""
+ reply().focus();type(reply,'The wide one.');
+ reply().form.querySelector('[value="{action}"]').click();
+""")
+        self.studio_wait("!document.sendActive() && (itemRow().hidden || !reply())")
+        if in_dialog:
+            self.studio_review_check("""
+ check(!itemRow().hidden,'The answer in the dialog must keep the row visible.');
+ if(dialog.open) close();
+""")
+        self.studio_wait("itemRow().dataset.listCardVersion!==beforeAnswer && !reply()")
+        self.studio_review_check("""
+ // The message box can also keep the row when Studio returns the answer words.
+ const message=card().querySelector('[data-feedback-form] textarea[name=words]');
+ if(message?.value){
+  message.value='';message.dispatchEvent(new Event('input',{bubbles:true}));
+  await paint();
+ }
+ check(recordIsOpen(itemRow()) && !itemRow().hidden && used()?.checkVisibility() && used().value==='#2',
+  'The answer must keep the item open and show #2 in the add box.');
+""")
+        if action == 'answer-question':
+            self.studio_review_check("""
+ used().focus();used().select();document.execCommand('delete');
+ await paint();
+ check(used().checkVisibility() && !used().value,'The empty add box must stay open while nate edits it.');
+ used().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+""")
+        else:
+            self.studio_review_check("""card().querySelector('[data-sequence-add][aria-expanded="true"]').click();""")
+        self.studio_review_check("""
+ await paint();
+ check(!itemRow()?.getClientRects().length,'The item must leave Questions to me when the add box closes.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_reopened_item_stays_after_nate_clears_the_sequence_box(self) -> None:
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check("window.itemRow=()=>row(1);" + WORDS_IN_ADD_BOX)
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);")
+            self.studio_wait("itemRow()?.dataset.state==='Closed'")
+            self.studio_review_check("""
+ used().value='';used().dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            _ = the_list.reopen(MORTY.id, item.id, source="nate")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);")
+            self.studio_wait("itemRow() && itemRow().dataset.state!=='Closed'")
+            self.studio_review_check("""
+ const words=(await openRow(row(1))).querySelector('[data-feedback-form] textarea[name=words]');
+ words.focus();document.execCommand('insertText',false,'A note.');
+ words.select();document.execCommand('delete');
+ await paint();
+ check(row(1) && !row(1).hidden,'The open item must stay when the message is empty.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_add_does_not_return_its_words_to_a_row_that_nate_opened_again(self) -> None:
         _ = self.item_with_a_linked_card()
         added = self.add('Add this item')
@@ -8737,7 +8871,8 @@ window.fetch=()=>new Promise(resolve=>{
             request = status.slots(page, 'C1').question
             assert isinstance(request, change_page.OpenQuestion)
             output = io.StringIO()
-            with redirect_stdout(output), patch.object(review_link, 'review_root', return_value=status.root):
+            with (redirect_stdout(output), patch.object(review_link, 'review_root', return_value=status.root),
+                  calling_as_owner(key, status.root)):
                 self.assertEqual(change_page.main(['answer-question', '--item', key, '--question', request.question_id,
                                                    '--text', 'The filter now stays visible.']), 0)
             self.assertEqual(output.getvalue(), 'Answered sdlc/C1\n')
@@ -9119,7 +9254,7 @@ window.fetch=()=>new Promise(resolve=>{
             assert isinstance(request, change_page.OpenQuestion)
             _ = list_page.submit(status.root, urlencode(self.fields(original, 'remove')), status)
             self.answer_linked_change(page, status, 'C2', reply)
-            self.assertFalse(change_page.answer_item('sdlc/C2', reply, request.question_id, status))
+            self.assertFalse(answer_as_owner('sdlc/C2', reply, request.question_id, status))
 
         saved = list_records.load(MORTY.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.CLOSED)

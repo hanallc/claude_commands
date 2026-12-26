@@ -212,6 +212,9 @@ class AtomicFileTests(unittest.TestCase):
     def test_write_creates_a_missing_parent_folder(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "missing" / "nested" / "state.json"
+            with self.assertRaises(FileNotFoundError):
+                write_text_atomic(path, '["question"]\n', make_folder=False)
+            self.assertEqual(list(Path(directory).iterdir()), [])
             write_text_atomic(path, '["question"]\n')
             self.assertEqual(path.read_text(), '["question"]\n')
             self.assertEqual(list(path.parent.iterdir()), [path])
