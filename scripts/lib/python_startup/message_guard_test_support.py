@@ -43,6 +43,9 @@ _LIVE_PAUSE = "DEVTOOLS_TEST_LIVE_PAUSE"
 # The session root of the configuration. A test can select a private root, so sitecustomize.py sets this name first.
 _LIVE_SESSIONS = "DEVTOOLS_TEST_LIVE_SESSIONS"
 _live_sessions = ""
+# The configured folder of the account notes. sitecustomize.py sets this name too.
+_LIVE_NOTES = "DEVTOOLS_TEST_LIVE_NOTES"
+_live_notes = ""
 # The saved work names of one version of a recorder state file.
 _saved_names: dict[tuple[str, int, int, int], tuple[str, ...]] = {}
 _configured_pause = ""
@@ -457,8 +460,10 @@ def _start_guard(path, paths, journal, identity):
 
 
 def _adopt(paths: tuple[tuple[str, ...], str, str, str], journal: str, identity: tuple[int, int]) -> None:
-    global _configured_state, _configured_pause, _live_sessions, _live, _report, _identity
+    global _configured_state, _configured_pause, _live_sessions, _live_notes, _live, _report, _identity
     roots, _configured_state, _configured_pause, sessions = paths
+    # The roots have the notes folder too.
+    _live_notes = os.environ.get(_LIVE_NOTES, "")
     # A test of this guard can name a private folder as the live session root of its child.
     _live_sessions = os.environ.get(_LIVE_SESSIONS) or sessions
     _report, _identity = journal, identity
@@ -524,7 +529,8 @@ def _native_startup(environment: Mapping[str, str]) -> bool:
                             return False
         state = environment.get(_LIVE_STATE)
         if state is None or bool(environment.get(_LIVE_SESSIONS)) != bool(_live_sessions) or not set(_live).issubset(_roots(
-                state, environment.get(_LIVE_PAUSE, ""), environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
+                state, environment.get(_LIVE_PAUSE, ""), environment.get(_LIVE_NOTES, ""),
+                environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
             return False
         return True
     except OSError:
@@ -662,11 +668,12 @@ def _guard_test_children() -> None:
         inherited = environment.get("PYTHONPATH", "")
         test_folder = os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and environment.get("DEVTOOLS_TEST_RUN_FOLDER")
         if (marked or test_folder) and (
-                not marked or not inherited or not {_LIVE_STATE, _LIVE_PAUSE, _LIVE_SESSIONS} <= environment.keys()):
+                not marked or not inherited or not {_LIVE_STATE, _LIVE_PAUSE, _LIVE_SESSIONS, _LIVE_NOTES} <= environment.keys()):
             child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
             _ = child.setdefault(_LIVE_STATE, _configured_state)
             _ = child.setdefault(_LIVE_PAUSE, _configured_pause)
             _ = child.setdefault(_LIVE_SESSIONS, _live_sessions)
+            _ = child.setdefault(_LIVE_NOTES, _live_notes)
             if _report and (not marked or not inherited):
                 child[_REPORT] = _report
             if not marked or not inherited:
@@ -693,27 +700,30 @@ _startup = Startup.Pending
 
 
 def install() -> None:
-    global _configured_state, _configured_pause, _live_sessions, _live
+    global _configured_state, _configured_pause, _live_sessions, _live_notes, _live
     _live_sessions = os.environ.get(_LIVE_SESSIONS, _live_sessions)
+    _live_notes = os.environ.get(_LIVE_NOTES, _live_notes)
     if _startup is Startup.TestReady and _LIVE_STATE in os.environ and _LIVE_PAUSE in os.environ:
         return
     paths = _paths_type()(os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME", ""))
     _configured_state = os.environ.setdefault(_LIVE_STATE, os.path.realpath(os.path.dirname(paths.state)))
     _configured_pause = os.environ.setdefault(_LIVE_PAUSE, os.path.realpath(paths.pause_holds))
-    roots = _roots(_configured_state, _configured_pause, os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"))
+    roots = _roots(_configured_state, _configured_pause, _live_notes, os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"))
     if _startup is Startup.TestReady:
         _live = tuple(dict.fromkeys((*_live, *roots)))
         return
     _activate(roots)
 
 
-def _roots(configured: str, pause: str, extra: str | None) -> tuple[str, ...]:
+def _roots(configured: str, pause: str, notes: str, extra: str | None) -> tuple[str, ...]:
     account = _paths_type()(pwd.getpwuid(os.getuid()).pw_dir, "")
     roots = [account.state, account.pause_holds]
     if configured:
         roots.append(os.path.join(configured, "message"))
     if pause:
         roots.append(pause)
+    if notes:
+        roots.append(notes)
     if extra:
         roots.append(extra)
     return tuple(os.path.realpath(root) + "/" for root in roots)

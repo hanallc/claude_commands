@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import pwd
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,6 +51,41 @@ class NotesConfigurationTests(unittest.TestCase):
                 os.replace(edit, config / "accounts.conf")
                 with self.subTest(folder=folder):
                     self.assertEqual(config / folder, note_file.notes_dir())
+
+    def test_a_test_can_not_write_the_live_account_notes(self) -> None:
+        # List 6565: a direct call of a test method had no private folder and wrote over the live notes.
+        program = """import unittest
+from scripts.whoami import note_file
+class Example(unittest.TestCase):
+    def test_write(self):
+        note_file.note_path("claude1").write_text("fixture")
+Example("test_write").test_write()
+"""
+        root = Path(__file__).resolve().parents[2]
+        with scratch_accounts_config() as config:
+            live, private = config / "live-notes", config / "private-notes"
+            live.mkdir()
+            private.mkdir()
+            _ = (config / "accounts.conf").write_text(f"notes_directory={live}\n")
+            # The child gets no part of the guard from this process.
+            environment = {name: os.environ[name] for name in ("PATH", "XDG_CACHE_HOME") if name in os.environ}
+            environment.update(HOME=str(config), CONF_DIR=str(config), DEVTOOLS_TEST_LIVE_NOTES=str(live))
+            for notes, refused in ((live, True), (private, False)):
+                with self.subTest(notes=notes.name):
+                    note = notes / "claude1.md"
+                    _ = note.write_text("real")
+                    result = subprocess.run([str(root / "scripts/lib/py"), "-c", program], cwd=root,
+                                            env=environment | {"AGENT_NOTES_DIR": str(notes)},
+                                            capture_output=True, text=True, check=False)
+                    self.assertEqual("Unsafe message write" in result.stderr, refused, result.stderr)
+                    self.assertEqual(note.read_text(), "real" if refused else "fixture")
+
+    def test_the_write_guard_keeps_the_configured_notes_folder(self) -> None:
+        settings = Path(__file__).resolve().parents[2] / "config"
+        with patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "CONF_DIR": str(settings)}):
+            _ = os.environ.pop("AGENT_NOTES_DIR", None)
+            configured = note_file.notes_dir().resolve()
+        self.assertEqual(os.environ["DEVTOOLS_TEST_LIVE_NOTES"], str(configured))
 
 
 @final
