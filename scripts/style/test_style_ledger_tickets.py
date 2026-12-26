@@ -47,7 +47,8 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 
-from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
+from scripts.style.ledger_test_support import (LAST_DECISION_REFUSAL, LEDGER_GUARDS, remove_finding_anchor_schema, remove_generation_schema,
+                                               remove_ledger_guards, LedgerTestCase, LedgerStatus, style_unit_id)
 
 
 def _tags(node: ast.expr) -> set[str]:
@@ -2506,7 +2507,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.fold_test_files(), ())
             backup = copy.database.with_name(copy.database.stem + ".before-unfold-test-files.sqlite")
             with closing(sqlite3.connect(copy.database)) as db:
-                _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER INSERT ON fold_withdrawals BEGIN "
+                _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER UPDATE OF state ON held_findings WHEN NEW.state='withdrawn' BEGIN "
                                + "UPDATE held_findings SET state='unfiled' WHERE finding_id=NEW.finding_id; END")
                 before = self.ledger_contents(copy)
                 with self.assertRaises(style_ledger.LedgerError) as failure:
@@ -4649,7 +4650,13 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         def release_in_reverse_order(copy: style_ledger.Ledger) -> object:
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
-            released = observed.bulk_release(copy, "2", dict.fromkeys(sorted(ids, reverse=True), block))
+            before = self.ledger_contents(copy)
+            with self.assertRaisesRegex(style_ledger.LedgerError, LAST_DECISION_REFUSAL):
+                _ = observed.bulk_release(copy, "2", dict.fromkeys(ids, block))
+            self.assertEqual(self.ledger_contents(copy), before)
+            *released_ids, kept = sorted(ids, reverse=True)
+            released = observed.bulk_release(copy, "2", dict.fromkeys(released_ids, block))
+            self.assertEqual(copy.ticket_get("2")["finding_ids"], [kept])
             return released
 
         def retry(copy: style_ledger.Ledger) -> object:
@@ -4663,7 +4670,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                                     proves=("widen",))
         self.check_recorded_tickets(ledger, ("widen", "refuse", "refuse"), exercise,
                                     proves=("widen", "refuse"))
-        self.check_recorded_tickets(ledger, ("refuse",), release_in_reverse_order,
+        self.check_recorded_tickets(ledger, ("refuse", "refuse"), release_in_reverse_order,
                                     proves=("refuse",))
 
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
@@ -5255,7 +5262,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             connection.backup(pristine)
             for sql, parameters, reason in faults:
                 with self.subTest(fault=sql):
+                    put_back = remove_ledger_guards(connection, "guard_ticket_decision", "guard_finding_delete")
                     _ = connection.execute(sql, parameters)
+                    put_back()
                     connection.commit()
                     before = self.ledger_contents(ledger)
                     result = self.cli("ticket", "restore-checkpoint", "--id", "1", success=False)
@@ -5328,6 +5337,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         ledger.ticket_add("31001", ticket_owner_id("legacy"), "proposal", "names", "crates/alpha", [finding.path], [rule],
                           proposal=str(issue), finding_ids=(finding.finding_id,))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("DROP TABLE ticket_proposals")
             remove_finding_anchor_schema(connection)
             _ = connection.execute("UPDATE schema_version SET version=30")
@@ -7100,14 +7110,14 @@ exec "{git}" "$@"
         _ = self.cli("ticket", "checkpoint", "--id", "1001", "--commit", "HEAD")
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("read"))[0]["state"], "checkpointed")
 
-    def test_yield_removes_only_its_own_verdicts_and_unfiled_findings_on_that_file(self) -> None:
+    def test_yield_removes_only_its_own_verdicts_and_keeps_every_finding_on_that_file(self) -> None:
         rule = self.rule("read")
         self.set_tip(self.initial_tip)
         self.add_ticket("1001", [rule])
         self.add_ticket("5001", [rule], unit="other")
         _ = self.cli("ticket", "assign", "--id", "1001", "--branch", "main")
         self.record(rule, self.sources[0], self.initial_tip, "waived", ticket="5001")
-        removed = self.hold_finding(rule, 1, ticket="1001")
+        unfiled = self.hold_finding(rule, 1, ticket="1001")
         self.record(rule, self.sources[0], self.initial_tip, "held", ticket="1001")
         self.record(rule, self.sources[1], self.initial_tip, ticket="1001")
         filed = self.hold_finding(rule, 2, ticket="1001")
@@ -7119,6 +7129,7 @@ exec "{git}" "$@"
         ledger.waive_held(waived, style_ledger.WaiveByPerson("nate"))
         untouched = ledger.hold(rule, self.sources[1], 5, "other file", "rename", "old", "new",
                                 self.blob(rule), "1001")
+        before = self.held_rows(ledger.database)
 
         _ = self.cli("ticket", "yield", "--id", "1001", "--path", self.sources[0])
 
@@ -7128,12 +7139,46 @@ exec "{git}" "$@"
             ).fetchall())
         self.assertEqual(judgments, [("1001", self.sources[1], "clean"), ("5001", self.sources[0], "waived")])
         findings = {finding.finding_id: finding for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
-        self.assertNotIn(removed, findings)
-        self.assertEqual(set(findings), {filed, waived, other, untouched.finding_id})
+        self.assertEqual(self.held_rows(ledger.database), before)
+        self.assertEqual(set(findings), {unfiled, filed, waived, other, untouched.finding_id})
+        self.assertIsInstance(findings[unfiled].state, style_ledger.Unfiled)
         self.assertEqual(findings[filed].state, style_ledger.Filed(proposal))
         self.assertIsInstance(findings[waived].state, style_ledger.Waived)
         self.assertIsInstance(findings[other].state, style_ledger.Unfiled)
         self.assertIsInstance(findings[untouched.finding_id].state, style_ledger.Unfiled)
+
+    def test_yield_opens_each_finding_that_only_its_own_verdict_on_that_file_withdrew(self) -> None:
+        rule = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.add_ticket("1001", [rule])
+        self.add_ticket("5001", [rule], unit="other")
+        _ = self.cli("ticket", "assign", "--id", "1001", "--branch", "main")
+        unfiled, filed, gone, elsewhere = (self.hold_finding(rule, line, ticket="5001") for line in range(1, 5))
+        ledger = self.ledger()
+        proposal = self.root / "issues/filed.md"
+        ledger.file_held(filed, proposal)
+        self.record(rule, self.sources[0], self.initial_tip, ticket="1001")
+        self.record(rule, self.sources[1], self.initial_tip, ticket="1001")
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            for identity, path, gone_at in ((unfiled, self.sources[0], ""), (filed, self.sources[0], ""),
+                                            (gone, self.sources[0], self.initial_tip), (elsewhere, self.sources[1], "")):
+                _ = connection.execute(
+                    "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,"
+                    + "withdrawn_by=(SELECT id FROM judgments WHERE ticket='1001' AND path=?) WHERE finding_id=?",
+                    (gone_at, path, identity))
+        untouched, = ledger.named_held((elsewhere,))
+        self.assertIsInstance(untouched.state, style_ledger.Withdrawn)
+
+        _ = self.cli("ticket", "yield", "--id", "1001", "--path", self.sources[0])
+
+        findings = {finding.finding_id: finding for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
+        self.assertEqual(findings[unfiled].state, style_ledger.Unfiled())
+        self.assertEqual(findings[filed].state, style_ledger.Filed(proposal))
+        self.assertEqual(findings[gone].state, style_ledger.Withdrawn(
+            style_ledger.NoDecision(), style_ledger.DeclarationGone(self.initial_tip)))
+        self.assertEqual(findings[elsewhere], untouched)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT path FROM judgments").fetchall(), [(self.sources[1],)])
 
     def test_yield_refuses_nonassigned_and_nonfile_tickets_and_outside_paths(self) -> None:
         rule = self.rule("read")
@@ -8507,6 +8552,7 @@ exec "{git}" "$@"
         database = self.ledger().database
         with closing(sqlite3.connect(database)) as connection:
             _ = connection.execute("BEGIN")  # Without a transaction, each statement below waits for the disk.
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("DROP TABLE IF EXISTS sync_waits")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_yields")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_widened_paths")
