@@ -1199,7 +1199,8 @@ def director_activities(events: Sequence[dict[str, object]]) -> tuple[str, ...]:
 def role_words(role: str, name: str) -> str:
     """Use a recorded pass role to describe the worker's action."""
     words = {"impl": "Implementation worker", "implement": "Implementation worker", "test": "Test worker",
-             "fix": "Fix worker", "review": "Review worker", "astra-designer": "Designer", "astra designer": "Designer"}
+             "fix": "Fix worker", "review": "Review worker", "astra-designer": "Designer", "astra designer": "Designer",
+             "astra-reviewer": "Reviewer"}
     return words.get(role, name)
 
 

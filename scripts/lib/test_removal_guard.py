@@ -92,6 +92,24 @@ class RemovalGuardTests(unittest.TestCase):
         ]
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
 
+    @unittest.skipUnless(sys.platform == "linux", "The picture sweep runs on Linux.")
+    def test_only_the_review_root_can_supply_a_picture(self) -> None:
+        from scripts.review_links import image_store
+
+        root = self.home / "reviews"
+        picture = root / image_store.CHANGE_FOLDER / "abc123def456"
+        picture.mkdir(parents=True)
+        image = picture / "image.png"
+        _ = image.write_bytes(b"saved picture")
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            with removal_guard.check_picture(picture) as (_, survey, _):
+                self.assertEqual(survey.size, image.stat().st_blocks * 512)
+            for other in (self.home / image_store.CHANGE_FOLDER / picture.name, root / "other" / picture.name,
+                          picture.with_name(picture.name.upper()), picture.with_name(picture.name + "0")):
+                other.mkdir(parents=True)
+                with self.subTest(other=other), self.assertRaises(removal_guard.Refused), removal_guard.check_picture(other):
+                    self.fail(f"The guard accepted {other}")
+
     def test_guard_checks_build_forms_for_the_repository_alias(self) -> None:
         _ = write_config_fixture(self.config, "repo_word.claude_commands=claude\n")
         source = self.checkout_with_origin(self.home / ".claude", "claude_commands")

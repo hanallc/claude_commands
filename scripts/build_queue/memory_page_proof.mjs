@@ -48,37 +48,18 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync, writeSync} from 'node:fs';
+import {writeSync} from 'node:fs';
 import {copyFile, cp, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {inflateSync} from 'node:zlib';
-import {delimiter, join, dirname, resolve} from 'node:path';
+import {join, dirname, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 
 const memoryTenths = text => text.startsWith("<") ? 1 : Math.round(parseFloat(text) * 10);
 
-function chromeExecutable() {
-  if (process.env.CHROME) return process.env.CHROME;
-  const directories = (process.env.PATH ?? '').split(delimiter);
-  for (const name of ['google-chrome-stable', 'google-chrome', 'chromium']) {
-    for (const directory of directories) {
-      const path = resolve(directory, name);
-      try {
-        if (!statSync(path, {throwIfNoEntry:false})?.isFile()) continue;
-        accessSync(path, constants.X_OK);
-        return path;
-      } catch (error) {
-        if (!['EACCES', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
-      }
-    }
-  }
-  throw new Error('No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.');
-}
-
-const chromePath = chromeExecutable();
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 const gateMode = args[0] === '--gate';
@@ -1151,8 +1132,23 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
+// CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
+// Otherwise one process holds the run folder and Chrome. It ends both when this proof ends, also after a SIGKILL.
+const sharedDebugger = process.env.CHROME_DEBUGGER;
+const browser = sharedDebugger ? undefined : spawn(process.env.PYTHON || 'python3', ['-c',
+  'from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()'],
+  {cwd:repo, detached:true, stdio:['pipe','pipe','inherit']});
+const browserEnded = browser && new Promise(resolve => {
+  browser.once('exit', resolve);
+  browser.once('error', resolve);
+});
+const [temporaryFolder, endpoint] = sharedDebugger ? [tmpdir(), sharedDebugger]
+  : JSON.parse(await Promise.race([
+    new Promise(resolve => browser.stdout.once('data', resolve)),
+    browserEnded.then(() => { throw new Error('The browser of the proof did not start.'); }),
+  ]));
 const folder = callerFolder && !runningCardShots && !runningHeaderShot ? resolve(callerFolder)
-  : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+  : await mkdtemp(join(temporaryFolder, 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
@@ -1165,15 +1161,9 @@ try {
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
   const runningFixtures = runningCardShots
     ? 'from scripts.build_queue.test_memory_hover import write_running_card_fixture; write_running_card_fixture(Path(sys.argv[1])); ' : '';
-  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
-  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
-  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
-    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
-    : sharedFixture && process.env.CHROME_DEBUGGER && process.env.PAGE_PROOF_SOCKET_SETTINGS
-    ? JSON.parse(process.env.PAGE_PROOF_SOCKET_SETTINGS)
-    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
-      'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
-      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
+  if (!liveAwsCostSource && (fixtureBuild || runningFixtures)) execFileSync(process.env.PYTHON || 'python3', ['-c',
+    'from pathlib import Path; import sys; ' + fixtureBuild + runningFixtures, folder],
+    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, stdio:['ignore','ignore','inherit']});
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -1616,25 +1606,10 @@ try {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
+    let debuggerError;
     try {
-      const temporary = join(profile, chromeTemp);
-      await mkdir(temporary);
-      // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
-      const sharedDebugger = process.env.CHROME_DEBUGGER;
-      const chrome = sharedDebugger ? undefined : spawn(chromePath, [
-        '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-        '--no-first-run', '--disable-extensions', '--disable-background-networking',
-        '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
-      const exited = new Promise(resolve => {
-        chrome?.once('exit', resolve);
-        chrome?.once('error', resolve);
-      });
       let targetId;
       let ws;
-      let debuggerError;
       // Set when the proof tab is attached; the stop reads the page state through it.
       let readPageState;
       const pending = new Map();
@@ -1646,8 +1621,6 @@ try {
         pending.clear();
         events.clear();
       };
-      chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
-      chrome?.once('error', rejectPending);
       // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
       process.once('SIGTERM', () => {
         const opened = Date.now();
@@ -1666,19 +1639,13 @@ try {
           error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
       });
       browserProof: try {
-        const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
-          let output = '';
-          chrome.stderr.on('data', chunk => {
-            output += chunk;
-            const match = output.match(/DevTools listening on (ws:\/\/\S+)/);
-            if (match) resolve(match[1]);
-          });
-          chrome.once('error', reject);
-          chrome.once('exit', () => reject(new Error('Chrome closed before its debugger started.\n' + output.trim())));
-        });
         ws = new WebSocket(endpoint);
-        ws.addEventListener('close', () => rejectPending(new Error('Chrome debugger connection closed.')));
-        await Promise.race([once(ws, 'open'), exited.then(() => { throw debuggerError; })]);
+        ws.addEventListener('close', ({code, reason}) => rejectPending(
+          new Error(`Chrome debugger connection closed. Code ${code}.${reason && ` ${reason}`}`)));
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve);
+          ws.addEventListener('close', () => reject(debuggerError));
+        });
         let id = 0;
         ws.addEventListener('message', event => {
           const message = JSON.parse(event.data);
@@ -4137,20 +4104,12 @@ try {
           await checkPage(navigate, evaluate, call);
         }
       } finally {
-        if (!chrome) {
-          // A tab left open would keep its page timers running in the shared Chrome.
-          // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
-          if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
-          ws?.close();
-        } else {
-          if (killProof && ws?.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({id:0,method:'Browser.close'}));
-          } else {
-            if (ws) ws.close();
-            chrome.kill('SIGTERM');
-          }
-          await exited;
-        }
+        // A tab left open would keep its page timers running in the shared Chrome.
+        // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
+        if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+        // This close also ends the requests that still wait. Their errors must not hide the fault that stopped the proof.
+        process.on('unhandledRejection', error => { if (!debuggerError || error !== debuggerError) throw error; });
+        ws?.close();
       }
 
       async function checkSwapFocus(navigate, evaluate) {
@@ -4413,7 +4372,7 @@ try {
         queueRefusal = busyRefusal;
         // The page sends the move again until the queue answers. Its Undo waits behind it.
         const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
-        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        while (queuePostCount < posts + 3) await new Promise(resolve => setTimeout(resolve, 20));
         const busy = await snapshot();
         assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
         assert.equal(queuePost.request_id, busyRefusal.requestId);
@@ -4935,8 +4894,37 @@ try {
         const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
         const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
           past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
-        const chartCases = {'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+        const modules = {...withoutTests, part_name:'Test'};
+        const awsRows = {
+          'program_memory/aws-gate.json':{machine:'claude-aws', scaler_run:{target:'claude-aws'}, verify:null,
+            title:{unit:'demo', step:'test all'}, targets:['claude-aws']},
+          'program_memory/aws-gpu.json':{machine:'hana-gpu', assignment_target:'hana-gpu', targets:[]},
+        };
+        awsRows['program_memory/aws-merge.json'] = {...awsRows['program_memory/aws-gate.json'],
+          merge_group:{repository:'demo', changes:2, units:2, merged:0, sent_back:0, pending:2, since:run.started_at}};
+        awsRows['program_memory/aws-unavailable.json'] = {...awsRows['program_memory/aws-gpu.json'],
+          used:{kind:'RemoteMemoryUnavailable'}, progress:null, read_at:null};
+        const macRows = {
+          'program_memory/mac-compile.json':{stage:{kind:'MacBuilding'}, progress:run.progress},
+          'program_memory/mac-test.json':{stage:{kind:'MacTesting'},
+            progress:{kind:'RowProgress', phase:'testing', done:7, total:10, percent:70, unit:'tests'}},
+        };
+        const macSamples = [[0, 1024 ** 3], [30000, 2 * 1024 ** 3]];
+        const macPhase = {state:'sampling', duration_ms:42000, segments:[macSamples], peak:macSamples[1]};
+        const macChart = {...chart, compile_reserve:null, test_reserve:null};
+        const gpuSamples = [[0, 1024 ** 3], [60000, 2 * 1024 ** 3]];
+        const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'mac-compile':{...macChart, live:{...chart.live, compile:macPhase}},
+          'mac-test':{...macChart, live:{...chart.live, compile:{...chart.live.compile, state:'complete'}, test:macPhase}},
+          'aws-gate':{...modules, whole_machine:true, compile_reserve:null, past:null, peak_run:null,
+            live:{...modules.live, compile:{...modules.live.compile, segments:[[modules.live.compile.peak]]}}},
+          'aws-gpu':{...chart, whole_machine:true, compile_reserve:null, test_reserve:null,
+            live:{...chart.live, compile:{...chart.live.compile, state:'complete'},
+              test:{state:'sampling', duration_ms:60000, segments:[gpuSamples], peak:gpuSamples[1]}}},
+          'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
           'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        chartCases['aws-merge'] = chartCases['aws-gate'];
+        chartCases['aws-unavailable'] = chartCases['aws-gpu'];
         for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
         const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
         async function checkChartArrival(width) {
@@ -4944,10 +4932,31 @@ try {
           for (const path of chartPaths) {
             let release;
             chartHold = new Promise(resolve => { release = resolve; });
-            const box = `(() => { const {left, top, width, height} = document.querySelector('#tip').getBoundingClientRect();
-              return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+            const aws = awsRows[path];
+            const mac = macRows[path];
+            const remote = mac ? {kind:'mac-build', machine:'mac', targets:['mac'], ...mac} : aws;
+            const box = `(() => { const card = document.querySelector('#tip');
+              const {left, top, width, height} = card.getBoundingClientRect();
+              const memory = [...card.querySelectorAll('dt')].filter(dt => dt.textContent === 'Memory');
+              const scope = memory.map(dt => {
+                const value = dt.nextElementSibling, next = value.nextElementSibling;
+                return [value.textContent, next.matches('.program-keys') ? 'chart' : next.textContent,
+                  dt.classList.contains('group'), next.classList.contains('group')];
+              });
+              const table = card.querySelector('.program-phase-values');
+              const keys = card.querySelector('.program-keys');
+              const labels = [...card.querySelectorAll('dt')];
+              const progress = labels.at(-1).nextElementSibling;
+              return {fields:labels.map(dt => dt.textContent).slice(-4),
+                belowProgress:keys.getBoundingClientRect().top >= progress.getBoundingClientRect().bottom,
+                reserveLines:card.querySelectorAll('polyline.program-reserve').length,
+                box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                scope, reserved:keys.textContent.includes('Reserved') || table.textContent.includes('Reserved'),
+                tableGap:table.getBoundingClientRect().bottom - table.rows[table.rows.length - 1].getBoundingClientRect().bottom,
                 empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
-            const before = await evaluate(`(() => { hideTip(); latest.walk[0].program_memory = '${path}';
+            const before = await evaluate(`(() => { hideTip();
+              Object.assign(latest.walk[0], {kind:null, stage:null, scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
+                ${JSON.stringify(remote ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...remote} : {})}, {program_memory:'${path}'});
               const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
               showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
             const read = chartReads;
@@ -4957,6 +4966,45 @@ try {
             const missing = path.includes('missing');
             assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
             if (missing) assert.equal(after.words, 'Chart not available.');
+            const next = ['program_memory/aws-merge.json', 'program_memory/aws-unavailable.json'].includes(path)
+              ? 'chart' : 'Reading age';
+            for (const state of [before, after]) {
+              assert.deepEqual(state.scope, aws ? [['whole machine', next, true, false]] : [], path);
+              if (mac) {
+                const progress = path === 'program_memory/mac-test.json' ? 'Testing' : 'Building';
+                assert.deepEqual(state.fields, ['Reading age', 'In queue cap', 'CPU used', progress], path);
+                assert.ok(state.belowProgress, path);
+              }
+              if (aws || mac) {
+                assert.equal(state.reserveLines, 0, path);
+                assert.equal(state.reserved, false, path);
+                assert.ok(state.tableGap < 2, path);
+              }
+            }
+            if (path === 'program_memory/aws-gate.json') {
+              const radius = await evaluate("document.querySelector('#tip .program-phase circle.live')?.r.baseVal.value");
+              assert.ok(radius > 0, 'Show the only gate sample as a dot.');
+            } else if (path === 'program_memory/aws-gpu.json') {
+              const points = await evaluate("document.querySelector('#tip .program-phase polyline.program-live-line:last-of-type')?.points.length");
+              assert.equal(points, 2, 'Connect the two GPU test samples with a straight line.');
+            }
+            if (path === 'program_memory/modules.json' || path === 'program_memory/no-reserve.json') {
+              const tip = await evaluate(`(() => {
+                const card = document.querySelector('#tip');
+                const labels = selector => [...card.querySelectorAll(selector)].map(node => node.textContent);
+                return {parts:labels('.program-phase-name'), columns:labels('.program-phase-values th[scope="col"]'),
+                  label:card.querySelector('.program-phase svg').getAttribute('aria-label'),
+                  words:card.innerText, lines:card.querySelectorAll('polyline.program-reserve').length};
+              })()`);
+              assert.deepEqual([tip.parts, tip.columns, tip.label], [['Test'], ['Test'], 'Test memory by elapsed time'], path);
+              if (path === 'program_memory/no-reserve.json') {
+                assert.doesNotMatch(tip.words, /Reserved/);
+                assert.equal(tip.lines, 0);
+              } else {
+                assert.match(tip.words, /Reserved/);
+                assert.equal(tip.lines, 1);
+              }
+            }
             assert.deepEqual([after.box, after.svg], [before.box, before.svg],
               `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
           }
@@ -6043,7 +6091,8 @@ try {
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
                 machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
-                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
+                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'},
+                download:{size_bytes:10415295693,usd:'0.20830591386'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
             tokenReview.tokens={kind:'TokenPool',total:31,free:4,memory_floor_bytes:12*2**30,paused:false};
@@ -6160,7 +6209,7 @@ try {
                   [cell.textContent,cell.nextElementSibling.textContent]);
                 const regionIndex=costFields.findIndex(([label])=>label==='AWS region');
                 const costHover={ownTip:cost.hasAttribute('data-tip'),key:tips.key(),
-                  awsFields:costFields.slice(regionIndex,regionIndex+2),
+                  awsFields:costFields.slice(regionIndex,regionIndex+3),
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
@@ -6339,7 +6388,7 @@ try {
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
-              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr']],priceLines:1});
+              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr'],['Download','9.7 GiB · $0.21']],priceLines:1});
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
@@ -8289,7 +8338,8 @@ try {
               rows:tooltipRows(${JSON.stringify(key)},latest)};
           })()`);
           const {rows, labels, values} = shape;
-          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,2,1,true,true],name);
+          // The box of a running row has a third column for its status. The other boxes have two columns.
+          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,name==='running' ? 3 : 2,1,true,true],name);
           assert.ok(labels.every(([align,left])=>align==='left' && left===labels[0][1]),name);
           assert.ok(values.every(([align,right])=>align==='right' && right===values[0][1]),name);
           assert.ok(rows.every(({label,value})=>!label.includes(':') && !/[.!?]$/.test(value)),name);
@@ -8555,7 +8605,8 @@ try {
         console.log(JSON.stringify({pass:true,views:themes.length*widths.length,...(callerFolder ? {output:folder} : {})}));
       }
     } finally {
-      await rm(profile,{recursive:true,force:true,maxRetries:3});
+      browser?.stdin.end(debuggerError?.message);
+      await browserEnded;
     }
   } finally {
     // A shared Chrome keeps its connections to this server open after its tab closes, and they keep node running.

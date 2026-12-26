@@ -23,8 +23,6 @@ STYLE_SOCKET_PREFIX = "style-socket-"
 STYLE_SOCKET_LEAF = "outside.sock"
 OUTAGE_DAEMON_SOCKET_LEAF = Path("home/.codex/app-server-control/control.sock")
 BROWSER_SINGLETON_LEAF = Path(".org.chromium.Chromium.XXXXXX/SingletonSocket")
-PROOF_CHROME_PREFIX = "memory-proof-chrome-"
-PROOF_CHROME_TEMP = "tmp"
 # Each process sweeps a parent once: parallel test runs hold many folders there.
 _swept: set[Path] = set()
 # The folder that each process holds below a parent for its shared_socket_directory calls.
@@ -41,7 +39,7 @@ def socket_address(parent: Path, leaf: str | Path) -> Path:
 
 
 def short_socket_address_examples() -> tuple[Path, ...]:
-    """Model the longest addresses in the shared and browser proof folders."""
+    """Model the longest addresses in the shared folders."""
     settings = conf.read_or_repository("build_folders")
     root = Path(settings.text("roots.system")).expanduser()
     shared = root / PARENT
@@ -53,13 +51,7 @@ def short_socket_address_examples() -> tuple[Path, ...]:
         socket_address(shared / (longest_prefix + suffix), longest_leaf),
         socket_address(shared / (BROWSER_PREFIX + suffix), BROWSER_SINGLETON_LEAF),
         socket_address(shared / (SHORT_SOCKET_PREFIX + suffix), OUTAGE_DAEMON_SOCKET_LEAF),
-        proof_chrome_socket_address(root),
     )
-
-
-def proof_chrome_socket_address(root: Path) -> Path:
-    """Check the Chrome address with the suffix length from mkdtemp."""
-    return socket_address(root / (PROOF_CHROME_PREFIX + "XXXXXX") / PROOF_CHROME_TEMP, BROWSER_SINGLETON_LEAF)
 
 
 def socket_parent(system_root: Path | None = None) -> Path:

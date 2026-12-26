@@ -43,7 +43,7 @@ The JSON row of a holder has the integer `delivery_generation`. The staff writer
 The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
 
-After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock. The program name is `courier.program` in `send.conf`.
+After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock.
 A transaction with no change runs it also, so the next staff call repairs a stopped run. The writer searches the PATH, then `~/.local/bin` and `~/.cargo/bin`, because a service can have a shorter PATH.
 If the program is absent and there is no index, nothing runs and no failure stays saved. If there is an index, an absent program is a failure. A private record (`STAFF_FILE`) gets no index.
 A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
@@ -55,9 +55,10 @@ A build has a limit of 5 s. After a build reached the limit, staff writes and sc
 The Mac copy runs the same command on the Mac after it replaces the record there. It searches the same folders.
 If that build fails, its error text goes to `mac-copy.log` beside the record on natedev. The copy does not count this failure. If the Mac has an index, that index is then older than the record. A scan on the Mac builds it again, counts its own failures and sends the notice from the second one.
 
-The staff writer starts `cargo-courier` for its members on this machine. `_find_courier_members` is the one rule for the wakes, the restore, their due files, their notices and the scan timer. A row of this machine is a member if it has the mailbox `cargo-courier`, or if the folder `pending` of one of its two mailboxes has a file. Such mail stays after `mailbox_transfer.py rollback`. A row without a machine gets no start.
+The staff writer starts `cargo-courier` for its members on this machine. `_find_courier_members` is the one rule for the wakes, the restore, their due files, their notices and the scan timer. A row of this machine is a member if it has the mailbox `cargo-courier`, or if the folder `pending` of one of its two mailboxes has a file. Such mail stays after `mailbox_transfer.py rollback`. A mailbox with the mark `taken` does not count, because `mailbox_transfer.py rollback <member> --take-mail` gave its mail to `send.py`. The marks are files in the folder `staff.courier.stopped` beside the record. If that folder is not readable, no mark counts. A row without a machine gets no start.
 The folder is `cargo-courier/mailboxes/<mailbox>/pending` in the state home, and `courier_index.pending_folder` gives its path. Each file in it is one complete message. The temporary files are in the folder `tmp` of the mailbox. `cargo-courier` removes the file after it saves the receipt of the delivery. The file of a damaged message can stay in `pending` when the folder `damaged` is full.
-If the folder `mailboxes` does not exist, each use of the rule reads its status one time and reads no mailbox. If a folder is not readable, each use of the rule prints one line and counts the row as a member.
+Each use of the rule reads the names in the folder `mailboxes` one time and then reads only the mailboxes that exist. If the folder does not exist, the rule reads no mailbox. If the folder `mailboxes` is not readable, each use prints one line and counts each row of this machine as a member. If one mailbox is not readable, it prints one line and counts the row of that mailbox.
+With 426 rows, one use takes 0.05 ms without the folder, 0.9 ms with one mailbox and 12 to 16 ms with one mailbox for each row. A staff transaction uses the rule about 6 times in the staff lock.
 A row has two mailboxes: `staff-<id>`, and the mailbox of its current conversation. That is `session-<conversation id>` for Claude, or `codex-<conversation id>` for Codex. A row without a conversation has only `staff-<id>`.
 Each start that is owed is a file in `staff.courier.due` beside the record. The name of a mailbox is for `cargo-courier wake --mailbox <name>`, and `restore` is for `cargo-courier restore`. Each mailbox has its own file and its own start, so a failure of one does not stop the other. The file holds its reason: the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start. A new reason replaces the file.
 A stored change that lets a member take mail again makes its two wakes due: a new session, the end of a pause or an exit, a new row, a move to this machine, or a change of the mailbox owner. The writer saves the files in the staff lock before the record. A member that is still paused or exited gets none.
@@ -78,7 +79,7 @@ The reason is the key of the notice, so `send.py` accepts it one time.
 A private record (`STAFF_FILE`) starts nothing.
 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). `set_mailbox_owner` writes or removes it in one staff transaction, and only on the staff authority.
-`mailbox_transfer.py start <member>` is the command that writes the field, and `mailbox_transfer.py rollback <member>` removes it. A second run changes no field, and it completes an index build or a wake that a stopped run did not start. A second `start` first checks that the old mailbox is empty. No person writes the field by hand.
+`mailbox_transfer.py start <member>` is the command that writes the field, and `mailbox_transfer.py rollback <member>` removes it. With `--take-mail`, the rollback first takes the waiting mail out of a cargo-courier that does not work. `start` runs `cargo-courier move start` for the two mailboxes before it writes the field, and it refuses if one of them fails. A second run changes no field, and it completes an index build or a wake that a stopped run did not start. A second `start` first checks that the old mailbox is empty. No person writes the field by hand.
 Both commands refuse the write if the session or the mailbox owner of the member changed after the check.
 `start` refuses a worker, a paused member, an unknown value, a member of another machine, an absent cargo-courier, an open account move, a mailbox with mail in `send.py`, and a family whose route in `send.conf` (`courier.route.claude` or `courier.route.codex`) is not `on`.
 `start` also refuses if, after the transfer, no holder of `MESSAGE_OWNER_NOTICES` or `UNROUTED_ALERTS` has a mailbox in `send.py`. No member could then read the notices of failed messages. The check runs under the message lock, so two starts cannot pass it together. The refusal says to give one of the two duties to a member whose mailbox stays with `send.py`. `rollback` does not have this check.
@@ -153,7 +154,7 @@ The home alone does not prove a successful start.
 `StaffRow.role` is `KnownWorkerRole(value)` or `WorkerRoleUnknown()`.
 `WorkerRole` accepts `impl`, `test`, `fix`, `review`, `astra-designer`, and `astra-reviewer`.
 `ORDINARY_WORKER_ROLES` holds the first four. `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` accept only these.
-`astra-reviewer` is the role of the `/astra_review` worker. An old row can hold either Astra role.
+`astra-designer` and `astra-reviewer` are the saved values for a designer and a reviewer. `KnownWorkerRole.shown` gives the name that a person sees.
 Live worker readers use this staff field without a role-history fallback.
 Stored references keep the staff id and resolve current staff facts when used.
 
@@ -191,7 +192,7 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/production/staff.py` | `_with_owner_receipt`, `record_start` | Save dated start evidence for test producers. |
 | `scripts/production/staff.py` | `reserve_delivery` | Reserve a delivery only for a test role at the staff authority. |
 | `scripts/production/staff.py` | `publish_document_job`, `bind_document_job`, `resolve_document_job`, `retire_document_job` | Bind a fresh test or live document job to a proved native worker generation. Resolve and retire that binding by its job and owner. |
-| `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a document job's writable paths across hosts. Allow a new job on those paths after the authority saves the reply. |
+| `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a document job's writable paths across hosts. Allow a new job on those paths after the authority saves the reply. For a caller with no staff row, save its session address and accept the reply from the reserved launch host. |
 | `scripts/production/staff.py` | `rename` | Keep the stored kind, recorded ownership, and delivery state when the name changes. |
 | `scripts/agents/stop_resume.py` | `code_mode_opening`, `confirm_director_opening` | Save and check the observed owner for a test director. |
 | `scripts/message/roster.py` | `_current_owner_entries` | Use resolved proof for recorded addresses, host checks, and parent links. |
@@ -296,7 +297,6 @@ It records its start time when the process read succeeds.
 The process clears its record before it releases the lock.
 A joined child leaves that record intact.
 The busy-row error includes the PID and command when it can read the record.
-`reviewer_startup` serializes reviewer starts for one caller and limits the wait for the caller's row.
 `staff.child_environment` removes inherited row-lock proofs and the staff ID before an agent starts.
 It also removes the [operation configuration](agent-registry.md#agent-environment-boundary).
 Staff lock and remote waits read `operation_lock_seconds` and `remote_seconds` from `config/staff.conf` at use.
@@ -360,7 +360,7 @@ They also include `set_doc`, `set_worktree`, `update_current_session`, `set_hold
 `set_home(..., only_unknown=True)` completes only an unknown home.
 Its CLI form uses `--only-unknown`.
 The setter checks the current row inside the staff transaction, so a stale receipt cannot overwrite a recorded home.
-`progress_history.begin_dispatch` writes every dispatch role, including Astra policies.
+`progress_history.begin_dispatch` writes every dispatch role, including designer and reviewer policies.
 The shared pane launch builder uses `set_home`.
 `add_unit.ensure_staff_unit`, worker pane admission, and `staff_sources.ensure_staff_showrunner` complete earlier pane publications.
 
@@ -433,7 +433,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/memory_feed.py` | read | `snapshot` and `supplied_snapshot` supply staff rows. `active` and `serving_merge_unit` identify the merge owner. |
 | `scripts/build_queue/scheduled_runs.py` | read | local_snapshot, StaffId, by_id, qualified_name. Show the assigned unit for a failed nightly run. |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
-| `scripts/direct/assign.py` | read and write | runtime_id, reviewer_startup, snapshot and reserve_document_job_host |
+| `scripts/direct/assign.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
 | `scripts/direct/assign_claude.py` | read | local_snapshot |
 | `scripts/direct/assign_claude_test_support.py` | read | staff.json path |
 | `scripts/direct/assign_launcher_test_support.py` | write | by_id, local_snapshot, rename, set_worktree |
@@ -511,10 +511,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
-| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree of each staff row must stay |
+| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
+| `scripts/lint/picture_sweep.py` | read | StaffRefused and StaffNotFound; a failed staff read during the search for picture names keeps the remaining pictures |
 | `scripts/lint/scratch_references.py` | read | StaffId names the List keeper of an item file |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
-| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
+| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.kept_branch_recipient` finds the receiver of a saved commit |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
 | `scripts/list_copy/full_run.py` | read | local_snapshot, by_id, snapshot, list_keeper_id, StaffId, StaffRow, StaffSnapshot (type), OpenRun; reads the staff file of the sealed copy to find the owners to move, the test roles, the List producer and the name of the producer that gets the Go. Before the box starts, it reads the open runs in the staff file of this machine. |
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
@@ -529,6 +530,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/maintenance/vault_save.py` | read | snapshot, LiveDoc and WrappedDoc; producer_folders names each producer document folder at the top of the vault for the first save. Duty.VAULT_SAVE_ALERTS and StaffRefused; duty_alert.recipient reads the snapshot for the duty holder. |
 | `scripts/mac_test/leftover_alert.py` | read | Duty.UNROUTED_ALERTS and StaffRefused; duty_alert.recipient reads the snapshot for the duty holder. |
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
+| `scripts/message/courier_unread.py` | read | snapshot, `Duty.MESSAGE_OWNER_NOTICES`, duty_holder and NoDutyHolder give the holder; record_path gives the folder of the marks of a moved mailbox |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
 | `scripts/message/mailbox_guard.py` | read | MailboxOwner, UnknownMailboxOwner, StaffRow, StaffRefused, record_path, local_snapshot and local_recipient decide if send.py owns the mailbox of a member. |
@@ -583,7 +585,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/list_settings.py` | read | `StaffId` names the owner whose work source setting is read or written. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
-| `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
+| `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map; `Duty.KEPT_BRANCHES` gives the receiver of a kept branch without a live producer |
 | `scripts/production/producer_wakeup.py` | read | snapshot and active select the current producers. StaffId identifies the recipient and the saved time. `Duty.MESSAGE_OWNER_NOTICES` selects the receiver of the failure notice through `duty_alert.recipient`. |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
@@ -807,7 +809,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/whoami/quota_alert_test_support.py` | read | PresentWorktree, backend, ClaudeBackend, CodexBackend (fixture) |
 | `scripts/worktree/finished_worktrees.py` | read | StaffSnapshot, PresentWorktree, StaffRefused; the snapshot comes from worktrees.staff_record. `snapshot`, `duty_holder` and `Duty.KEPT_BRANCHES` name the receiver of a kept branch line. |
-| `scripts/worktree/tips.py` | read | caller_identity and local_snapshot identify the unit. authority_snapshot supplies branch protection. operation_fds retains Git operation locks. |
+| `scripts/worktree/tips.py` | read | caller_identity and local_snapshot identify the unit. authority_snapshot supplies branch protection, and finds the run and the receiver for a branch whose run ended. operation_fds retains Git operation locks. |
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
@@ -851,7 +853,8 @@ Deferred retirement removes the row when the checkout is absent and Git proves t
 Deferred retirement reports remote units as waiting on their worktree host.
 Parked configuration files retain only the retirement date and session.
 
-The staff authority binds a fresh document job to the temporary worker and its native owner generation.
+The staff authority binds the document job of a caller with a staff row to the temporary worker and its native owner generation.
+The document job of a caller with a session address has no worker row.
 The caller keeps the saved result after cleanup retires the worker.
 
 Folder moves use the staff row lock.

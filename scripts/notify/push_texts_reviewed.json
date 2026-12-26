@@ -220,6 +220,30 @@
       "time": "2026-11-23T01:40:28.764594-05:00"
     }
   },
+  "message.courier_alert_unread": {
+    "repair": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "6cddfb197a1292c98d21b1aa046323b40954e7ab3a4cc3a7793c4ac4ef3f99b8",
+      "time": "2026-12-25T21:11:59.629105-05:00"
+    },
+    "restore": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "6cddfb197a1292c98d21b1aa046323b40954e7ab3a4cc3a7793c4ac4ef3f99b8",
+      "time": "2026-12-25T21:12:05.849338-05:00"
+    }
+  },
+  "message.courier_stopped": {
+    "absent": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "a660c3b47e8f178f116f90c08a950b62716809e24020589e95a15f210bd353ff",
+      "time": "2026-12-25T17:02:43.417430-05:00"
+    },
+    "one_waits": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "a660c3b47e8f178f116f90c08a950b62716809e24020589e95a15f210bd353ff",
+      "time": "2026-12-25T17:02:49.934843-05:00"
+    }
+  },
   "nate.adhoc": {
     "long_sender": {
       "objections": [

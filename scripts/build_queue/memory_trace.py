@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, fields, replace
+from contextlib import ExitStack
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 import errno
 from functools import cache
@@ -13,12 +14,12 @@ import os
 from pathlib import Path
 import re
 import sys
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
-from typing import Protocol, cast, final
+from typing import TYPE_CHECKING, Protocol, cast, final
 from uuid import uuid4
 
-from scripts.build_queue import admission_records as records, progress_profile as progress
+from scripts.build_queue import admission_records as records, progress_profile as progress, remote_use
 from scripts.build_queue.admission_records import RequestedTestWidth, UnspecifiedTestWidth
 from scripts.build_queue.admission_wire import (
     CLEANUP_STATUS_MAX as _MAX_INTEGER, CLEANUP_STATUS_MIN, ProcessTreeTraceSampling, ScopeTraceSampling, TraceSampling,
@@ -28,6 +29,10 @@ from scripts.buildlog import record as buildlog_record
 from scripts.lib import conf, test_phase
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.lint import memory_admit as gate
+
+
+if TYPE_CHECKING:
+    from scripts.build_queue.queue_view import MacBuildReading
 
 
 _POLICY_SETTINGS = {
@@ -498,11 +503,16 @@ class MemoryTrace:
     compile_samples: tuple[CompileSample, ...]
     test_samples: tuple[TestSample, ...]
     state: TraceRecording | TraceLimit | TraceTailIncomplete | TraceEnd
-    _order: _RecordingOrder
+    order: _RecordingOrder
+    verified_bytes: int
+
+    @property
+    def last_complete_state(self) -> TraceRecording | TraceLimit | TraceEnd:
+        return self.state.last_complete_state if isinstance(self.state, TraceTailIncomplete) else self.state
 
     @property
     def test_start(self) -> TestStarted | TestNotStarted:
-        return self._order.test_start
+        return self.order.test_start
 
     @property
     def peak_bytes(self) -> int | None:
@@ -510,16 +520,16 @@ class MemoryTrace:
 
     def read_body(self, lines: Iterable[bytes], policy: MemoryTracePolicy) -> MemoryTrace:
         """Read bounded lines after the last complete record."""
-        order = self._order
+        order = self.order
+        verified_bytes = self.verified_bytes
         compile_samples: list[CompileSample] = []
         test_samples: list[TestSample] = []
-        state = self.state
-        if isinstance(state, TraceTailIncomplete):
-            state = state.last_complete_state
+        state: TraceRecording | TraceLimit | TraceEnd | TraceTailIncomplete = self.last_complete_state
         for line in lines:
             if not line.endswith(b"\n"):
                 state = TraceTailIncomplete(state)
                 break
+            verified_bytes += len(line)
             record = decode_record(line)
             if isinstance(state, TraceEnd) or isinstance(record, TraceHeader):
                 raise ValueError("record outside the trace body")
@@ -540,7 +550,8 @@ class MemoryTrace:
                 elif isinstance(record, TestSample):
                     test_samples.append(record)
         return replace(self, compile_samples=self.compile_samples + tuple(compile_samples),
-                       test_samples=self.test_samples + tuple(test_samples), state=state, _order=order)
+                       test_samples=self.test_samples + tuple(test_samples), state=state, order=order,
+                       verified_bytes=verified_bytes)
 
 
 def read_trace(path: Path, policy: MemoryTracePolicy, *, raise_unchecked: bool = False
@@ -566,7 +577,7 @@ def read_trace(path: Path, policy: MemoryTracePolicy, *, raise_unchecked: bool =
                         raise _TraceCheckUnavailable("trace exceeds its byte limit")
                     yield record_line
 
-            trace = MemoryTrace(header, (), (), TraceRecording(), _RecordingOrder())
+            trace = MemoryTrace(header, (), (), TraceRecording(), _RecordingOrder(), len(line))
             return trace.read_body(bounded_body(policy.max_bytes_per_run - len(line)), policy)
     except (OSError, RecursionError, _TraceCheckUnavailable) as error:
         if raise_unchecked:
@@ -580,19 +591,27 @@ def read_trace(path: Path, policy: MemoryTracePolicy, *, raise_unchecked: bool =
 class TraceWriter:
     """Write observations for one reservation from the trace thread."""
 
-    def __init__(self, path: Path, finished_folder: Path, header: TraceHeader, policy: MemoryTracePolicy) -> None:
-        line = encode_record(header)
-        if len(line) + _LIMIT_ROW_BYTES + _END_ROW_BYTES > policy.max_bytes_per_run:
-            raise ValueError("trace header and final records exceed the byte limit")
+    def __init__(self, path: Path, finished_folder: Path, source: TraceHeader | MemoryTrace,
+                 policy: MemoryTracePolicy) -> None:
         self.path = path
-        self.header = header
         self._finished_folder = finished_folder
         self._policy = policy
-        self._order = _RecordingOrder()
-        self._state: TraceRecording | TraceLimit | TraceEnd = TraceRecording()
-        self._bytes_written = len(line)
         self._saved = False
         self._published = False
+        self._state: TraceRecording | TraceLimit | TraceEnd
+        if isinstance(source, MemoryTrace):
+            self.header = source.header
+            self._order = source.order
+            self._state = source.last_complete_state
+            self._bytes_written = source.verified_bytes
+            return
+        self.header = source
+        line = encode_record(source)
+        if len(line) + _LIMIT_ROW_BYTES + _END_ROW_BYTES > policy.max_bytes_per_run:
+            raise ValueError("trace header and final records exceed the byte limit")
+        self._order = _RecordingOrder()
+        self._state = TraceRecording()
+        self._bytes_written = len(line)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stream = path.open("xb")
         try:
@@ -607,6 +626,8 @@ class TraceWriter:
             raise
 
     def _append(self, line: bytes) -> None:
+        if self._bytes_written + len(line) > self._policy.max_bytes_per_run:
+            raise ValueError("trace exceeds the byte limit")
         with self.path.open("r+b", buffering=0) as stream:
             size = stream.seek(0, os.SEEK_END)
             if size < self._bytes_written:
@@ -684,6 +705,8 @@ class TraceWriter:
         if len(prefix) != self._bytes_written:
             raise OSError(errno.EIO, "trace lost verified bytes")
         destination = _sealed_path(self._finished_folder, self.header, end)
+        if len(prefix) + len(suffix) > self._policy.max_bytes_per_run:
+            raise ValueError("trace prefix and end exceed the byte limit")
         write_bytes_atomic(destination, prefix + suffix, mode=0o600)
         self._state = end
         self._saved = True
@@ -758,6 +781,30 @@ class TraceStore:
             raise FileExistsError(header.reservation_id)
         return TraceWriter(self._live_path(header.reservation_id), self._finished_folder(header), header, self.policy)
 
+    def resume_remote(self, header: TraceHeader) -> TraceWriter:
+        """Keep each recovered segment under a distinct name, even when two segments end at the same time."""
+        path = self._live_path(header.reservation_id)
+        with ExitStack() as old_file:
+            # Keep the old inode until the feed can distinguish the new file.
+            try:
+                _ = old_file.enter_context(path.open("rb"))
+            except FileNotFoundError:
+                pass
+            else:
+                previous = read_trace(path, self.policy, raise_unchecked=True)
+                if isinstance(previous, TraceUnavailable) or previous.header.reservation_id != header.reservation_id:
+                    _ = path.rename(path.with_suffix(f".{uuid4().hex}.invalid"))
+                else:
+                    self._recover_file(path, lambda writer: False)
+                    if not any(self._read_finished(file, previous.header.shape_key) is not None
+                               for file in self._finished_for(previous.header)):
+                        raise OSError("cannot preserve the previous trace")
+                    path.unlink()
+            # The dot excludes old segments from both peak readers.
+            for file in self._finished_for(header, raise_io_errors=True):
+                _ = file.path.rename(file.path.with_suffix(f".{uuid4().hex}{_SUFFIX}"))
+            return self.start(header)
+
     def read_live(self, reservation_id: str) -> MemoryTrace | TraceUnavailable:
         trace = read_trace(self._live_path(reservation_id), self.policy)
         if isinstance(trace, MemoryTrace) and trace.header.reservation_id != reservation_id:
@@ -795,21 +842,24 @@ class TraceStore:
                 _ = record(trace)
         return peaks
 
-    def recover_abandoned(self) -> None:
-        """Save an incomplete copy of each readable trace from a previous worker."""
+    def recover_abandoned(self, resume: Callable[[TraceWriter], bool] = lambda writer: False) -> None:
+        """Save an incomplete copy of each trace that no reservation continues."""
         for path in _trace_paths(_directory_entries(self.root / "live")):
             try:
-                self._recover_file(path)
+                self._recover_file(path, resume)
             except Exception as error:
                 _report(error, action=f"recover {path}")
 
-    def _recover_file(self, path: Path) -> None:
+    def _recover_file(self, path: Path, resume: Callable[[TraceWriter], bool]) -> None:
         trace = read_trace(path, self.policy)
         if isinstance(trace, TraceUnavailable):
             _report(trace.reason, action=f"recover {path}")
             return
         if path.stem != trace.header.reservation_id:
             _report("reservation ID differs from the file name", action=f"recover {path}")
+            return
+        state = trace.last_complete_state
+        if not isinstance(state, TraceEnd) and resume(TraceWriter(path, self._finished_folder(trace.header), trace, self.policy)):
             return
         invalid_paths: set[Path] = set()
         for file in self._finished_for(trace.header, raise_io_errors=True):
@@ -822,7 +872,6 @@ class TraceStore:
             observations.extend((trace.test_start, *trace.test_samples))
             elapsed = trace.test_samples[-1].elapsed_ms if trace.test_samples else trace.test_start.elapsed_ms
         ended = trace.header.scope_started_at_ms + elapsed
-        state = trace.state.last_complete_state if isinstance(trace.state, TraceTailIncomplete) else trace.state
         if isinstance(state, TraceEnd):
             elapsed, ended = state.elapsed_ms, state.ended_at_ms
         end = TraceEnd(ended, elapsed, ExitStatusUnavailable(), IncompleteRun(IncompleteReason.RESTART))
@@ -847,7 +896,7 @@ class TraceStore:
 
     def finished_files(self, key: str, *, ended_since_ms: int) -> frozenset[SealedTraceFile]:
         """List the finished traces of a shape by name, without a file read."""
-        files = _finished_files(_directory_entries(self.shape_folder(key)))
+        files = _finished_files(_directory_entries(self.shape_folder(key), raise_io_errors=True))
         return frozenset(file for file in files if file.ended_at_ms >= ended_since_ms)
 
     def read_whole_run(self, file: SealedTraceFile, key: str) -> MemoryTrace | None:
@@ -967,6 +1016,77 @@ class TraceGrant:
 
 
 @dataclass(frozen=True)
+class RestoredLocalTrace:
+    reservation_id: str
+    row: records.Reservation
+    trace_sampling: TraceSampling
+
+
+@dataclass(frozen=True)
+class TraceResumed:
+    at: float
+
+
+@dataclass(frozen=True)
+class TraceAtLaunch:
+    """The first sample can have the permission timestamp."""
+
+
+@dataclass(frozen=True)
+class AwsGateSamples:
+    sidecar: Path
+    shape: Callable[[int], GeneralTraceShape]
+
+
+@dataclass(frozen=True)
+class HanaGpuSamples:
+    sidecar: Path
+    shape: Callable[[int], GeneralTraceShape]
+
+
+@dataclass(frozen=True)
+class MacRunSamples:
+    placement: str
+    shape: GeneralTraceShape
+
+
+@dataclass(frozen=True)
+class RemoteTraceGrant:
+    reservation_id: str
+    wall: float
+    source: AwsGateSamples | HanaGpuSamples | MacRunSamples
+    start: TraceAtLaunch | TraceResumed
+    live: Event = field(default_factory=Event, compare=False)
+
+    def accepts(self, at: float, until: float) -> bool:
+        return self.wall <= at <= until and (isinstance(self.start, TraceAtLaunch) or at > self.start.at)
+
+
+@dataclass
+class _AwaitingRemoteSample:
+    reported_errors: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _RemoteRecording:
+    writer: TraceWriter
+
+
+@dataclass
+class _AwsRecording(_RemoteRecording):
+    vcpus: int
+    machine_changed: bool = False
+
+
+@dataclass
+class _RemoteTrace:
+    grant: RemoteTraceGrant
+    due: float
+    recording: _AwaitingRemoteSample | _RemoteRecording = field(default_factory=_AwaitingRemoteSample)
+    failed: bool = False
+
+
+@dataclass(frozen=True)
 class TraceRelease:
     reservation_id: str
     wall: float
@@ -1029,7 +1149,7 @@ class _BoundTrace:
 
 @dataclass
 class _TraceReservation:
-    grant: TraceGrant
+    grant: TraceGrant | RestoredLocalTrace
     due: float
     capture: _BoundTrace | None = None
     test_reserve: int | TestReserveUnavailable = TestReserveUnavailable()
@@ -1054,6 +1174,7 @@ class TraceCapture:
     """Own the traces, sampling deadlines, and files on the trace thread."""
 
     def __init__(self, store: TraceStore, capture_root: Path, boot_id: str, clock: TraceClock, *,
+                 restored: Iterable[RestoredLocalTrace] = (),
                  process_start: Callable[[int], str | None] = records.process_start_time, proc: Path = gate.PROC) -> None:
         self.store = store
         self.capture_root = capture_root
@@ -1061,22 +1182,70 @@ class TraceCapture:
         self.clock = clock
         self.process_start = process_start
         self.proc = proc
+        self.restored = {grant.reservation_id: grant for grant in restored}
         self._reservations: dict[str, _TraceReservation] = {}
+        self._mac_readings: dict[tuple[Path, int, int], MacBuildReading] = {}
+        self._remote: dict[str, _RemoteTrace] = {}
         self._pending_seals: dict[str, _PendingSeal] = {}
 
     @property
     def deadline(self) -> float:
         return min(min((reservation.due for reservation in self._reservations.values()), default=float("inf")),
+                   min((trace.due for trace in self._remote.values()), default=float("inf")),
                    min((seal.due for seal in self._pending_seals.values()), default=float("inf")))
 
     def recover(self) -> None:
-        self.store.recover_abandoned()
+        self.store.recover_abandoned(self._resume)
+        self.restored.clear()
 
-    def start(self, grant: TraceGrant) -> None:
+    def _resume(self, writer: TraceWriter) -> bool:
+        header = writer.header
+        identifier = header.reservation_id
+        grant = self.restored.get(identifier)
+        if grant is None or grant.row["need"] != header.compile_reserve_bytes:
+            return False
+        started = header.scope_started_at_ms / _MS_PER_SECOND
+        reservation = _TraceReservation(grant, self.clock.monotonic())
+        scope = None
+        if isinstance(grant.trace_sampling, ScopeTraceSampling):
+            try:
+                binding = self._open_scope(reservation)
+            except OSError as error:
+                if not isinstance(error, FileNotFoundError) and error.errno != errno.ENODEV:
+                    raise
+                binding = None
+            if binding is None:
+                self._scope_lost(reservation)
+            else:
+                scope, published = binding
+                if round(published * _MS_PER_SECOND) != header.scope_started_at_ms:
+                    os.close(scope.descriptor)
+                    return False
+                started = published
+        try:
+            origin = self.clock.monotonic() - (self.clock.now() - started)
+            reservation.capture = self._bound(reservation, scope, started, origin, writer)
+        except BaseException:
+            if scope is not None:
+                os.close(scope.descriptor)
+            raise
+        self._reservations[identifier] = reservation
+        return True
+
+    def start(self, grant: TraceGrant | RemoteTraceGrant) -> None:
         if grant.reservation_id not in self._pending_seals:
-            _ = self._reservations.setdefault(grant.reservation_id, _TraceReservation(grant, grant.monotonic))
+            if isinstance(grant, RemoteTraceGrant):
+                _ = self._remote.setdefault(grant.reservation_id, _RemoteTrace(grant, self.clock.monotonic()))
+            else:
+                _ = self._reservations.setdefault(grant.reservation_id, _TraceReservation(grant, grant.monotonic))
 
     def release(self, release: TraceRelease) -> None:
+        if (remote := self._remote.pop(release.reservation_id, None)) is not None:
+            try:
+                self._finish_remote(remote, release)
+            except Exception as error:
+                _report(error)
+            return
         reservation = self._reservations.get(release.reservation_id)
         if reservation is None:
             return
@@ -1108,12 +1277,13 @@ class TraceCapture:
                     except Exception as error:
                         self._recording_failed(capture, error)
 
-    def _bind(self, reservation: _TraceReservation) -> _BoundTrace | None:
+    def _open_scope(self, reservation: _TraceReservation) -> tuple[_ScopeGeneration, float] | None:
         try:
             with reservation.sidecar.open() as sidecar:
                 published = os.fstat(sidecar.fileno()).st_mtime
                 location = sidecar.read().strip()
-            if published < reservation.grant.wall or not location:
+            grant = reservation.grant
+            if not location or isinstance(grant, TraceGrant) and published < grant.wall:
                 return None
             directory = Path(location)
             descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -1124,27 +1294,50 @@ class TraceCapture:
             if not scope.matches(None) or not self._scope_populated(scope):
                 os.close(descriptor)
                 return None
+            return scope, published
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def _bind(self, reservation: _TraceReservation) -> _BoundTrace | None:
+        binding = self._open_scope(reservation)
+        if binding is None:
+            return None
+        scope, published = binding
+        try:
+            assert isinstance(reservation.grant, TraceGrant)
             wall, monotonic = self.clock.now(), self.clock.monotonic()
             started = min(published, wall)
             started_monotonic = max(reservation.grant.monotonic, monotonic - (wall - started))
             return self._begin(reservation, scope, started, started_monotonic)
         except BaseException:
-            os.close(descriptor)
+            os.close(scope.descriptor)
             raise
 
     def _begin(self, reservation: _TraceReservation, scope: _ScopeGeneration | None,
                started: float, started_monotonic: float) -> _BoundTrace:
         grant = reservation.grant
+        assert isinstance(grant, TraceGrant)
         general = grant.shape if isinstance(grant.shape, GeneralTraceShape) else None
         header = TraceHeader(grant.reservation_id, shape_key(grant.shape), round(started * _MS_PER_SECOND),
                              self.store.policy.sample_interval_ms, grant.row["need"], general)
-        log = (progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started)
-               if general is None else None)
+        return self._bound(reservation, scope, started, started_monotonic, self.store.start(header))
+
+    def _bound(self, reservation: _TraceReservation, scope: _ScopeGeneration | None,
+               started: float, started_monotonic: float, writer: TraceWriter) -> _BoundTrace:
+        resuming = isinstance(reservation.grant, RestoredLocalTrace)
+        log = (progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started, resuming=resuming)
+               if writer.header.general is None else None)
         log_path = progress.progress_path(reservation.sidecar, "log")
-        writer = self.store.start(header)
+        capture = _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
         if log is not None:
-            log.bind_trace_log(log_path)
-        return _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
+            # Only logs present at recovery have a prefix. A later log starts at byte zero.
+            if resuming and scope is not None:
+                _ = self._read_log(capture)
+            else:
+                log.bind_trace_log(log_path)
+            log.resuming = False
+        return capture
 
     def sample_due(self, release_time: Callable[[str], float],
                    claim_expiry: Callable[[TraceRelease], TraceRelease | None]) -> None:
@@ -1159,6 +1352,12 @@ class TraceCapture:
         for identifier, seal in tuple(self._pending_seals.items()):
             if seal.due <= now:
                 self._seal(identifier, seal)
+        for remote in self._remote.values():
+            if remote.due <= now:
+                remote.due = now + self.store.policy.sample_seconds
+                # Admission can save the report after the worker copies the rows.
+                until = min(self.clock.now(), release_time(remote.grant.reservation_id))
+                self._sample_remote(remote, until)
         for identifier, reservation in tuple(self._reservations.items()):
             if reservation.due > now:
                 continue
@@ -1183,6 +1382,140 @@ class TraceCapture:
                 if reservation.scope_loss is None:
                     reservation.due = self.clock.monotonic() + self.store.policy.sample_seconds
 
+    def _sample_remote(self, trace: _RemoteTrace, until: float) -> None:
+        if trace.failed:
+            return
+        try:
+            self._record_remote(trace, until)
+        except Exception as error:
+            if isinstance(trace.recording, _AwaitingRemoteSample):
+                message = str(error)
+                if message in trace.recording.reported_errors:
+                    return
+                trace.recording.reported_errors.add(message)
+            else:
+                trace.failed = True
+                trace.due = float("inf")
+            _report(error, action=f"record {trace.grant.reservation_id}")
+
+    def _mac_reading(self) -> MacBuildReading:
+        from scripts.build_queue import queue_view
+
+        # The feed replaces the file atomically. Share each version across attempts and final reads.
+        path = queue_view.mac_reading_path()
+        try:
+            with path.open() as stream:
+                stat = os.fstat(stream.fileno())
+                version = path, stat.st_ino, stat.st_mtime_ns
+                if version not in self._mac_readings:
+                    try:
+                        reading = queue_view.mac_build_reading(stream.read())
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+                        _report(error, action=f"read {path}")
+                        reading = queue_view.MacBuildReading(0, (), "Mac reading unavailable")
+                    self._mac_readings = {version: reading}
+                return self._mac_readings[version]
+        except OSError:
+            return queue_view.MacBuildReading(0, (), "Mac reading unavailable")
+
+    def _open_remote(self, grant: RemoteTraceGrant, shape: GeneralTraceShape, seconds: float) -> TraceWriter:
+        header = TraceHeader(grant.reservation_id, shape_key(shape), round(grant.wall * _MS_PER_SECOND),
+                             round(seconds * _MS_PER_SECOND), 0, shape)
+        return self.store.resume_remote(header) if isinstance(grant.start, TraceResumed) else self.store.start(header)
+
+    def _record_remote(self, trace: _RemoteTrace, until: float) -> None:
+        grant = trace.grant
+        source = grant.source
+        recording = trace.recording
+        testing = False
+        if isinstance(source, MacRunSamples):
+            from scripts.build_queue import kill_action, queue_view
+
+            reading = self._mac_reading()
+            if reading.error or not grant.accepts(reading.read_at, until):
+                return
+            elapsed = round((reading.read_at - grant.wall) * _MS_PER_SECOND)
+            if isinstance(recording, _RemoteRecording):
+                start = recording.writer.test_start
+                if (elapsed <= recording.writer.last_sample_ms
+                        or isinstance(start, TestStarted) and elapsed < start.elapsed_ms):
+                    return
+            builds = [build for build in reading.builds if build.gate_label is queue_view.MacGateLabel.PLACEMENT
+                      and build.gate_placement == source.placement and not kill_action.mac_ci(build)]
+            if not builds:
+                return
+            testing = source.shape.step == "nextest" and any(
+                isinstance(build.counter, progress.ProgressCounter) and build.counter.phase.startswith("test:")
+                for build in builds)
+            used = 0
+            for build in builds:
+                if not isinstance(build.resident_bytes, int):
+                    used = build.resident_bytes
+                    break
+                used += build.resident_bytes
+            if isinstance(recording, _AwaitingRemoteSample):
+                if not testing and not isinstance(used, int):
+                    return
+                writer = self._open_remote(grant, source.shape, queue_view.mac_activity_refresh_seconds())
+                recording = trace.recording = _RemoteRecording(writer)
+        else:
+            use = remote_use.read(source.sidecar)
+            if (not isinstance(use, remote_use.RemoteUse) or not grant.accepts(use.at, until)
+                    or not isinstance(use.used, int)):
+                return
+            used = use.used
+            elapsed = round((use.at - grant.wall) * _MS_PER_SECOND)
+            if isinstance(recording, _AwaitingRemoteSample):
+                if not isinstance(use.vcpus, int) or use.vcpus <= 0:
+                    return
+                from scripts.aws_target.gate_availability import settings
+
+                values = settings()
+                seconds = (values.number("log_push_s") + values.number("result_poll_s")
+                           if isinstance(source, AwsGateSamples) else
+                           values.whole("gpu_size_trial.progress_seconds") + values.whole("gpu_size_trial_result_poll_s"))
+                writer = self._open_remote(grant, source.shape(use.vcpus), seconds)
+                recording = trace.recording = _AwsRecording(writer, use.vcpus)
+            assert isinstance(recording, _AwsRecording)
+            if elapsed <= recording.writer.last_sample_ms:
+                return
+            if isinstance(use.spot, remote_use.SpotRetry) or isinstance(use.vcpus, int) and use.vcpus != recording.vcpus:
+                recording.machine_changed = True
+            if recording.writer.header.records_tests and isinstance(recording.writer.test_start, TestNotStarted):
+                counter = remote_use.current_counter(source.sidecar, grant.wall)
+                testing = isinstance(counter, progress.ProgressCounter) and counter.phase.startswith("test:")
+        writer = recording.writer
+        if testing and writer.header.records_tests and isinstance(writer.test_start, TestNotStarted):
+            if isinstance(writer.append(TestStarted(elapsed, TestReserveUnavailable())), TraceLimit):
+                trace.due = float("inf")
+                return
+        if not isinstance(used, int):
+            return
+        sample = (TestSample(elapsed, used) if isinstance(writer.test_start, TestStarted)
+                  else self._compile_sample(elapsed, used, progress.NoTraceCapture()))
+        if isinstance(writer.append(sample), TraceLimit):
+            trace.due = float("inf")
+        else:
+            grant.live.set()
+
+    def _finish_remote(self, trace: _RemoteTrace, release: TraceRelease) -> None:
+        self._sample_remote(trace, release.wall)
+        recording = trace.recording
+        if isinstance(recording, _AwaitingRemoteSample):
+            return
+        writer = recording.writer
+        elapsed = round((release.wall - trace.grant.wall) * _MS_PER_SECOND)
+        coverage: WholeRun | IncompleteRun = WholeRun()
+        if trace.failed or elapsed < writer.last_sample_ms:
+            coverage = IncompleteRun(IncompleteReason.RECORDING_ERROR)
+        elif isinstance(trace.grant.start, TraceResumed) or (isinstance(recording, _AwsRecording) and recording.machine_changed):
+            coverage = IncompleteRun(IncompleteReason.RESTART)
+        elif isinstance(release.status, ExitStatusUnavailable):
+            coverage = IncompleteRun(IncompleteReason.SCOPE_LOST)
+        end = TraceEnd(round(release.wall * _MS_PER_SECOND), max(0, elapsed, writer.last_sample_ms),
+                       release.status, coverage)
+        self._seal(release.reservation_id, _PendingSeal(writer, end, None))
+
     def _sample_tree(self, reservation: _TraceReservation, processes: dict[int, gate.ProcessIdentity],
                      release_time: Callable[[str], float]) -> None:
         grant = reservation.grant
@@ -1194,6 +1527,7 @@ class TraceCapture:
         sampled_at = self.clock.monotonic()
         capture = reservation.capture
         if capture is None:
+            assert isinstance(grant, TraceGrant)
             capture = reservation.capture = self._begin(reservation, None, grant.wall, grant.monotonic)
         if capture.sampling:
             self._append_memory(capture, memory, sampled_at, release_time(grant.reservation_id), progress.NoTraceCapture())
@@ -1430,13 +1764,14 @@ class TraceCapture:
                 self._seal(identifier, seal)
         for identifier in tuple(self._reservations):
             self._forget(identifier)
+        self._remote.clear()
         self._pending_seals.clear()
 
 
 @dataclass(frozen=True)
 class _TraceRow:
     """One running step in the trace table. A row with an end waits for the trace thread to read it."""
-    grant: TraceGrant
+    grant: TraceGrant | RestoredLocalTrace | RemoteTraceGrant
     test_reserve: int | TestReserveUnavailable = TestReserveUnavailable()
     end: TraceRelease | None = None
 
@@ -1453,7 +1788,8 @@ class TraceWorker:
     def __init__(self, capture: TraceCapture) -> None:
         self.capture = capture
         self._ready = Condition()
-        self._rows: dict[str, _TraceRow] = {}
+        # A release can arrive while the trace thread still reads the live files.
+        self._rows = {identifier: _TraceRow(grant) for identifier, grant in capture.restored.items()}
         self._changed = False
         self._shutdown_at: float | None = None
         self._started: set[str] = set()
@@ -1469,10 +1805,17 @@ class TraceWorker:
         self._changed = True
         self._ready.notify()
 
-    def start(self, grant: TraceGrant) -> None:
+    def start(self, grant: TraceGrant | RemoteTraceGrant) -> None:
         with self._ready:
             if self._shutdown_at is None and grant.reservation_id not in self._rows:
                 self._write(grant.reservation_id, _TraceRow(grant))
+
+    def remote_id(self, attempt: str) -> str:
+        with self._ready:
+            row = self._rows.get(attempt)
+            if row and isinstance(row.grant, RemoteTraceGrant) and row.end is None and row.grant.live.is_set():
+                return attempt
+            return ""
 
     def record_reserves(self, reserves: Mapping[str, int]) -> None:
         with self._ready:
@@ -1491,7 +1834,10 @@ class TraceWorker:
     def _release_time(self, identifier: str) -> float:
         with self._ready:
             row = self._rows.get(identifier)
-            return float("inf") if row is None or row.end is None else row.end.monotonic
+            if row is None or row.end is None:
+                return float("inf")
+            # Remote records use wall time. Local observations use the monotonic clock.
+            return row.end.wall if isinstance(row.grant, RemoteTraceGrant) else row.end.monotonic
 
     def _claim_expiry(self, release: TraceRelease) -> TraceRelease | None:
         identifier = release.reservation_id
@@ -1505,7 +1851,7 @@ class TraceWorker:
 
     def _read(self, rows: Mapping[str, _TraceRow]) -> None:
         for identifier, row in rows.items():
-            if identifier not in self._started:
+            if identifier not in self._started and not isinstance(row.grant, RestoredLocalTrace):
                 self._started.add(identifier)
                 self.capture.start(row.grant)
         reserves = {identifier: row.test_reserve for identifier, row in rows.items() if isinstance(row.test_reserve, int)}

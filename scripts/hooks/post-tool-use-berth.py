@@ -11,9 +11,8 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 2. The payload names the worker's berth identity (`CARGO_BERTH_SESSION_ID`, set by the pane launch) in
    place of the Codex session id, so the change goes to the worker's reservation. A director keeps its session id.
 3. When cargo-berth sets `berth.stop`, the hook stops the worker's turn at once, with cargo-berth's reason.
-   A stop only for an overlap with another holder is a notice, as in step 4 (the List producer, 2026-12-23, List 6006, under the
-   words of nate of that day). `berth.stop_causes` names each cause. An older cargo-berth has no such field, and the
-   hook then reads the lines of the text. The notice has the report of cargo-berth first, because cargo-berth tells an
+   A stop for an overlap alone gives a notice. The hook reads `berth.stop_causes` when available. Otherwise the
+   hook reads the lines of the text. The notice has the report of cargo-berth first, because cargo-berth tells an
    overlap one time. The hook then checks each changed path again and adds the result. That result can be a refusal, which stops the
    turn. A stop with a cause that the hook does not know stays a stop.
    Any other answer goes to the worker as context, and the turn continues.
@@ -23,8 +22,10 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    An answer with a message that states `berth.foreign_held_files` gets this check too. The hook then records no new path
    as checked, except a file that other work protects, because cargo-berth can have claimed the path in that answer.
    It reads the board, which claims no path. A path that only another worktree holds is an overlap: the worker
-   continues, both changes stay in the file, and the hook records no claim and no order. Its notice names the paths and
-   the holder, and the director decides. The next shell command checks these paths again. This is the same in each
+   continues. Both changes stay in the file. The hook records no claim and no order.
+   The edit and shell hooks share a record for each session and checkout. Each notice names only new holders of each file.
+   The next shell command checks the files again. A holder that releases a file and takes it again counts as new.
+   The hook keeps the full notice for an unclear check of free paths or unknown holders. This applies in each
    repository. With a `default_answer` in its berth.toml, a `cargo-berth check` that meets another holder is clear and
    records that the first ready checkpoint merges first. One notice names the paths and the holders, and the worker continues.
    `berth.foreign_held_files` names each changed file that other work protects now. The hook checks such a file again,
@@ -76,24 +77,17 @@ from scripts.lib import berth_bound, hook_limit  # noqa: E402
 TYPE_CHECKING = False
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-    from pathlib import Path
+    from collections.abc import Callable
     from subprocess import CompletedProcess
 
+    from scripts.hooks.berth_checked_record import Checked, HolderIds, Pending, Released
     from scripts.hooks.berth_edit_check import Overlap
 
-    # The recorded change time and content key of a released path.
-    type Released = tuple[int, str]
     # The asked, the released and the unknown paths of a check after a silent answer, and its overlaps.
-    type BoardPaths = tuple[list[str], dict[str, Released], set[str], tuple[Overlap, ...]]
+    type BoardPaths = tuple[list[str], dict[str, Released], set[str], tuple[Overlap, ...], HolderIds]
     type Answer = dict[str, object]
 
-# The record of a path that needs no second check in this Codex session.
-CHECKED = 0
-# The same for a path that other work protects, and whose check was clear.
-CHECKED_HELD = 1
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
-CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
 CAN_SKIP = "The next shell command can skip a file that an earlier command checked. Tell your unit director."
 # The values of `berth.stop_causes` for an overlap with another holder.
@@ -132,67 +126,12 @@ def _git(cwd: str, *arguments: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def repository(cwd: str) -> tuple[str, str] | None:
-    """Find the worktree root and its git directory above cwd, without a git process."""
-    folder = os.path.abspath(cwd)
-    while True:
-        marker = os.path.join(folder, ".git")
-        if os.path.isdir(marker):
-            return folder, marker
-        if os.path.isfile(marker):
-            try:
-                with open(marker, encoding="utf-8") as pointer:
-                    line = pointer.readline().strip()
-            except OSError:
-                return None
-            if not line.startswith("gitdir: "):
-                return None
-            return folder, os.path.normpath(os.path.join(folder, line.removeprefix("gitdir: ")))
-        parent = os.path.dirname(folder)
-        if parent == folder:
-            return None
-        folder = parent
-
-
 def changed_paths(root: str) -> set[str]:
     """Read the paths that differ from HEAD, untracked files included, relative to the repository root."""
     status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
     if status is None:
         return set()
     return {entry[3:] for entry in status.split("\0") if len(entry) > 3}
-
-
-def checked_record(git_dir: str, session: str) -> Path:
-    import hashlib
-    from pathlib import Path
-
-    return Path(git_dir) / (CHECKED_PREFIX + hashlib.sha256(session.encode()).hexdigest()[:16] + ".json")
-
-
-def read_checked(record: Path) -> dict[str, int | Released]:
-    """Read the checked paths, each with CHECKED, CHECKED_HELD or the change time and content key of a released path."""
-    import json
-    from typing import cast
-
-    try:
-        value = cast(object, json.loads(record.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return {}
-    if isinstance(value, list):  # The record of an earlier hook has the paths only.
-        return {path: CHECKED for path in cast(list[object], value) if isinstance(path, str)}
-    if not isinstance(value, dict):
-        return {}
-    checked: dict[str, int | Released] = {}
-    for path, state in cast(dict[str, object], value).items():
-        if isinstance(state, int) and state in (CHECKED, CHECKED_HELD):
-            checked[path] = state
-        elif isinstance(state, list):
-            match cast(list[object], state):
-                case [int(time), str(content)]:
-                    checked[path] = (time, content)
-                case _:
-                    pass
-    return checked
 
 
 def change_time(root: str, path: str) -> int | None:
@@ -275,7 +214,7 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
     intro = "Other work holds files that this worktree changed"
     next_step = ("Continue your work. Both changes stay in the files. No claim and no order was recorded for these files. "
                  + "Send your unit director these file names and the name of the holder. The director decides the order. "
-                 + "The next shell command checks these files again.")
+                 + "The next shell command checks these files again and names only a new holder.")
     short: list[ShortPart] = [
         FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
     if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
@@ -297,35 +236,19 @@ def _legacy_stop(reason: str) -> Answer:
     return _stop_answer(text)
 
 
-def _record_place(fields: dict[str, object], cwd: str) -> tuple[str, Path] | None:
-    """Find the worktree root and the record of the checked paths of this Codex session."""
-    session = fields.get("session_id")
-    if not isinstance(session, str) or not session or (places := repository(cwd)) is None:
-        return None
-    root, git_dir = places
-    return root, checked_record(git_dir, session)
-
-
-def _write_record(record: Path, paths: Mapping[str, int | Released]) -> None:
-    """Write the record. A failed write raises OSError: the old record can stay, and the next command can skip a path."""
-    import json
-
-    from scripts.lib.atomic_file import write_text_atomic
-
-    write_text_atomic(record, json.dumps(paths, sort_keys=True))
-
-
 def _forget_checked(fields: dict[str, object], cwd: str) -> None:
-    """Clear each checked path, so the next check reads it again. A released path keeps its state."""
-    if (place := _record_place(fields, cwd)) is None:
-        return
-    recorded = read_checked(place[1])
-    kept = {path: state for path, state in recorded.items() if not isinstance(state, int)}
-    if kept != recorded:
-        _write_record(place[1], kept)
+    """Clear checked paths. Keep the state of released paths and the holders of each file."""
+    from scripts.hooks.berth_checked_record import record_place, update
+
+    if place := record_place(fields, cwd):
+        with update(place[1]) as state:
+            checked = state[0]
+            for path in list(checked):
+                if isinstance(checked[path], int):
+                    del checked[path]
 
 
-def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPaths | None:
+def _paths_to_check(root: str, paths: list[str], rewritten: set[str], named: HolderIds) -> BoardPaths | None:
     """Read the board, which claims no path, and find the paths that cargo-berth must check.
 
     The overlaps have the paths that another worktree blocks and that no active reservation of this worktree covers.
@@ -353,10 +276,12 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     released: dict[str, Released] = {}
     unknown: set[str] = set()
     blocked: list[str] = []
+    current = {path: {entry.reservation_id for entry in foreign if entry.blocks_foreign(path)}
+               for path in named.keys() | set(paths)}
     for path in paths:
         holders = [entry for entry in own if entry.covers(path)]
         active = any(entry.lifecycle == "active" for entry in holders)
-        if any(entry.blocks_foreign(path) for entry in foreign):
+        if current[path]:
             (asked if active else blocked).append(path)
             continue
         if not holders or active:
@@ -371,27 +296,31 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
         else:
             released[path] = state
     overlaps = tuple(berth_edit_check.Overlap(found, holders) for found, holders in held_paths(blocked, foreign))
-    return asked, released, unknown, overlaps
+    return asked, released, unknown, overlaps, current
 
 
-def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
+def _legacy_check(fields: dict[str, object], cwd: str, pending: Pending, *, silent: bool = False,
                   protected: list[str] | None = None, reported: bool = False) -> Answer | None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
     `_paths_to_check` go to cargo-berth, and every path gets the other refusals. An overlap with another holder
-    records nothing and gives a notice. `protected` has the changed files that other work protects now, or None when
+    gives a notice for each new holder. `protected` has the changed files that other work protects now, or None when
     cargo-berth does not state them. Such a file gets a new check until one check of it is clear.
     With `reported`, cargo-berth gave a text and can have claimed a path. The record then gets no new CHECKED path, so a
     write after a release is checked.
     """
     from pathlib import Path
 
-    if (place := _record_place(fields, cwd)) is None:
+    from scripts.hooks.berth_checked_record import (CHECKED, CHECKED_HELD, new_groups, new_orders, read,
+                                                    record_place, update)
+
+    if (place := record_place(fields, cwd)) is None:
         return None
     root, record = place
     changed = changed_paths(root)
-    recorded = {path: state for path, state in read_checked(record).items() if path in changed}
+    previous, named = read(record)
+    recorded = {path: state for path, state in previous.items() if path in changed}
     checked = {path: state for path, state in recorded.items() if _is_unchanged(root, path, state)}
     rewritten = recorded.keys() - checked.keys()
     held_now = set(protected or ())
@@ -399,10 +328,18 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
         # A file that no other work protects now gets a new check when other work takes it again.
         checked = {path: CHECKED if state == CHECKED_HELD and path not in held_now else state
                    for path, state in checked.items() if state == CHECKED_HELD or path not in held_now}
+
+    def retain_checked(saved: Checked) -> None:
+        # A different hook can clear a path while this hook checks the changes.
+        retained = {path: state for path, state in checked.items() if saved.get(path) == recorded[path]}
+        saved.clear()
+        saved.update(retained)
+
     new = sorted(changed - checked.keys())
     if not new:
         if checked != recorded:
-            _write_record(record, checked)
+            with update(record) as state:
+                retain_checked(state[0])
         return None
     from scripts.berth.holders import default_order_notice
     from scripts.hooks import berth_edit_check
@@ -410,29 +347,55 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
     def absolute(paths: list[str]) -> list[str]:
         return [str(Path(root) / path) for path in paths]
 
-    found = _paths_to_check(root, new, rewritten)
-    asked, released, unknown, overlaps = found or (None, dict[str, "Released"](), set[str](), ())
+    found = _paths_to_check(root, new, rewritten, named)
+    asked, released, unknown, overlaps, current = found or (None, dict[str, "Released"](), set[str](), (), dict[str, set[str]]())
     if found is not None and not silent:
         # cargo-berth gave no verdict, so each path that no other worktree holds goes to it.
         held = {path for overlap in overlaps for path in overlap.paths}
         asked, released, unknown = [path for path in new if path not in held], {}, set[str]()
     answer = berth_edit_check.check_edit(fields, root, absolute(new),
                                          asked=None if asked is None else absolute(asked), may_order=False)
+
+    def forget_released(saved_ids: HolderIds) -> None:
+        for path in current.keys() & saved_ids.keys():
+            if remaining := saved_ids[path] & current[path]:
+                saved_ids[path] = remaining
+            else:
+                del saved_ids[path]
+
+    if current and (answer.reason or answer.ledger_unread):
+        from contextlib import suppress
+
+        # A late or failed write must not replace the refusal or the notice.
+        with suppress(Exception, hook_limit.OutOfTime), update(record) as state:
+            forget_released(state[1])
     if answer.reason:
         return _legacy_stop(answer.reason)
     overlaps += answer.overlaps
-    notice = _overlap_notice(root, overlaps) if overlaps else None
-    if recorded_order := default_order_notice(answer.default_orders):
+    additions: HolderIds = {}
+    visible: list[berth_edit_check.Overlap] = []
+    for overlap in overlaps:
+        seen: HolderIds = {} if overlap.unclaimed.paths else named
+        visible.extend(berth_edit_check.Overlap(paths, holders, overlap.unclaimed) for paths, holders in
+                       new_groups(overlap.paths, overlap.holders, seen, additions, current))
+    if additions:
+        pending[record] = additions
+    notice = _overlap_notice(root, tuple(visible)) if visible else None
+    if recorded_order := default_order_notice(new_orders(fields, answer.default_orders, pending)):
         notice = _with_check(recorded_order, recorded_order, notice)
     if answer.ledger_unread:
         return notice
     # The next command checks these paths again. An earlier record stays, because it shows the later write.
     later = {path for overlap in overlaps for path in (*overlap.paths, *overlap.unclaimed.paths)} | unknown
-    kept = {path: state for path, state in recorded.items() if path in later and not isinstance(state, int)}
+    checked.update({path: state for path, state in recorded.items() if path in later and not isinstance(state, int)})
     done = {path: CHECKED_HELD if path in held_now else CHECKED for path in new
             if path not in later and (path in held_now or not reported)}
     try:
-        _write_record(record, {**checked, **kept, **done, **released})
+        with update(record, write_checked=True) as (saved, holders_by_path):
+            retain_checked(saved)
+            saved.update(done)
+            saved.update(released)
+            forget_released(holders_by_path)
     except OSError as fault:
         lost = _not_forgotten(f"ended, but its record was not written: {_named(fault)}")
         return _with_check(str(notice["systemMessage"]), str(notice["systemMessage"]), lost) if notice else lost
@@ -583,7 +546,7 @@ def _with_clear(fault: Exception | hook_limit.OutOfTime | None, found: Answer | 
     return _with_check(text, text, found)
 
 
-def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float) -> Answer | None:
+def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float, pending: Pending) -> Answer | None:
     """Run the check. At the time limit or after a fault, stop it and return the notice of `_unfinished`.
 
     The answer of cargo-berth is read before this step, so the caller always has that answer.
@@ -592,10 +555,11 @@ def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd:
         with hook_limit.time_limit(ends):
             return step()
     except (Exception, SystemExit, hook_limit.OutOfTime) as fault:
+        pending.clear()
         return _unfinished(fields, cwd, fault)
 
 
-def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) -> Answer | None:
+def _check_command(fields: dict[str, object], cwd: str, pending: Pending, *, whole_process: bool) -> Answer | None:
     """Give the command to cargo-berth, then do the earlier check when its answer asks for it.
 
     The turn stops when cargo-berth says stop. A stop only for an overlap gives a notice, and the turn continues.
@@ -627,8 +591,8 @@ def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) 
     if not isinstance(clear_fault, hook_limit.OutOfTime):
         silent = stop is not None or _found_no_change(result)
         reported = stop is not None and bool(text)
-        found = _run_step(lambda: _legacy_check(fields, cwd, silent=silent, protected=protected, reported=reported),
-                          fields, cwd, ends)
+        found = _run_step(lambda: _legacy_check(fields, cwd, pending, silent=silent, protected=protected, reported=reported),
+                          fields, cwd, ends, pending)
     if stop:
         return _overlap_answer(text, _with_clear(clear_fault, found))
     return _with_check(summary, text, found) if stop is False and text else found
@@ -667,9 +631,14 @@ def decide(raw: str, *, whole_process: bool = False) -> int:
     if fields.get("tool_target_is_remote") is True:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
-    answer = _with_alerts(_check_command(fields, cwd, whole_process=whole_process))
+    pending: Pending = {}
+    answer = _with_alerts(_check_command(fields, cwd, pending, whole_process=whole_process))
     if answer is not None:
-        print(json.dumps(answer))
+        print(json.dumps(answer), flush=True)
+        if pending and "stopReason" not in answer:
+            from scripts.hooks.berth_checked_record import remember
+
+            remember(pending)
     return 0
 
 

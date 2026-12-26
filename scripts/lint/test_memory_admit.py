@@ -652,7 +652,7 @@ class WaitHolderRulesTests(unittest.TestCase):
     def inputs(self, *steps: admission_records.RunningStep) -> admission_records.QueueInputs:
         reservations: list[admission_records.Reservation] = []
         for step in steps:
-            if not gate.running_has_reservation(step):
+            if not admission_records.running_has_reservation(step):
                 continue
             assert isinstance(step.pid, int)
             row = fixture_reservation(step.pid, step.promise, step=step.step, folder=step.folder)

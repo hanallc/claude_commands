@@ -387,22 +387,14 @@ At all other times, live roles use their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
-Producers, showrunners and unit directors start fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
-`/astra_review` starts a fresh read-only review for these callers.
-The caller can recover the result with `/astra_review --retry <run folder>`.
-An unregistered caller can use a standalone consultation.
-A standalone Astra review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
-`side_pane.py` supplies pane functions for Astra consultations without a staff row.
+Each Claude or Codex session in a Herdr pane starts fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
+The session needs no staff row.
+`/designer` and `/reviewer` start the same jobs for one document.
+The caller can recover the result with `assign.sh --role <role> --request-id <request ID>`.
+A behavior review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
+`side_pane.py` supplies pane functions for behavior reviews whose caller has no staff row.
 Its command interface retains `send` and `close`.
-A managed Astra review starts through `assign.sh --role review --operation astra-review`.
-Managed reviewers for the same caller take turns opening their panes under the caller's staff row lock.
-The startup lock waits until its holder releases it or exits.
-Pane opening and the first Codex turn use their own time limits.
-The wait for the caller's staff row uses `operation_lock_seconds`.
-If the row wait times out, the launcher names the row and its holder when available.
-Both locks release before dispatch.
-Each reviewer uses its own worker lock through submission.
-Reviews can run in parallel after submission.
+Such a review starts through `assign.sh --role review --operation astra-review --target consultation-pane`.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
@@ -431,7 +423,8 @@ Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
 `--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
 `--registry PATH` selects the registry for a write.
 
-The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
+The job `codex-catalog-sync` runs the synchronization on natedev and on the Mac when `config.toml` or `models_cache.json` changes, and each hour.
+The NixOS repository defines it in `modules/common/codex-catalog-sync.nix`.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.
 This synchronization is a separate edit operation.
 An inherited snapshot skips synchronization. `MODELS_CONFIG_TIER_ONLY=1` also skips it.
@@ -471,7 +464,7 @@ A family change reports each role that lacks an entry for the new family.
 The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
-`agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
+`agents set-model designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
 The next designer or reviewer job uses the selected profile.
 An active job keeps its launch profile.
 
@@ -537,7 +530,7 @@ The command prints `100 percent` only after the default save and all required pa
 | `progress_history.py` | Reads the [configuration digest](unit-progress-history.md#configuration-digest) without publication. |
 | `add_unit.py` | Resolves the own profile of the unit, then the role default. The role selects the program only for a new unit. An enrolled unit and a pending start keep their program. If the role has no model for that program, an enrolled unit keeps the settings of its pending start or its saved launch. |
 | `add_showrunner.py` | Resolves the own profile of the showrunner, then the role default. The role selects the program for a new conversation. A resumed conversation and a pending Codex start keep their program. If the role has no model for that program, the saved launch supplies the settings of a resumed conversation. |
-| `worker_panes.launch_policy`, `assign.pane_policy` | Call `launch_settings`. Each catches `OSError` and `ValueError` and refuses the invalid role configuration. |
+| `worker_panes.launch_policy` | Calls `launch_settings`. It catches `OSError` and `ValueError` and refuses the invalid role configuration. |
 
 [Long-lived workers](long-lived-workers.md) owns worker launch, handoff, and recovery behavior.
 [Unit progress history](unit-progress-history.md) owns recorder events and progress reports.

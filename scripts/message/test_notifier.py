@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -423,6 +424,52 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
                     continue
                 self.assertIn("send.py check-reply-timers", calls.read_text())
                 self.assertIn("send.py check-reply-timers --results-only", calls.read_text())
+
+    def test_a_tick_checks_only_for_a_late_alert_of_cargo_courier(self) -> None:
+        calls = self.root / "launches"
+        _ = (self.launcher_dir / "systemd-run").write_text(f'#!/bin/sh\nprintf "%s " "$@" >> {shlex.quote(str(calls))}\n')
+        state = self.root / "home/.local/state"
+        pending = state / "cargo-courier/mailboxes/staff-one/pending"
+        pending.mkdir(parents=True)
+        told = state / "message/courier-unread.told"
+        told.parent.mkdir(parents=True)
+        mail = pending / "one.json"
+
+        def starts_the_check() -> bool:
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
+                **os.environ, "HOME": str(self.root / "home"), "XDG_STATE_HOME": str(state),
+                "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
+            }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return "courier_unread.py" in calls.read_text()
+
+        self.assertFalse(starts_the_check())
+        alert = '{"reason":"service_notice","priority":"urgent"}'
+        for text, minutes, expected in ((alert, 13, False), (alert, 16, True),
+                                        ('{"reason":"no_session","priority":"urgent"}', 16, False),
+                                        ('{"reason":"service_notice","priority":"routine"}', 16, False)):
+            with self.subTest(text=text, minutes=minutes):
+                _ = mail.write_text(text)
+                at = time.time() - minutes * 60
+                os.utime(mail, (at, at))
+                self.assertIs(starts_the_check(), expected)
+        _ = mail.write_text(alert)
+        os.utime(mail, (0, 0))
+        _ = told.write_text("one")
+        self.assertFalse(starts_the_check())
+        second = pending / "two.json"
+        _ = second.write_text('{"priority": "urgent", "reason": "service_notice"}')
+        os.utime(second, (0, 0))
+        self.assertTrue(starts_the_check())
+        _ = told.write_text("one\ntwo")
+        self.assertFalse(starts_the_check())
+        second.unlink()
+        self.assertTrue(starts_the_check())
+        # The check must also see the end of a condition that nate knows.
+        mail.unlink()
+        _ = told.write_text("one")
+        self.assertTrue(starts_the_check())
 
     def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
         launched = self.root / "job-retry.argv"

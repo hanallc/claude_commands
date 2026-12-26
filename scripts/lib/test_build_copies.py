@@ -1005,6 +1005,7 @@ class BuildCopiesTests(unittest.TestCase):
                 self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
+        _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.base)
         with self.take_queue_copy() as copy:
             path = copy.path
         for sibling in ("other", "resources"):
@@ -1175,9 +1176,9 @@ class BuildCopiesTests(unittest.TestCase):
         present = self.leftover(build / "hana/queue/present", lease={"unit": "", "pid": os.getpid()}, folder=True)
         other = self.leftover(build / "hana/other/runfix", lease=None)
         named = self.leftover(build / "hana/queue/named", lease={"unit": "spare", "pid": os.getpid()})
-        for path, reason in ((held, "kept: .*lock is held"),
-                             (live, "kept: .*does not prove that the test run process has ended"),
-                             (present, "kept: .*the folder exists"),
+        for path, reason in ((held, "kept .*lock is held"),
+                             (live, "kept .*does not prove that the test run process has ended"),
+                             (present, "kept .*the folder exists"),
                              (other, "belongs to unit 'other'"),
                              (named, "the lease names unit 'spare', but the path names 'queue'"),
                              (self.root / "elsewhere/queue/runfix", "expected a numbered copy, a named folder pair")):

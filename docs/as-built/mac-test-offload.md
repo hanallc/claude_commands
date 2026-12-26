@@ -443,8 +443,14 @@ The views place the same `MAC IDLE` alert first.
 The failed probe stops contributing to this alert at its deadline.
 Running Mac CI makes the reading busy after the connection backoff when eligible steps wait.
 A GitHub job does not end an idle outage.
-A lost connection does not end the outage of the idle watch while a step waits.
-During a GitHub job or a lost connection, `alert.json` keeps the outage in `continuing_outage`.
+While a step waits, the idle watch keeps the outage in `continuing_outage` during a GitHub job.
+It also keeps the outage there if the Mac does not answer or the watch cannot read its state.
+The outage and the block keep their start times.
+If the watch already sent the idle message, it sends no second message for that outage.
+Otherwise, the watch records the first good reading after the failure in `idle_recovered_at`.
+It keeps this time even if a GitHub job or a mirror backoff makes the Mac busy.
+The message and the views count idle minutes from the later of the idle start and this reading.
+The watch waits at least `alert_seconds` from that time before it sends the idle message.
 The machine watch starts a new outage when a step has waited for `alert_seconds` during the loss, because the notice kind changes.
 It can thus send a second message for the same idle Mac.
 While the job runs, the watches send no message about an idle Mac.
@@ -481,7 +487,14 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
 A GitHub job on the Mac does not restart that time.
+If the Mac state is unreadable, the watch starts the 600 seconds again for an unsent message.
+The same rule applies if the Mac does not answer and no step has waited for `alert_seconds`.
+The count starts at the first good reading that shows an idle Mac with steps past that limit.
+The watch keeps the start time and delivery mark of a sent message.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
+The machine watch counts the block notice time from the later of the block start and the idle start.
+While a step waits, each GitHub job reading, missed answer or unreadable Mac state restarts the count for this block.
+The watch sends the block message only to receivers who did not get it before.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
 With `enabled.mac=off`, only alert 76 can send a message about the Mac.
 Alert 76 sends a session message to the `machine-outage-alerts` duty holder.
@@ -892,6 +905,9 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - A producer's natedev pin runs the call on natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
   The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
+  At its start, each verify call asks the queue for its permission. It waits for the answer up to `size.fast.seconds` of `waits.conf`.
+  It asks again when the connection closes. With no answer, the call prints "no answer from the build queue" and continues without saved results.
+  The queue applies a permission when it places a step. A call with `--env`, `--fetch` or `--outside-daily-limit` needs the answer, so it stops with exit 2.
   A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
   The refusal points to `/build:mac block <why> hours N` for a reservation.

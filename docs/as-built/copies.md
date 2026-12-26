@@ -188,11 +188,54 @@ For a remote mirror, the command uses `<host>:<path>`.
 An empty selection exits with status 0 and prints `No copies selected. Use copies.py remove --copy PATH to request a specific copy.`
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
+A copy also stays when its checkout has work that only it holds (List 6506). The checkout check below gives the reasons.
+The command exits with status 0 when a numbered copy stays, so a kept copy does not fail the caller's step.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
 The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
 Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
+
+Both commands use the checkout check of the disk cleanup, `finished_output.check_numbered_checkout` (List 6506).
+The remover does the check under the claim lock and the lease lock, directly before it moves and deletes the folder.
+Ordinary removal keeps the copy for any of these reasons.
+
+- The checkout has a changed tracked file or an untracked file.
+- A tracked file has the `assume-unchanged` or `skip-worktree` flag. Git status can omit edits to that file.
+- The Git directory of the worktree contains `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply`. It can hold the only record of saved edits.
+- HEAD is outside `origin/main` and the owner did not name HEAD with `--not-needed`.
+- Git cannot check ancestry, or HEAD changes during the check.
+- The checkout has an ignored file that no build or tool makes again.
+- The checkout holds a lint copy that must stay.
+- The owner did not name each required commit from the HEAD reflog or the history of HEAD.
+- The HEAD reflog is absent, empty or damaged, or Git cannot read an existing commit.
+- Git cannot report the status, the process scan fails, or a process works in the checkout.
+
+After an interrupted delete, the checkout at its staging path can lack files. The next command checks only the processes and finishes the delete.
+After an OSError, the remover returns the partly deleted checkout to its own path. The full check then finds the deleted files and keeps the copy.
+
+Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove --copy <path> --not-needed <full hash> ...`.
+`--not-needed` requires `--copy` and accepts only full commit hashes.
+The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
+When HEAD is on `origin/main`, the command refuses its hash.
+
+Also name each commit in these groups that no shared ref reaches.
+
+- Commits from `logs/HEAD` that the copy made. The check skips checkout entries and the initial entry without a message.
+  A later entry without a message counts. The check skips a commit if the repository no longer contains its object.
+- When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
+
+The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
+After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
+The refusal names the short hashes and the unit that owns the copy.
+If the owner gives a hash that is not in this list, the refusal names only that extra hash.
+The owner can save these commits on a branch instead. All other checks still apply.
+The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
+Retired copies have a separate rescue procedure.
+The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
+`worktrees.py finish --discard` can read the HEAD reflog to verify a switch from the recorded branch to another branch.
+Neither operation uses the numbered copy check for commits in the reflog.
+The Hana guest has no module for the check, so a copy there stays.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 An active staff row keeps access to its former unit names after promotion.
@@ -201,7 +244,8 @@ A former name grants access only if no other active row uses it as its current n
 A showrunner can also remove a copy whose unit name no active row holds as a current or former name.
 This includes an empty unit name (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
-It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept or borrowed copy, and a copy that the checkout check keeps.
+A refusal prints `copies: kept <path>: <reason>` on stderr, and the command exits with status 2.
 It reads the Git link files through the held directories and removes only this copy's Git worktree entry.
 When a saved removal exists, it checks the Git worktree entry and its borrowers before it clears the copy lease.
 When the copy folder is gone without a saved removal, it removes the lock and lease pair under the free lock.
@@ -268,7 +312,7 @@ The output must pass the process use and removal guard checks.
 The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
 The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
-In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim. It needs the approval and the proof record of the kind `idle-copy`.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.

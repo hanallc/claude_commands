@@ -3051,13 +3051,23 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
-.move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
+/* The window keeps the height of its opening. The list of members takes the change of the other parts. */
+.move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
+.move-dialog[data-profile-mode] form>*{flex-shrink:0}
+.move-dialog[data-profile-mode] form>[data-move-preview]:not([hidden]){flex-shrink:1;min-height:76px}
+.move-dialog[data-profile-mode] form>[data-move-preview][data-sessions]{
+ --row-height:calc(1lh + 9px);min-height:calc(1lh + 8px + var(--row-height))}
+.move-dialog[data-profile-mode] [data-sessions] .move-preview-rows{
+ height:calc(min(2,var(--sessions)) * var(--row-height));max-height:none;margin-bottom:0}
+[data-move-preview][data-sessions] .move-preview-status{min-height:1lh}
+[data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
+.move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
@@ -3071,8 +3081,8 @@ color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-rad
 .move-model-width{visibility:hidden;overflow:hidden;white-space:nowrap;padding-inline:25px 8px}
 .move-model-input input{width:0;min-width:100%;padding-inline-start:24px}
 .move-model-input svg{width:13px;height:13px;align-self:center;margin-inline-start:7px;color:var(--ink-2);pointer-events:none}
-.move-model-options{grid-column:1/-1;width:max-content;max-width:100%;max-height:min(165px,32dvh);
-box-sizing:border-box;overflow:auto;list-style:none;margin:-4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
+.move-model-options{position:absolute;z-index:1;top:100%;left:0;width:max-content;max-width:100%;max-height:min(165px,32dvh);
+box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
@@ -3566,6 +3576,7 @@ const moveEndpoint={
  apply_move:fields=>requestMove('submit',fields),
 };
 const movePreview=moveForm.querySelector('[data-move-preview]');
+const movePreviewCount=movePreview.querySelector('[data-move-preview-count]');
 const movePreviewRows=movePreview.querySelector('[data-move-preview-rows]');
 const pilotFields=moveForm.querySelector('[data-pilot-fields]');
 const pilotModel=pilotFields.querySelector('[data-pilot-model]');
@@ -3581,7 +3592,8 @@ const moveRequests=new Map();
 const pressedMoves=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
-let moveDraft=null, movePreviewRequest=0;
+// Save can use the preview request of the window's choice before the reply comes.
+let moveDraft=null, movePending=null, movePreviewRequest=0;
 let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
@@ -3979,7 +3991,7 @@ addEventListener('resize',position);addEventListener('scroll',position,{passive:
 function closeMoveDialog(){
  if(!moveButton || moveSaving) return;
  const button=moveButton;
- moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
+ moveButton=null;moveAccountButton=null;moveDraft=null;movePending=null;movePreviewRequest++;
  moveDialog.close();button.setAttribute('aria-expanded','false');
  if(pilotEntry) closeModelOptions();
  const focus=button.isConnected ? button : findProfileEntry(button.dataset) ??
@@ -4325,7 +4337,12 @@ function configurePilotMove(button,accountRole){
  const target=pending?.target.account ?? queuedAccount;
  pilotEntry={entry,member,liveRole,live:liveRole || Boolean(member?.live),currentAccount:account,role,profile,family,profileMembers,scope,targetFamily:nextFamily,
   account:target ?? (liveRole ? account : undefined),profileEdited:Boolean(pending?.target.profile),
-  groupTiming:false,groupDraft:null,retry:pending,timing:'now'};
+  groupTiming:false,groupDraft:null,retry:pending,timing:'now',
+  sessions:moveSessions(liveRole,role).length,hasSessionPreview:false};
+ if(pilotEntry.sessions){
+  movePreview.setAttribute('data-sessions','');
+  movePreview.style.setProperty('--sessions',pilotEntry.sessions);
+ }
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
   'Move '+(member?.name ?? role.name);
@@ -4390,7 +4407,8 @@ function selectPilotModel(wire,effort=pilotEffort.value,useFirst=false){
  pilotModel.defaultValue=model?.label ?? '';
  const efforts=model?.words.get(pilotModelKey) ?? [];
  pilotEffort.replaceChildren(...efforts.map(effort=>moveOption(effort,effort)));
- if(efforts.includes(effort)) pilotEffort.value=effort;
+ const picked=[effort,'high'].find(effort=>efforts.includes(effort));
+ if(picked) pilotEffort.value=picked;
  pilotEffort.disabled=!efforts.length;
  closeModelOptions();
 }
@@ -4459,8 +4477,8 @@ function pilotTargetProfile(){
 function roleAccountMove({scope,target}){
  return scope.role && target.account && !target.profile;
 }
-function unchangedRoleAccount(preview){
- return roleAccountMove(preview) && !pilotEntry.retry && preview.members.length>0 &&
+function unchangedRoleAccount(preview,retry=pilotEntry.retry){
+ return roleAccountMove(preview) && !retry && preview.members.length>0 &&
   preview.members.every(member=>member.eligible && member.actual_account===preview.target.account);
 }
 function pilotSelection(){
@@ -4487,7 +4505,7 @@ function pilotSelection(){
    !Object.keys(target).length && validProfile};
 }
 function renderPilotMembers(rows,label){
- movePreview.querySelector('[data-move-preview-count]').textContent=label;
+ movePreviewCount.textContent=label;
  movePreviewRows.replaceChildren(...rows.map(member=>{
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
@@ -4532,7 +4550,7 @@ function refreshPilotMove(){
   !profile && !pilotEntry.retry);
  if(groupTiming){
   if(!pilotEntry.groupTiming){
-   movePreviewRequest++;moveDraft=null;
+   movePreviewRequest++;moveDraft=null;movePending=null;
    showAccountMove();
    const members=moveEndpoint.members.filter(member=>
     !member.live && (scope.role==='worker' ? member.group==='workers' : member.role===scope.role) && member.family===targetFamily);
@@ -4598,13 +4616,25 @@ function refreshPilotMove(){
  void previewMove();
 }
 
-function profileWhen(){
- if(!moveDraft?.target.profile || pilotEntry.scope.profile_key) return null;
+function profileWhen(target){
+ if(!target.profile || pilotEntry.scope.profile_key) return null;
  const when=moveWhen.querySelector('[name=when]:checked')?.value;
  if(when==='reset') return {reset:moveReset.dataset.reset};
  if(when==='percent') return {source:moveWhen.querySelector('[data-move-source]').textContent,
   percent:movePercent.valueAsNumber,measure:moveForm.elements.namedItem('measure').value};
  return null;
+}
+function moveWhenFault(when){
+ if(when?.reset==='') return 'The account has no known reset time.';
+ if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
+  return 'Select a source account and a percent from 0 to 100.';
+ return '';
+}
+// A complete choice can be saved before its preview comes.
+function showMoveBeforePreview({target}){
+ const fault=moveWhenFault(profileWhen(target));
+ moveHint.textContent=fault || (target.remove_override ? 'Save removes the override.' : '');
+ moveSubmit.disabled=Boolean(fault);
 }
 
 // The start is the change_start of the preview. Without a start, the window promises no time.
@@ -4615,6 +4645,7 @@ function showWorkerStart(start=''){
  showMoveNote('[data-move-task-note]',start==='next task' ? member.name+' has no task now. Save makes the change, and its next task starts with it.' : '');
 }
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
+function restartCount(count){return sessionCount(count)+(count===1 ? ' restarts' : ' restart');}
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
  const eligible=members.filter(member=>member.eligible).length;
@@ -4626,15 +4657,12 @@ function describePilotMove(preview){
  const startsNow=!liveWorker(pilotEntry.member) || destination?.change_start==='now';
  showWorkerStart(destination?.eligible ? destination.change_start : '');
  const noChange=unchangedRoleAccount(preview);
- const when=profileWhen();
+ const when=profileWhen(target);
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
  const timing=when?.reset ? ' when '+account+' resets' :
   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
   startsNow && target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
- let invalid='';
- if(when?.reset==='') invalid='The account has no known reset time.';
- if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
-  invalid='Select a source account and a percent from 0 to 100.';
+ const invalid=moveWhenFault(when);
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
  else if(invalid) moveHint.textContent=invalid;
@@ -4701,17 +4729,36 @@ function moveMemberRow(member,state=''){
  }
  return row;
 }
+// Each request reads fresh data. Only an open move keeps its preview.
+function requestMovePreview({scope,target,key}){
+ const open=moveRequests.get(key);
+ if(open) return {...open,reply:Promise.resolve(open)};
+ const prefix=pilotEntry.timing==='now' ? '' : 'timed-';
+ const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte=>byte.toString(16).padStart(2,'0')).join('');
+ const request={key,scope,target,request_id};
+ return {...request,reply:moveEndpoint.preview_move({scope,target,request_id}).then(({preview_id,members,actual_account})=>
+  ({...request,preview_id,members,actual_account}))};
+}
+function clearSessionPreview(label){
+ pilotEntry.hasSessionPreview=false;
+ movePreviewRows.replaceChildren();
+ movePreviewCount.textContent=label;
+ updateMoveScrollCue();
+}
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
  moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  const selection=pilotSelection();
- const {profileMembers,scope,liveRole}=pilotEntry;
- moveDraft=null;moveError.hidden=true;
- // The start of a live worker stays until the next preview replaces it.
+ const {profileMembers,scope,liveRole,sessions}=pilotEntry;
+ moveDraft=null;movePending=null;moveError.hidden=true;
  if(selection.unchanged || !selection.ready) showWorkerStart();
- // The names of a live role stay until the next preview replaces them.
- if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
+ if(sessions){
+  if(selection.unchanged) clearSessionPreview(restartCount(0));
+  else if(!selection.ready || !pilotEntry.hasSessionPreview) clearSessionPreview('');
+  movePreview.hidden=false;
+ }else if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
  if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
   const count=profileMembers.length;
   renderPilotMembers(profileMembers,count+' '+(count===1 ? 'member moves' : 'members move'));
@@ -4724,25 +4771,19 @@ async function previewMove(){
   moveSubmit.disabled=false;positionMoveDialog();return;
  }
  if(!selection.ready){positionMoveDialog();return;}
- const {target,key}=selection;
+ const {target}=selection;
+ movePending=requestMovePreview(selection);
+ showMoveBeforePreview(selection);
  try{
-  let preview=moveRequests.get(key);
-  if(!preview){
-   const prefix=pilotEntry.timing==='now' ? '' : 'timed-';
-   const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    byte=>byte.toString(16).padStart(2,'0')).join('');
-   const result=await moveEndpoint.preview_move({scope,target,request_id});
-   preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members,
-    actual_account:result.actual_account};
-  }
+  const preview=await movePending.reply;
   if(sequence!==movePreviewRequest) return;
   moveDraft=preview;
   const {members}=preview;
   const eligible=members.filter(member=>member.eligible).length;
-  const count=movePreview.querySelector('[data-move-preview-count]');
+  if(sessions) pilotEntry.hasSessionPreview=true;
   const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
   const accountChange=target.account && !target.profile;
-  count.textContent=eligible===members.length ? liveRole ? sessionCount(rows.length)+(rows.length===1 ? ' restarts' : ' restart') :
+  movePreviewCount.textContent=eligible===members.length ? liveRole ? restartCount(rows.length) :
     rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
    eligible+' of '+members.length+' eligible';
   movePreviewRows.replaceChildren(...rows.map(member=>{
@@ -4758,15 +4799,18 @@ async function previewMove(){
   }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
-   count.textContent='Next job';
+   movePreviewCount.textContent='Next job';
    movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
   }
-  movePreview.hidden=liveRole && !rows.length;
+  movePreview.hidden=liveRole && !sessions && !rows.length;
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
+  // The server refused this choice. After a different failure, Save asks one more time.
+  movePending=null;moveSubmit.disabled=error instanceof PageSaveRefusal;
   showWorkerStart();
-  movePreview.hidden=movePreview.hidden || liveRole;
+  if(sessions) clearSessionPreview('');
+  else if(liveRole) movePreview.hidden=true;
   moveError.textContent=error.message || 'The preview could not be read.';
   moveError.hidden=false;
  }
@@ -4927,6 +4971,32 @@ async function refreshMoveReceipts(version){
  renderMemberProfiles();
  renderQueuedProfiles();
 }
+function moveSessions(liveRole,role){
+ return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
+}
+// The window opens with room for the sessions and the times that a choice can add, so its height stays the same.
+function fixMoveHeight(){
+ moveDialog.style.height='';
+ if(!pilotEntry) return;
+ const {scope,member,liveRole,entry}=pilotEntry;
+ const added=[...(liveRole ? [] : [movePreview]),
+  ...(member?.live || scope.profile_key || entry==='remove' ? [] :
+   [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
+ const measureRow=added.includes(movePreview);
+ const rows=measureRow ? [...movePreviewRows.children] : [];
+ if(measureRow){
+  const row=document.createElement('li');row.textContent=pilotEntry.role.name;
+  movePreviewRows.replaceChildren(row);
+ }
+ const text=movePreviewCount.textContent;
+ if(!liveRole) movePreviewCount.textContent='0';
+ for(const part of added) part.hidden=false;
+ const height=moveDialog.offsetHeight;
+ for(const part of added) part.hidden=true;
+ if(!liveRole) movePreviewCount.textContent=text;
+ if(measureRow) movePreviewRows.replaceChildren(...rows);
+ moveDialog.style.height=height+'px';
+}
 function positionMoveDialog(){
  if(!moveDialog.open) return;
  if(pilotEntry || movePreview.hidden===false){
@@ -5034,6 +5104,7 @@ function openMoveDialog(button){
  }
  moveButton=button;button.setAttribute('aria-expanded','true');
  moveDialog.removeAttribute('data-profile-mode');
+ movePreview.removeAttribute('data-sessions');
  moveDialog.removeAttribute('data-profile-fable');
  movePreview.hidden=true;
  showMoveNote('[data-move-capacity-note]');showMoveNote('[data-move-task-note]');
@@ -5043,7 +5114,7 @@ function openMoveDialog(button){
   showWorkerStart();
   refreshPilotMove();
  }else showAccountMove();
- moveDialog.showModal();positionMoveDialog();
+ moveDialog.showModal();fixMoveHeight();positionMoveDialog();
  const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotModel) :
   moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});
@@ -5271,6 +5342,7 @@ for(const kind of ['input','change','click']){
   if(!pilotEntry || pilotEntry.groupTiming) updateMoveHint();
   else if(moveWhen.querySelector('[name=when]:checked')?.value!==pilotEntry.timing) refreshPilotMove();
   else if(moveDraft) describePilotMove(moveDraft);
+  else if(movePending) showMoveBeforePreview(movePending);
  });
 }
 moveCancel.addEventListener('click',closeMoveDialog);
@@ -5298,13 +5370,28 @@ function showMoveFailure(now,busy,focus,reason){
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
-async function startMove(draft,when){
- const {scope,target,preview_id,request_id}=draft;
+async function startMove(request,when){
+ const {scope,target,preview_id,request_id}=request, retry=pilotEntry.retry;
  const move=pressMove({scope,target,when,request_id});
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
- await finishMove(move,moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})}));
+ await finishMove(move,preview_id ? applyMove(move,preview_id) : applyAfterPreview(move,request.reply,retry));
+}
+function applyMove({scope,target,when,request_id},preview_id){
+ return moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
+}
+// After the window closes, the row shows any preview failure.
+async function applyAfterPreview(move,reply,retry){
+ const key=moveScopeKey(move.scope);
+ pendingMoves.add(move);
+ try{
+  const preview=await reply;
+  if(unchangedRoleAccount(preview,retry)){pressedMoves.delete(key);return;}
+  const refused=preview.members.find(member=>!member.eligible);
+  if(refused || !preview.members.length) throw new PageSaveRefusal(refused?.reason || 'No member can move.');
+  return applyMove(move,preview.preview_id);
+ }finally{pendingMoves.delete(move);updates.changed();}
 }
 function pressMove({scope,target,when,request_id}){
  const move={scope,target,when,request_id,state:'moving',reason:''};
@@ -5353,8 +5440,8 @@ async function submitMoveDialog(){
   if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){
    closeMoveDialog();return;
   }
-  if(selection.key===moveDraft?.key) await startMove(moveDraft,profileWhen());
-  else void previewMove();
+  const request=[moveDraft,movePending].find(request=>request?.key===selection.key) ?? requestMovePreview(selection);
+  await startMove(request,profileWhen(selection.target));
   return;
  }
  const {moveGroup:group,nextTarget:savedTarget}=moveAccountButton.dataset;

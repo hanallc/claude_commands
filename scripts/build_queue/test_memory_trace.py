@@ -263,6 +263,39 @@ class MemoryTraceTests(unittest.TestCase):
         self.assertEqual(sealed.compile_samples, (sample,))
         self.assertEqual(self.whole_runs(store), [])
 
+    def test_writer_resumes_at_the_verified_byte_count_with_the_original_sample_count(self) -> None:
+        for limit, prior_copy in ((traces.TraceLimit.FILE_SIZE, False), (traces.TraceLimit.SAMPLE_COUNT, False),
+                                  (traces.TraceLimit.SAMPLE_COUNT, True)):
+            with self.subTest(limit=limit, prior_copy=prior_copy):
+                policy = (replace(POLICY, max_bytes_per_run=320) if limit == traces.TraceLimit.FILE_SIZE
+                          else replace(POLICY, max_samples_per_run=2))
+                store = traces.TraceStore(self.root, policy)
+                identifier = "previous-restart" if prior_copy else limit.name
+                writer = store.start(self.header(identifier))
+                sample = compile_sample(2000, 8)
+                _ = writer.append(sample)
+                with writer.path.open("ab") as stream:
+                    _ = stream.write(b'["c",4000')
+                resumed: list[traces.TraceWriter] = []
+
+                def continue_run(candidate: traces.TraceWriter) -> bool:
+                    resumed.append(candidate)
+                    return True
+
+                if prior_copy:
+                    store.recover_abandoned()
+                store.recover_abandoned(continue_run)
+                active, = resumed
+                second = compile_sample(4000, 9)
+                self.assertIsInstance(active.append(second), traces.TraceRecording)
+                self.assertIs(active.append(compile_sample(6000, 10, crate="crate_" * 15)), limit)
+                _ = active.seal(traces.TraceEnd(NOW_MS, 8000, 0, WHOLE_RUN))
+                path = self.root / "finished" / KEY / f"{NOW_MS}-{identifier}.jsonl"
+                trace = traces.read_trace(path, policy)
+                assert isinstance(trace, traces.MemoryTrace) and isinstance(trace.state, traces.TraceEnd)
+                self.assertEqual(trace.compile_samples, (sample, second))
+                self.assertEqual(trace.state.coverage, traces.IncompleteRun(limit))
+
     def test_writer_reserves_space_for_the_end_and_reader_enforces_both_limits(self) -> None:
         policy = replace(POLICY, max_bytes_per_run=300)
         store = traces.TraceStore(self.root, policy)
@@ -295,7 +328,8 @@ class MemoryTraceTests(unittest.TestCase):
         end = traces.TraceEnd(NOW_MS, 5000, 0, traces.WholeRun())
         with self.assertRaises(OSError):
             _ = writer.seal(end)
-        self.assertEqual(self.whole_runs(), [])
+        with self.assertRaises(NotADirectoryError):
+            _ = self.whole_runs()
         with self.assertRaises(FileExistsError):
             _ = self.store.start(writer.header)
         finished.unlink()
@@ -382,6 +416,10 @@ class MemoryTraceTests(unittest.TestCase):
         _ = self.finished("no-summary", ended_at_ms=NOW_MS + 3,
                           coverage=traces.IncompleteRun(traces.IncompleteReason.NO_NEXTTEST_COMPLETION))
         _ = self.store.start(self.header("restarted"))
+        # The service stopped after the seal and before it saved the close.
+        _ = self.finished("sealed-before-restart")
+        _ = self.store.resume_remote(self.header("sealed-before-restart"))
+        self.assertEqual(self.store.peaks_for({"sealed-before-restart"}), {})
         malformed = self.root / "finished" / KEY / f"{NOW_MS + 4}-malformed.jsonl"
         _ = malformed.write_bytes(b"bad\n")
         runs = self.whole_runs()

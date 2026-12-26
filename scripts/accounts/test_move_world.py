@@ -7,21 +7,23 @@ import os
 import subprocess
 import sys
 import unittest
-from collections.abc import Iterable
-from contextlib import ExitStack, redirect_stderr
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from datetime import datetime
 
-from scripts.accounts import accounts, move_faults, moves
+from scripts.accounts import accounts, move_faults, moves, refusal_watch
 from scripts.accounts.move_test_support import MoveWorld
-from scripts.agents import stop_resume
+from scripts.agents import shutdown_record, stop_resume
 from scripts.message import sessions
 from scripts.lib import unit_runs
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import staff, worker
 
 
@@ -236,6 +238,105 @@ print("released", flush=True)
                 self.assertEqual(sender.call_count, 2)
                 self.assertEqual(sender.call_args_list[0], sender.call_args_list[1])
                 self.assertEqual(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions, (first.name,))
+
+    def killed_move(self, world: MoveWorld, starts: int) -> None:
+        """Run the scheduled move in a child process that dies before its next start, with no cleanup."""
+        resume = cast(Mock, stop_resume._resume_move)  # pyright: ignore[reportPrivateUsage]
+        start = cast(Callable[..., object], resume.side_effect)
+        done = 0
+        # The mover starts its members in several threads.
+        turn = Lock()
+
+        def start_or_die(*arguments: object, **options: object) -> object:
+            nonlocal done
+            with turn:
+                if done == starts:
+                    os._exit(9)
+                done += 1
+                return start(*arguments, **options)
+
+        def move() -> int:
+            # A real mover is a new process: it reads its own claim owner, not the one that the test process kept.
+            stop_resume._own_claim_owner.cache_clear()  # pyright: ignore[reportPrivateUsage]
+            resume.side_effect = start_or_die
+            self.scheduled_move(world)
+            return 0
+
+        with ForkChildren() as children:
+            ended = children.start(move).result()
+        self.assertEqual(ended.returncode, 9, ended.stderr)
+        world.read_processes("claude1")
+
+    def test_a_session_that_stays_down_after_the_move_program_dies_reaches_the_move_faults_duty(self) -> None:
+        for starts in (0, 1):
+            with self.subTest(starts=starts), MoveWorld() as world:
+                dec16_world(world, 3)
+                with patch.object(move_faults, "send", return_value=True) as sender:
+                    self.killed_move(world, starts)
+                    sender.assert_not_called()
+                    down = tuple(sorted(session.name for session in world.sessions.values() if not session.running))
+                    self.assertTrue(down)
+                    # A session can wait for its stop signal at that moment, and then it still runs.
+                    self.assertEqual(len(world.on("claude1")), starts)
+                    world.advance(60)
+                    world.settle()
+                    lines = world.watch()
+                    self.assertEqual(sender.call_count, 1, lines)
+                    fault, key = cast(tuple[move_faults.MoveFault, str], sender.call_args.args)
+                    self.assertEqual((fault.group, fault.accounts_to_leave, fault.next_account, fault.sessions),
+                                     ("units", ("claude5",), "claude1", down))
+                    self.assertIn("stop_resume.py retry", fault.action)
+                    # The next pass uses the same key, so the repeat window holds the message back.
+                    _ = world.watch()
+                    self.assertEqual(sender.call_args.args, (fault, key))
+                    calls = sender.call_count
+                    # The command of the alert starts the sessions, and the fault ends.
+                    with redirect_stdout(io.StringIO()):
+                        _ = stop_resume.main(["retry"])
+                    self.assertTrue(all(session.running for session in world.sessions.values()))
+                    world.settle()
+                    _ = world.watch()
+                    self.assertEqual(sender.call_count, calls)
+
+    def test_a_session_that_may_stay_down_sends_no_alert_after_the_move_program_dies(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            self.killed_move(world, 0)
+            progress, _ = world.move_record()
+            rows = staff.initial_snapshot().rows
+
+            def staff_rows(change: Callable[[staff.StaffRow], staff.StaffRow]) -> AbstractContextManager[object]:
+                return patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(tuple(map(change, rows))))
+
+            quiet: dict[str, AbstractContextManager[object]] = {
+                "paused": staff_rows(lambda row: replace(row, paused=staff.Paused("now", "user", "Fixture pause."))),
+                "exited": staff_rows(lambda row: replace(row, exited=staff.Exited("now", "user", "Fixture exit."))),
+                "worker with no task": staff_rows(lambda row: replace(row, kind="worker")),
+                "test session": staff_rows(lambda row: replace(row, kind="test_unit")),
+                "stopped by the user": patch.object(moves, "group_stop_request", return_value=moves.GroupStopRequest(
+                    "claude5", "", progress.started, None)),
+                "newer move request": patch.object(moves, "read_latest_request", return_value=moves.LatestMoveRequest(
+                    str(uuid4()), "claude2")),
+                "row held": patch.object(staff, "row_activity", return_value=staff.RowBusy()),
+                "restart": patch.multiple(shutdown_record, active=Mock(return_value=True),
+                                          read=Mock(return_value=[str(row.id) for row in rows])),
+            }
+            for name, condition in quiet.items():
+                with self.subTest(name), condition:
+                    self.assertEqual(refusal_watch.send_ended_move_faults(), [])
+            sender.assert_not_called()
+            self.assertEqual(len(refusal_watch.send_ended_move_faults()), 1)
+            sender.assert_called_once()
+            # An error in one row is a line of the pass, and the other row still gets its alert.
+            # The move saves its request for the second session at an unknown time, so each session gets one here.
+            with (patch.object(moves, "read_latest_request",
+                               return_value=moves.LatestMoveRequest(progress.batch_id, "claude1")),
+                  patch.object(sessions, "session_liveness",
+                               side_effect=[staff.StaffRefused("fixture error"), sessions.SessionNotLive()])):
+                lines = refusal_watch.send_ended_move_faults()
+            self.assertIn("fixture error", lines[0])
+            self.assertIn("alert 82 sent", lines[1])
+            self.assertEqual(len(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions), 1)
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.
