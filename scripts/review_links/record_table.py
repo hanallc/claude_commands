@@ -1647,14 +1647,16 @@ function writePlace(push=false,top){
  placeHash=location.hash;
  if(parent!==window) parent.postMessage('console-place',location.origin);
 }
-function restorePlace(event){
+function restorePlace(event,{keepOpen=false}={}){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
  if(!options.mount) revealKey='';
+ const [openKey]=keepOpen ? opened : [];
  const top=place();
+ if(openKey) openCard(openKey);
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
- apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace,dismissMissingItem:keepOpen});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});
@@ -1882,11 +1884,11 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
  },
  showActionResult,
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
- /** End this reason of a question. A different reason stays. */
- clearQuestionNotice(item,questionKey,message){
-  if(this.actionNotice(item,questionKey)!==message) return;
+ /** End the reason of an item or a question if "ends" accepts it. A different reason stays. */
+ clearActionNotice(item,questionKey,ends){
+  if(!ends(this.actionNotice(item,questionKey))) return;
   actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
-  if(latestActionFailure?.questionKey===questionKey) latestActionFailure=null;
+  if(latestActionFailure?.key===item.dataset.key && latestActionFailure.questionKey===questionKey) latestActionFailure=null;
   showHiddenActionResults();
  },
  applyAction(){apply(false,{animate:true});},

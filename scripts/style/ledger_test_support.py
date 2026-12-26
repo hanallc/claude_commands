@@ -293,6 +293,27 @@ def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
 
 
+# An older schema has none of these. Each open of the ledger makes them again.
+LEDGER_GUARDS = ("guard_finding_delete", "guard_withdrawing_judgment_delete", "guard_finding_withdrawal",
+                 "guard_ticket_decision", "finding_withdrawing_judgment")
+LAST_DECISION_REFUSAL = "a ticket keeps at least one decision with a finding: drop the ticket"
+
+
+def remove_ledger_guards(connection: sqlite3.Connection, *names: str) -> Callable[[], None]:
+    """Remove these guards from a fixture's own ledger. Call the result to put them back after the damage."""
+    guards: list[str] = []
+    for name in names:
+        kind, sql = cast(tuple[str, str], connection.execute(
+            "SELECT type,sql FROM sqlite_schema WHERE name=?", (name,)).fetchone())
+        _ = connection.execute(f"DROP {kind} {name}")
+        guards.append(sql)
+
+    def put_back() -> None:
+        for sql in guards:
+            _ = connection.execute(sql)
+    return put_back
+
+
 def _copy_fixture_file(source: str, destination: str) -> str:
     """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
     if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
@@ -960,10 +981,10 @@ class LedgerTestCase(TicketResultCase):
         ledger.ticket_drop("1")
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE tickets SET updated_at='withdrawal-time' WHERE id='1'")
+            _ = connection.executemany("INSERT INTO rule_body_withdrawals VALUES (?,?)", [(id, "new-body") for id in ids])
             _ = connection.executemany(
                 "UPDATE held_findings SET state='withdrawn',build_ticket='',updated_at='withdrawal-time' WHERE finding_id=?",
                 [(id,) for id in ids])
-            _ = connection.executemany("INSERT INTO rule_body_withdrawals VALUES (?,?)", [(id, "new-body") for id in ids])
         return ledger, rule, issue, ids, checkpoint
 
     def assert_build_time_survives_reading(self, ledger: style_ledger.Ledger, finding_id: str) -> None:
@@ -1001,7 +1022,9 @@ class LedgerTestCase(TicketResultCase):
         _ = ledger.ticket_base(identity)
         return identity
 
-    def binding_ticket(self, source: str, pairs: tuple[tuple[int, str, str], ...]) -> tuple[style_ledger.Ledger, Path, str]:
+    def binding_ticket(self, source: str, pairs: tuple[tuple[int, str, str], ...], *,
+                       kept: bool = False) -> tuple[style_ledger.Ledger, Path, str]:
+        """An assigned ticket with these renames. With kept, it also has a finding of a second decision that can stay."""
         rule = self.rule("prefer-type-named-fields-and-bindings")
         path = self.sources[0]
         self.write(path, source)
@@ -1015,9 +1038,16 @@ class LedgerTestCase(TicketResultCase):
             finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, self.blob(rule), judging)
             ledger.file_held(finding.finding_id, issue)
             ids.append(finding.finding_id)
+        others: tuple[Path, ...] = ()
+        if kept:
+            ledger.set_tip(base, "main")
+            others = (self.root / "kept.md",)
+            stays = ledger.hold(rule, path, 1, source.splitlines()[0], "type", "u8", "u16", self.blob(rule), judging)
+            ledger.file_held(stays.finding_id, others[0])
+            ids.append(stays.finding_id)
         ledger.ticket_drop(judging)
         ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
-                          proposal=str(issue), finding_ids=tuple(ids))
+                          proposal=str(issue), proposals=others, finding_ids=tuple(ids))
         ledger.ticket_assign("1", "main")
         self.assertEqual(ledger.ticket_base("1"), base)
         return ledger, issue, base

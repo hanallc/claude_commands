@@ -94,7 +94,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_studio_builds_only_for_changes_to_the_inputs_it_uses(self) -> None:
         case = self.review_fixture()
         keeper, identity, key, _, _ = case.linked_question_copies()
-        linked = case.fixture.file_user_question("Check the link", question=f"Should we change {identity}?")
+        linked = case.fixture.file_user_question("Check the link", question=f"Should we change item {identity[1:]}?")
         answer_sources.file_saved_question(update_registration.read_question_record(case.question_path(linked)),
                                            staff.snapshot())
         unrelated = case.question("Unlinked question")
@@ -146,7 +146,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
             number = int(identity[1:])
-            targets = {**snapshot.item_targets, number: replace(snapshot.item_targets[number], title="New target")}
+            items = snapshot.item_targets.items
+            targets = replace(snapshot.item_targets, items={**items, number: replace(items[number], title="New target")})
             with (self.subTest(change="inline question target"),
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
@@ -1906,7 +1907,7 @@ window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
-  if(options.method==='POST') return Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  if(options.method==='POST') return Response.json({state:'saved',answer:'',delivery_pending:false,detail_unavailable:true});
   if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
   return Response.json({tags:['red']});
  };
