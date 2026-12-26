@@ -280,7 +280,8 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()), definition=workflow.FIXED)
+                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.NO_LINKS,
+                                               definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
                     self.assertIn('>Paused</span>', band)
@@ -4951,7 +4952,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  const sendStatus=form.querySelector('[data-send-status]');
  check(sendStatus.hidden,'The item shows no error. It says '+sendStatus.textContent);
  const waiting=document.querySelector('[data-hidden-action-status]');
- check(!waiting.hidden && waiting.textContent==='Item 1: Your answer is not saved yet. The page tries again.',
+ check(!waiting.hidden && waiting.textContent==='Item 1: Your words are not saved yet, because of a fault in the Studio. '+
+  'They stay here until they are saved. You do nothing.',
   'The reason shows above the rows during the retry. It says '+waiting.textContent);
  check(retry.get('request')===attempt.id && retry.get('token')===attempt.token &&
   retry.get('words')==='Which check passed?' && retry.toString()===requests[0].toString(),
