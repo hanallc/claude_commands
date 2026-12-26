@@ -3843,6 +3843,42 @@ class AccountProfileRetryTests(unittest.TestCase):
         self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
         self.assertEqual(fixture.world.launches, [])
 
+    def test_retry_saves_the_running_account_after_a_worker_row_hold(self) -> None:
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = set_up_pane_move(self, folder / "move-templates", test_roles=False)
+        worker = fixture.worker()
+        fixture.dispatch(worker)
+        _ = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        home = fixture.account_home("claude1")
+        _ = staff.set_home(worker.id, staff.SessionHome(home))
+        fixture.world.locations["w1:p1"]["agent_session"] = {"value": worker.current_session}
+        pid = fixture.world.foreground["w1:p1"][0]
+        fixture.world.processes[pid].environment["CLAUDE_CONFIG_DIR"] = str(home)
+        _ = checked_groups_file(role_map.groups_file())
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        scope = moves.ProfileMoveScope("workers", worker.id)
+        target = moves.ProfileMoveTarget(account="claude1")
+        request = uuid4().hex
+        ready = accounts.PickReason("claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude1", (ready,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude1", home)),
+              patch.object(set_model, "verify_live_pane_profile")):
+            preview = accounts.preview_move(scope, target, request)
+            with patch.object(worker_panes, "check_worker_lock", return_value=worker_panes.Kept("row held")):
+                first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(first.report.get("status"), "pending")
+            self.assertIn("row held", first.report["reason"])
+            self.assertIsInstance(moves.member_pin(worker.id, "showrunners", test_member=False), moves.FollowMemberGroup)
+            retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(retry.report.get("status"), "confirmed", retry.report)
+            self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                             note_file.NumberedAccountLabel("claude", 1))
+        fixture.stop.assert_not_called()
+        self.assertEqual(fixture.world.launches, [])
+
     def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
         from scripts.accounts.test_moves import WorkerGroupAdmissionTests
         from scripts.herdr.test_worker_panes import PaneWorld

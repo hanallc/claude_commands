@@ -34,6 +34,57 @@ from scripts.review_links.old_reply_test_support import old_proof, put_old_proof
 
 
 class MovedSubmissionTests(ReviewLinksServerFixture):
+    def test_feedback_supersedes_wait_only_after_close(self) -> None:
+        from scripts.production.production_doc import read_production
+        from scripts.production.test_list_questions import WORK
+        from scripts.review_links import review_events
+
+        case = self.review_fixture()
+        keeper = staff.list_keeper_id()
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        owner = case.ready_submission_recipient()
+        members = staff.snapshot()
+        scope = read_production(owner, members)
+        sent = review_submissions.submit(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        record = update_registration.read_question_record(sent.path)
+        item = review_items.question_item(record, members)
+        self.assertEqual(item.state, review_items.ReviewState.WAITING)
+        pending = record.item.get("followup")
+        assert pending is not None
+        parent = sent.path.stem
+        question = the_list.found_work(keeper, parent, owner, WORK, request="found")
+        with (patch.object(record_store.NumberedRecords, "write", side_effect=OSError("Interrupted write")),
+              self.assertRaisesRegex(OSError, "Interrupted write")):
+            _ = the_list.answer_question(keeper, parent, question.question_id, list_records.FoundWorkAnswer.START,
+                                         "Use Studio.", "start")
+
+        def feedback() -> None:
+            _ = review_actions.sent_question_action(item, record, scope, "feedback", "Keep it.", case.status)
+
+        event = review_actions.superseded_words("feedback")
+        before = review_events.decode(record.item.get("review_log", ""))
+        scope.log.touch(exist_ok=True)
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                if retry:
+                    the_list.recover_found_answers()
+                    feedback()
+                else:
+                    with self.assertRaisesRegex(list_records.ListError, "Retry the change"):
+                        feedback()
+                current = update_registration.read_question_record(sent.path)
+                log = review_events.decode(current.item.get("review_log", ""))
+                if retry:
+                    self.assertEqual(current.status, "closed")
+                    self.assertEqual([entry.words for entry in log[len(before):]],
+                                     [event, "Superseded followup: " + pending["text"],
+                                      "feedback sent: Keep it."])
+                else:
+                    self.assertEqual(current.status, "open")
+                    self.assertEqual(current.item.get("followup"), pending)
+                    self.assertEqual(log, before)
+                self.assertEqual(scope.log.read_text().count(event), int(retry))
+
     def test_first_message_retries_a_failed_claim_or_startup_scan(self) -> None:
         case = self.review_fixture()
         recipient = fixture_member("producer", name="first-recipient")

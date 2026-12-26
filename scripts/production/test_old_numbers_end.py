@@ -46,7 +46,7 @@ class OldNumbersEndTests(unittest.TestCase):
                     fixture.setUp()
                     cleanup.enter_context(accepting_console_text())
                     keeper = KEEPER.id
-                    list_settings.write_routes(list_records.folder(keeper), {Family.QUESTIONS: route})
+                    list_settings.write_routes(list_records.folder(keeper), dict.fromkeys(Family, route))
                     record = self.staff_question(maker, route)
                 item, = the_list.records(keeper)
                 identity = item.id if route is Route.MOVED else "Q1"
@@ -154,7 +154,7 @@ class OldNumbersEndTests(unittest.TestCase):
             with self.subTest(maker=maker, route=route), ExitStack() as cleanup:
                 if isinstance(maker, list_records.ReportKind):
                     keeper = owner = self.page_keeper(cleanup)
-                    list_settings.write_routes(list_records.folder(keeper), {Family.INVESTIGATIONS: route})
+                    list_settings.write_routes(list_records.folder(keeper), dict.fromkeys(Family, route))
                     identity, words = self.page_investigation(owner, maker)
                     expected = maker
                 else:
@@ -286,7 +286,7 @@ class OldNumbersEndTests(unittest.TestCase):
                     keeper = self.page_keeper(cleanup)
                     if route is Route.MOVED:
                         list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
-                    list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: route})
+                    list_settings.write_routes(list_records.folder(keeper), dict.fromkeys(Family, route))
                     owner = test_review_submissions.OWNER
                     root = record_store.state_root().parent
                     folder = root / "issues"
@@ -415,7 +415,7 @@ class OldNumbersEndTests(unittest.TestCase):
                 _ = cleanup.enter_context(patch.object(test_review_submissions, "OWNER", staff.StaffId(str(uuid4()))))
                 keeper = self.page_keeper(cleanup)
                 list_settings.write_model(list_records.folder(keeper), model)
-                list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: route})
+                list_settings.write_routes(list_records.folder(keeper), dict.fromkeys(Family, route))
                 root = record_store.state_root().parent
                 note = root / "nightly.md"
                 environment = {"NIGHTLY_REVIEW_NOTE": str(note), "NEXT_STATE_DIR": str(root / "next"),
@@ -522,7 +522,7 @@ class OldNumbersEndTests(unittest.TestCase):
         _ = conf.path("console").write_text(f"page.list.owner={keeper}\nowner.default={fixture.unit.id}\n")
         folder = list_records.folder(keeper)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        list_settings.write_routes(folder, dict.fromkeys(Family, Route.MOVED))
         work = the_list.add(keeper, "Check the panel", owner=fixture.unit.id, source="test", changes={})
         path = fixture.listing
         _ = path.write_text(change_review.BODY)

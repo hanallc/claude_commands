@@ -54,7 +54,7 @@ from scripts.lib import atomic_file, conf, file_lock, models_registry, operation
 from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
-from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt, without_paste_tag
 from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
@@ -308,7 +308,7 @@ class _TranscriptReceiptState:
         if isinstance(self.reply, DispatchAwaitingReply):
             self.reply = replace(self.reply, turn=NoTranscriptTurn.UNRECORDED, turn_error="")
         input_text = text
-        text = text.strip()
+        text = without_paste_tag(input_text).strip()
         results = {part.removeprefix("Detached run: ") for part in text.splitlines()
                    if part.startswith("Detached run: ")}
         self.turn_results = tuple(sorted(results.difference(self.other_pass_results)))
@@ -537,6 +537,7 @@ def _dispatch_transcript(
     first_stage = pass_id if isinstance(pass_id, str) and done.dispatch_id == worker_panes.stage_two_completion_id(pass_id) else ""
 
     def matches_prompt(text: str) -> worker_panes.PromptMatch:
+        text = without_paste_tag(text).strip()
         if text in prompts:
             return worker_panes.PromptMatch.NONE if first_stage else worker_panes.PromptMatch.CURRENT
         content = _message_content(text)
@@ -2955,6 +2956,15 @@ def _answer_digest(text: str) -> str:
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
+def _entry_shows_answer(entry: str, backend: staff.ClaudeBackend | staff.CodexBackend, digest: object) -> bool:
+    body = entry.removeprefix("user:\n")
+    if _answer_digest(script_prompt(body)) == digest:
+        return True
+    # Only Claude puts a paste tag around a sent answer. In a Codex transcript, the tag is part of the answer.
+    return (isinstance(backend, staff.ClaudeBackend)
+            and _answer_digest(script_prompt(without_paste_tag(body).strip())) == digest)
+
+
 def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
                     status: herdr.AgentStatus, text: str) -> PendingAnswer | AnswerBlocked:
     saved = worker_lifecycle.read_json_object(path)
@@ -3001,8 +3011,7 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
             continue
         entry = worker_admission.transcript_entry(fields, set())
         if entry.startswith("user:\n"):
-            body = entry.removeprefix("user:\n")
-            accepted |= _answer_digest(script_prompt(body)) == saved.get("answer_digest")
+            accepted |= _entry_shows_answer(entry, backend, saved.get("answer_digest"))
         elif accepted and (entry.startswith("assistant:\n") or turn_ended):
             next_request = True
     if not number or number < boundary:
@@ -3029,7 +3038,7 @@ def _box_answer_seen(row: staff.StaffRow, backend: staff.CodexBackend, request: 
         if payload.get("type") == "function_call_output" and payload.get("call_id") == request.question_call:
             return True
         entry = worker_admission.transcript_entry(fields, set())
-        if entry.startswith("user:\n") and _answer_digest(script_prompt(entry.removeprefix("user:\n"))) == request.answer_digest:
+        if entry.startswith("user:\n") and _entry_shows_answer(entry, backend, request.answer_digest):
             return True
     return False
 
