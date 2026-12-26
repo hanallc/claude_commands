@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -156,6 +156,13 @@ class ReviewSourceStamps(record_store.DerivedSources):
                 self.pending_loads.add(label)
         except (OSError, ValueError, RuntimeError) as failure:
             log_source_failure(state_root(), utf8_display(f'Could not report the Review source fault: {failure}'))
+
+    def card_read_failed(self, key: str) -> bool:
+        """Only Later reads entries for unrelated keys. File failures have an empty entry."""
+        if not self.notices:
+            return False
+        later = record_store.view_store_path(review_later.path())
+        return any(path != later or not entry or entry == key for path, entry in self.notices)
 
     def skipped_record(self, path: Path, entry: str, error: Exception) -> None:
         self.skipped(path, entry, error)
@@ -1497,7 +1504,9 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             allowed = tuple(dict.fromkeys(identities_in_path))
             # Another ref can link this store to a second owner.
             legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
-            if legacy_owner and (selected_questions is not None or not isinstance(lookup, AllReviewRecords)):
+            # _list_issue reads the owner from the validated registration. It never needs the folder as proof.
+            if (legacy_owner and not update_registration.list_question_path(path)
+                    and (selected_questions is not None or not isinstance(lookup, AllReviewRecords))):
                 fields = record_store.read_index_header(path, sources, keys=frozenset(('record_type', 'production_id')))
                 header = Issue(path, fields)
                 if (header.value('record_type') == 'question' and not header.value('production_id')
@@ -1681,6 +1690,10 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
     with guard_source(root, sources, stage='investigation root'):
         if isinstance(selection, ExactReviewRecord):
             selected = (staff.StaffId(selection.key.split('/')[1]),)
+        elif linked_ids is not None:
+            selected = owners or tuple(linked_ids)
+            wanted = frozenset(number for numbers in linked_ids.values() for number in numbers if number.startswith("L"))
+            listed = investigation.report_paths_for_items(wanted, sources=sources)
         else:
             listed = investigation.list_paths_by_owner(sources=sources)
             if not selected:
@@ -2714,7 +2727,9 @@ def local_review_documents(members: staff.StaffSnapshot) -> tuple[Path, ...]:
 @item_changes.session
 def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
                    states: tuple[ReviewState, ...] = REVIEW_STATES,
-                   kinds: tuple[ReviewType, ...] = REVIEW_TYPES) -> list[ReviewItem]:
+                   kinds: tuple[ReviewType, ...] = REVIEW_TYPES,
+                   sources: ReviewSourceStamps | None = None,
+                   question_files: Collection[str] = ()) -> list[ReviewItem]:
     """Read the copies that can match a saved Review key."""
     zone = user_zone()
     kind, _, value = key.partition('/')
@@ -2725,23 +2740,24 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
         if not questions:
             return []
         items = question_items(members, (), zone=zone, states=states, kinds=questions,
-                               selected_questions={staff.StaffId(owner): {filename}})
-        return [item for item in ordered(with_later(items, zone=zone), None, zone) if item.key == key]
+                               sources=sources, selected_questions={staff.StaffId(owner): {filename, *question_files}})
+        return [item for item in ordered(with_later(items, sources, zone=zone), sources, zone) if item.key == key]
     elif kind == 'investigation' and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', owner) and filename:
         reports = tuple(each for each in kinds if each in INVESTIGATION_TYPES)
         if reports:
             identity = staff.StaffId(owner)
             items = investigation_items(members, owners=(identity,), states=states, kinds=reports, zone=zone,
-                                        linked_ids={identity: {filename}})
+                                        sources=sources, linked_ids={identity: {filename}})
     elif ReviewType.CHANGE in kinds and (item_changes.native(key) or moved_change(key)):
         path = item_changes.path_for(change_review.lists_directory(), key)
         if path is not None:
-            items = change_items(root, members, zone=zone, states=states, selection=ReviewRecordPaths({path: frozenset({key})}))
+            items = change_items(root, members, zone=zone, states=states, sources=sources,
+                                 selection=ReviewRecordPaths({path: frozenset({key})}))
     elif (change := split_row_key(key)) is not None and ReviewType.CHANGE in kinds and '\\' not in change[0]:
         path = change_review.list_file(change[0])
         if path.is_file():
             selection = ReviewRecordPaths({path: frozenset({key})})
-            items = change_items(root, members, zone=zone, states=states, selection=selection)
+            items = change_items(root, members, zone=zone, states=states, sources=sources, selection=selection)
     elif kind == "efficiency" and ReviewType.EFFICIENCY in kinds and owner and re.fullmatch(r"L[1-9][0-9]*", filename):
         for saved in candidates.list_candidates(frozenset({filename})):
             if saved.key == key:
@@ -2760,9 +2776,9 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
         elif not index.isdecimal():
             return []
         if (source_path := Path(path)).is_absolute():
-            return project(root, members, (review_type,), states, None, None,
+            return project(root, members, (review_type,), states, None, sources,
                            ReviewRecordPaths({source_path: frozenset({key})}), zone)
-    return ordered(with_later([item for item in items if item.key == key], zone=zone), None, zone)
+    return ordered(with_later([item for item in items if item.key == key], sources, zone=zone), sources, zone)
 
 
 def completed_records_by_shown_id(root: Path, reference: str, members: staff.StaffSnapshot,

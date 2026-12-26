@@ -196,6 +196,7 @@ A later link change or manual move to Queued excludes an earlier end.
 The new model omits unchanged `blocked_by` values from the update log.
 A move to Queued at the end of the wait keeps that end until the List saves the notice.
 Removing the last open dependency also ends the wait in the same write.
+The start notice lists finished items as done and identifies removed links to open items.
 
 - An item loses Blocked when After links alone explain the mark. Its owner gets the notice.
 - When the next step names other work, a Queued item keeps Blocked and gets no notice until its owner removes the mark.

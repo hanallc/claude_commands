@@ -9484,7 +9484,21 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
         except (OSError, ListError):
             return f"item {number}"
 
-    done = ", ".join(before_text(number) for number in sorted(link.number for link in links))
+    kept = {link.number for link in item.blocked_by}
+    done: list[str] = []
+    removed: list[str] = []
+    for number in sorted(link.number for link in links):
+        if _done_before(keeper, number):
+            done.append(before_text(number))
+        elif number not in kept:
+            removed.append(before_text(number))
+    sentences: list[str] = []
+    if done:
+        sentences.append(f"The items before it are done: {', '.join(done)}.")
+    if len(removed) == 1:
+        sentences.append(f"The link to {removed[0]} was removed.")
+    elif removed:
+        sentences.append(f"The links to {', '.join(removed)} were removed.")
     run = follow_scheduled(item)
     when = ("The item is Working now." if run is None
             else f"The item starts at {shown_time(run.start, labeled=True)}.")
@@ -9492,8 +9506,7 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
         when = "The item is Queued."
         if isinstance(item.not_before, datetime) and item.not_before > now():
             when += f" It can start at {shown_time(item.not_before, labeled=True)}."
-    return (f"Item {item.number} can start: {item.title}\n"
-            + f"The items before it are done: {done}. {when}")
+    return f"Item {item.number} can start: {item.title}\n" + " ".join([*sentences, when])
 
 
 class AssignmentDelivery(Enum):
