@@ -13,11 +13,12 @@ import unittest
 from unittest import mock
 import uuid
 
-from scripts.message import courier_move, send
+from scripts.message import courier_move, review_hold, send, send_result
 from scripts.message.courier_move import CourierMessage, CourierMoveFailed, MessageState
 from scripts.message.send_test_support import setUpModule as setUpModule
-from scripts.message.test_courier_guard import BODY, MEMBER, CourierGuardFixture
-from scripts.production import courier_index
+from scripts.message.test_courier_guard import BODY, MEMBER
+from scripts.message.test_courier_send import WORDS, CourierSendFixture
+from scripts.production import courier_index, mailbox_transfer, staff
 
 MAILBOX = "staff-recipient"
 SENT = datetime(2026, 12, 25, 3, 12, tzinfo=UTC)
@@ -89,7 +90,9 @@ class CourierMoveTests(unittest.TestCase):
         self.assertEqual(self.calls(), [json.dumps(["move", "stop", "--mailbox", MAILBOX])] * 5)
 
     def test_a_stop_that_does_not_end_gives_no_list(self) -> None:
-        cases = {"open delivery": ((5, ""), "did not end"), "count": ((0, write_list(waiting=2)), "the number of lines"),
+        overflow = write_list().replace("2026-12-25T03:12:00Z", "0001-01-01T00:00:00+23:59")
+        cases = {"time": ((0, overflow), "not complete"), "open delivery": ((5, ""), "did not end"),
+                 "count": ((0, write_list(waiting=2)), "the number of lines"),
                  "form": ((0, write_list(form=2)), "form 2"), "refusal": ((2, "no mailbox"), "exit 2.*no mailbox"),
                  "fault": ((3, "damaged"), "exit 3.*damaged")}
         for name, (answer, cause) in cases.items():
@@ -109,18 +112,60 @@ class CourierMoveTests(unittest.TestCase):
                 courier_move.start_mailbox(MAILBOX)
 
 
-class ReturnedMailTests(CourierGuardFixture):
-    def test_send_py_delivers_the_returned_mail_with_its_sender(self) -> None:
+class ReturnedMailTests(CourierSendFixture):
+    def test_the_page_sees_the_returned_words_wait_and_then_arrive_after_a_stop(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
-        message = CourierMessage(MessageState.WAITING, uuid.UUID(IDS[0]).hex, "Writer", "", "session:writer", send.now(), False, BODY)
+        self.assertEqual(self.send_report(*WORDS).outcome, "kept")
+        call, = self.calls()
+        message = CourierMessage(MessageState.WAITING, uuid.UUID(call.option("--id")).hex, "fixture", "", "",
+                                 send.now(), True, call.body)
         with send.locked():
+            with mock.patch.object(send, "write_key_states", side_effect=OSError("stop")), self.assertRaises(OSError):
+                send.keep_courier_mail(MEMBER, [message])
+            self.assertEqual(len(self.queued(MEMBER)), 1)
             send.keep_courier_mail(MEMBER, [message])
-            send.keep_courier_mail(MEMBER, [message])
-        self.assertEqual(len(self.queued(MEMBER)), 1)
         self.clear_mailbox()
+        waiting = self.send_report(*WORDS)
+        self.assertEqual((waiting.outcome, send.result_wait(waiting)), ("skipped", send_result.HandoffWait.QUEUED))
+        self.assertEqual(self.relayed, [])
         with redirect_stdout(io.StringIO()):
             self.assertEqual(send.main(["deliver-kept", MEMBER]), 0)
-        self.assertEqual(self.queued(MEMBER), [])
-        delivery, = self.relayed
-        self.assertEqual((delivery.text, delivery.shown_sender, delivery.stamp), (BODY, "Writer", send.ClaudeSender("writer")))
+        arrived = self.send_report(*WORDS)
+        self.assertEqual((arrived.outcome, send.result_wait(arrived), arrived.not_arrived), ("skipped", None, ""))
+        self.assertEqual([delivery.text for delivery in self.relayed], [BODY])
+        self.assertEqual((self.queued(MEMBER), self.calls()), ([], []))
+
+    def test_send_py_delivers_the_returned_mail_with_its_sender(self) -> None:
+        self.session("recipient", "Recipient")
+
+        def give_back(member: staff.StaffRow, owner: staff.MailboxOwner) -> staff.StaffRow:
+            self.assertIs(owner, staff.MailboxOwner.SEND_PY)
+            self.clear_mailbox()
+            return self.staff_rows[member.id]
+
+        def deliver(identity: staff.StaffId) -> bool:
+            self.assertEqual(identity, MEMBER)
+            self.assertEqual(send.main(["deliver-kept", MEMBER]), 0)
+            return True
+
+        for identity, urgent in ((IDS[0], False), (IDS[1], True)):
+            with self.subTest(urgent=urgent):
+                self.set_mailbox()
+                message = CourierMessage(MessageState.WAITING, uuid.UUID(identity).hex, "Writer", "", "session:writer",
+                                         send.now(), urgent, BODY)
+                with send.locked():
+                    with mock.patch.object(send, "read_key_states", side_effect=OSError("unreadable keys")):
+                        send.keep_courier_mail(MEMBER, [message])
+                    self.assertEqual(len(self.queued(MEMBER)), 1)
+                    send.keep_courier_mail(MEMBER, [message])
+                self.assertEqual(len(self.queued(MEMBER)), 1)
+
+                with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "set_mailbox_owner", side_effect=give_back),
+                      mock.patch.object(review_hold, "start_kept_delivery", side_effect=deliver)):
+                    _ = mailbox_transfer.rollback(MEMBER)
+                self.assertEqual(self.queued(MEMBER), [])
+                delivery, = self.relayed
+                self.relayed.clear()
+                self.assertEqual(delivery.urgent, urgent)
+                self.assertEqual((delivery.text, delivery.shown_sender, delivery.stamp), (BODY, "Writer", send.ClaudeSender("writer")))

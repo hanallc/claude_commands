@@ -102,7 +102,7 @@ def stop_mailbox(mailbox: str) -> list[CourierMessage]:
         if code == 0:
             try:
                 return _read_list(mailbox, output)
-            except (ValueError, LookupError, TypeError, AttributeError) as error:
+            except (ValueError, LookupError, TypeError, AttributeError, OverflowError) as error:
                 cause = f"the list of {mailbox} is not complete: {error}"
         elif code == PENDING_EXIT:
             cause = f"a delivery of {mailbox} did not end"

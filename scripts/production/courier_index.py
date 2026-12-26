@@ -220,9 +220,17 @@ def find_taken(record: Path) -> set[str]:
 
 def _names_in(folder: Path) -> set[str]:
     try:
-        return set(os.listdir(folder))
+        return {name for name in os.listdir(folder) if not atomic_file.is_staging_file_name(name)}
     except FileNotFoundError:
         return set()
+
+
+def waiting_conversations_without_owner(record: Path, current: Iterable[str]) -> set[str]:
+    """Find waiting mail outside the current conversations. Leave each mailbox unchanged."""
+    if "STAFF_FILE" in os.environ:
+        return set()
+    conversations = {name for name in _names_in(_mailboxes_folder()) if name.startswith(("session-", "codex-"))}
+    return find_waiting(record, conversations.difference(current))
 
 
 def find_waiting(record: Path, mailboxes: Iterable[str]) -> set[str]:

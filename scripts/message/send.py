@@ -2180,6 +2180,33 @@ class LinkedResultPass:
             raise ValueError("A linked result needs a pass ID.")
 
 
+def _keep_review_notice(states: KeyStates, key: str, entry: QueuedMessage, address: str, rows: Iterable[QueueRow]) -> None:
+    """Keep the deadline and copy count when a row replaces an earlier notice."""
+    notices = states.setdefault(key, {"last": {}}).setdefault("review_notices", {})
+    assert "kept_id" in entry
+    entry["review_notice"] = notices.setdefault(address, entry["kept_id"])
+    for old in rows:
+        if (isinstance(old, ReadableQueueRow) and old.message.get("review_notice") == entry["review_notice"]
+                and "kept_notice_at" in old.message):
+            entry["kept_notice_at"] = old.message["kept_notice_at"]
+    if "kept_notice_at" in entry:
+        attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
+        entry["kept_notice_at"] = attempt.setdefault("kept_notice_at", entry["kept_notice_at"])
+
+
+def _record_kept_handoff(states: KeyStates, key: str, entry: QueuedMessage, owner: str) -> None:
+    state = states.setdefault(key, {"last": {}})
+    slots = {owner}
+    if "review_notice" in entry and "review_recipient" in entry:
+        # The saved queue row now owns the count and the alert.
+        _ = state.get("delivery_copies", {}).pop(entry["review_recipient"], None)
+        slots.add(entry["review_recipient"])
+    for slot in slots:
+        if state["last"].get(slot, "") <= entry["time"]:
+            state["last"][slot] = entry["time"]
+            save_key_handoff(state, slot, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
+
+
 def enqueue(message: Message, reason: str, at: datetime, *,
             recipient: StableRecipient | TransportQueueOwner = TRANSPORT_QUEUE_OWNER,
             order: QueueOrder | LegacyQueueOrder = LEGACY_QUEUE_ORDER,
@@ -2347,24 +2374,13 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 or not _matches_queued_key(old.message, message.key, recipient, own_path=True)
                 or arrival_unsaved_locked(old.message)]
         if message.review_delivery and message.key and kept_after_busy and not message.once_per_key:
-            # A replacement keeps the deadline and copy count of the same notice.
             address = entry.setdefault("review_recipient", _saved_mailbox_key(entry))
             try:
                 states = read_key_states(require_readable=True)
             except (OSError, ValueError):
                 pass
             else:
-                notices = states.setdefault(message.key, {"last": {}}).setdefault("review_notices", {})
-                assert "kept_id" in entry
-                entry["review_notice"] = notices.setdefault(address, entry["kept_id"])
-                for _, rows in queues:
-                    for old in rows:
-                        if (isinstance(old, ReadableQueueRow) and old.message.get("review_notice") == entry["review_notice"]
-                                and "kept_notice_at" in old.message):
-                            entry["kept_notice_at"] = old.message["kept_notice_at"]
-                if "kept_notice_at" in entry:
-                    attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
-                    entry["kept_notice_at"] = attempt.setdefault("kept_notice_at", entry["kept_notice_at"])
+                _keep_review_notice(states, message.key, entry, address, (row for _, rows in queues for row in rows))
                 write_key_states(states)
         # An identical keyed retry keeps its place in the queue.
         if (not kept_after_busy and len(kept) + 1 == len(queues[0][1])
@@ -2404,16 +2420,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         elif (kept_after_busy and not director_group and not retry_after_failure
               and message.key is not None and isinstance(recipient, StableRecipient)):
             states = read_key_states(require_readable=True)
-            state = states.setdefault(message.key, {"last": {}})
-            slots = {recipient.value}
-            if "review_notice" in entry and "review_recipient" in entry:
-                # The saved queue row now owns the count and the alert.
-                _ = state.get("delivery_copies", {}).pop(entry["review_recipient"], None)
-                slots.add(entry["review_recipient"])
-            for slot in slots:
-                if state["last"].get(slot, "") <= entry["time"]:
-                    state["last"][slot] = entry["time"]
-                    save_key_handoff(state, slot, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
+            _record_kept_handoff(states, message.key, entry, recipient.value)
             write_key_states(states)
             QUEUED_SLOTS[message.key, entry["time"]] = recipient.value
         if message.key is not None and isinstance(recipient, StableRecipient):
@@ -19052,6 +19059,40 @@ def _courier_sender(message: courier_move.CourierMessage, membership: staff.Staf
     return next(filter(None, map(membership.by_member_reference, filter(None, references))), None)
 
 
+def _returned_reviews(owner: str, rows: list[QueueRow], returned: set[str]) -> KeyStates:
+    """Move accepted claims to the returned rows. The caller saves the queue before the keys."""
+    try:
+        states = read_key_states(require_readable=True)
+        claims = {claim["id"].replace("-", ""): (key, slot, attempt["started"])
+                  for key, state in states.items() if "pending" in state
+                  for slot, attempt in pending_deliveries(state).items()
+                  if (claim := attempt.get("courier")) and claim.get("accepted") and STAFF_PREFIX + claim["staff_id"] == owner}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        # The key file can also contain a record that the reader cannot decode.
+        return {}
+    changed = False
+    for index, row in enumerate(rows):
+        if not isinstance(row, ReadableQueueRow):
+            continue
+        identity = row.message.get("kept_id", "")
+        if identity not in returned or identity not in claims:
+            continue
+        key, slot, started = claims[identity]
+        state = states[key]
+        if "pending" in state:
+            del state["pending"][slot]
+            if not state["pending"]:
+                del state["pending"]
+        if state["last"].get(slot) == started:
+            del state["last"][slot]
+        entry = cast(KeyedMessage, cast(object, {**row.message, "key": key, "review_recipient": slot}))
+        _keep_review_notice(states, key, entry, slot, ())
+        _record_kept_handoff(states, key, entry, owner)
+        rows[index] = _new_queue_row(entry)
+        changed = True
+    return states if changed else {}
+
+
 def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.CourierMessage]) -> None:
     """Save the waiting messages of a stopped mailbox of cargo-courier in one write. A saved ID is not saved again.
 
@@ -19063,9 +19104,12 @@ def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.C
     delay = conf.read("send").number("session_batch_minutes") * 60
     rows = _read_queue_rows(path)
     saved = {row.message.get("kept_id") for row in rows if isinstance(row, ReadableQueueRow)}
+    returned: set[str] = set()
     for item in messages:
+        returned.add(item.id)
         if item.id in saved:
             continue
+        saved.add(item.id)
         stamp: SenderStamp = UnavailableSender()
         with suppress(ValueError):
             stamp = read_sender_stamp(item.sender_native_id)
@@ -19080,18 +19124,35 @@ def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.C
         if item.is_urgent:
             entry["urgent"] = True
         _insert_queue_entry(rows, entry)
+    updates: KeyStates = _returned_reviews(owner, rows, returned) if returned else {}
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_queue(path, rows)
+    if updates:
+        write_key_states(updates)
     review_hold.mark_kept(identity)
 
 
-def report_courier_unknown(identity: staff.StaffId, message: courier_move.CourierMessage) -> None:
-    """Tell the sender one time that the result is not known. The member can have the message, so no program sends it again."""
+def report_courier_problem(identity: staff.StaffId, message: courier_move.CourierMessage) -> None:
+    """Give one notice before the transfer marks the mailbox as taken."""
     membership = staff.snapshot()
-    reason = (f"The result of message {uuid.UUID(message.id)} is not known, because cargo-courier stopped during its delivery. No "
-              + f"program sends it again. Ask the recipient if it arrived.{sent_line(message.sent_at)}")
-    _ = keep_for_reader(staff_queue_key(identity), message.sender, "", reason, f"courier-back:{message.id}", membership,
-                        _courier_sender(message, membership), context=OrdinaryMessage.ORDINARY)
+    number = uuid.UUID(message.id)
+    if message.state is courier_move.MessageState.FAILED:
+        reason = f"cargo-courier could not deliver message {number}. No program sends it again."
+    else:
+        reason = (f"The result of message {number} is not known, because cargo-courier stopped during its delivery. "
+                  + "No program sends it again. Ask the recipient if it arrived.")
+    try:
+        sent = shown_time(message.sent_at, labeled=True)
+    except (OSError, ValueError):
+        sent = message.sent_at.isoformat()
+    reason += f"\nSent: {sent}"
+    target = staff_queue_key(identity)
+    sender = _courier_sender(message, membership)
+    if sender is None or not mailbox_guard.owns_old_mailbox(sender):
+        if reader := reader_without_courier(membership, target):
+            sender = reader[0]
+    _ = keep_for_reader(target, message.sender, "", reason, f"courier-back:{message.id}", membership, sender,
+                        context=OrdinaryMessage.ORDINARY)
 
 
 def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], checkpoint: Path) -> bool:
