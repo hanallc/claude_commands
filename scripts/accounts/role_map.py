@@ -126,6 +126,14 @@ class NamedWorkersClaudeAccount:
 
 WorkersClaudeAccount = NamedWorkersClaudeAccount | DefaultWorkersClaudeAccount
 DEFAULT_WORKERS_CLAUDE_ACCOUNT = DefaultWorkersClaudeAccount()
+# The role map requires an end time. Use its last representable instant for an operator route.
+OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
+
+
+def claude_workers_route(label: str) -> WorkersClaudeAccount:
+    if label == "claude":
+        return DEFAULT_WORKERS_CLAUDE_ACCOUNT
+    return NamedWorkersClaudeAccount(label, OPERATOR_CLAUDE_ROUTE_END)
 
 
 def _workers_claude_account(fields: dict[str, object]) -> WorkersClaudeAccount:
