@@ -34,7 +34,6 @@ from typing import cast
 
 from scripts.direct import phase_paths, plan_history, recorder_state, work_record
 from scripts.direct.work_record import WorkKind, WorkRecord
-from scripts.lib import conf
 from scripts.worktree import worktree_records
 
 MAIN_REF = "refs/remotes/origin/main"
@@ -181,9 +180,7 @@ def main_arrivals(repository: Path) -> dict[str, float]:
 @cache
 def _all_arrivals() -> Mapping[str, float]:
     arrivals: dict[str, float] = {}
-    for name in conf.read_or_repository("build_targets").text("repositories").split():
-        # The build lanes use the GitHub name of this repository. Its checkout has the word `claude`.
-        word = "claude" if name == "claude_commands" else name
+    for word in worktree_records.repository_words("build_targets"):
         try:
             arrivals |= main_arrivals(worktree_records.main_checkout_for_word(word))
         except (OSError, ValueError, subprocess.CalledProcessError) as error:

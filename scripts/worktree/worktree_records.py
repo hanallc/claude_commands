@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from scripts.lib import build_folders, conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
@@ -405,16 +405,24 @@ def main_checkout_path(repo: str) -> Path:
     return Path.home() / (".claude" if repo == settings.get(alias_key) else f"rust/{repo}")
 
 
+def repository_words(source: Literal["build_targets", "build_folders"]) -> tuple[str, ...]:
+    """Return the build targets in order or the distinct words from main checkout keys."""
+    if source == "build_targets":
+        names = conf.read_or_repository("build_targets").text("repositories").split()
+        return tuple("claude" if name == "claude_commands" else name for name in names)
+    words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
+             for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
+    return tuple(sorted(words))
+
+
 def configured_main_checkouts() -> tuple[Path, ...]:
     """Return each verified main checkout that a main_checkout key names on this machine.
 
     Only the key names are read here, so a fault in another setting does not stop the scan.
     A checkout that is absent, or whose origin names another repo word, is left out.
     """
-    words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
-             for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
     checkouts: list[Path] = []
-    for word in sorted(words):
+    for word in repository_words("build_folders"):
         try:
             checkouts.append(main_checkout_for_word(word))
         except (ValueError, Refused):

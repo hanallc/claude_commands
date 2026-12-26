@@ -28,7 +28,8 @@ from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
-from scripts.production import change_review, list_records
+from scripts.agents.remote import local_machine
+from scripts.production import change_review, item_refs, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -2806,8 +2807,31 @@ class UnclaimedChangeImages:
     folders: tuple[Path, ...]
 
 
+def _unmerged_images() -> Iterable[str]:
+    from scripts.worktree import worktree_records
+
+    words = (*worktree_records.repository_words("build_targets"), *worktree_records.repository_words("build_folders"))
+    seen: set[Path] = set()
+    for word in dict.fromkeys(words):
+        try:
+            repo = worktree_records.main_checkout_for_word(word)
+            if repo in seen:
+                continue
+            seen.add(repo)
+            log = change_review.git_step("-C", str(repo), "log", "--all", "--not", "refs/remotes/origin/main",
+                                         "--grep=^Change-Review:", "-z", "--format=%B")
+            if log.returncode:
+                raise ValueError(f"{repo}: {log.stderr.strip() or 'git log failed'}")
+        except (OSError, ValueError, worktree_records.Refused, change_review.ChangeReviewError) as error:
+            raise ValueError(f"{word}: {error}") from error
+        for message in log.stdout.split("\0"):
+            for entry in item_refs.entries(message):
+                if isinstance(entry, item_refs.Visible) and entry.image:
+                    yield entry.image
+
+
 def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
-    """List old change pictures that no saved item or review row names."""
+    """List old change pictures that no source names."""
     directory = root.absolute() / image_store.CHANGE_FOLDER
     if not stat.S_ISDIR(directory.lstat().st_mode):
         raise ValueError(f"{directory} must be a folder and cannot be a symlink.")
@@ -2828,11 +2852,25 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
         except FileNotFoundError:
             continue
 
+    # A row can move from a commit or plan to an item during the scan, never back.
+    candidates.difference_update(_unmerged_images())
+    # Picture names can overlap in a longer string of hexadecimal digits.
+    names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
+    try:
+        plans = list((root / ".change-publication").iterdir())
+    except FileNotFoundError:
+        plans = []
+    for plan in plans:
+        try:
+            candidates.difference_update(names.findall(plan.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        except UnicodeError as error:
+            raise ValueError(f"{plan}: {error}") from error
+
     items = list_records.scan_list_records(require_root=True)
     if not items:
         raise ValueError("The List has no items.")
-    # Picture names can overlap in a longer string of hexadecimal digits.
-    names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
     for record in items:
         path = list_records.item_store(record.keeper).path(record.item.id)
         candidates.difference_update(names.findall(path.read_text(encoding="utf-8")))
@@ -2844,7 +2882,12 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
     if not lists:
         raise ValueError(f"{reviews} has no review lists.")
     # named_review_lists() gives no list when the staff record is missing. This read gives the error.
-    _ = staff.snapshot()
+    here = local_machine()
+    for member in staff.snapshot().find(kind="showrunner"):
+        doc = member.doc
+        if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and staff.same_worktree_host(doc.machine, here):
+            if not doc.path.is_file():
+                raise ValueError(f"{doc.path} is not a production document file.")
     for path in map(change_review.review_list_source, change_review.named_review_lists()):
         # A document can name a list that has no row yet. Its folder must be there.
         if path.exists() or not path.parent.is_dir():
