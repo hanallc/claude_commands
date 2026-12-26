@@ -199,12 +199,20 @@ cat source > "$HOME/installed-berth-source"
                 probes = 0
                 cleanups = 0
                 offset = 0.0
+                limit = 2 * outage_wait
+                expired = f"{scenario}: Mac reconnect exceeded {limit} seconds on the test clock"
 
                 def advance(seconds: float) -> None:
                     nonlocal offset
+                    if not probes:
+                        time.sleep(seconds)
+                        return
                     end_wait = (scenario in ("live_at_deadline", "identity_missing", "slow")
                                 or scenario == "live_then_no_reply" and probes == 2)
                     offset += outage_wait if end_wait else seconds
+                    if offset > limit:
+                        # SystemExit escapes retry handlers in the forked launcher.
+                        raise SystemExit(expired)
 
                 def reconnect(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[bytes]:
                     nonlocal probes, cleanups
@@ -299,6 +307,8 @@ cat source > "$HOME/installed-berth-source"
                       mock.patch.object(admission.server, "handle_request", side_effect=record_loss)):
                     options = ("--fetch", "report") if scenario == "live_then_fetch" else ()
                     result = self.process_command(separate_stderr=True, runner_options=options)
+                if expired in result.stderr:
+                    self.fail(expired)
                 reconnects = [event["claim"] for event in self.events_for("ssh")
                               if "dispatch_reconnect=" in event["args"][-1] and "claim" in event]
                 checks = [record["attempt"] for record in reconnects]
