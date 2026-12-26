@@ -15,10 +15,11 @@ from typing import cast
 import unittest
 from unittest import mock
 from scripts.mac_test import command_capture
-from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import runner_result
 from scripts.lib import build_folders, test_hang_guard
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.mac_test.offload_test_support import RemoteClaimRecord
@@ -100,10 +101,59 @@ cat source > "$HOME/installed-berth-source"
         self.assertEqual(len(seen), 1)
         self.assertNotIn("ADMISSION_SOCKET", seen[0])
 
+    def check_outage_message(self, result: subprocess.CompletedProcess[str], duration: str, action: str) -> None:
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        lines = [line for line in output.splitlines() if "The link to the Mac failed for" in line]
+        self.assertEqual(lines, [f"mac_test: The link to the Mac failed for {duration}. {action}"], output)
+        self.assertNotIn("did not confirm the end of the run", output)
+        if "waits in the queue again" not in action:
+            self.assertNotIn("waits in the queue again", output)
+
+    def test_queue_confirms_the_place_after_an_outage_in_minutes(self) -> None:
+        self.set_transport_outage()
+        _ = write_config_fixture(self.root / "build_targets.conf", "unreachable_wait_seconds=600\n")
+        self.check_outage_message(self.command(), "10 minutes",
+            "The run waits in the queue again and keeps its place.")
+
+    def test_queue_confirms_the_place_after_an_outage_in_seconds(self) -> None:
+        self.set_transport_outage()
+        self.check_outage_message(self.command(), "45 seconds",
+            "The run waits in the queue again and keeps its place.")
+
+    def test_queue_does_not_answer_the_outage_report(self) -> None:
+        self.set_transport_outage()
+
+        reports: list[wire.ExecutionReport] = []
+
+        def no_answer(report: wire.ExecutionReport) -> wire.DispatchStatus:
+            reports.append(report)
+            raise wire.AdmissionUnavailable("fixture queue did not answer")
+
+        with mock.patch.object(admission_client, "report_execution", no_answer):
+            self.check_outage_message(self.command(), "45 seconds",
+                "The queue did not confirm the place of the run. The run asks the queue again.")
+
+        report, = reports
+        self.assertIsInstance(report.outcome, placement.AttemptLost)
+
+    def test_fix_outage_reports_the_next_queue_request(self) -> None:
+        self.set_transport_outage()
+        _ = write_config_fixture(self.root / "build_targets.conf", "unreachable_wait_seconds=60\n")
+        self.check_outage_message(self.command(verb="mend-fix"), "1 minute",
+            "The fix step asks the queue again.")
+
+    def test_copy_outage_reports_the_condition_for_retry(self) -> None:
+        self.set_transport_outage()
+        _ = write_config_fixture(self.root / "build_targets.conf", "unreachable_wait_seconds=1\n")
+        self.check_outage_message(self.command(copy=True), "1 second",
+            "The copy can try again while the local step compiles.")
+
     def test_native_lost_run_saves_its_fence_until_the_next_claim_writer(self) -> None:
         self.set_transport_outage()
         result = self.process_command(separate_stderr=True)
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.check_outage_message(result, "45 seconds", "The run ends here. Start it again.")
         wire_result = dict(line.split("=", 1) for line in self.result_path.read_text().splitlines())
         self.assertEqual((wire_result["mac"], wire_result["reason"], wire_result["outage"]),
                          ("lost", "cleanup_unconfirmed", "MAC_STATUS_MISSING"))
@@ -172,6 +222,10 @@ cat source > "$HOME/installed-berth-source"
         self.assert_wire("lost", "cleanup_unconfirmed")
         self.assertNotIn("outage=", self.result_path.read_text())
         self.assertIn("could not save the lost Mac fence", result.stdout)
+        self.check_outage_message(result, "45 seconds",
+            "The run ends, because the state of the Mac could not be saved: "
+            + "could not save the lost Mac fence: fixture disk error. Start it again. "
+            + "The claim stays until a check proves that the Mac is clear.")
         save.assert_called_once()
         with mock.patch.dict(os.environ, self.environment, clear=True):
             paths = claim_state.state_paths("mac")

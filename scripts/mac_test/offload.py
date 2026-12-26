@@ -13,7 +13,6 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-from functools import partial
 from importlib import import_module
 import fcntl
 import json
@@ -233,6 +232,7 @@ class MacRunOutage(LostMacRun):
     """The Mac connection ended and the run gave no verdict before the outage deadline."""
 
     outage_since: float = field(kw_only=True)
+    wait_s: int = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -246,6 +246,13 @@ class MacRunRestarted(LostMacRun):
 @dataclass(frozen=True)
 class MacCleanupUnconfirmed(LostMacRun):
     """The runner cannot confirm that the Mac claim can end."""
+
+
+@dataclass(frozen=True)
+class MacOutageFenceFailure(MacCleanupUnconfirmed):
+    """The link failed and the runner could not save the fence."""
+
+    wait_s: int = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -519,11 +526,9 @@ class AcknowledgedStartOperation:
     """The remote command acknowledged execution; its local child still runs."""
 
 
-@dataclass(frozen=True)
-class OffloadRecordWrite:
-    """One record write and the name to print if it fails."""
-    name: str
-    write: Callable[[], object]
+class QueuePlace(Enum):
+    UNCONFIRMED = "unconfirmed"
+    KEPT = "kept"
 
 
 @dataclass(frozen=True)
@@ -2129,9 +2134,10 @@ def write_result(
                 and (isinstance(result, MacCleanupUnconfirmed)
                      or evidence is not None and evidence.launch_authorized and evidence.cleanup == "unconfirmed")):
             reason = "cleanup_unconfirmed"
-            print(f"mac_test: the {label} did not confirm the end of the run: {result.detail}. "
-                  + f"The claim stays until a check proves that the {label} is clear.")
-        else:
+            if not isinstance(result, (MacRunOutage, MacOutageFenceFailure)):
+                print(f"mac_test: the {label} did not confirm the end of the run: {result.detail}. "
+                      + f"The claim stays until a check proves that the {label} is clear.")
+        elif not isinstance(result, (MacRunOutage, MacOutageFenceFailure)):
             print(f"mac_test: the {label} {result.detail}; local fallback requires admission")
     elif isinstance(result, DeclinedMacRun) and result.reason == claim_state.MAC_HISTORY_KEY_UNAVAILABLE:
         mac = "prelaunch_failed"
@@ -4819,10 +4825,11 @@ def claimed_run(
                 detail = "could not save the lost Mac fence"
                 try:
                     if save_lost_native_fence(controller, request.target):
-                        return MacRunOutage(elapsed_seconds(started), outage_since=outage.outage_since)
+                        return MacRunOutage(elapsed_seconds(started), outage_since=outage.outage_since,
+                                            wait_s=config.unreachable_wait_s)
                 except (OSError, ValueError) as error:
                     detail += f": {error}"
-                return MacCleanupUnconfirmed(elapsed_seconds(started), detail)
+                return MacOutageFenceFailure(elapsed_seconds(started), detail, wait_s=config.unreachable_wait_s)
             if isinstance(reconnected, MacReconnectIdentityUnavailable):
                 return MacRecoveryPending(UnreadableMacHolder(), elapsed_seconds(started))
             if isinstance(reconnected, MacAttemptSameBoot):
@@ -5657,16 +5664,16 @@ def submit_direct_placement(request: OffloadRequest, since: float,
 
 
 def report_placement_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, *,
-                            direct: bool = False) -> None:
+                            direct: bool = False) -> QueuePlace:
     """Report a settled adapter path without inventing a remote process identity."""
     from scripts.build_queue import admission_client, admission_protocol as wire, admission_records
 
     if not isinstance(request.placement, AssignedOffloadRequest):
-        return
+        return QueuePlace.UNCONFIRMED
     assigned = request.placement.assignment
     if isinstance(result, DeclinedMacRun) and result.reason == claim_state.MAC_HISTORY_KEY_UNAVAILABLE:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, assigned.episode, assigned.owner, result.reason))
-        return
+        return QueuePlace.UNCONFIRMED
     evidence = controller.attempt_evidence
     provider = evidence.provider
     process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
@@ -5681,7 +5688,7 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
     if direct and assigned.destination.provider == "mac" and isinstance(result, BusyMacDecline):
         _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
             evidence.execution, placement.AttemptCancelled(result.reason), path))
-        return
+        return QueuePlace.UNCONFIRMED
     if (isinstance(provider, placement.ProviderClaimReference)
             and (provider.episode, provider.attempt) != (assigned.episode, assigned.attempt)):
         # The service gives launch permission only for the attempt's own claim, so no command of this attempt started.
@@ -5690,13 +5697,13 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         if refused or isinstance(controller.pending, SettledDispatchOperations):
             reason = result.reason if refused else "cleanup completed"
             _ = admission_client.claim_failure(wire.ClaimFailure(uuid.uuid4().hex, assigned, reason, provider))
-        return
+        return QueuePlace.UNCONFIRMED
     if isinstance(provider, placement.NoProviderClaim):
         reason = result.reason if isinstance(result, (DeclinedMacRun, BusyMacDecline)) else "claim unavailable"
         refusal_settings = result.refusal_settings if isinstance(result, DeclinedMacRun) else admission_records.NoRefusalSettings()
         _ = admission_client.claim_failure(wire.ClaimFailure(uuid.uuid4().hex, assigned, reason,
             refusal_settings=refusal_settings))
-        return
+        return QueuePlace.UNCONFIRMED
     outcome: placement.AttemptOutcome
     if isinstance(result, PassedOnMac):
         outcome = placement.AttemptCompleted(0)
@@ -5726,24 +5733,56 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         outcome = placement.AttemptDeclined(result.reason)
     else:
         outcome = placement.AttemptOutcomeUnavailable("the provider has unresolved execution or cleanup")
-    _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
-                                                               execution, outcome, path))
+    reply = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
+                                                                   execution, outcome, path))
+    if (isinstance(outcome, placement.AttemptLost) and reply.assignment == assigned
+            and reply.state == placement.ClosedAssignment("lost")):
+        return QueuePlace.KEPT
+    return QueuePlace.UNCONFIRMED
+
+
+def report_outage(request: OffloadRequest, result: MacRunOutage | MacOutageFenceFailure,
+                  place: QueuePlace, *, direct: bool) -> None:
+    label = machine_label(request.target)
+    minutes, seconds = divmod(result.wait_s, 60)
+    count, unit = (result.wait_s, "second") if seconds else (minutes, "minute")
+    duration = f"{count} {unit}" + ("" if count == 1 else "s")
+    if isinstance(result, MacOutageFenceFailure):
+        action = (f"The run ends, because the state of the {label} could not be saved: {result.detail}. "
+                  + f"Start it again. The claim stays until a check proves that the {label} is clear.")
+    elif direct:
+        action = "The run ends here. Start it again."
+    elif request.copy:
+        action = "The copy can try again while the local step compiles."
+    elif request.verb == "mend-fix":
+        action = "The fix step asks the queue again."
+    elif place is QueuePlace.KEPT:
+        action = "The run waits in the queue again and keeps its place."
+    else:
+        action = "The queue did not confirm the place of the run. The run asks the queue again."
+    print(f"mac_test: The link to the {label} failed for {duration}. {action}")
+
+
+@contextmanager
+def record_attempt_part(name: str) -> Generator[None]:
+    try:
+        yield
+    except Exception as error:
+        with suppress(Exception):
+            if sys.stderr is not None:
+                print(f'offload: Cannot record {name} ({type(error).__name__}).', file=sys.stderr)
 
 
 def write_attempt_records(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, started: float,
                           *, direct: bool = False) -> None:
-    writes = (
-        OffloadRecordWrite('the placement report', partial(report_placement_result, controller, request, result,
-                                                          direct=direct)),
-        OffloadRecordWrite('the attempt', partial(persist_attempt, request, result, controller.attempt_evidence, started)),
-    )
-    for entry in writes:
-        try:
-            _ = entry.write()
-        except Exception as error:
-            with suppress(Exception):
-                if sys.stderr is not None:
-                    print(f'offload: Cannot record {entry.name} ({type(error).__name__}).', file=sys.stderr)
+    place = QueuePlace.UNCONFIRMED
+    with record_attempt_part("the placement report"):
+        place = report_placement_result(controller, request, result, direct=direct)
+    with record_attempt_part("the attempt"):
+        persist_attempt(request, result, controller.attempt_evidence, started)
+    if isinstance(result, (MacRunOutage, MacOutageFenceFailure)):
+        with suppress(OSError, ValueError):
+            report_outage(request, result, place, direct=direct)
 
 
 def publish_offload_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult) -> int:
@@ -5833,7 +5872,7 @@ def main() -> int:
             if not direct or not (source_changed or restarted):
                 break
 
-            report_placement_result(controller, request, result)
+            _ = report_placement_result(controller, request, result)
             persist_attempt(request, result, controller.attempt_evidence, started)
             assert isinstance(request.placement, AssignedOffloadRequest)
             assigned = request.placement.assignment

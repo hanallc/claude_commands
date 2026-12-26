@@ -752,7 +752,18 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
   When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`
   After a restart of the Mac during the cleanup, the run prints none of the three sentences.
-- A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
+- If the Mac gives no answer for `unreachable_wait_seconds`, the runner prints `mac_test: The link to the Mac failed for <time>.`
+  It uses whole minutes when possible. Otherwise it uses seconds. It uses the singular for one minute or one second.
+  The rest of the line tells what happens next.
+  - If the runner cannot save the fence, it prints `The run ends, because the state of the Mac could not be saved: <detail>. Start it again. The claim stays until a check proves that the Mac is clear.`
+    In this case, `verify.sh` exits with status 2.
+  - A direct call prints `The run ends here. Start it again.`
+  - A copy that `copy_watch.py` starts prints `The copy can try again while the local step compiles.`
+  - A `mend-fix` step prints `The fix step asks the queue again.` A later refusal can end the Mac fix pass.
+  - For other steps of `verify.sh`, including `--mac`, the runner checks the reply to the report.
+    If the queue closes this attempt as lost, the runner prints `The run waits in the queue again and keeps its place.`
+    Otherwise it prints `The queue did not confirm the place of the run. The run asks the queue again.`
+- Each other lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.
   The reader gives a valid verdict priority, followed by a malformed verdict, a local SSH error, and transport loss.

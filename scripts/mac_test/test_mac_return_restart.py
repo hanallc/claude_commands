@@ -329,6 +329,12 @@ fi
         self.assertEqual(self.local_runs(), [])
 
     def test_mac_only_waits_through_unreachable_and_retries_a_restarted_attempt(self) -> None:
+        self.check_mac_only_retry("mac_restarted")
+
+    def test_mac_only_retries_the_same_episode_after_an_outage(self) -> None:
+        self.check_mac_only_retry("cleanup_unconfirmed\noutage=MAC_STATUS_MISSING\noutage_since=1000")
+
+    def check_mac_only_retry(self, lost_reason: str) -> None:
         admission = caller_admission(self, self.root, self.environment)
         controls = caller_provider_controls(self, admission)
         controls.set_host("mac", placement.TemporaryExclusion("unreachable"))
@@ -359,9 +365,9 @@ fi
 
         source = self.runner.read_text()
         selection = '\nif "--assignment-file" in arguments:\n    if (mode == "passed"'
-        first_result = '''
+        first_result = f'''
 if attempt == 1:
-    mode, reason, runner_status = "lost", "mac_restarted", 75
+    mode, reason, runner_status = "lost", {lost_reason!r}, 75
 elif attempt == 2:
     mode, reason, runner_status = "declined", "unreachable", 75
 '''

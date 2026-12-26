@@ -470,7 +470,7 @@ class RunnerCompletionTests(unittest.TestCase):
             ):
                 result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 50.0)
                 self.assertEqual(offload.publish_offload_result(controller, request, result), 75)
-            self.assertEqual(result, offload.MacRunOutage(600.0, outage_since=1000.0))
+            self.assertEqual(result, offload.MacRunOutage(600.0, outage_since=1000.0, wait_s=600))
             self.assertIn("outage=MAC_STATUS_MISSING\noutage_since=1000.0\n", result_file.path.read_text())
             save.assert_called_once_with(controller, request.target)
             pause.assert_not_called()
