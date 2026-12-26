@@ -7356,8 +7356,18 @@ After `console_down.after_seconds` (10 seconds) of failures, the outage page cov
 Any HTTP 200 health reply clears the count, even if it arrives late.
 A slow server or a short restart can thus finish without an outage page.
 
-The page shows the outage time and tells the user that builds repairs the console.
-It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+The page shows the outage time. `data-cause` on the dialog selects the rest of the text. The last health result or a network event of the browser sets it.
+
+| `data-cause` | Fact | Text |
+| --- | --- | --- |
+| `console_down` | The health check answers HTTP 503 with `console_down`. | The console is down, and builds repairs it. |
+| `no_network` | No answer arrives, and `navigator.onLine` is false. | This device cannot reach the console, because it has no network. The Repair and Ask rows are hidden. |
+| `no_answer` | No answer arrives, and the device has a network. | This device cannot reach the console. If the console is down, builds repairs it. |
+
+The text changes while the page is open when the network state or the health result changes.
+A change to or from `console_down` on an open page starts the outage time again at that moment. A change between `no_network` and `no_answer` keeps it.
+A 5xx health reply without the code `console_down` clears the count before the outage page opens. It changes nothing on an open outage page.
+For `console_down` and `no_answer`, the page adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
 The page shows the button, item and time of the last press without a final reply, and whether it includes words.
 The last press comes from the browser store. A press that the browser cannot store comes from the open page, and a reload loses it.
 The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
