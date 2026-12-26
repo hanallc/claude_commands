@@ -45,6 +45,159 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 
 class ListPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_change_title_and_verdict_fit_the_row(self) -> None:
+        _, page, _ = self.linked_change_records()
+        earlier = "before Dec 16, no check"
+        with patch.object(change_review, '_commit'):
+            result = change_review.record_verdict(page.review_list, 'C1', earlier,
+                                                  NOW.date(), page.production)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            change_review.record_review_log(page.review_list, "C1", f"closed: {earlier}",
+                                            page.production, who=change_review.BACKFILL_CLOSER)
+        browser = self.chrome()
+        result_html = review_page.section("Validation result", "The filters reset.")
+        marker = list_page.new_answer_html(workflow.FIXED)
+        with (patch.object(list_page, 'linked_validation_result', return_value=result_html),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            for width in (1440, 641, 390):
+                with self.subTest(width=width):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                    self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>change(1)?.getClientRects().length,'the change row');
+ const summary=change(1).querySelector('summary');
+ if(!summary.querySelector('[data-new-answer]')) summary.insertAdjacentHTML('beforeend',MARKER);
+ const arrow=summary.firstElementChild,title=arrow.nextElementSibling;
+ const marker=summary.querySelector('[data-new-answer]').getBoundingClientRect();
+ const result=change(1).querySelector(':scope>section').getBoundingClientRect();
+ check(result.width===change(1).getBoundingClientRect().width,'The check result uses the full row.');
+ const verdict=change(1).querySelector('.change-verdicts');
+ const text=verdict.querySelector('.change-verdict-text');
+ check(text.innerText==='before Dec 16, no check','The verdict has all the words.');
+ check(text.clientWidth>0 && text.scrollWidth<=text.clientWidth,'The verdict fits its cell.');
+ if(innerWidth===1440){
+  const head=change(1).parentElement.querySelector('.link-head>:last-child').getBoundingClientRect();
+  check(change(1).getBoundingClientRect().right-head.left===160,'The Verdict column is 160 px wide.');
+  const icons=change(2).querySelector('.change-verdicts');
+  check(icons.getBoundingClientRect().left===head.left,'The verdict starts below its heading.');
+  check(marker.top<title.getBoundingClientRect().bottom && marker.right===summary.getBoundingClientRect().right,
+        'New answer stays at the end of the title line.');
+ }else if(innerWidth===641){
+  const range=document.createRange();
+  for(const word of title.textContent.matchAll(/\S+/g)){
+   range.setStart(title.firstChild,word.index);
+   range.setEnd(title.firstChild,word.index+word[0].length);
+   check(range.getClientRects().length===1,'The title keeps '+word[0]+' on one line.');
+  }
+  check(marker.top>=title.getBoundingClientRect().bottom,'New answer follows the title.');
+  check(arrow.getBoundingClientRect().bottom>title.getBoundingClientRect().top,'The arrow stays beside the title.');
+ }else{
+  const title=summary.getBoundingClientRect();
+  check(title.width===change(1).getBoundingClientRect().width,'The title uses the full row width.');
+  check(verdict.getBoundingClientRect().top>=title.bottom,'The verdict starts below the title.');
+  const page=document.documentElement;
+  check(page.scrollWidth<=page.clientWidth,'The page fits the screen.');
+ }
+""".replace("MARKER", json.dumps(marker)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_phone_list_border_fits_with_the_card_open_and_closed(self) -> None:
+        _ = self.add("Check the phone layout")
+        browser = self.chrome()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                {"width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+            self.studio_review_check(r"""
+ const item=row(1);
+ const fits=()=>{
+  const page=document.documentElement,box=item.getBoundingClientRect();
+  const table=item.closest('.list-table').getBoundingClientRect();
+  return box.width>0 && box.right<=table.right && box.left===page.clientWidth-box.right &&
+   page.scrollWidth===page.clientWidth && parseFloat(getComputedStyle(item).borderRightWidth)>0;
+ };
+ check(fits(),'The closed row fits inside the page.');
+ const detail=(await openRow(item)).getBoundingClientRect();
+ check(detail.width>0 && detail.right<item.getBoundingClientRect().right && fits(),'The open card fits inside the row.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_list_role_contrast_in_light_and_exact_colors_in_dark(self) -> None:
+        _ = self.add("Check the names")
+        names = staff_names.StaffNames(staff.StaffSnapshot((OWNER,)))
+        options: dict[str, str] = {}
+        for color in (names.colors["role.showrunner"], "#fffefa", "#00ff00"):
+            names.colors["role.showrunner"] = color
+            options[color] = change_browser.showrunner_option(OWNER.name, 1, names)
+        self.browser_row_expansion(r"""
+ const item=rows[0],row=item.querySelector('.list-row');
+ const context=document.createElement('canvas').getContext('2d');
+ const rgb=color=>{
+  context.fillStyle=color;
+  context.fillRect(0,0,1,1);
+  return [...context.getImageData(0,0,1,1).data].slice(0,3);
+ };
+ const luminance=color=>{
+  const [r,g,b]=rgb(color).map(byte=>byte/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+  return 0.2126*r+0.7152*g+0.0722*b;
+ };
+ const background=node=>{
+  const color=getComputedStyle(node).backgroundColor;
+  return color==='rgba(0, 0, 0, 0)' ? background(node.parentElement) : color;
+ };
+ const ink=node=>getComputedStyle(node).webkitTextFillColor;
+ const checkContrast=(node,label)=>{
+  const paper=luminance(background(node)),text=luminance(ink(node));
+  const ratio=(Math.max(paper,text)+0.05)/(Math.min(paper,text)+0.05);
+  check(ratio>=4.5,label+' contrast='+ratio);
+ };
+ const heading=item.closest('table').querySelector('th[data-list-producer] button');
+ const menu=document.createElement('select');
+ document.body.append(menu);
+ for(const [color,markup] of Object.entries(__OPTIONS__)){
+  menu.innerHTML=markup;
+  const option=menu.options[0];
+  for(const theme of ['dark','contrast','light']){
+   document.documentElement.dataset.theme=theme;
+   const actual=getComputedStyle(option).color;
+   if(theme==='light'){
+    const owner=row.querySelector('[data-label="Owner"] .staff-name'),original=owner.style.color;
+    owner.style.color=color;
+    check(actual===ink(owner),'The Showrunner menu matches the owner for '+color);
+    owner.style.color=original;
+    const ratio=1.05/(luminance(actual)+0.05);
+    check(ratio>=4.5,'Showrunner '+color+' contrast='+ratio);
+   }else check(String(rgb(actual))===String(rgb(color)),theme+' changed the Showrunner color '+color);
+  }
+ }
+ for(const [label,configured] of [['Owner','#a379fd'],['Producer','#7ed341']]){
+  const name=row.querySelector('[data-label="'+label+'"] .staff-name');
+  for(const color of new Set([name.style.color,configured,'#fffefa','#00ff00'])){
+   name.style.color=color;
+   if(label==='Producer') heading.style.setProperty('--producer-label-color',color);
+   document.documentElement.dataset.theme='dark';
+   check(String(rgb(ink(name)))===String(rgb(color)),label+' changed in dark mode');
+   if(label==='Producer') check(ink(heading)===ink(name),'The dark heading matches the producer.');
+   document.documentElement.dataset.theme='light';
+   if(label==='Producer'){
+    checkContrast(heading,'Producer heading '+color);
+    check(ink(heading)===ink(name),'The light heading matches the producer.');
+   }
+   for(const open of [false,true]){
+    row.classList.toggle('open',open);
+    checkContrast(name,label+' '+color+' open='+open);
+   }
+   row.classList.remove('open');
+   row.setAttribute('data-record-highlight','');
+   checkContrast(name,label+' '+color+' highlighted');
+   row.removeAttribute('data-record-highlight');
+  }
+ }
+""".replace("__OPTIONS__", json.dumps(options)), window_size=(1440, 900))
+
     def test_a_late_picture_keeps_the_revision_of_the_change_card(self) -> None:
         item, _, status = self.linked_change_records()
         self.save_linked_change_request(item, status, "C1", "question", "Image:")
@@ -280,6 +433,17 @@ class ListPageTests(ListPageFixture):
             change_move.save(MORTY.id, item.id, history, NOW)
         list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
 
+    def press_change(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
+                     number: int, outcome: str, words: str) -> review_page.ReviewActionSave:
+        browser, key = change_page.ReviewBrowser("studio"), f"sdlc/C{number}"
+        change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        card = review_page.linked_change_fields(change, target, browser)
+        fields = {name: [value] for name, value in {**card, "outcome": outcome, "feedback": words}.items()}
+        with (patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            return review_page.submit_linked_change(status.root, browser, fields, status)
+
     def test_moved_change_keeps_its_state_and_buttons(self) -> None:
         item, page, status = self.linked_change_records()
         sent, replied = change_page.OpenFeedback, change_page.CompletedFeedback
@@ -310,16 +474,6 @@ class ListPageTests(ListPageFixture):
         the_list.apply_linked_change_fault(MORTY.id, item.id, "sdlc/C3", "list-" + uuid4().hex, "It is slow again.")
         self.assertIs(shown(3)[1], page_frame.VerdictAction.NOT_FIXED)
 
-        def press(number: int, outcome: str, words: str) -> None:
-            browser, key = change_page.ReviewBrowser("studio"), f"sdlc/C{number}"
-            change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
-            target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
-            card = review_page.linked_change_fields(change, target, browser)
-            fields = {name: [value] for name, value in {**card, "outcome": outcome, "feedback": words}.items()}
-            with (patch.object(change_page, "feature_review_id", return_value=""),
-                  patch.object(change_review, "end_row_scratch", return_value=[])):
-                _ = review_page.submit_linked_change(status.root, browser, fields, status)
-
         def assert_feedback_closed(number: int) -> None:
             saved = list_records.load(MORTY.id, item.id)
             pair, = (pair for pair in saved.filed_exchanges if pair.exchange_id == f"question:feedback{number}")
@@ -332,10 +486,10 @@ class ListPageTests(ListPageFixture):
 
         # A verdict does not open the closed feedback again.
         assert_feedback_closed(4)
-        press(4, "not works", "It is still open.")
+        _ = self.press_change(item, status, 4, "not works", "It is still open.")
         assert_feedback_closed(4)
         # A Works verdict ends the wait of a moved feedback.
-        press(5, "works", "")
+        _ = self.press_change(item, status, 5, "works", "")
         self.assertIs(shown(5)[0], done)
         assert_feedback_closed(5)
 
@@ -1224,17 +1378,188 @@ class ListPageTests(ListPageFixture):
         self.assertIn("<h3>Links</h3>", detail)
         self.assertIn("Review item", detail)
 
+    def closed_item_with_changes(self) -> tuple[list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        # Older items can still have open changes after the item closes.
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
+            current, state=list_records.ItemState.CLOSED, closed=NOW, closing_words="The work is complete.", closed_by="nate"))
+        return list_records.load(MORTY.id, item.id), page, status
+
     def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
-        # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
-        item, _, status = self.linked_change_records()
-        closed = replace(list_records.load(MORTY.id, item.id), state=list_records.ItemState.CLOSED, closed=NOW,
-                         closing_words="The work is complete.")
+        closed, _, status = self.closed_item_with_changes()
         entry = list_page.ListRecord(MORTY.id, closed)
         detail = list_page.render_item_detail(status.root, entry, status=status,
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('Changes · 0 of 5 closed', detail)
         markup = detail.split('data-studio-change="sdlc/C1"', 1)[1].split('</li>', 1)[0]
         self.assertIn('data-change-verdict', markup)
+        card = list_page.linked_change_card(status.root, f"{MORTY.id}/{closed.id}", "sdlc/C1")
+        self.assertIn("Open the console and check the window.", card)
+        for label in ("Works", "Does not work", "Ask showrunner to check", "Send feedback", "Ask question"):
+            self.assertIn(label, card)
+
+    def test_works_keeps_the_item_closed(self) -> None:
+        item, _, status = self.closed_item_with_changes()
+        _ = self.press_change(item, status, 1, "works", "")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/C1")).words, "works")
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        self.assertEqual((saved.closed, saved.closing_words, saved.closed_by), (item.closed, item.closing_words, item.closed_by))
+
+    def test_fault_returns_the_closed_item_to_working(self) -> None:
+        item, _, status = self.closed_item_with_changes()
+        before = set(the_list.change_item_records())
+        words = "The filters reset."
+        delivery = self.press_change(item, status, 1, "not works", words).delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            change_page.deliver(delivery, status)
+        self.assertCountEqual([call.args[0] for call in send.call_args_list], [item.owner, item.producer])
+        for call in send.call_args_list:
+            self.assertIn(words, cast(str, call.args[2]))
+        self.assertEqual(set(the_list.change_item_records()), before)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertEqual((saved.closed, saved.closing_words, saved.closed_by), (list_records.NoTimestamp.UNSET, "", ""))
+        self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/C1")).words, "not works: " + words)
+        self.assertEqual([(event.evidence_key, event.words) for entry in saved.log
+                          if isinstance(event := entry.what, list_records.ChangeVerdict)], [("sdlc/C1", words)])
+
+    def test_verdict_after_a_check_on_a_closed_item(self) -> None:
+        item, page, status = self.closed_item_with_changes()
+        for number, outcome in enumerate(("works", "not works"), 1):
+            with self.subTest(outcome=outcome):
+                row = f"C{number}"
+                self.save_linked_change_request(item, status, row, "validate", "Check the filters.")
+                validation = status.slots(page, row).validation
+                assert isinstance(validation, change_page.ValidationRequested)
+                result = change_review.save_verdict(page.review_list, row, "not works: The filters reset.",
+                                                    page.production, validation_id=validation.attempt)
+                self.assertIsInstance(result, change_review.VerdictSaved)
+                self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.CLOSED)
+                _ = self.press_change(item, status, number, outcome, "")
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/" + row)).words, outcome)
+
+    def test_interrupted_fault_keeps_a_later_close(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        with patch.object(the_list, "apply_linked_change_fault"):
+            delivery = self.press_change(item, status, 1, "not works", "The filter resets.").delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        cleanup = delivery.scratch_cleanup
+        assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+        with patch.object(change_review, "finish_close_verdicts"):
+            closed = the_list.close(MORTY.id, item.id, "I no longer need this filter.", source="nate")
+        recovered = change_review.PendingVerdictCleanup.load(cleanup.intent)
+        change_page.apply_saved_linked_verdict(recovered, status)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        self.assertEqual((saved.closed, saved.closing_words, saved.closed_by), (closed.closed, closed.closing_words, closed.closed_by))
+        self.assertIn("change-verdict:" + delivery.attempt, [e.what.request for e in saved.log
+                                                           if isinstance(e.what, list_records.PageRequest)])
+        change_page.apply_saved_linked_verdict(recovered, status)
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def test_interrupted_table_verdict_keeps_a_later_close(self) -> None:
+        item, _, status = self.linked_change_records()
+        self.assertFalse(item_changes.moved())
+        with patch.object(change_review, "_commit"), patch.object(the_list, "apply_linked_change_fault"):
+            delivery = self.press_change(item, status, 1, "not works", "The filter resets.").delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        cleanup = delivery.scratch_cleanup
+        assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+        with (patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(minutes=1)),
+              patch.object(change_review, "finish_close_verdicts")):
+            closed = the_list.close(MORTY.id, item.id, "Keep this closed.", source="nate")
+        change_page.apply_saved_linked_verdict(change_review.PendingVerdictCleanup.load(cleanup.intent), status)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        self.assertEqual(saved.closing_words, closed.closing_words)
+        self.assertIn("change-verdict:" + delivery.attempt, [e.what.request for e in saved.log
+                                                           if isinstance(e.what, list_records.PageRequest)])
+
+    def file_filter_prompt(self, *prompts: list_exchange.Exchange) -> list_records.ListItem:
+        with the_list.lock_exchange_source(prompts[0].source_key) as source:
+            row = the_list.file_exchanges(source, prompts, prompts[0].question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        return list_records.load(row.keeper, f"L{row.number}")
+
+    def closed_filter_prompt(self) -> tuple[list_exchange.Exchange, list_records.ListItem, change_page.ReviewPage,
+                                            change_page.DeliveryStatus]:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/filters.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which filter?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.CLOSED)
+        item = self.file_filter_prompt(prompt)
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
+        _, page, status = self.linked_change_records(item)
+        self.move_linked_changes(item, page)
+        first = list_exchange.Message("initial", OWNER.id, prompt.question, NOW)
+        thread = list_exchange.Conversation(list_exchange.ConversationOrigin.TO_NATE, first.id,
+                                            list_exchange.ConversationTurn.CLOSED, (first,), frozenset({first.id}))
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, conversation=thread))
+        return prompt, list_records.load(MORTY.id, item.id), page, status
+
+    def test_fault_reopens_a_closed_question_through_filing(self) -> None:
+        prompt, item, page, status = self.closed_filter_prompt()
+        thread = item.conversation
+        assert thread is not None
+        answer = list_exchange.ExchangeAnswer("The blue filter.", NOW, list_exchange.AnswerRead.NOT_TRACKED)
+        reply = list_exchange.Message("reply", list_exchange.Nate.USER, answer.text, NOW, thread.first,
+                                      action=list_exchange.ConversationAction.REPLY)
+        answered = replace(item, conversation=replace(thread, messages=(*thread.messages, reply), cancelled=frozenset()),
+                           filed_exchanges=tuple(replace(e, answer=answer) if e.source_key == prompt.source_key else e
+                                                 for e in item.filed_exchanges))
+        for number, closed in enumerate((item, answered), 1):
+            with self.subTest(answered=number == 2):
+                item_changes.edit_change(page.review_list, f"C{number}", lambda _current, _: closed)
+                _ = self.press_change(closed, status, number, "not works", "The filter resets.")
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, list_records.ItemState.WORKING)
+                assert saved.conversation is not None
+                self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
+                events = [e.what for e in saved.log]
+                self.assertEqual(events[events.index(list_records.Reopened()) + 1], list_records.WORKING_CHANGE)
+                if closed is item:
+                    self.assertIs(self.file_filter_prompt(prompt).state, list_records.ItemState.WORKING)
+                state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
+                self.assertIn(">Working<", state.get("sequence_state_html", ""))
+                self.assertEqual(state["reply_pill"], "")
+                self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
+
+        # A prompt without a conversation keeps the existing display word.
+        item_changes.edit_change(page.review_list, "C3", lambda _current, _: replace(item, conversation=None))
+        self.check_fault_state_word(item, status, 3, "Answering")
+
+    def check_fault_state_word(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
+                               number: int, expected: str) -> None:
+        _ = self.press_change(item, status, number, "not works", "The filter resets.")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        page = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
+        word = list_page.ListChip(page["reply_pill"]).label if page["reply_pill"] else page["item_state"]
+        self.assertEqual(word, expected)
+        markup = list_page.render(status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode()
+        row = markup.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0]
+        badge = re.search(r'<span class="list-state [^"]+">([^<]+)</span>', row)
+        assert badge is not None
+        self.assertEqual(badge[1], word)
+
+    def test_fault_after_nate_answers_shows_working_in_the_published_row(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/filters.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which filter?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN, binding=list_exchange.ExchangeBinding(
+                list_exchange.QuestionRecord("initial"), list_exchange.ReplyWithoutEvent.NO_ANSWER))
+        item = self.file_filter_prompt(prompt)
+        answer = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ANSWER, words="The blue filter.", request="answer/" + item.id,
+            reply_to=list_exchange.exchange_message_id(prompt))
+        assert answer is not None
+        self.assertIs(answer.item.state, list_records.ItemState.CLOSED)
+        _, page, status = self.linked_change_records(answer.item)
+        self.move_linked_changes(answer.item, page)
+        self.check_fault_state_word(answer.item, status, 1, "Working")
 
     def test_item_counts_works_and_backfill_closures_and_shows_saved_verdicts(self) -> None:
         item, page, status = self.linked_change_records()
@@ -1436,6 +1761,21 @@ class ListPageTests(ListPageFixture):
         self.assertEqual([(event.who, event.words) for event in logged['sdlc/C1'].log[1:]], [('nate', 'works \n')])
         card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C1')
         self.assertRegex(card, r'<span>works\s+<small>— (<span[^>]*>)?nate<')
+
+    def test_linked_change_badge_shows_done_for_backfill_and_open_for_fault(self) -> None:
+        item, page, status = self.linked_change_records()
+        earlier = merge_records.EARLIER_VERDICT
+        with patch.object(change_review, '_commit'):
+            for row, verdict in (('C1', earlier), ('C2', 'not works: The filter resets.')):
+                result = change_review.record_verdict(page.review_list, row, verdict, NOW.date(), page.production)
+                self.assertIsInstance(result, change_review.VerdictRecorded)
+            change_review.record_review_log(page.review_list, 'C1', f'closed: {earlier}', page.production,
+                                            who=change_review.BACKFILL_CLOSER)
+
+        for row, classes, label in (('C1', 'list-state', 'Done'), ('C2', 'list-state change-open', 'Open')):
+            with self.subTest(row=row):
+                card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', f'sdlc/{row}')
+                self.assertEqual(re.findall(r'class="(list-state[^"]*)">([^<]+)', card), [(classes, label)])
 
     def test_item_keeps_a_logged_fault_open_in_both_backfill_orders(self) -> None:
         item, page, status = self.linked_change_records()
@@ -2634,12 +2974,18 @@ class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_verdict_stays_in_place_during_the_save(self) -> None:
         # List 5921: a pressed change went away until its slow save ended.
-        with self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries):
+        setup = "window.openCopy=key=>showListCard(key,'Item',{key,restore:()=>{}});"
+        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+        with (patch.object(list_page, 'SCRIPT', script),
+              self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries)):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const shown=(number,action)=>Boolean(change(number)?.getClientRects().length) &&
   thumb(number,action).getAttribute('aria-pressed')==='true';
  const fetchPage=window.fetch.bind(window);
+ const badge=number=>change(number).querySelector('.review-box-meta .list-state');
+ const isOpen=badge=>badge?.textContent==='Open' && badge.classList.contains('change-open');
+ const isDone=number=>badge(number)?.textContent==='Done' && !badge(number).classList.contains('change-open');
  const delayed=async(number,action,reply,duringSave)=>{
   const release=Promise.withResolvers();
   window.fetch=async(url,options)=>{
@@ -2664,12 +3010,19 @@ class ListPageTests(ListPageFixture):
   const toggle=()=>row(1).querySelector('.list-toggle').click();
   toggle();await paint();toggle();
   await ready(()=>change(1)?.getClientRects().length,'the item after a close and an open',null);
+  await openChange(1);
+  check(isDone(1),'A card that opens during the save shows Done.');
   check(shown(1,'works') && heading()==='Changes · 1 of 5 closed','The opened item keeps the verdict of the active save.');
  });
  await readyAll({'the pressed mark':()=>shown(1,'works'),'the count':()=>heading()==='Changes · 1 of 5 closed',
                  'the enabled button':()=>!thumb(1,'works').disabled},'the saved Works verdict',null);
  for(const [number,action] of [[2,'works'],[4,'not works']]){
-  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}));
+  await openChange(number);
+  const originalBadge=badge(number);
+  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}),()=>{
+   check(action==='works' ? isDone(number) : isOpen(originalBadge),'The badge changes at the press.');
+  });
+  check(isOpen(originalBadge),'A failed save restores Open.');
   await ready(()=>!shown(number,action) && !thumb(number,action).disabled,'the change before the refused verdict',null);
   check(change(number).getClientRects().length && heading()==='Changes · 1 of 5 closed',
         'The refused verdict restores C'+number+' and the count.');
@@ -2677,8 +3030,109 @@ class ListPageTests(ListPageFixture):
   check(!notice.hidden && notice.textContent==='The verdict could not save.','C'+number+' shows its failed save.');
  }
 """)
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            self.check_studio_linked_changes(r"""
+ await openChange(1);
+ const original=change(1);
+ const copy=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const down=card=>card.querySelector('[data-change-verdict="not works"]');
+ const badge=card=>card.querySelector('.review-box-meta .list-state');
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ const locked=card=>down(card).disabled && card.querySelector('[data-change-verdict="works"]').disabled;
+ for(const fromDialog of [false,true,false]){
+  const card=fromDialog ? copy() : original;
+  down(card).click();
+  const pending=window.fixturePendingChange;
+  check(!!pending,'Each copy accepts a verdict after Undo.');
+  if(!pending) break;
+  await ready(undo,'the Undo button',null);
+  if(!dialog.open) await window.openCopy(row(1).dataset.key);
+  for(const shown of [original,copy()]){
+   check(badge(shown).textContent==='Open' && badge(shown).classList.contains('change-open'),'Does not work shows Open.');
+   check(locked(shown),'Neither copy accepts another verdict during the save.');
+  }
+  undo().click();
+  for(const shown of [original,copy()]){
+   check(locked(shown),'Both copies stay disabled until the server confirms Undo.');
+   check(badge(shown).textContent==='Done' && !badge(shown).classList.contains('change-open'),'Undo restores Done.');
+   check(shown.querySelector('.change-closed') && shown.querySelector('[data-change-verdict="works"][aria-pressed=true]'),
+         'Undo restores the title and the Works verdict on both copies.');
+  }
+  await ready(()=>!down(original).disabled && !down(copy()).disabled,'the cancelled verdict',pending);
+ }
+ // The server refuses Undo before it returns the result of the send.
+ const post=window.fetch,hold='a'.repeat(24),result=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  if(url==='/console/studio/card' && options?.method==='POST')
+   return Response.json({hold,seconds:10},{status:202,headers:{'X-Send-Hold':'held'}});
+  if(url==='/send-hold/'+hold+'/undo') return Response.json({},{status:409});
+  if(url==='/send-hold/'+hold) return result.promise;
+  if(url==='/send-hold/'+hold+'/confirm') return Response.json({});
+  return post(url,options);
+ };
+ try{
+  down(original).click();
+  const pending=window.fixturePendingChange;
+  await ready(undo,'Undo for the late request',null);
+  undo().click();
+  for(const shown of [original,copy()])
+   check(locked(shown) && badge(shown).textContent==='Done','Undo keeps the restored verdict locked before a late reply.');
+  await ready(()=>down(original).getAttribute('aria-pressed')==='true','the repeated verdict',null);
+  for(const shown of [original,copy()])
+   check(locked(shown) && badge(shown).textContent==='Open' && down(shown).getAttribute('aria-pressed')==='true',
+         'A failed Undo restores the pending verdict and keeps both copies disabled.');
+  result.resolve(Response.json({reason:'The send failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}}));
+  await ready(()=>!down(original).disabled && !down(copy()).disabled,'the end of the failed send',pending);
+ }finally{window.fetch=post;}
+ const third=dialog.querySelector('[data-studio-change="sdlc/C3"]');
+ third.querySelector('summary').click();
+ await ready(()=>third.querySelector('[data-review-form]'),'the open form before refusal',null);
+""")
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+            result = change_review.record_verdict(page.review_list, 'C3', 'works', NOW.date(), page.production)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            self.check_studio_linked_changes(r"""
+ const copy=number=>dialog.querySelector('[data-studio-change="sdlc/C'+number+'"]');
+ const works=card=>card.querySelector('[data-change-verdict="works"]');
+ const revision=card=>JSON.parse(card.querySelector('[data-change-quick]').dataset.changeQuick).revision;
+ const stale=copy(3);
+ const post=window.fetch;
+ const form=stale.querySelector('[data-review-form]');
+ let checkedRefresh=false;
+ window.fetch=(url,options)=>{
+  if(url==='/console/studio/card' && options?.method==='POST')
+   return Promise.resolve(Response.json({reason:'The verdict changed.'},{status:400}));
+  if(new URL(url,location.href).searchParams.has('item-state')){
+   checkedRefresh=true;
+   check(!form.elements.feedback.value,'The form has no words.');
+   for(const action of ['feedback','question'])
+    check(form.querySelector('[value="'+action+'"]').disabled,action+' stays disabled during the refusal refresh.');
+  }
+  return post(url,options);
+ };
+ try{
+  stale.querySelector('[data-change-verdict="not works"]').click();
+  await ready(()=>copy(3)!==stale && copy(3)?.querySelector('[data-change-notice]').textContent==='The verdict changed.',
+              'the refreshed dialog after refusal');
+ }finally{window.fetch=post;}
+ check(checkedRefresh,'The dialog requested the item after the refusal.');
+ check(works(copy(3)).getAttribute('aria-pressed')==='true','The refreshed dialog shows the server verdict.');
+ check(dialog.querySelector('.list-changes>h3').textContent==='Changes · 2 of 5 closed','The count includes the server verdict.');
+ const oldRow=change(5),oldRevision=revision(oldRow);
+ works(copy(5)).click();
+ await ready(()=>revision(copy(5))!==oldRevision,'the saved revision in the dialog');
+ check(oldRow.isConnected && works(oldRow).disabled,'The old List row stays disabled until the refresh.');
+ const savedRevision=revision(copy(5));
+ close();
+ await ready(()=>change(5) && change(5)!==oldRow && revision(change(5))===savedRevision,'the saved List revision',null);
+ thumb(5,'not works').click();
+ await ready(()=>thumb(5,'not works').getAttribute('aria-pressed')==='true' && !thumb(5,'not works').disabled,
+             'the new verdict from the refreshed List row');
+""")
+            row = change_page.answer_row(replace(page, rows=('C5',)), 'C5')
+            self.assertEqual(change_review.current_verdict(row).words, 'not works')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_takes_a_new_verdict_after_the_list_changes_during_the_read(self) -> None:
