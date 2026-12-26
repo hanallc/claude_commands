@@ -1588,7 +1588,12 @@ class ListPageTests(ListPageFixture):
  press(1,'question','Which filters reset?');
  const note=()=>recordDetails(row(1)).querySelector('[data-closed-note]')?.textContent;
  check(note()?.startsWith('This item was closed and has an open question.'),'The press changes the note.');
+ const later=[];
+ const watch=new MutationObserver(()=>later.push(note()));
+ watch.observe(row(1),{subtree:true,childList:true,characterData:true});
  await ready(()=>row(1).dataset.replyChip==='answering','the waiting row');
+ watch.disconnect();
+ check(!later.some(text=>text?.startsWith('This item is closed.')),'The save keeps the note until the row arrives.');
  check(note()?.startsWith('This item was closed and has an open question.'),'The saved question keeps the note.');
 """)
             self.reply_to_work_question(item, "C1", "The blue filter.")

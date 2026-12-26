@@ -11590,8 +11590,8 @@ function bindLinkedChange(card,view){
   const endPending=()=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
-   updateNotes();
-   if(!saved) restoreVerdict();
+   // A saved question keeps its line until the new row arrives.
+   if(!saved){updateNotes();restoreVerdict();}
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
    action.undone=true;
