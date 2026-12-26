@@ -1081,7 +1081,7 @@ After a stop, the next item change or server start finishes the saved answer wit
 A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
 If an answer stops during an ordinary save that conflicts with it, the save finishes that answer and occurs one more time.
 `the_list.py owner-move` and a save in an open lock scope do not do this. They give a refusal, and the next try works.
-If the filing of an answered staff question meets this conflict in an open lock scope, it writes only a log line.
+If the filing of an answered staff question meets this conflict in an open lock scope, it logs the conflict and does not try again.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into
