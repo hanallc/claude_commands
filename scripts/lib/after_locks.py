@@ -4,6 +4,7 @@ Work that waits for a lock can cause a deadlock while its thread holds a lock th
 """
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from threading import local
@@ -28,8 +29,16 @@ def lock_scope() -> Generator[None]:
         yield
     finally:
         _scope.kept = None
+        interrupts: list[KeyboardInterrupt | SystemExit] = []
         for action in kept:
-            _ = action()
+            try:
+                _ = action()
+            except Exception as error:
+                print(f"Action after locks failed: {type(error).__name__}: {error}", file=sys.stderr)
+            except (KeyboardInterrupt, SystemExit) as interrupt:
+                interrupts.append(interrupt)
+        if interrupts:
+            raise interrupts[0]
 
 
 def run_after_locks(action: Callable[[], object]) -> None:

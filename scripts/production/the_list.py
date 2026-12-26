@@ -560,7 +560,17 @@ def _close_changes(store: record_store.NumberedRecords, before: ListItem, after:
     return after
 
 
-def _close_answered_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem) -> ListItem:
+def _answer_author(record: update_registration.QuestionRecord) -> str:
+    from scripts.review_links import review_events
+
+    recorder = list_records.shown_source(record.item.get("closed_by", ""))
+    if record.closing_action == "answer" and recorder and recorder != list_exchange.Nate.USER:
+        return review_events.RECORDED_ANSWER_PREFIX + staff.snapshot().page_name(recorder)
+    return list_exchange.Nate.USER.value
+
+
+def _close_answered_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem,
+                            author: str = list_exchange.Nate.USER.value) -> ListItem:
     """Give Works only when an answer of nate closes the question. A withdrawn question leaves its changes open."""
     origin = after.native_question
     native = tuple(exchange for exchange in displayed_exchanges(after)
@@ -569,7 +579,7 @@ def _close_answered_changes(store: record_store.NumberedRecords, before: ListIte
     if (prompt is None or prompt.answerer != list_exchange.Nate.USER
             or not isinstance(prompt.answer, list_exchange.ExchangeAnswer)):
         return after
-    return _close_changes(store, before, after, list_exchange.Nate.USER.value)
+    return _close_changes(store, before, after, author)
 
 
 def open_question_ids(item: ListItem) -> frozenset[str]:
@@ -597,6 +607,7 @@ def save_message(
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
     locked_store: _LockedListStore | None = None, source_slot: str = "", review_unavailable: str = "",
     supersedes: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
+    answer_author: str = list_exchange.Nate.USER.value,
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     targets = supersedes or frozenset()
@@ -686,7 +697,7 @@ def save_message(
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
                     changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
         changed = _work_change(store, item, changed, moment, log_source or str(sender))
-        changed = _close_answered_changes(store, item, changed)
+        changed = _close_answered_changes(store, item, changed, answer_author)
         try:
             _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
@@ -5290,14 +5301,14 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
                                  action=list_exchange.ConversationAction.ANSWER, words=record.answer_words,
                                  reply_to=item.conversation.first, request=f"answer/{item.id}",
-                                 locked_store=locked)
+                                 locked_store=locked, answer_author=_answer_author(record))
             if saved is None:
                 raise ListError("Cannot save the answer.")
             item = saved.item
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             with _question_locks(record.path, open_question_ids(item), wait=False):
                 closed = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-                closed = (_close_changes(store, item, closed, list_exchange.Nate.USER.value)
+                closed = (_close_changes(store, item, closed, _answer_author(record))
                           if record.closing_action == "answer" else _close_answered_changes(store, item, closed))
                 _save(store, replace(closed, question_registration=update_registration.question_metadata(record)))
             return

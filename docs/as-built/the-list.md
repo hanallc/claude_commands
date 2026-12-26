@@ -409,10 +409,14 @@ An open question can still receive its reply after either verdict.
 **Works** closes the change and keeps the List item in its current state.
 A close command and an answer of nate that closes a question save **Works** on each linked change without a verdict.
 A withdrawn question gives no verdict, so its changes still ask for a check.
-When the item holds its changes, the verdicts are in the same write as the close.
-The cleanup of the check and the scratch folders starts after the writer releases its locks.
-The log of that change names nate for a close in the Studio and for his answer to a question, or else the agent that closed the item.
-If the List cannot save the verdict of one change, the close still occurs and prints a warning with the cause.
+When the item holds its changes, the List saves the verdicts and the close in one write.
+For change tables, the List checks that the item is still closed before it saves the verdicts.
+The change log shows `nate` for a Studio close or a page answer.
+When an agent records his answer in a session, the log shows `nate, recorded by <agent name>`.
+When an agent closes an item directly, the log shows the agent name.
+The writer releases the locks in the outermost scope before it clears checks and scratch folders.
+If one verdict or cleanup fails, the List reports the cause and continues with the next change.
+The item stays closed.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The List shows a failed standalone Review verdict as an open change.
 A verdict preserves the linked change's image and other row fields.

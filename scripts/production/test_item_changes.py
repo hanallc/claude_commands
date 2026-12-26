@@ -5,11 +5,12 @@ import gc
 import json
 import os
 import shutil
+import sys
 import weakref
 import zlib
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
@@ -22,7 +23,7 @@ from unittest import mock
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.lib import conf, file_lock, urgency
+from scripts.lib import after_locks, conf, file_lock, urgency
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
@@ -37,6 +38,78 @@ from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, Li
 
 
 type HeldChange = tuple[str, dict[str, str]] | item_changes.NoChangeHolder
+
+
+def registered_question() -> update_registration.QuestionRecord:
+    members = staff.snapshot()
+    record = update_registration.QuestionRecord(the_list.allocate_question(OWNER.id, members), MORTY.id, OWNER.id,
+        update_registration.OutstandingItem(since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
+                                            asked_by=OWNER.id, question="Which switch?", review_id="Q1"), "open")
+    answer_sources.create_question(record, members)
+    return record
+
+
+class TableCloseTests(ListPageFixture):
+    path: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.path = review.list_file(OWNER.name)
+        self.path.parent.mkdir(exist_ok=True)
+        _ = self.enterContext(patch.object(change_routing.StaffRouting, "production", return_value=self.root))
+        _ = self.enterContext(patch.object(review, "end_row_scratch", return_value=[]))
+
+    def link_rows(self, item: records.ListItem, *numbers: str) -> None:
+        _ = self.path.write_text(table(*(row(number, item) for number in numbers)))
+        _ = the_list.link(MORTY.id, item.id, [f"{OWNER.name}/{number}" for number in numbers], source=OWNER.name)
+
+    def test_answer_by_key_records_the_session_on_the_table(self) -> None:
+        record = registered_question()
+        self.link_rows(records.load_question_item(record.path), "C1")
+        argv = ["update_registration.py", "answer", "--production", MORTY.id, "--key", update_registration.open_item_key(record)]
+        with (patch.object(sys, "argv", argv), patch.object(staff, "caller_identity", return_value=OWNER.current_session),
+              redirect_stdout(StringIO()) as output):
+            result = update_registration.main()
+        self.assertEqual(result, 0, output.getvalue())
+        self.assertIs(records.load_question_item(record.path).state, records.ItemState.CLOSED)
+        saved, = review.review_snapshot(self.path).reviewed
+        event, = review_events.decode(saved["Review log"])
+        self.assertEqual((saved["Verdict"], event.who, event.words), ("works", f"nate, recorded by {OWNER.name}", "works"))
+
+    def test_a_bad_table_row_does_not_stop_the_next_verdict(self) -> None:
+        item = self.add("Check both switches")
+        self.link_rows(item, "C1", "C2")
+        resolve = review.resolve_row
+
+        def read_row(number: str, *, review_list: Path) -> review.ReviewRowTarget:
+            if number == "C1":
+                raise KeyError("old column")
+            return resolve(number, review_list=review_list)
+
+        with patch.object(review, "resolve_row", read_row), redirect_stderr(StringIO()) as error:
+            closed = the_list.close(MORTY.id, item.id, "Done.", source=OWNER.name)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertIn(f"{KEY}: KeyError: 'old column'", error.getvalue())
+        saved, = review.review_snapshot(self.path).reviewed
+        self.assertEqual((saved["#"], saved["Verdict"]), ("C2", "works"))
+
+    def test_the_table_checks_the_saved_close_again(self) -> None:
+        for reason in ("reopened", "unreadable"):
+            with self.subTest(reason=reason), redirect_stderr(StringIO()) as error:
+                item = self.add("Check the switch")
+                self.link_rows(item, "C" + item.id[1:])
+                with ExitStack() as locks, after_locks.lock_scope():
+                    closed = the_list.close(MORTY.id, item.id, "Done.", source=OWNER.name)
+                    if reason == "reopened":
+                        _ = the_list.reopen(MORTY.id, item.id, source=OWNER.name)
+                    else:
+                        _ = locks.enter_context(patch.object(records, "load", side_effect=OSError("read failed")))
+                self.assertIs(closed.state, records.ItemState.CLOSED)
+                warning = f"{item.id}: cannot read the item to save Works for its changes: read failed"
+                expected = [] if reason == "reopened" else [warning]
+                self.assertEqual(error.getvalue().splitlines(), expected)
+                self.assertEqual([entry["#"] for entry in review.pending(self.path)], ["C" + item.id[1:]])
 
 
 class ItemWrites(ListPageFixture):
@@ -1085,6 +1158,33 @@ class ItemWrites(ListPageFixture):
         item_changes.drop_index()
         return delivery
 
+    def test_a_repeated_close_leaves_changes_added_after_reopening(self) -> None:
+        notice = the_list.PageItemNotice("request", "The item was removed.", "remove")
+
+        def remove() -> records.ListItem:
+            return the_list.close(MORTY.id, self.identity, "Removed by nate.", source=records.PAGE_SOURCE, notice=notice)
+
+        with self.cleanup_without_locks():
+            _ = remove()
+        _ = the_list.reopen(MORTY.id, self.identity, source=OWNER.name)
+        native = self.native()
+        reopened = self.saved()
+        self.assertEqual(remove(), reopened)
+        self.assertFalse(item_changes.cells(self.saved(), native).get("Verdict"))
+
+    def test_a_failed_action_keeps_the_close_and_runs_the_cleanup(self) -> None:
+        native = self.native()
+
+        def fail() -> None:
+            raise TypeError("bad value")
+
+        with self.cleanup_without_locks(), redirect_stderr(StringIO()) as error, after_locks.lock_scope():
+            after_locks.run_after_locks(fail)
+            closed = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        self.assertIn("TypeError: bad value", error.getvalue())
+
     def test_a_close_that_stops_after_its_write_has_each_verdict(self) -> None:
         """A stop between the close and the verdicts left a Closed item with an open change (List 6486)."""
         native = self.native()
@@ -1352,21 +1452,18 @@ class ItemWrites(ListPageFixture):
         self.assertFalse(item_changes.cells(saved, native).get("Verdict"))
         self.assertEqual(json.loads(delivery.read_text())["validation"]["attempt"], SLOT)
 
-    def assert_works_at_close(self, native: str, delivery: Path) -> None:
+    def assert_works_at_close(self, native: str, delivery: Path, who: str = "nate") -> None:
         saved = self.saved()
         self.assertIs(saved.state, records.ItemState.CLOSED)
         cells = item_changes.cells(saved, native)
         self.assertEqual(cells.get("Verdict"), "works")
-        self.assertEqual(review_events.decode(cells["Review log"])[-1].who, "nate")
+        event = review_events.decode(cells["Review log"])[-1]
+        self.assertEqual((event.who, event.words), (who, "works"))
         self.assertEqual(json.loads(delivery.read_text()), {"validation": None, "completed_validation": SLOT})
 
     def open_staff_question(self) -> tuple[update_registration.QuestionRecord, str, Path]:
         """Save a question on its List item. Link one Change with an open check."""
-        members = staff.snapshot()
-        record = update_registration.QuestionRecord(the_list.allocate_question(OWNER.id, members), MORTY.id, OWNER.id,
-            update_registration.OutstandingItem(since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
-                                                asked_by=OWNER.id, question="Which switch?", review_id="Q1"), "open")
-        answer_sources.create_question(record, members)
+        record = registered_question()
         self.identity = record.path.stem
         native = self.native()
         return record, native, self.open_check(native)
@@ -1382,10 +1479,15 @@ class ItemWrites(ListPageFixture):
         self.assert_works_at_close(native, delivery)
 
     def test_answer_words_in_a_closed_registration_give_works(self) -> None:
-        record, native, delivery = self.open_staff_question()
-        with self.cleanup_without_locks():
-            the_list.save_question_registration(replace(record, status="closed", answer_words="The blue switch."))
-        self.assert_works_at_close(native, delivery)
+        for recorder, who in (("", "nate"), ("nate", "nate"), (OWNER.id, f"nate, recorded by {OWNER.name}")):
+            with self.subTest(recorder=recorder):
+                record, native, delivery = self.open_staff_question()
+                if recorder:
+                    record.item["closed_by"] = recorder
+                with self.cleanup_without_locks():
+                    the_list.save_question_registration(replace(record, status="closed", answer_words="The blue switch.",
+                                                                closing_action="answer" if recorder else None))
+                self.assert_works_at_close(native, delivery, who)
 
     def test_an_answer_in_a_session_gives_works_and_a_withdrawal_gives_no_verdict(self) -> None:
         scope = update_registration.ProducerQuestions(MORTY)
@@ -1397,7 +1499,7 @@ class ItemWrites(ListPageFixture):
                     _ = update_registration.write_selected_item(record, scope, action, lambda item, moment: None,
                                                                 close=True, closed_by=OWNER.name, protect_followup=True)
                 if action == "answer":
-                    self.assert_works_at_close(native, delivery)
+                    self.assert_works_at_close(native, delivery, f"nate, recorded by {OWNER.name}")
                 else:
                     self.assert_no_verdict_at_close(native, delivery)
 

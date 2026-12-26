@@ -5486,7 +5486,8 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
             if _linked_words(event) == verdict:
                 return
             break
-        if event.words == verdict and (event.who == 'nate' or item_changes.moved()) and not event.feedback_request_id:
+        if (event.words == verdict and not event.feedback_request_id
+                and (event.who == "nate" or event.recorded_for_nate() or item_changes.moved())):
             events[index] = replace(event, feedback_request_id=marker)
             cells['Review log'] = _cell(review_events.encode(tuple(events)))
             return
@@ -6527,7 +6528,7 @@ def _review_move_has_answer(cells: Mapping[str, str]) -> bool:
     for event in review_events.decode(_plain(cells.get("Review log", ""))):
         if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
             return True
-        if event.who.casefold() == "nate" and (
+        if (event.who.casefold() == "nate" or event.recorded_for_nate()) and (
                 event.words.casefold().startswith(("answer:", "feedback:", "not works", "not fixed"))
                 or lands(event.words)):
             return True
@@ -7234,8 +7235,8 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                         write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
             for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
                 _print_warning(warning)
-        except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:
-            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {error}")
+        except Exception as error:
+            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {type(error).__name__}: {error}")
 
 
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
