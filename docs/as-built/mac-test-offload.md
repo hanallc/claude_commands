@@ -487,7 +487,14 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
 A GitHub job on the Mac does not restart that time.
+If the Mac state is unreadable, the watch starts the 600 seconds again for an unsent message.
+The same rule applies if the Mac does not answer and no step has waited for `alert_seconds`.
+The count starts at the first good reading that shows an idle Mac with steps past that limit.
+The watch keeps the start time and delivery mark of a sent message.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
+The machine watch counts the block notice time from the later of the block start and the idle start.
+While a step waits, each GitHub job reading, missed answer or unreadable Mac state restarts the count for this block.
+The watch sends the block message only to receivers who did not get it before.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
 With `enabled.mac=off`, only alert 76 can send a message about the Mac.
 Alert 76 sends a session message to the `machine-outage-alerts` duty holder.
