@@ -706,7 +706,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     modified = file.stat().st_mtime_ns
                     _ = file.write_text("the  fix")
                     os.utime(file, ns=(modified, modified))
-                    os.utime(sent, ns=(modified, modified))
+                    # Set the list time before the fix, also on a file system with coarse times.
+                    os.utime(sent, ns=(modified - 1, modified - 1))
                 elif case == "deleted":
                     file.unlink()
                 elif case == "live":

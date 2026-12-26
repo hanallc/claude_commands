@@ -101,7 +101,8 @@ Before it removes the checkout, it checks these conditions.
   The output must belong to the checkout. If the record names the output of another worktree, a lint copy in it keeps the checkout.
   With `sent.json`, the command checks new files and changes in size, modification time or mode.
   It also checks each file whose change time is later than the list. A fix cannot set that time back.
-  With only an owner record, no fix could start. Without either record, the command checks every file.
+  With only an owner record, no fix started, or the lint run already began to delete the copy.
+  Without either record, the command checks every file.
   The checkout or its HEAD history must contain the same file content at the same path.
   A link must match the checkout link. Other special files keep the copy.
   If a fix deleted a file, the checkout must also lack that path.
