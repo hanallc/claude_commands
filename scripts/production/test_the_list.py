@@ -5320,6 +5320,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         _ = the_list.update(keeper, item.id, {"producer": BOB.id}, source="morty")
                     self.assertEqual(self.command("top-priority"), (0, expected, ""))
 
+            plan = self.add("Prepare the release", changes={"producer": OTHER.id, "item_type": ItemType.PLAN,
+                "state": ItemState.QUEUED, "eta": date(2026, 11, 20)})
+            _ = self.add("Check the release", changes={"producer": OTHER.id, "part_of": plan.number,
+                "state": ItemState.WORKING})
+            for model, arguments, state in (
+                (list_settings.Model.NEW, ("--id", plan.id, *words), "Working"),
+                (list_settings.Model.NEW, (), "Working"),
+                (list_settings.Model.OLD, (), "Queued"),
+            ):
+                with self.subTest(model=model, arguments=arguments):
+                    list_settings.write_model(list_records.folder(MORTY.id), model)
+                    summary = (f"{plan.id} Prepare the release\nState: {state}\nETA: 2026-11-20\n"
+                               "Owner: show\nLatest status: —\n")
+                    self.assertEqual(self.command("top-priority", *arguments), (0, summary, ""))
+
     def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
         second = self.add("Second item", changes={"producer": OTHER.id})

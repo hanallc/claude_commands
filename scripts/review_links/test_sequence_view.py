@@ -152,6 +152,56 @@ class SequenceViewTests(ListPageFixture):
 
         self.assertNotEqual(opened_plan(1103), opened_plan(1104))
 
+    def cold_projection_reader(self) -> Callable[..., object]:
+        _ = the_list.refresh_list_projections()
+        for name in ("_decoded_projections", "_after_indexes"):
+            cast(dict[object, object], getattr(the_list, name)).clear()
+        cast(dict[object, object], getattr(list_page, "_published_links")).clear()
+        return cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+
+    def test_sequence_plan_card_tracks_member_state(self) -> None:
+        state = list_records.ItemState
+        model = list_settings.Model
+        plan = self.add("Prepare the release", state.QUEUED, item_type=list_records.ItemType.PLAN)
+        member = self.add("Check the release", state.QUEUED)
+        later = self.add("Publish the notes", state.QUEUED)
+        outside = self.add("Review another release")
+        self.add_after(later, plan.number)
+        later = list_records.load(MORTY.id, later.id)
+        folder = list_records.list_folder_identity(MORTY.id)
+        saved = list_records.load(MORTY.id, plan.id)
+        versions: dict[tuple[str, list_records.ItemState], str] = {}
+        for member_state, mode, expected, completed in (
+            (state.QUEUED, model.NEW, "Queued", False),
+            (state.WORKING, model.NEW, "Working", False),
+            (state.WORKING, model.OLD, "Queued", False),
+            (state.DELIVERED, model.NEW, "Delivered", True),
+        ):
+            if member.part_of != plan.number or member.state is not member_state:
+                member = the_list.update(MORTY.id, member.id, {"part_of": plan.number, "state": member_state}, source="morty")
+            records = [list_page.ListRecord(MORTY.id, item) for item in (plan, member, later, outside)]
+            page = list_page.ListLinks.of_records(records)[folder]
+            read = self.cold_projection_reader()
+            with patch.object(the_list, "_read_list_projection", side_effect=read) as reads:
+                detail = list_page.ListLinks.loaded(MORTY.id).group(later, NOW, model=mode)
+            self.assertNotIn(outside.id, {cast(Path, call.args[1]).stem for call in reads.call_args_list})
+            for path, entry, group in (("page", records[0], page.group(plan, NOW, model=mode)),
+                                       ("detail", records[2], detail)):
+                with self.subTest(path=path, model=mode, member=member_state):
+                    section = sequence_section(list_page.sequence_html(
+                        entry, group, staff.snapshot(), "secret", model=mode, definition=workflow.FIXED))
+                    card, following = section.findall(".//ol[@class='sequence-line']/li/ol/li")
+                    self.assertEqual(card.get("data-state"), expected)
+                    self.assertEqual(card.findtext("div/span[@class='sequence-state']/span"), expected)
+                    self.assertEqual(following.get("data-state"), "Queued")
+                    self.assertEqual(len(section.findall(".//li[@data-completed]")), int(completed))
+                    self.assertEqual(group.waits[later.number], () if completed else (plan.number,))
+                    if mode is model.NEW:
+                        versions[path, member_state] = group.version
+            self.assertEqual(list_records.load(MORTY.id, plan.id), saved)
+        for path in ("page", "detail"):
+            self.assertNotEqual(versions[path, state.QUEUED], versions[path, state.WORKING])
+
     def test_sequence_heading_counts_all_items_of_the_plan(self) -> None:
         plan = self.add("Plan the checks", number=1, item_type=list_records.ItemType.PLAN)
         first = self.add("Check the first item", number=2)
@@ -191,11 +241,7 @@ class SequenceViewTests(ListPageFixture):
         page_links = list_page.ListLinks.of_records(records)[folder]
         self.assertEqual([page_links.plan_count(entry.item) for entry in records],
                          ["", "1 of 3 closed", "1 of 3 closed", "1 of 3 closed", ""])
-        _ = the_list.refresh_list_projections()
-        for name in ("_decoded_projections", "_after_indexes"):
-            cast(dict[object, object], getattr(the_list, name)).clear()
-        cast(dict[object, object], getattr(list_page, "_published_links")).clear()
-        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        read = self.cold_projection_reader()
         with patch.object(the_list, "_read_list_projection", side_effect=read) as reads:
             self.assertEqual(shown(first.number), after[first.number])
         self.assertEqual({cast(Path, call.args[1]).stem for call in reads.call_args_list}, {first.id, second.id})

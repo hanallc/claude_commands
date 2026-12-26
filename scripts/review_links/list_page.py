@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.message import review_hold, send as message_send
 from scripts.production.readiness import Ready, item_names
-from scripts.production import followers, investigation, issues, list_destination
+from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
@@ -2855,9 +2855,9 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    done_plans: Callable[[], frozenset[int]] = frozenset
+    plan_done: Callable[[list_records.ListItem | list_records.ListSummary], bool] = lambda plan: False
     closed_imports: Collection[int] = ()
-    plan_counts: Mapping[int, str] = field(default_factory=dict[int, str])
+    plans: plan_state.PlanIndex = field(default_factory=plan_state.PlanIndex)
     _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
         default_factory=dict, init=False)
 
@@ -2876,7 +2876,7 @@ class ListLinks:
 
     def plan_count(self, item: list_records.ListItem | list_records.ListSummary) -> str:
         """Give the closed count of the Plan that has this item."""
-        return self.plan_counts.get(item.part_of, "") if isinstance(item.part_of, int) else ""
+        return self.plans.closed_counts.get(item.part_of, "") if isinstance(item.part_of, int) else ""
 
     def sequence_version(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
                          model: list_settings.Model) -> str:
@@ -2895,6 +2895,10 @@ class ListLinks:
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
+        if model is list_settings.Model.NEW:
+            for number, found in items.items():
+                if list_records.item_type(found) is list_records.ItemType.PLAN:
+                    items[number] = replace(found, state=self.plans.state(found, self.read))
         checks = {number: check_row_html(found, today, parked=the_list.parking_active(found.parked_until, today))
                   for number, found in items.items() if state_pill_hidden(found)}
         holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until) for unlink in held)
@@ -2917,19 +2921,22 @@ class ListLinks:
             folder = list_records.list_folder_identity(entry.keeper)
             folders.setdefault(folder, {})[entry.item.number] = entry.item
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
-        return {folder: ListLinks(the_list.SequenceLinkIndex(
-                    link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags), cache(partial(followers.done_plans, items)),
-                    plan_counts=plan_state.closed_counts(items.values()))
-                for folder, items in folders.items()}
+        links: dict[Path, ListLinks] = {}
+        for folder, items in folders.items():
+            sequence = the_list.SequenceLinkIndex(
+                link for item in items.values() for link in the_list.SequenceLink.of(item))
+            index = the_list.ListProjectionLinks(items, sequence, sources[folder],
+                frozenset(tag.text for item in items.values() for tag in item.tags), plan_state.PlanIndex(items.values()))
+            held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
+            links[folder] = ListLinks.projected(index, held)
+        return links
 
     @staticmethod
     def projected(index: the_list.ListProjectionLinks, held_unlinks: tuple[HeldSequenceUnlink, ...],
                   closed_imports: Collection[int] = ()) -> ListLinks:
         # Only the new model counts the Plans.
         return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
-                         lambda: index.done_plans, closed_imports, index.plan_counts)
+                         lambda plan: plan.number in index.done_plans, closed_imports, index.plans)
 
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
@@ -2944,7 +2951,15 @@ class ListLinks:
             if version is not None:
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks.projected(index, held_unlinks)
+
+        @cache
+        def read(number: int) -> list_records.ListItem | list_records.ListSummary | None:
+            return index.references.get(number)
+
+        def plan_done(plan: list_records.ListItem | list_records.ListSummary) -> bool:
+            return index.plans.state(plan, read) in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)
+
+        return ListLinks(index.sequence, read, index.sources, held_unlinks, index.tags, plan_done, plans=index.plans)
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -2963,7 +2978,7 @@ def waiting_befores(item: list_records.ListItem | list_records.ListSummary, link
         if before is None:
             return False
         if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
-            return number in links.done_plans()
+            return links.plan_done(before)
         return the_list.before_done(before)
 
     return tuple(number for number in the_list.after_numbers(item) if not done(number))

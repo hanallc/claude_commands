@@ -227,7 +227,8 @@ A failed follower edit does not stop the List from checking the other followers.
 
 When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
 For an item of a Plan, the heading also gives the closed count, for example “14 of 31 closed”. It counts all items of the Plan, also those outside the Sequence.
-`plan_state.closed_counts` makes the count from the List index. An item detail reads only the items that it shows.
+`plan_state.PlanIndex` collects member numbers and closed counts in one pass over the List index.
+In the new model, an item detail also reads the members of each Plan in the Sequence.
 The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
 A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
 
@@ -237,6 +238,9 @@ The first incomplete step shows “now”. Later completed steps stay in place.
 Press the stack to show or hide its steps. It opens automatically if it contains the current item.
 
 Each card shows the item number, owner, title, state badges and type icon when available.
+In the new model, the Plan card uses the state that `plan_state.counted` calculates for the row.
+That state sets the badge and color and determines whether the Plan completes its part of the step.
+In the old model, the card uses the saved state.
 An active card shows its ETA or “No ETA yet”. Each time includes the zone.
 The current item keeps its start delay control when it has an After link and remains open.
 Other cards show their delays, waits and checks when applicable.
@@ -878,6 +882,7 @@ With the new model, assigned New Bugs, Enhancements, Features, Investigations an
 Queued items of these types show **Work on now**.
 **Add to queue** puts the item last.
 **Make top priority** starts the same items as **Work on now** before it moves the flag.
+In the new model, `the_list.py top-priority` uses the calculated Plan state for its Closed check and its output.
 A refused start keeps the old flag. A failed flag save leaves the item Working.
 A retry of the same request reuses the start notice. The producer receives any words in the text box.
 A New item with a design choice shows **Mockup first** and **No mockup** above the text box.

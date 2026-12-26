@@ -3491,6 +3491,7 @@ The row, the top-priority band, and the Org chart show `No ETA yet` for Working 
 A Paused item shows a dash in each of these places.
 
 [List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In the new model, the Plan card uses the same calculated state as the row for its badge, color and completed step.
 In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
 The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
@@ -3524,6 +3525,7 @@ A change saves through `start-delay`.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
+A change in the calculated state of a Plan changes the Sequence version even when only a member outside the Sequence changes.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -4604,6 +4606,7 @@ If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
 The Bash command saves nate's words in the item log.
+In the new model, `the_list.py top-priority` shows the same calculated Plan state as the row.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.

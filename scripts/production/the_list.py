@@ -9164,7 +9164,7 @@ class ListProjectionLinks:
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
-    plan_counts: Mapping[int, str]
+    plans: plan_state.PlanIndex
 
     @cached_property
     def done_plans(self) -> frozenset[int]:
@@ -9175,7 +9175,7 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags),
-                               plan_state.closed_counts(row.summary for row in rows))
+                               plan_state.PlanIndex(row.summary for row in rows))
 
 
 class _FolderReferences(Mapping[int, ListItem | ListSummary]):
@@ -9218,7 +9218,7 @@ def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks,
     rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
     sequence, sources = _folder_sequence_links(rows)
     links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
-                                frozenset(tag for row in rows for tag in row.tags), plan_state.closed_counts(rows))
+                                frozenset(tag for row in rows for tag in row.tags), plan_state.PlanIndex(rows))
     return links, version if rows and version == list_link_version(folder) else None
 
 
@@ -15922,6 +15922,13 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         console_text.clear_refusal(key)
 
 
+def _top_priority_item(keeper: staff.StaffId, item: ListItem) -> ListItem:
+    if item_type(item) is ItemType.PLAN and _new_model(keeper):
+        links, _ = folder_projection_links(keeper)
+        return replace(item, state=links.plans.state(item, links.references.get))
+    return item
+
+
 def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
     owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
     status = " ".join(item.latest_status.splitlines()) or "—"
@@ -15955,7 +15962,7 @@ def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem
         except (OSError, ValueError, RecursionError):
             continue
         if item.producer == producer:
-            return item
+            return _top_priority_item(keeper, item)
         if isinstance(first, _NoReadableTopPriorityItem):
             first = item
     return first
@@ -16366,7 +16373,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                                             assigned_to=assigned_to, origin=PageNoticeOrigin.CLI)
                 if not saved.notice.can_deliver():
                     raise ListError(f"{identity}: the top priority change did not save")
-                _print_top_priority(list_records.load(keeper, identity), record)
+                _print_top_priority(_top_priority_item(keeper, list_records.load(keeper, identity)), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only the List producer can run {name}")
