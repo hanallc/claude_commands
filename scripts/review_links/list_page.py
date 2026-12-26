@@ -376,7 +376,10 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
     membership = conversation_membership(item)
-    if membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
+    if item.state is list_records.ItemState.WORKING and membership is list_exchange.ConversationMembership.CLOSED:
+        question_state = list_records.NoQuestionItem.ORDINARY
+        agent_question = False
+    elif membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
         # nate read the answer, so the item shows its own state.
         question_state = list_records.NoQuestionItem.ORDINARY
     elif membership is not None:
