@@ -11703,15 +11703,16 @@ function bindLinkedChange(card,view){
   // Only an unconfirmed save or Undo uses this callback. Undo belongs to the original card.
   const showNotice=reason=>reviewUnprovedReason(reason) ? reportFailure(reason) : showActionFailure(notice,reason);
   const thumbDown=control?.dataset.changeVerdict==='not works';
-  const usesItemWords=thumbDown || (data.has('feedback_retry') && data.get('outcome')==='not works');
+  const retrying=data.has('feedback_retry');
   const feedback=thumbDown && recordDetails(item).querySelector('[data-feedback-form]');
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
-  const draft=usesItemWords ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
+  const draft=thumbDown ? undefined :
+   retrying || form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const itemKey=item.dataset.key;
   const action={itemKey,outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const shownReplies=answerRequest(itemKey,item);
-  action.sendsFeedback=action.outcome==='feedback' && !data.has('feedback_retry');
+  action.sendsFeedback=action.outcome==='feedback' && !retrying;
   const updateNotes=()=>{if(action.outcome==='question') showClosedNotes(item);};
   let refresh=false,saved=false;
   const showAll=(stored=true)=>{
@@ -11754,7 +11755,7 @@ function bindLinkedChange(card,view){
    url:studioCardPath,form,hold,button,saveOnly:!button,
    filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.'+
     (action.outcome==='feedback' ? ' The change comes back to you with their answer.' : ''),
-   confirmItemWords:usesItemWords ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
+   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
    keepFeedbackRetry:data=>{failure.retry=data;},
    sending:showAll,
    confirmedSave:result=>{
@@ -11772,7 +11773,17 @@ function bindLinkedChange(card,view){
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{
     refresh=true;
-    action.repairSaved=action.outcome==='not works' && !data.has('feedback_retry');
+    if(saved){
+     // Retry sent the original words. Show the current draft in each open form.
+     const record=reviewDrafts.get(key);
+     for(const shown of changeCards(key)){
+      const current=shown.querySelector('[data-review-form]');
+      if(record && current && reviewFormEdits.get(current)!==record.edit) showReturnedReview(current,record);
+      showActionFailure(shown.querySelector('[data-change-notice]'),reason);
+     }
+     return;
+    }
+    action.repairSaved=action.outcome==='not works';
     reportFailure(reason);
    },
    displayFailed:()=>showActionFailure(notice,'Saved; the change could not refresh.'),
@@ -11785,7 +11796,7 @@ function bindLinkedChange(card,view){
     saving--;
     endPending(saved || (action.sendsFeedback && result?.words_saved===true));
     // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
-    const newVerdict=saved && action.before.pressed!==action.outcome;
+    const newVerdict=saved && !retrying && action.before.pressed!==action.outcome;
     if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){
      const form=setChangeSaving(shown,false);
      form.syncSendLabels?.();
@@ -16461,6 +16472,12 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  activeDialogCard=card;
  listOverlay.hidden=false;
  listOverlay.replaceChildren(...nodes);
+ for(const change of listOverlay.querySelectorAll('[data-studio-change]')){
+  const key=change.dataset.studioChange,failure=changeFailures.get(key);
+  linkedChangeLoads.get(change)?.showFailure(failure);
+  if(failure && change.dataset.changeSaving && !pendingChangeVerdicts.has(key))
+   setChangeSaving(change,false).syncSendLabels?.();
+ }
  markSavedAnswers([card.item]);
  drawItemDraft(card.item);
  listOverlay.scrollTop=scrollTop;

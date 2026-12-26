@@ -4331,25 +4331,95 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_change_retry_keeps_newer_words_from_the_window(self) -> None:
+        target = self.add("Check the window", list_records.ItemState.DELIVERED, owner=OTHER.id)
+        _ = self.add("Cover the editor")
+        finish = "answer.finish(result,saved || result?.words_saved===true);"
+        script = self.script_with_open_copy().replace(
+            finish, finish + "if(data.has('feedback_retry')) window.retryFinished();", 1)
+        with patch.object(list_page, "SCRIPT", script), self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await openChange(4);
+ const first='Keep the width.',newer='Change the height.',reason='Delivery failed: No recipient.';
+ const card=item=>item.querySelector('[data-studio-change="sdlc/C4"]');
+ const notice=item=>card(item).querySelector('[data-change-notice]');
+ const box=item=>card(item).querySelector('[data-review-form]').elements.feedback;
+ const retry=item=>card(item).querySelector('[data-review-feedback-retry]');
+ const edit=(item,text)=>{
+  box(item).value=text;
+  box(item).dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const openCopy=async()=>{
+  await window.openCopy(row(1).dataset.key);
+  const item=await readyLinkedItem();
+  const details=card(item).querySelector('details');
+  if(!details.open) details.querySelector('summary').click();
+  await ready(()=>card(item).querySelector('[data-review-form]'),'the window form',null);
+  return item;
+ };
+ const post=window.fetch,delivery=Promise.withResolvers(),other=Promise.withResolvers(),done=Promise.withResolvers();
+ const retries=[];
+ window.retryFinished=done.resolve;
+ window.fetch=(url,options)=>{
+  if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+  const data=new URLSearchParams(options.body);
+  if(data.get('row')==='sdlc/C5') return other.promise;
+  if(!data.has('feedback_retry')) return delivery.promise;
+  retries.push(data.get('feedback'));
+  return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,action_feedback:true}));
+ };
+ try{
+  const copy=await openCopy();
+  thumb(5,'works').click();
+  const finished=ready(()=>true,'the save of C5');
+  edit(copy,first);
+  card(copy).querySelector('button[value="feedback"]').click();
+  copy.querySelector('[data-edit-description]').click();
+  await window.openCopy(row(2).dataset.key);
+  check(!copy.isConnected,'The second item covers the editor.');
+  delivery.resolve(Response.json({action_feedback:true,words_saved:true,send_failure:reason}));
+  await ready(()=>retry(row(1)) && !change(4).dataset.changeSaving,'Retry in the List',null);
+  close();
+  check(copy.isConnected && notice(copy).textContent===reason && retry(copy) && !card(copy).dataset.changeSaving,
+        'The restored editor shows the failure and lets the user retry.');
+  edit(copy,newer);
+  close();
+  retry(row(1)).click();
+  await done.promise;
+  check(retries.length===1 && retries[0]===first,'Retry sends the original words once.');
+  check(box(row(1)).value===newer,'The List box shows the newer words.');
+  check(notice(row(1)).textContent==='Sent the original words. Your new words are in the box.',
+        'The List shows the result of Retry.');
+  const reopened=await openCopy();
+  check(box(reopened).value===newer,'The draft keeps the newer words.');
+  check(notice(reopened).hidden && !retry(reopened),'The new card has no Retry result.');
+  close();
+  other.resolve(Response.json({answer:'works',words_saved:true}));
+  await finished;
+ }finally{window.fetch=post;delete window.retryFinished;}
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_change_failure_survives_another_verdict(self) -> None:
         with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
               self.studio_linked_changes_fixture()):
-            for action, first, refused, retry in (
-                ("not works", "A", False, True),
-                ("not works", "B", False, True),
-                ("feedback", "A", False, True),
-                ("feedback", "B", False, True),
-                ("feedback", "A", True, True),
-                ("not works", "A", False, False),
+            for action, first, refused in (
+                ("not works", "A", False),
+                ("not works", "B", False),
+                ("not works", "A", True),
+                ("feedback", "A", False),
+                ("feedback", "B", False),
+                ("feedback", "A", True),
             ):
-                with self.subTest(action=action, first=first, refused=refused, retry=retry):
+                with self.subTest(action=action, first=first, refused=refused):
                     self.reload_studio()
                     self.check_studio_linked_changes(r"""
- const [action,first,refused,retry]=__CASE__;
+ const [action,first,refused]=__CASE__,retry=action==='feedback';
  await window.openCopy(row(1).dataset.key);
  const copy=await readyLinkedItem();
  const card=n=>copy.querySelector('[data-studio-change="sdlc/C'+n+'"]');
- const original=card(4),words='Keep the width.',reason='Delivery failed.';
+ const original=card(4),words='Keep the width.',reason='Delivery failed: No recipient.';
  const quick=()=>card(4).querySelector('[data-change-verdict="not works"]');
  const feedback=()=>card(4).querySelector('button[value="feedback"]');
  if(action==='feedback'){
@@ -4373,7 +4443,9 @@ class ListPageTests(ListPageFixture):
   (action==='feedback' ? feedback() : quick()).click();
   card(5).querySelector('[data-change-verdict="works"]').click();
   const fail=async()=>{
-   A.resolve(Response.json({action_feedback:true,words_saved:true,send_failure:reason}));
+   const result={answer:action,words_saved:true,delivery_pending:false,send_failure:reason};
+   if(retry) Object.assign(result,{answer:'feedback sent',action_feedback:true,words_receipt:true,words_delivery:'failed'});
+   A.resolve(Response.json(result));
    await ready(()=>!card(4).dataset.changeSaving,'the failure of C4',null);
   };
   const refresh=async()=>{
@@ -4386,7 +4458,8 @@ class ListPageTests(ListPageFixture):
   const notice=()=>card(4).querySelector('[data-change-notice]');
   const buttons=()=>card(4).querySelectorAll('[data-review-feedback-retry]');
   check(notice().textContent===reason && notice().getClientRects().length,'C4 shows the delivery failure.');
-  check(buttons().length===1 && buttons()[0].getClientRects().length,'C4 shows one Retry button.');
+  if(retry) check(buttons().length===1 && buttons()[0].getClientRects().length,'C4 shows one Retry button.');
+  else check(!buttons().length,'Does not work has no Retry button.');
   (retry ? buttons()[0] : quick()).click();
   check(notice().hidden && !buttons().length,'The next press clears the failure and Retry.');
   again.resolve(Response.json({answer:action,words_saved:true}));
@@ -4396,7 +4469,7 @@ class ListPageTests(ListPageFixture):
                  'Retry sends the original words and action.');
   check(notice().hidden && !buttons().length,'The failure stays clear after the save.');
  }finally{window.fetch=post;close();}
-""".replace("__CASE__", json.dumps([action, first, refused, retry])))
+""".replace("__CASE__", json.dumps([action, first, refused])))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_feedback_undo_keeps_the_repair_and_delivery_failure(self) -> None:

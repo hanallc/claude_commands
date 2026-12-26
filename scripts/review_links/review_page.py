@@ -5298,7 +5298,7 @@ async function saveReviewAction(data,{
      if(draft) delete draft.feedbackRetry;
      form.querySelector('[data-review-feedback-retry]')?.remove();
     }
-    if(!confirmItemWords && reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
+    if(reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
      form.dataset.reviewSavedDraft='';
      hold.restore();
      deliveryFailed('Sent the original words. Your new words are in the box.');
