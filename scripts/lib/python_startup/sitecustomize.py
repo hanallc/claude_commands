@@ -587,12 +587,17 @@ def _unittest_boundary(module: ModuleType) -> None:
         setattr(owner, method.__name__, run)
 
     create_case = cast(Callable[..., None], TestCase.__init__)
+    guarded = False
 
     @wraps(create_case)
     def create(case: TestCase, /, *args: object, **kwargs: object) -> None:
         # A script can call a test method or a fixture without a test runner.
-        if "DEVTOOLS_TEST_MESSAGE_GUARD" not in os.environ:
-            _guard_live_files()
+        # Only the first case can start the guard. A later case or subtest can have a private environment.
+        nonlocal guarded
+        if not guarded:
+            guarded = True
+            if "DEVTOOLS_TEST_MESSAGE_GUARD" not in os.environ:
+                _guard_live_files()
         create_case(case, *args, **kwargs)
 
     setattr(TestCase, "__init__", create)

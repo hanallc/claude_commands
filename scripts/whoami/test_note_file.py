@@ -81,6 +81,11 @@ Example("test_write").test_write()
                     self.assertEqual("Unsafe message write" in result.stderr, refused, result.stderr)
                     self.assertEqual(note.read_text(), "real" if refused else "fixture")
 
+    def test_a_subtest_with_a_private_environment_does_not_start_the_guard_again(self) -> None:
+        with scratch_accounts_config() as config, patch.dict(os.environ, {"HOME": str(config)}, clear=True):
+            with self.subTest():
+                self.assertEqual(dict(os.environ), {"HOME": str(config)})
+
     def test_the_write_guard_keeps_the_configured_notes_folder(self) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
         with patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "CONF_DIR": str(settings)}):
