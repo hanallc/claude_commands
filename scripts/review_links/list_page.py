@@ -11397,6 +11397,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   markSavedAnswers([item]);
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
+  if(view===tableView) tableView.showHiddenActionResults();
 }
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();

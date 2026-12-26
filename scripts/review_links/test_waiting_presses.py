@@ -874,10 +874,21 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  await paint();
 """.replace("PATH", json.dumps(path)).replace("FIELDS", json.dumps(fields)))
                 self.reload_studio()
-                self.studio_review_check(f"await openRow(row({item.number}));")
-                self.studio_wait("document.body.innerText.includes('The item changed.')")
-                self.request_studio_refresh()
-                self.studio_wait("document.body.innerText.split('The item changed.').length===2")
+                self.studio_review_check(f"""
+ const item=row({item.number}),reason='The item changed.';
+ const checkClosed={json.dumps(fields.get("action") == "retry-words")};
+ const above=document.querySelector('[data-hidden-action-status]');
+ const onceAbove=()=>!above.hidden && above.innerText.split(reason).length===2;
+ if(checkClosed) check(onceAbove(),'Show the reason once above the rows before opening.');
+ const detail=await openRow(item);
+ const lines='[data-feedback-form],[data-send-status],.go-failure';
+ await until(()=>[...detail.querySelectorAll(lines)].some(line=>line.innerText.includes(reason)));
+ check(document.body.innerText.split(reason).length===2,'Show the reason only once when the item opens.');
+ if(checkClosed){{
+  item.querySelector('.list-toggle').click();
+  check(onceAbove(),'Show the reason once above the rows after closing.');
+ }}
+""")
 
     def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:
         for kind in (list_records.ItemType.BUG, list_records.ItemType.TASK):
