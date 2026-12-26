@@ -556,7 +556,7 @@ class StatusTests(IsolatedBuildTargetTest):
             "targets=mac,fixture-guest\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.fixture-guest=ssh\nplatform.fixture-guest=linux\nsettings.fixture-guest=guest.conf\n")
         destination = placement.PlacementDestination(
-            "ssh", "fixture-guest", "fixture-guest", claim_state.RepositoryScope("claude"), slot=1)
+            "ssh", "fixture-guest", "fixture-guest", claim_state.RepositoryScope("claude"))
         source = SourceKeyKnown("fixture-source")
         owner = placement.SubmittingOwner("fixture-local", 123, "fixture-start")
         session = NoOwningSession()

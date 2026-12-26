@@ -308,7 +308,7 @@ def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, rec
 
 def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.LaunchSettings, label: str, machine: str) -> str:
     """Name the machine of the session and the command to run there."""
-    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
+    role = row.role.shown if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
     command = shlex.join(["set-model", role, settings.model, *([settings.effort] if settings.effort else []),
                           "--member", row.id, "--account", label])
     return f"{row.name}: its session runs on {machine}. On {machine}, run `agents {command}`."
@@ -1397,6 +1397,7 @@ class WorkerRestoreReports:
             failures: dict[staff.StaffId, tuple[str, str]] = {}
             run_failures: dict[Path, str] = {}
             skipped: dict[staff.StaffId, str] = {}
+            named_skips: dict[staff.StaffId, str] = {}
             record_busy: set[staff.StaffId] = set()
             failure_actions: dict[staff.StaffId, RestoreFailureAction] = {}
             waiting_for_result: set[staff.StaffId] = set()
@@ -1405,6 +1406,7 @@ class WorkerRestoreReports:
                 failures.update(result.failures)
                 run_failures.update(result.run_failures)
                 skipped.update(result.skipped)
+                named_skips.update(result.named_skips)
                 record_busy.update(result.record_busy)
                 failure_actions.update(result.failure_actions)
                 waiting_for_result.update(result.waiting_for_result)
@@ -1448,6 +1450,8 @@ class WorkerRestoreReports:
             for run, reason in sorted(run_failures.items()):
                 print(f"restart anomaly: {owner.name}: cannot reap detached runs in {run}: "
                       + " ".join(reason.splitlines()), file=sys.stderr)
+            for identity, name in sorted(named_skips.items(), key=lambda item: item[1]):
+                print(f"{owner.name}: worker {name}: {skipped[identity]}")
             not_restored = len(failures.keys() - restored)
             if not_restored:
                 print(f"{owner.name}: {count} of {count + not_restored} workers restored; see anomaly")
@@ -1757,12 +1761,19 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
         entry, str(row.current_session), row.name, settings, configuration=configuration, mode=mode)
 
 
+class NoConversationToResume(OSError):
+    """The session has no launch record and no transcript that a launch can resume."""
+
+
 def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+    missing: type[OSError] = NoConversationToResume
     try:
         entry = pane_record.launch_for_session(identity)
     except (OSError, ValueError) as error:
         print(f"{identity}: launch record anomaly: {str(error).splitlines()[0]}", file=sys.stderr)
         entry = None
+        # The unreadable record can name a conversation.
+        missing = OSError
     if entry is not None:
         return _saved_launch(entry, identity, name)
     for directory in sessions.config_dirs():
@@ -1775,7 +1786,7 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
             return "codex", command.environment, command.arguments
-    raise OSError(f"no transcript for {identity}")
+    raise missing(f"no transcript for {identity}")
 
 
 @dataclass(frozen=True)
@@ -3004,7 +3015,7 @@ def _restart_one(reference: str, why: str) -> str:
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
         if isinstance(live, herdr.StoppedConversation):
-            raise OSError(f"The session has no unique live process. Run agents resume {shlex.quote(row.name)}")
+            raise OSError(f"The session has no unique live process. Run agents resume {staff.command_reference(row)}")
         if len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
@@ -3352,9 +3363,9 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 row = current_record.by_id(identity)
                 if row is None or base_kind(row.kind) != "worker" or row.role != staff.KnownWorkerRole(policy.role):
                     changed.add(identity)
-                    role = row.role.value if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
+                    role = row.role.shown if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
                     _anomaly(row or record.rows_by_id[identity],
-                             f"worker role changed from {policy.role} to {role}; worker kept running")
+                             f"worker role changed from {staff.shown_worker_role(policy.role)} to {role}; worker kept running")
         return changed
 
     def stop_holder(holder: staff.StaffRow, previous: Event, recorded: Event) -> tuple[bool, tuple[staff.StaffId, ...]] | None:

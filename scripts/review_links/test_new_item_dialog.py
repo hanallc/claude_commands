@@ -1157,8 +1157,8 @@ ROW_EVIDENCE_PROBE = r"""
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
   const reason = () => field('[data-owner-reason]');
   const hasProducer = __HAS_PRODUCER__;
-  async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
+  async function openRow(trigger, data, laterEvidence) {
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data, laterEvidence});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1172,7 +1172,35 @@ ROW_EVIDENCE_PROBE = r"""
    words().dispatchEvent(new InputEvent('input', {bubbles: true}));
   }
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
-  await openRow(first, capture);
+  // A read that ends after the opening gives its values to the same open dialog only.
+  const laterValues = data => {
+   let give;
+   const evidence = new Promise(resolve => { give = resolve; });
+   const chart = {kind: 'field', label: 'Compile · Now', value: '4.0 GiB'};
+   return {evidence, async come(value = {evidence: {...data, tip: [...data.tip, chart]}}) { give(value); await evidence; }};
+  };
+  const hasLaterValues = () => evidence().textContent.includes('Compile · Now');
+  const closedRow = laterValues(capture), failedRead = laterValues(other), firstRow = laterValues(capture);
+  await openRow(first, capture, closedRow.evidence);
+  check(dialog.open && !evidence().hidden && !hasLaterValues(), 'The dialog opens before the later values come.');
+  dialog.querySelector('[data-cancel]').click();
+  await openRow(second, other, failedRead.evidence);
+  await closedRow.come();
+  check(dialog.open && evidence().querySelector('h4').textContent === 'cargo test' && !hasLaterValues(),
+        'Late values of a closed dialog do not change another dialog.');
+  await failedRead.come(null);
+  check(dialog.open && evidence().querySelector('h4').textContent === 'cargo test' && !hasLaterValues(),
+        'A failed read changes nothing.');
+  dialog.querySelector('[data-cancel]').click();
+  const lateRow = laterValues(capture);
+  await openRow(first, capture, lateRow.evidence);
+  dialog.querySelector('[data-cancel]').click();
+  await lateRow.come();
+  check(!document.querySelector('dialog[open]'), 'Late values open no dialog.');
+  await openRow(first, capture, firstRow.evidence);
+  await firstRow.come();
+  check(hasLaterValues() && evidence().querySelector('h4').textContent === 'hana nextest',
+        'The later values come into the evidence of the same open dialog.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
   check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
   check(hasProducer
@@ -1196,7 +1224,9 @@ ROW_EVIDENCE_PROBE = r"""
   check(!words().value && evidence().querySelector('h4').textContent === 'cargo test',
         'Another row opens with its own evidence and an empty draft.');
   dialog.querySelector('[data-cancel]').click();
-  await openRow(first, {...capture, title: 'A newer reading'});
+  const newerRow = laterValues({...capture, title: 'A newer reading'});
+  await openRow(first, {...capture, title: 'A newer reading'}, newerRow.evidence);
+  await newerRow.come();
   check(words().value === 'Why does this step wait?' && evidence().querySelector('h4').textContent === 'hana nextest',
         'Reopen keeps the row draft and its evidence.');
   dialog.querySelector('[name="kind"][value="investigation"]').click();
@@ -1206,10 +1236,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(!dialog.open && send().disabled, 'The outbox retries the saved words with the dialog closed.');
   check(error().hidden && words().value, 'A failed Send keeps the draft and goes again.');
   await saved;
-  await openRow(second, other);
+  const sentRow = laterValues(other);
+  await openRow(second, other, sentRow.evidence);
   if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
-  await save('Q1', second);
+  const sent = save('Q1', second);
+  await sentRow.come();
+  check(!hasLaterValues(), 'Later values do not change a sent item.');
+  await sent;
   document.querySelector('[data-owner-new]').click();
   dialog = document.querySelector('dialog[open]');
   await until(() => loading().hidden);
@@ -4204,12 +4238,14 @@ Storage.prototype.setItem = function(key, value) {
                          (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
-        self.assertEqual(other.evidence.step_id, "other-step")
+        # The item was sent before its later values came.
+        self.assertEqual((other.evidence.step_id, other.evidence.tip), ("other-step", ()))
         for wire in fixture.wire_posts:
             self.assertNotIn("page", wire)
             self.assertNotIn("capture_key", wire)
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
+        self.assertEqual(request.evidence.tip[-1], new_item_dialog.TipField("Compile · Now", "4.0 GiB"))
         with patch.dict(os.environ, fixture.environment()):
             saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)

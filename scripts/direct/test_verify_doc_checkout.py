@@ -246,7 +246,7 @@ else:
         waiting = Event()
         grants: list[wire.LocalPlacementGranted] = []
         reservation = self.root / "doc-reservation"
-        self.environment.update({"BUILDLOG_OFF": "0", "BUILDLOG_SYNC": "1"})
+        self.environment.update({"BUILDLOG_OFF": "0"})
         member = self.repo / "alpha/src/lib.rs"
         staged = "pub fn staged() {}\n"
         _ = member.write_text(staged)

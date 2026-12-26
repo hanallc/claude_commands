@@ -706,6 +706,115 @@ class CourierDueTests(StaffTestCase):
         self.now += 3600
         self.assertEqual((self.change(self.give_mailbox), self.notices), (self.wakes(), []))
 
+    def roll_back(self) -> list[list[str]]:
+        """Give the member a mailbox in cargo-courier with no owed work, and take it back."""
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        self.end_well()
+        return self.change(lambda row: replace(row, unknown_fields={}))
+
+    def wait_in_courier(self, mailbox: str) -> Path:
+        """Save one message that waits in cargo-courier."""
+        message = courier_index.pending_folder(mailbox) / "message.json"
+        self.assertTrue(message.is_relative_to(self.root), message)
+        message.parent.mkdir(parents=True)
+        _ = message.write_text("{}")
+        return message
+
+    def resume(self) -> list[list[str]]:
+        """Return the starts at the end of a pause."""
+        paused = staff.Paused("2026-12-25T00:00:00+00:00", "fixture", "fixture")
+        self.assertEqual(self.change(lambda row: replace(row, paused=paused)), [])
+        return self.change(lambda row: replace(row, paused=staff.Active()))
+
+    def needs_scan_on_the_other_machine(self) -> bool:
+        with patch.object(staff, "is_owner", return_value=False):
+            return staff.needs_courier_scan()
+
+    def test_mail_that_waits_after_a_rollback_gets_each_start_and_notice(self) -> None:
+        for mailbox in self.mailboxes():
+            with self.subTest(mailbox=mailbox):
+                message = self.wait_in_courier(mailbox)
+                self.assertEqual(self.roll_back(), self.wakes())
+                self.end_well()
+                self.assertEqual(self.resume(), self.wakes())
+                self.end_well()
+                row = staff.snapshot().by_id(self.member)
+                assert row is not None
+                self.starts = []
+                staff.recover_after_restart(row)
+                self.assertEqual(self.starts, self.wakes())
+                self.end_well()
+                self.boot += "-restarted"
+                self.assertEqual(self.change(), [["restore"]])
+                self.now += courier_index.DUE_NOTICE_SECONDS
+                self.assertEqual((self.scan(), self.needs_scan_on_the_other_machine()), (1, True))
+                self.end_well()
+                courier_index.add_wakes(self.record, self.mailboxes())
+                message.unlink()
+                self.now += courier_index.DUE_NOTICE_SECONDS
+                self.assertEqual((self.change(), self.scan(), self.due_files()), ([], 0, []))
+
+    def test_a_rollback_without_mail_in_cargo_courier_gives_no_start_and_no_notice(self) -> None:
+        for name in self.mailboxes():
+            self.wait_in_courier(name).unlink()
+        self.assertEqual((self.roll_back(), self.resume()), ([], []))
+        self.boot = "boot-2"
+        self.now += courier_index.DUE_NOTICE_SECONDS
+        self.assertEqual((self.change(), self.scan(), self.due_files()), ([], 0, []))
+        self.assertFalse(self.needs_scan_on_the_other_machine())
+
+    def test_a_mailbox_whose_mail_is_with_send_py_gets_no_start_and_no_notice(self) -> None:
+        for mailbox in self.mailboxes():
+            _ = self.wait_in_courier(mailbox)
+            courier_index.save_stop(self.record, mailbox, courier_index.MailboxStop.TAKEN, "member")
+        self.assertEqual((self.roll_back(), self.resume()), ([], []))
+        self.now += courier_index.DUE_NOTICE_SECONDS
+        self.assertEqual((self.change(), self.scan(), self.due_files()), ([], 0, []))
+        # A stop that did not end leaves the mail in cargo-courier.
+        courier_index.save_stop(self.record, self.mailboxes()[0], courier_index.MailboxStop.STOPPING, "member")
+        self.assertEqual(self.resume(), self.wakes())
+
+    def test_a_folder_of_the_stopped_mailboxes_that_is_not_readable_counts_as_mail(self) -> None:
+        _ = self.wait_in_courier(self.mailboxes()[0])
+        _ = self.record.with_name(courier_index.COURIER_STOPPED).write_text("no folder")
+        self.assert_unreadable_mail_counts()
+
+    def test_a_new_transfer_wakes_the_mail_of_an_earlier_one(self) -> None:
+        _ = self.wait_in_courier(self.mailboxes()[0])
+        _ = self.roll_back()
+        self.end_well()
+        self.assertEqual(self.change(self.give_mailbox), self.wakes())
+
+    def test_a_staff_write_without_the_folder_of_the_mailboxes_reads_no_mailbox(self) -> None:
+        with (patch.object(staff, "courier_mailboxes", side_effect=AssertionError),
+              patch.object(courier_index, "pending_folder", side_effect=AssertionError)):
+            # Only a row of this machine can have a mailbox.
+            self.assertEqual(self.change(lambda row: replace(self.give_mailbox(row), unknown_fields={})), [])
+            self.assertFalse(self.needs_scan_on_the_other_machine())
+
+    def test_a_mailbox_that_is_not_readable_counts_as_mail(self) -> None:
+        for name in self.mailboxes():
+            folder = courier_index.pending_folder(name)
+            folder.parent.mkdir(parents=True)
+            _ = folder.write_text("no folder")
+        self.assert_unreadable_mail_counts()
+
+    def test_a_folder_of_the_mailboxes_that_is_not_readable_counts_as_mail(self) -> None:
+        folder = courier_index.pending_folder(self.mailboxes()[0]).parents[1]
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        _ = folder.write_text("no folder")
+        self.assert_unreadable_mail_counts()
+
+    def assert_unreadable_mail_counts(self) -> None:
+        """Each start of the member stays, and one line gives the cause."""
+        with redirect_stderr(io.StringIO()) as errors:
+            _ = self.roll_back()
+            self.end_well()
+            self.assertEqual(self.resume(), self.wakes())
+        line, = set(errors.getvalue().splitlines())
+        self.assertRegex(line, "^staff: cargo-courier is not started: .*Not a directory")
+
     def test_the_due_file_of_a_member_that_left_is_removed(self) -> None:
         self.save_boot()
         _ = self.change(self.give_mailbox)

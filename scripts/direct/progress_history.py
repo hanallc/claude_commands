@@ -1334,10 +1334,6 @@ def _start_run(args: argparse.Namespace) -> None:
         )
     record = staff.initial_snapshot()
     owner = pass_recorder.resolve_run_owner(session_dir, {}, record, starting_director=main_agent["session_id"])
-    private_helper = pass_recorder.optional_arg(args, "private_helper")
-    if private_helper and (session_dir.resolve().parent != unit_runs.ASTRA_RUN_ROOT.resolve()
-            or isinstance(owner, staff.StaffRow) and unit_runs.points_to_run(owner, session_dir)):
-        raise SystemExit(f"{session_dir}: a private helper needs its own run")
     current = pass_recorder.staff_directory(
         {unit_runs.OWNER_FIELD: owner.id} if isinstance(owner, staff.StaffRow) else {}, record)
     working_dir_value = pass_recorder.string(current.get("working_dir")) or working_dir_value
@@ -1378,8 +1374,6 @@ def _start_run(args: argparse.Namespace) -> None:
     if isinstance(owner, staff.StaffRow):
         state[unit_runs.OWNER_FIELD] = owner.id
         _claim_run_pointer(owner, session_dir)
-    if private_helper:
-        state[unit_runs.PRIVATE_HELPER_SLOT] = private_helper
     _write_state(session_dir, state, create_only=True)
     _append_event(state, pass_recorder.record_event(state, "run_started", now))
     print(history_file)
@@ -1611,15 +1605,33 @@ def _work_folder_command(args: argparse.Namespace) -> None:
     phase_id = pass_recorder.arg_string(args, "phase_id")
     if not phase_paths.phase_directory_name(phase_id):
         raise SystemExit(f"{phase_id!r} gives no folder name")
-    if pass_recorder.open_phase_named(state, phase_id) is None:
+    open_phase = pass_recorder.open_phase_named(state, phase_id)
+    if open_phase is None:
         plan_doc = pass_recorder.optional_arg(args, "plan_doc")
         kind, item = _work_identity(args, state, phase_id, plan_doc, "")
         folder = _name_work(session_dir, state, _named_work(args, state, phase_id, plan_doc, kind, item))
+        if kind in (work_record.WorkKind.PHASE, work_record.WorkKind.STYLE):
+            # With one of these kinds, a phase start with another title would leave this folder and its files.
+            kind = work_record.WorkKind.TASK
+        started_at = pass_recorder.now_epoch()
     else:
         folder = phase_paths.phase_directory(session_dir, phase_id)
+        # A phase with no kind has no item, so its record keeps the folder until the phase ends.
+        kind = work_record.WorkKind(pass_recorder.string(open_phase.get("kind")) or work_record.WorkKind.TASK)
+        item = pass_recorder.string(open_phase.get("item"))
+        started_at = pass_recorder.number(open_phase.get("started_at"))
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
         folder.mkdir(parents=True, exist_ok=True)
+        _create_work_record(folder, work_record.WorkRecord(kind, phase_id, item, pass_recorder.iso_time(started_at)))
     print(folder)
+
+
+def _create_work_record(folder: Path, record: work_record.WorkRecord) -> None:
+    """Give the folder a record of open work, or keep its present record. A failed write keeps the folder."""
+    try:
+        _ = work_record.create(folder, record)
+    except OSError as error:
+        print(f"work record: cannot write {folder / work_record.FILE}: {error}", file=sys.stderr)
 
 
 def _work_folder(session_dir: Path, phase_id: str) -> Path | None:
@@ -8470,12 +8482,16 @@ def _record_phase_finish(state: dict[str, object], phase: dict[str, object], sta
 
 @dataclass(frozen=True)
 class OldPhase:
-    """An open phase with no event since a given time. `use` says what still uses it, or is empty."""
+    """An open phase with no event since a given time. `use` says what still uses it, or is empty.
+
+    `ticket` is the style ticket of the phase. It is empty for other work.
+    """
 
     id: str
     instance: str
     last_event: float
     item: str
+    ticket: str
     commit: str
     repository: str
     use: str
@@ -8550,12 +8566,21 @@ def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[s
             use = "a wait is open"
         else:
             use = _claim_use(session_dir, phase_id)
-        prompt = phase_paths.phase_directory(session_dir, phase_id) / "implementation_prompt.md"
+        folder = phase_paths.phase_directory(session_dir, phase_id)
+        work = recorded_work(state, phase, folder / "implementation_prompt.md")
         commit = commits.get(instance, {})
-        found.append(OldPhase(phase_id, instance, last_event, recorded_work(state, phase, prompt).item,
+        found.append(OldPhase(phase_id, instance, last_event, work.item, _style_ticket(phase, work, folder),
                               pass_recorder.string(commit.get("checkpoint_commit")), _existing_folder(
                                   commit.get("checkpoint_repository"), commit.get("working_dir"), state.get("working_dir")), use))
     return found
+
+
+def _style_ticket(phase: dict[str, object], work: work_names.Work, folder: Path) -> str:
+    """Return the ticket of a style phase. The work record gives the kind of a phase whose state has none."""
+    kind = work.kind
+    if not phase.get("kind") and isinstance(record := work_record.read(folder), work_record.WorkRecord):
+        kind = record.kind
+    return (work.title.removeprefix("style-") or work.phase) if kind is work_record.WorkKind.STYLE else ""
 
 
 def _existing_folder(*paths: object) -> str:
@@ -9176,7 +9201,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_run.add_argument("--session-dir", required=True)
     _ = start_run.add_argument("--working-dir", required=True)
     _ = start_run.add_argument("--plan-doc", default="")
-    _ = start_run.add_argument("--private-helper", default="")
     pass_recorder.add_identity_options(start_run)
     start_run.set_defaults(handler=_start_run)
 

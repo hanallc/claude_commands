@@ -363,7 +363,7 @@ User request 11-15 10:24: before and after shots side by side, with one metadata
 
 **Gotchas:**
 - `hash-object --path` takes a path relative to the top level, so it must run from the top level, or list attributes do not match.
-- Images a failed batch registered stay unclaimed until `sweep_change_images` removes them.
+- The hourly sweep keeps unclaimed images from a failed batch.
 
 ### Phase 39 — The ten C51 suites pass on the Mac  · status: done
 **Depends on:** none

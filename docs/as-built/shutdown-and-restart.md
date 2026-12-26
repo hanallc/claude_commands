@@ -20,7 +20,8 @@ Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
 Every headless Firefox and Chrome run starts with `run_process_group`, or with `Popen(start_new_session=True)` and ends with `stop_process_group`.
 On macOS the gate has no subreaper, and its group kill does not reach a browser group when it stops a module during a browser run.
-The Node proof `memory_page_proof.mjs` starts Chrome, so its tests start Node with `run_process_group`.
+The Node proof `memory_page_proof.mjs` uses the Chrome of its test class.
+Without such a Chrome, one Python process (`hold_proof_chrome`) starts it in its own session and ends it when the proof ends.
 A browser leaves helper processes after its own exit or a timeout, and a plain `subprocess.run` stops only the leader.
 
 ## Session commands
@@ -619,6 +620,9 @@ An alert error does not stop the move.
 The group, the target, the pending sessions and their causes identify the message for repeat suppression.
 The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
+If the move program dies before each session has a result, it sends no alert. The next refusal watch pass then sends alert 82 for each session of that move that does not run.
+These sessions get no such alert: a paused or exited session, a worker with no task, a session of a move that the user stopped, a session with a newer move request, and a session that a restart or another operation holds.
+The batch ID is the key of this alert, because this pass makes no retry.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
@@ -886,7 +890,59 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 - **Way back.** On a definite start failure, the pass names the old session again and that session continues its task.
 
 A retry of the assignment ignores a saved model of the other program.
-A paused worker does not start. If it has an open task, `worker.py restore` or `agents resume` does this change when the worker starts again.
+A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
+
+If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript. The cases below are exceptions.
+It does this for an open pane also, because the new session can wait there for its task.
+The command prints the new session, its program, its account and its pane.
+It can also finish a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
+The restore holds the worker lock, which proves that no other process runs this switch. The open task of the worker stays.
+If the model row names the old program again before the switch finishes, the old session returns on its old account.
+If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
+If the switch already finished and the worker has no open pane, the restore closes the switch. It then checks the holds and starts the session of the worker, as for a worker with no open change.
+The restore does the same when the worker started a new conversation after the switch gave it the new session.
+After a finished way back, this is the old session.
+A finished switch does not return to the old program. If the model row names the other program, the start refuses, exits 2 and starts nothing. Correct the row with `agents set-model`, then resume the worker.
+The checks use the program and the account that the change starts, because the model row can still name the old program.
+On the way back, this is the old program and its account.
+The same checks apply to a change that is scheduled and has not started.
+The result of a detached run does not start the old session of a worker with an open or a scheduled change.
+The result stays in the queue, and the worker gets it after the change.
+These cases keep the change open:
+
+- The worker is paused or exited, and the restore is not `agents resume <worker>`.
+- No-worker mode is on and the change starts Codex.
+- A hold on worker starts applies to the program or the account that the change starts.
+- The switch has no saved request and cannot be read. The restore exits 8 and prints the reason.
+- The switch has no saved request and did not stop the old session of an active worker. That session runs, or its state is unknown.
+  Only `agents resume <staff ID>` or `agents move <staff ID> <account>` finishes this switch. Another restore continues as for a worker with no open change.
+  For a fenced worker, it exits 8 and prints `worker transcript backend is unavailable`.
+- The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <staff ID>` for a later time.
+
+A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.
+A restore also handles a test worker as a worker with no open change when no saved request matches its switch.
+
+#### Paused or exited worker
+
+Of the restores, only `agents resume <worker>` starts a paused or exited worker.
+Each other restore exits 0 if there is no other fault, and it reports the worker as skipped.
+It prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID.
+The report of `agents restart` names the worker only if the worker is one of its targets. The report of `agents reboot` does not name it.
+The pause or the exit, the open task and a program change stay as they are.
+If the session stopped after its `DONE` and before its end-of-turn hook, the restore delivers the finished reply to the director.
+It does not do this for a worker with an open program change.
+If the restore cannot read whether a finished reply exists, it adds the reason to the printed line and exits 0.
+If the delivery cannot close the pane, the restore exits 8. The next restore tries the close again.
+If the assignment ends the worker, the delivery removes the worker. The restore says this and gives no resume command.
+If the session still runs, the restore says so. It sends no prompt and does not stop the session.
+The result of a detached run stays in the queue until the worker resumes.
+An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. An open switch can keep its own account. `accounts.md` describes this move.
+
+`agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
+This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
+The saved command of an open pass repeats only after the pause or the exit ends, because an assignment refuses a paused or exited worker.
+If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
+A change that starts and then fails can leave the pause ended.
 
 ## Producer launch and admission
 
@@ -1719,6 +1775,7 @@ When the new agent’s composer is ready, the command starts a new snapshot for 
 It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
+For a worker, it names the staff ID in place of `NAME`.
 A confirmed restart removes the row's entry from the restart record.
 The command prints one result line.
 

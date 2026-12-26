@@ -3341,7 +3341,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  async function open(trigger, page, key, {kind = 'bug', recipientPage = '',
-                                        capture = {kind: 'none'}, shownTip = null} = {}) {
+                                        capture = {kind: 'none'}, shownTip = null, laterEvidence} = {}) {
   if (dialog.open) {
    (savedItem ? done : words).focus({preventScroll: true});
    return;
@@ -3400,7 +3400,22 @@ function bindDraft(dialog, fresh = false) {
     nativeListEdit = undefined;
    }
   }
-  await openDraftForm({focus: keepDraft ? words : heading, newDraft, resetScroll: true, initialKind});
+  // A kept draft keeps its evidence.
+  const later = keepDraft ? undefined : laterEvidence;
+  const opened = openDraftForm({focus: keepDraft ? words : heading, newDraft, resetScroll: true, initialKind});
+  if (later) void showLaterEvidence(later);
+  await opened;
+ }
+
+ // Evidence that comes after the opening goes only into the same open dialog, and only before its item is sent.
+ async function showLaterEvidence(later) {
+  const {signal} = opening, openedEvidence = evidence;
+  const added = await later;
+  if (!added || signal.aborted || !dialog.open || sending || savedItem || submittedDraft || evidence !== openedEvidence) return;
+  evidence = structuredClone(added.evidence);
+  tipPreview = added.tipPreview ?? null;
+  showEvidence();
+  saveEdit();
  }
 
  function canCapturePage() {
@@ -3805,8 +3820,8 @@ function bindDraft(dialog, fresh = false) {
   return draft.dialog;
  }
  window.reviewNewItem = {
-  open: ({trigger, kind = 'question', recipientPage, evidence: capture, tipPreview: shownTip}) =>
-   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientPage, capture, shownTip}),
+  open: ({trigger, kind = 'question', recipientPage, evidence: capture, tipPreview: shownTip, laterEvidence}) =>
+   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientPage, capture, shownTip, laterEvidence}),
   evidenceLimits: Object.freeze(limits.buildEvidence)
  };
  document.addEventListener('click', event => {

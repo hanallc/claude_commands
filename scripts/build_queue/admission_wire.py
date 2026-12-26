@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.execution_identity import RunIdentity as RunIdentity
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.run_number import NO_RUN_NUMBER, NoRunNumber, RunNumber
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, ItemRecord, NotVerifyCall,
     StepJob, VerifyStep)
 from scripts.build_targets import target_config
@@ -169,6 +170,15 @@ class UnitPlace:
     took_place: TookPlace = ""
 
 
+# A client names a run by its number. An older client, or a request that it saved, names the run by its process.
+NamedRun = RunNumber | RunIdentity
+
+
+def named_run_text(named: NamedRun) -> str:
+    """Show the run number, or pid:start from an older client."""
+    return named.text if isinstance(named, RunNumber) else f"{named.pid}:{named.start_time}"
+
+
 @dataclass(frozen=True)
 class OutsideUnitRules:
     """Rules 13 and 20 do not apply: the run has no unit, or its unit is exempt."""
@@ -191,6 +201,10 @@ class RunPlace:
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    # A run outside the unit rules has no UnitPlace to record its withdrawal.
+    withdrawn: bool = field(default=False, kw_only=True)
+    # --replace and withdraw name the run by this number.
+    number: RunNumber | NoRunNumber = field(default=NO_RUN_NUMBER, kw_only=True)
 
 
 # What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets, the gate.py local-machine flags
@@ -228,7 +242,7 @@ class Identity:
     facts: tuple[StepFactWord, ...] = field(default=(), kw_only=True)
     reservation: ParentReservation | NoParentReservation = field(default=NO_PARENT_RESERVATION, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
-    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
+    replaces: tuple[NamedRun, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
     run_kind: placement.RunKind = field(default_factory=lambda: placement.STANDARD_RUN, kw_only=True)
 
@@ -452,7 +466,7 @@ class MachinePermissionRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+    """verify.sh asks which machine a producer pinned the caller's run to (List 2602).
 
     `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
     """
@@ -516,7 +530,7 @@ class RunSteps:
 class RunWithdrawRequest(CallerCode):
     """A unit removes one of its own waiting runs from the line (List 590)."""
     request_id: str
-    run: RunIdentity
+    run: NamedRun
     unit: str
 
 
@@ -671,7 +685,7 @@ class MachinePermissionGranted:
 
 @dataclass(frozen=True)
 class MachinePin:
-    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    """The machine a producer pinned the caller's run to; empty when the run holds no permission and can take none (List 2602)."""
     machine: str
     producer: str = ""
     words: str = ""

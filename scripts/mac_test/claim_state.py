@@ -401,7 +401,6 @@ class RemoteJobClaim(ClaimOwnerRecord):
     cleanup_previous_pid: NotRequired[int]
     cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
-    slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
     gpu_region: NotRequired[str]  # An empty string reserves a GPU claim before region selection.
     gpu_region_pin: NotRequired[str]  # An empty string marks a run without a region pin.
     replaced_reservation: NotRequired[ReplacedMacReservation]
@@ -986,9 +985,6 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         if not generation:
             raise StateReadError(f'{path} has an invalid instance_generation')
         remote['instance_generation'] = generation
-        slot = values.get('slot')
-        if type(slot) is int and slot == 1:
-            remote['slot'] = 1
     if "gpu_region" in values:
         remote["gpu_region"] = required_string(values, "gpu_region", path)
     if "gpu_region_pin" in values:

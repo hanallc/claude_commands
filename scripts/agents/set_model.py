@@ -76,10 +76,10 @@ def select_role(word: str) -> Role:
         singular = "impl"
     if singular in ROLE_KINDS:
         return Role(ROLE_KINDS[singular])
-    for role in staff.WORKER_ROLES:
-        if role == singular:
-            return Role("worker", (role,))
-    raise ValueError(f"Unknown role {word}. Valid roles: {', '.join((*ROLE_KINDS, *staff.WORKER_ROLES))}")
+    names: dict[str, staff.WorkerRole] = {DESIGN_TASKS.get(role, role): role for role in staff.WORKER_ROLES}
+    if singular in names:
+        return Role("worker", (names[singular],))
+    raise ValueError(f"Unknown role {word}. Valid roles: {', '.join((*ROLE_KINDS, *names))}")
 
 
 def role_rows(record: staff.StaffSnapshot, role: Role) -> list[staff.StaffRow]:
@@ -888,11 +888,8 @@ def _validate_profile_target(scope: ProfileMoveScope, target: ProfileMoveTarget)
 
 
 def _profile_role(role_name: str) -> tuple[Role, str]:
-    profile_role_name = role_name.removesuffix("s")
-    ad_hoc_role, selected_role = next(
-        ((name, task) for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)),
-        ("", role_name))
-    return select_role(selected_role), ad_hoc_role
+    name = role_name.removesuffix("s")
+    return select_role(role_name), name if name in DESIGN_TASKS.values() else ""
 
 
 @dataclass(frozen=True)
@@ -946,7 +943,7 @@ def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str,
             assert isinstance(selected.job_binding, staff.DocumentJobBinding)
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
                              "The job receipt records the model, effort, and account for this launch. " +
-                             f"Run `/set_model astra-{selected.job_binding.role} MODEL EFFORT` for future role assignments.")
+                             f"Run `/set_model {selected.job_binding.role} MODEL EFFORT` for future role assignments.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
@@ -1176,7 +1173,8 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
         # A worker of this role changes its program now only if it has an open task.
         other = [row for row in rows if models_registry.member_family(row) not in ("assigned", settings.kind)]
         switched = worker_switch.with_open_task(other, record) if account else []
-        restarted = accounts.workers_to_restart(record, account, inherits) if account else ()
+        restarted = (accounts.workers_to_restart(record, account, inherits, same_account=account == current)
+                     if account else ())
         rows = [*(row for row in restarted if (account != current or row.id in inherits) and row not in switched), *switched]
     preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
                           for row in rows]
@@ -1437,7 +1435,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
 
     if isinstance(outcome, stop_results.ClaudeUp):
         return _prove_role_member(row, result)
-    if outcome is None or isinstance(outcome, accounts.SessionIdlePaneClosed) or (
+    if outcome is None or isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)) or (
             isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode == 0):
         # The session has no work now. Its next start uses the role default.
         result["status"], result["reason"] = "scheduled", ""
@@ -1770,7 +1768,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         progress[row.id] = AppliedAccountMove(applied_pane=pane, applied_native=applied_id)
                         submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
                         applied = True
-                    elif isinstance(outcome, accounts.SessionIdlePaneClosed):
+                    elif isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                         result["status"], result["reason"] = "scheduled", ""
                     else:
                         result["reason"] = accounts.move_result_line(outcome)
@@ -2115,7 +2113,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
                 result["status"] = "pending"
-                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {row.name}`."
+                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {staff.command_reference(row)}`."
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else stop_resume.open_move_refusal(row, claim.request))
                 return result
@@ -2180,7 +2178,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                         return result
                 moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                       expected.get("actual_account", ""))
-                if isinstance(moved, accounts.SessionIdlePaneClosed):
+                if isinstance(moved, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                     save_idle_account_move(row.id)
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):

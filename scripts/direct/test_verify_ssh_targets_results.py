@@ -99,8 +99,8 @@ class VerifySshResultsTests(VerifySshTargetsFixture):
         events = self.ssh_events()
         self.assertEqual(len(events), 1, json.dumps(events) + result.stdout + result.stderr)
         attempt = self.only_attempt()
-        self.assertEqual((attempt["target"], attempt["slot"], attempt["outcome"], attempt["queued_at"]),
-                         ("mac", 1, "lost", 100.25))
+        self.assertEqual((attempt["target"], attempt["outcome"], attempt["queued_at"]),
+                         ("mac", "lost", 100.25))
         self.assertEqual(attempt["repo_identity"], "https://example.com/team/hana")
         self.assertEqual(self.routing_record()["target"], "natedev")
         self.assertEqual(first.read_text().strip(), "100.25")

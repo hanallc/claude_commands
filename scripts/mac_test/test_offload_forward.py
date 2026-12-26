@@ -116,7 +116,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
             + nextest_log.capture_function(nextest_log.output_limits(config.settings)) + " && "
             + 'PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH" '
             + "CARGO_TARGET_DIR=/fixture/build/hana/mac/target CARGO_BUILD_BUILD_DIR=/fixture/build/hana/mac/target "
-            + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward BUILDLOG_SYNC=1 "
+            + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward "
             + 'LINT_SKIP_SWEEP=1 LINT_SWEEP_BUDGET_GIB=64 MACOSX_DEPLOYMENT_TARGET=14.0 '
             + 'run_nextest_logged ~/.claude/scripts/lint/lint nextest --workspace || echo mac_nextest_setup=failed; '
             + """{ if cd ''/'fixture'/'build'/'hana'/'mac'; then trim_started=$(date +%s); """

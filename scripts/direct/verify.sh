@@ -34,7 +34,7 @@
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
-#   --replace <pid:start>  Take the place of a waiting run. Repeat for each run.
+#   --replace <run number>  Take the place of a waiting run. Repeat for each run.
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
@@ -102,6 +102,7 @@
 # workspace.metadata.dev.claude_checkout names a variable that gets a ~/.claude
 # checkout for the tests of its listed packages, at the commit of verify.sh.
 # --no-cache ignores saved results. A pin to a named target also ignores them.
+# A run with no answer from the build queue does the same.
 # End help.
 #
 # Help lint:
@@ -323,11 +324,31 @@ command_help() {
 
 # List 2602: a producer's permission pins this run; the queue answers once for each verify call.
 # MACHINE_PIN: machine, producer and reason, separated by tabs, or nothing. Only the queue sets it.
-MACHINE_PIN="" MACHINE_PIN_READ=0
+# MACHINE_PIN_NO_ANSWER: why the queue gave no answer, or nothing. It is not the same as no permission (List 6487).
+MACHINE_PIN="" MACHINE_PIN_NO_ANSWER="" MACHINE_PIN_READ=0
 read_machine_pin() {
     if (( MACHINE_PIN_READ )); then return 0; fi
-    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null || true)
+    local answer status=0
+    answer=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null) || status=$?
+    case "$status" in
+        0) MACHINE_PIN=$answer ;;
+        75) MACHINE_PIN_NO_ANSWER=$answer ;;
+        *) MACHINE_PIN_NO_ANSWER="no answer from the build queue: the question ended with exit $status" ;;
+    esac
     MACHINE_PIN_READ=1
+}
+
+# Stop a run whose option needs a permission, when the queue did not say if the run has one.
+require_machine_pin_answer() {
+    if [[ -z "${MACHINE_PIN_NO_ANSWER:-}" ]]; then return 0; fi
+    printf 'verify.sh: %s. %s its answer about a machine permission. Start the run again.\n' "$MACHINE_PIN_NO_ANSWER" "$1" >&2
+    exit 2
+}
+
+# Say one time in each step that the queue gave no answer and the run continues.
+report_missing_machine_pin_answer() {
+    if [[ -z "$MACHINE_PIN_NO_ANSWER" ]]; then return 0; fi
+    printf 'verify.sh: %s. The run continues without saved results.\n' "$MACHINE_PIN_NO_ANSWER" >&2
 }
 
 # Set the run's machine from the producer's permission.
@@ -429,6 +450,7 @@ parse_routing_arguments() {
     done
     apply_machine_pin
     if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
+        require_machine_pin_answer '--env and --fetch need'
         echo 'verify.sh: --env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine).' >&2
         exit 2
     fi
@@ -473,10 +495,12 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        require_machine_pin_answer '--outside-daily-limit needs'
         echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
         exit 2
     fi
-    if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
+    # With no answer, a saved pass can come from another machine than the permission names.
+    if [[ -n "$PINNED_TARGET" || -n "${MACHINE_PIN_NO_ANSWER:-}" ]]; then NO_CACHE=1; fi
     export BUILDLOG_PINNED_TARGET="$PINNED_TARGET"
 }
 
@@ -697,12 +721,8 @@ while (( $# )); do
         export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
         shift 2
     elif [[ "$1" == --replace ]]; then
-        if [[ ! "${2:-}" =~ ^0*[1-9][0-9]*:[0-9]+$ ]]; then
-            printf 'verify.sh: --replace %s is not a run id; a run id is pid:start, as the submit reply prints it\n' "${2:-}" >&2
-            exit 2
-        fi
-        VERIFY_REPLACE_ARGS+=("$1" "$2")
-        shift 2
+        VERIFY_REPLACE_ARGS+=("$1" "${2:-}")
+        shift "$(( $# > 1 ? 2 : 1 ))"
     elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
         verify_item_args+=("${@:1:2}")
         shift "$(( $# > 1 ? 2 : 1 ))"
@@ -742,6 +762,11 @@ esac
 VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
 VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
+# Refuse a wrong run number before a detached run starts.
+if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+    CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}" CLAUDE_DISABLE_DATACLASS_CODE_CACHE=1 PYTHONDONTWRITEBYTECODE=1 \
+        "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../lib/run_number.py" "${VERIFY_REPLACE_ARGS[@]}" || exit 2
+fi
 VERIFY_VERBS=()
 VERIFY_COMMA_PACKAGE=()
 VERIFY_COMMA_GPU_ARGS=()
@@ -890,7 +915,8 @@ pin_verify_scripts() {
     run="${UNIT_RUN_DIR:-${UNIT_SESSION_DIR:-}}"
     if [[ "${1:-}" == --session-dir ]]; then run="${2:-}"; fi
     parent="${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}"
-    if [[ -n "$run" ]]; then parent="$run/tmp"; fi
+    # A detached run removes its own temporary folder, and the copy with it.
+    if [[ -n "$run" && ( "${UNIT_DETACHED_RUN:-}" != 1 || -z "${TMPDIR:-}" ) ]]; then parent="$run/tmp"; fi
     if [[ ! -d "$parent" ]]; then
         TMPDIR="$parent" source "$VERIFY_START_DIR/../lint/invoke.sh" --prepare-temp || return 2
     fi
@@ -1260,6 +1286,11 @@ prepare_verify_environment() {
         fi
         exit 2
     fi
+    # A removed build folder is made again from the checkout's record before any queue wait.
+    # The temporary parent can be in it.
+    if [[ -L "$VERIFY_REPO_ROOT/target" && ! -e "$VERIFY_REPO_ROOT/target" ]]; then
+        "$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/verify_temp.py" restore-output "$VERIFY_REPO_ROOT" || exit 2
+    fi
     # Create the inherited temporary parent before environment commands use it.
     VERIFY_INVOKE_DIR="${BASH_SOURCE[0]%/*}"
     [[ "$VERIFY_INVOKE_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_INVOKE_DIR=.
@@ -1331,10 +1362,6 @@ fi
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || exit 2
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
-# A removed build folder is made again from the checkout's record before any queue wait.
-if [[ -L "$VERIFY_REPO_ROOT/target" && ! -e "$VERIFY_REPO_ROOT/target" ]]; then
-    "$PY" "$BUILD_HELPER_ROOT/direct/verify_temp.py" restore-output "$VERIFY_REPO_ROOT" || exit 2
-fi
 
 # python3 goes through the repo shim, which picks an interpreter by VERSION
 # rather than by path: the python3 on PATH is Apple 3.9 on the Mac, and this
@@ -1395,6 +1422,25 @@ stop_verify_helper() {
     fi
     exec 70>&- 71<&-
     VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+}
+
+# Remove the lock file of the helper and its signal marker.
+remove_verify_helper_lock() {
+    [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || return 0
+    # The helper can write a signal marker until it stops.
+    stop_verify_helper
+    rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
+}
+
+# Remove the files that a killed run left beside its tool folder. Each name holds the process id of its run.
+remove_ended_verify_files() {
+    # Match only the names that mktemp makes, so a file of a person stays.
+    local file form='/verify-(plan|helper|exit|result)\.([0-9]+)\.[A-Za-z0-9]{6}(\.signal)?$'
+    [[ -n "${LINT_TEMP_PARENT:-}" ]] || return 0
+    for file in "$LINT_TEMP_PARENT"/verify-{plan,helper,exit,result}.*; do
+        [[ -f "$file" && ! -L "$file" && "$file" =~ $form ]] || continue
+        kill -0 "${BASH_REMATCH[2]}" 2>/dev/null || rm -f -- "$file" || true
+    done
 }
 
 # Remove the tool folder $2 with build_folders.py remove. An empty $2 does nothing.
@@ -1466,7 +1512,7 @@ run_verify_verbs() {
     offset=0
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
-    VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    VERIFY_PLAN_PROGRESS=$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-plan.$$.XXXXXX"}) || return $?
     if (( has_lint )); then start_lint_commit; fi
     plan_total=$plan_remaining
     # Keep the parent helper for plan cleanup. Each child opens its own helper.
@@ -1508,7 +1554,8 @@ verify_helper() {
         local verify_helper_script="$VERIFY_START_DIR/verify_helper.py" verify_helper_input verify_helper_output
         [[ -f "$verify_helper_script" ]] || return 0
         # A restarted helper keeps the lock file of the stopped helper.
-        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] ||
+            VERIFY_HELPER_LOCK="$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-helper.$$.XXXXXX"} 2>/dev/null)" || return 0
         coproc VERIFY_CALLS {
             # The copy owner exits when Verify closes its pipe.
             if [[ -n "${DOC_COPY_LEASE_FD:-}" ]]; then eval "exec $DOC_COPY_LEASE_FD>&-"; fi
@@ -1684,11 +1731,6 @@ LINT_QUEUE_PLACEMENT=1
 BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"
-# Finish records that read a copy before its lease ends.
-if [[ -n "${VERIFY_SCRIPT_PIN:-}" ||
-        "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" || "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" ]]; then
-    BUILDLOG_SYNC=1
-fi
 FINAL_PASS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/final_pass.py"
 # The commit that lint judges, the files that an earlier step of the call changed
 # in it, and the files that lint changed. LINT_ALSO_FAILED means a second reason to fail.
@@ -1791,11 +1833,7 @@ finish_verify_run() {
     if [[ -n "${UNIT_DETACHED_RECORD:-}" ]]; then
         verify_helper "$DETACHED_RUNS_SCRIPT" record-exit "$UNIT_DETACHED_RECORD" "$1" --pid "$$" || true
     fi
-    if [[ -n "${VERIFY_HELPER_LOCK:-}" ]]; then
-        # The helper can write a signal marker until it stops.
-        stop_verify_helper
-        rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
-    fi
+    remove_verify_helper_lock
     if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
 }
 STEP_RECORD_ACTIVE=0
@@ -2008,6 +2046,9 @@ finish_verify_detach() {
         *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac
 }
+remove_ended_verify_files
+# A call can end before its run starts: it detaches, or its arguments are wrong. The traps of the run replace this one.
+trap 'remove_verify_helper_lock; finish_verify_script_pin' EXIT
 verify_helper --start
 if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
@@ -2765,7 +2806,7 @@ workspace_taplo() {
         # Explicit paths retain Taplo's include/exclude rules and omit untracked files.
         cd "$(git rev-parse --show-toplevel)" || return
         local listing file pattern character index status=0
-        listing="$(mktemp)" || return
+        listing="$(mktemp "$HOLD_WAIT_DIR/toml-files.XXXXXX")" || return
         if ! git ls-files -z -- '*.toml' > "$listing"; then
             rm -f "$listing"
             return 1
@@ -2993,6 +3034,7 @@ format_verify_call "${VERIFY_ORIGINAL_ARGS[@]}"
 VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
+report_missing_machine_pin_answer
 parse_command_arguments "${ARGS[@]}"
 resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
@@ -3594,7 +3636,7 @@ remove_tree_watch() {
 start_tree_watch() {
     [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 0
     [[ -z "$TREE_WATCH_PID" ]] || return 0
-    TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$")"
+    TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$" --parent "$LINT_TEMP_PARENT")"
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
     [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
     local scope=() metadata_input=/dev/null
@@ -3998,7 +4040,7 @@ try_mac_test() {
         fi
         for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do runner_args+=(--env "$name"); done
         if [[ "$MAC_FETCH_GIVEN" == 1 ]]; then runner_args+=(--fetch "$MAC_FETCH"); fi
-        MAC_RESULT_FILE="$(mktemp)"
+        MAC_RESULT_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-result.XXXXXX")"
         runner_args+=(--result "$MAC_RESULT_FILE")
         if [[ "$FILTER_RUN" -eq 1 ]]; then
             runner_args+=(--filter-run)
@@ -4174,7 +4216,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         local launch
         launch=$(verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" placement-status --launch-only \
             --episode "$PLACEMENT_EPISODE" --attempt "$PLACEMENT_ATTEMPT") || launch=unknown
-        # not_started: the runner reported a settled refusal: no test started and no Mac cleanup is open.
+        # not_started: the runner reported a settled refusal: nothing of the step runs. The Mac claim can stay.
         if [[ "$launch" != available && "$launch" != not_started ]]; then
             result_word=lost result_reason=cleanup_unconfirmed result_usable=1
         fi
@@ -5077,7 +5119,7 @@ placement_once() {
             placement_failed "$status"
             return "$status"
         fi
-        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
+        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
         VERIFY_REPLACE_ARGS=()
         local metadata
@@ -5869,7 +5911,7 @@ finish_copy_win() {
         exit "$COPY_RUNNER_STATUS"
     fi
     if [[ -z "$log" ]]; then
-        log="$(mktemp)"
+        log="$(mktemp "$HOLD_WAIT_DIR/mac-pass.XXXXXX")"
     fi
     finish_mac_pass "$log" "$COPY_SECONDS"
 }
@@ -6123,7 +6165,9 @@ finish_run() {
 if [[ -d "${XDG_STATE_HOME:-$HOME/.local/state}/verify/waits" ]]; then
     verify_helper "$VERIFY_START_DIR/verify_wait_state.py" sweep || true
 fi
-HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$" --parent "$LINT_TEMP_PARENT")"
+# invoke.sh keeps its logs in this folder and claims no second one.
+LINT_RUN_DIR="$HOLD_WAIT_DIR"
 # A compiling step in a numbered copy names the copy's Cargo target folder here.
 STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
 if [[ "$CMD" == lint ]]; then
@@ -6977,8 +7021,8 @@ if [[ "$MAC_ONLY" == 0 ]] && cache_lookup --after-wait; then
     exit "${LOOKUP_STATUS}"
 fi
 RUN_STARTED=${SECONDS}
-MEM_KILL_FILE="$(mktemp)"
-TOKEN_WAIT_FILE="$(mktemp)"
+MEM_KILL_FILE="$(mktemp "$HOLD_WAIT_DIR/memory-kills.XXXXXX")"
+TOKEN_WAIT_FILE="$(mktemp "$HOLD_WAIT_DIR/token-waits.XXXXXX")"
 if [[ "$CMD" == test ]]; then
     # The common path calculates once; a later hold refreshes after its wait.
     refresh_test_build_inputs
@@ -7103,18 +7147,16 @@ verify_cleanup() {
     note_event "${outcome}" "${RUN_STARTED}" $(( SECONDS - RUN_STARTED )) "" 0 "${EXIT_STATUS}" || true
     finish_hana_gpu_cost
     apply_placement_outcome
-    finish_hold_wait "$release_status"
-    [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "$MEM_KILL_FILE"
-    [[ -z "${MEM_KILL_FILE:-}" ]] || rm -f "${MEM_KILL_FILE}.stopped"
-    if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
-        finish_activity "${status}"
-    fi
+    # The hold folder keeps the token's release mark, so release the token first.
     local token_released=1
     if ! release_token; then
         token_released=0
         if (( EXIT_STATUS == 0 )); then EXIT_STATUS=1; fi
     fi
-    [[ -z "${TOKEN_WAIT_FILE:-}" ]] || rm -f "$TOKEN_WAIT_FILE" "${TOKEN_WAIT_FILE}.given_back"
+    finish_hold_wait "$release_status"
+    if [[ "${ACTIVITY_ACTIVE}" -eq 1 ]]; then
+        finish_activity "${status}"
+    fi
     if [[ -n "${PLACEMENT_EPISODE:-}" && "$PLACEMENT_OUTCOME" != unresolved ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" --pid "${PLACEMENT_OWNER_PID:-$$}" \
             --reason "verify ended" >/dev/null 2>&1 || true
@@ -7194,7 +7236,7 @@ verify_exit() {
         if (( EXIT_STATUS == 0 )); then outcome=completed; else report_stop "$2" "${FUNCNAME[1]:-main}"; fi
         local exit_output=""
         # Keep result messages on stdout and release resources before writing to the pipe.
-        exit_output="$(mktemp "${TMPDIR:-/tmp}/verify-result.XXXXXX" 2>/dev/null)" || exit_output=""
+        exit_output="$(mktemp "$LINT_TEMP_PARENT/verify-result.$$.XXXXXX" 2>/dev/null)" || exit_output=""
         [[ -n "$exit_output" ]] && {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
@@ -7221,7 +7263,7 @@ verify_exit() {
     exit "$EXIT_STATUS"
 }
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
-exit_diagnostics="$(mktemp "${TMPDIR:-/tmp}/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
+exit_diagnostics="$(mktemp "$LINT_TEMP_PARENT/verify-exit.$$.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID
@@ -7493,7 +7535,7 @@ run_lint_judgment() {
     fi
     [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
     start_tree_watch
-    CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-${TMPDIR:-/tmp}}/clippy.XXXXXX")"
+    CLIPPY_LOG="$(mktemp "${TREE_WATCH_DIR:-$HOLD_WAIT_DIR}/clippy.XXXXXX")"
     local CLIPPY_DIAGNOSTICS_INCOMPLETE=0 status=0 judgment_followup=0
     local VERIFY_STEP_RESTORE=${VERIFY_STEP_RESTORE:-}
     VERIFY_STEP_RESTORE+=$'\n'$(declare -p VERIFY_PLAN_FOLLOWUP 2>/dev/null || printf 'unset VERIFY_PLAN_FOLLOWUP')
@@ -7879,7 +7921,7 @@ run_lint_sequence() {
     fi
     if lint_config_enabled mend; then
         [[ -n "$PKG" ]] || echo 'style-lint: mend start'
-        MEND_LOG="$(mktemp)"
+        MEND_LOG="$(mktemp "$HOLD_WAIT_DIR/mend.XXXXXX")"
         local LINT_MEND_WAIT=1 LINT_MEMORY_JUDGMENT=0 LINT_MEMORY_WAIT_FILE="" LINT_REPAIR_PENDING_GRANT=0
         lint_copy_begin
         run_lint_mend

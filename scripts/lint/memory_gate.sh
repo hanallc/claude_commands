@@ -110,7 +110,7 @@ build_hold_wait_local() {
     if [[ -z "${BUILDLOG_PLACEMENT_EPISODE:-}" && -n "${LINT_QUEUE_LEAVE_HOOK:-${BUILDLOG_MAC_IDLE_HOOK:-}}" ]]; then
         arguments+=(--leave-hook "${LINT_QUEUE_LEAVE_HOOK:-$BUILDLOG_MAC_IDLE_HOOK}")
     fi
-    diagnostics=$(mktemp "${TMPDIR:-/tmp}/hold-check.XXXXXX") || {
+    diagnostics=$(mktemp ${LINT_RUN_DIR:+"$LINT_RUN_DIR/hold-check.XXXXXX"}) || {
         build_check_stop 2 'cannot record build hold check output'
         return 2
     }
@@ -179,7 +179,7 @@ buildlog_wait_for_memory() {
     local grant status=0 action=admit owner=$BASHPID
     local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
     if [[ -z "${BUILDLOG_RUN:-}" && -z "$BUILDLOG_STEP_PLAN" ]]; then BUILDLOG_STEP_PLAN=1/1; fi
-    grant=$(mktemp) || {
+    grant=$(mktemp ${LINT_RUN_DIR:+"$LINT_RUN_DIR/grant.XXXXXX"}) || {
         buildlog_memory_refuse 'cannot record admission client output'
         return 2
     }

@@ -963,20 +963,60 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 ### Builds memory tooltip
 
-Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
-The charts show program memory without file cache.
-On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
-Blue shows this run, and purple shows the latest whole run with the same build shape.
-Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
-The Compile chart scales this run to the past run's time axis and labels the scale.
-It shades the time when the past run compiled the final `hana` crate.
-The values show the latest sample, the past peak, and the past time above half its reserve.
-The Test chart shows **Not started** until tests start.
-The tooltip shows **No past run yet** when no whole run matches within the chart age limit.
+Hover over a running step with a memory trace to see its chart.
+The chart fills the width of the tooltip at the normal text size.
+On natedev, the chart shows program memory without the file cache for steps in `MEMORY_CHART_STEPS` and gate runs that run tests.
+
+On the Mac, the chart shows the sum of the memory that the processes of the test run use.
+Mac test runs have no reserve.
+The chart shows one point every 30 seconds, so it can miss a short peak.
+
+On AWS, gate test runs and Hana GPU runs show memory use for the whole machine.
+The tooltip shows **Memory** with the value **whole machine** directly above **Reading age**.
+For a merge group or a run without a reading, **Memory** appears directly above the chart key.
+AWS runs have no reserve.
+The chart shows one point every 5 to 7 seconds for gate runs and every 60 seconds for GPU runs.
+A short peak can occur between samples and be absent from the chart.
+
+- A gate run that runs tests has one part called **Test**.
+- A nextest run has **Compile** and **Test** parts. Before tests start, a run without a peak run shows **Test** only in the table.
+- Other steps with a chart have one part called **Compile**.
+
+Only Hana nextest on natedev records a separate test reserve. The feed excludes nextest runs without a recorded test start from peak runs.
+Blue shows this run. Purple shows the complete run with the highest memory peak for the same build shape within the chart age limit.
+For a gate run, the shape includes the job. For a job with named modules, it also includes the module names.
+If two peaks are equal, the feed uses the newer run.
+The feed sends the start time of the peak run as `peak_run.started_at_ms`. The key shows it in the user's time zone, which comes from the AWS cost report.
+Without that report, the key shows the time in UTC.
+A dashed line shows the reserve for each part that has one.
+A run without a reserve has no dashed line, **Reserved** key or **Reserved** row.
+Before nextest starts the tests, the Test part shows the test reserve of the peak run if available.
+The parts share one time scale, but each part is at least 64 px wide.
+While nextest runs tests, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
+The **Now** line marks the elapsed time of the part that runs.
+On the Mac, the last point can be to the left of this line.
+A trace that ends before its step has no **Now** line.
+Each peak has a dot and its value in GiB.
+A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
+The table shows Elapsed and Now for each part. It also shows Reserved for runs with a reserve. Only the part that runs has a value for Now.
+The Test column shows **not started** until the tests start.
+If the page has read the chart, the New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
+The tooltip shows **Past run** as **none recorded** when no whole run matches within the chart age limit. The chart then shows this run alone.
 The `feed.past_run_max_age_days` setting in `config/memory_trace.conf` applies only to the chart.
+A feed process reads each finished trace file one time. It reads a file again only after a read error, and it writes no error line. It does not open a file older than `feed.past_run_max_age_days`.
+The feed writes each chart to its own file, `program_memory/<reservation id>.json` in the Builds folder. It writes a file only when the chart changed, without a disk flush.
+The row in `memory.json` holds only the path of this file in `program_memory`. Each running row with a trace has its chart.
+In each refresh the feed writes the chart files, then `memory.json`, and then removes each chart file that `memory.json` does not name.
+A refresh that fails keeps the files of the last good reading. While no page is open, the feed changes no file.
+The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
+A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery, the worker saves an incomplete copy and keeps the original live trace.
-The open tooltip updates with each `memory.json` reading.
+On recovery of a local run, the worker saves an incomplete copy and keeps the original live trace.
+For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
+The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
+The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
+While the page is paused, an open tooltip keeps its chart. A tooltip with no chart yet reads its file one time.
+The New item dialog opens at the press. If the open tooltip has read the chart, its values go in at once. If not, they come when the read ends, if the same dialog is still open and its item is not sent. A kept draft keeps its first values. A chart read stops after one refresh interval.
 Disks uses the shared step tooltip fields.
 
 ### Review page
@@ -1377,10 +1417,10 @@ Send saves the capture intent with the native item and links the List draft to i
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
-Firefox makes the picture with a new profile folder in `/dev/shm` (`capture_profile.py`), because Firefox waits for its profile writes and a busy disk can delay them past the 15 s limit.
-The normal temporary folder holds the profile when `/dev/shm` is missing, refuses the write or has less than 256 MB free.
+Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
+Firefox waits for its profile writes, so a very busy disk can delay a picture past the 15 s limit. Then the picture fails.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
-The next picture removes a folder that a stopped server left in `/dev/shm`, but only when no program holds its lock.
+The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.
 If the screenshot is already attached, the server can restore a missing lookup from the native item.
 The item retains its page data if the screenshot is unavailable.
@@ -2109,11 +2149,13 @@ A page refresh replaces the Moves history and the faults body apart from the vie
 The card and dialog use the member states from `MoveProgress` in `scripts/accounts/moves.py`.
 The progress files are in `~/.local/state/accounts/move-progress/`.
 The page uses the Accounts session read and later move results to resolve any known running session before it renders counts and rows.
-The running count includes members that started on the target and members that were already there.
+The running count includes members that started on the target and members whose session already ran there.
+It does not include a worker that the move kept stopped on the target of the row. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one, and the line stays until its record goes away.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.
 **Elsewhere** counts a session that kept its account or started on a different destination.
+It also counts a worker that a later move kept stopped on a different account.
 The time estimate uses the same size and color as the count text.
 The card names the check of the session tabs while it holds a row and if the wait ends without a start.
 The page reads every `accounts_move_refresh_seconds` while a move runs.
@@ -2147,7 +2189,8 @@ The attention row gives one of these details when it applies.
 - `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
-A held member counts as running when its staff row later starts on the target.
+A held member counts as running when its staff row names the target. A Codex worker also needs a start after the refusal.
+A paused or exited worker does not count as running then. The card and the dialog show `<worker> moved.` for it, unless the page finds its session on the target.
 The page can recover a failed Claude result after the writer marks the batch ended.
 It can also recover the result when it proves the writer process is gone.
 The page checks that the same process generation runs the session in the full destination folder.
@@ -5767,7 +5810,6 @@ The feature-log and verdict calls run in the server process on the request's HTT
 They start no child Python process.
 They change no cwd, environment, `sys.argv`, stream or process umask, so other request threads are safe beside them.
 Each call takes its own `flock` on a new open file.
-`end_row_scratch` can still start `folder_audit.py` as a child process when a row's Cargo checkout has a build folder outside it.
 
 The all-list page returns JSON with status 200 after `change_review.save_verdict` writes the answer.
 Older selected-row pages retain their 303 response.
@@ -6751,27 +6793,46 @@ It waits at most 15 seconds for its turn. A server close during this wait runs n
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
 One sweep runs at a time. If a sweep still runs when the next one is due, the server waits for the next interval.
-After a server close, the sweep stops at the next List item, or before the next delete. No sweep starts after the close.
+When the server closes, the sweep stops before it checks the next folder. No sweep starts after the close.
 The close waits for the sweep, and for all other workers together, at most `page_request_timeout_seconds`.
-The sweep does not check for a close while it waits for the image lock or reads the review lists.
 A code restart ends the sweep with the process image. A folder that is only partly deleted expires again after its retention time.
 The accept loop still expires Review receipts, page captures and send holds itself.
 
-On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
-It also keeps each picture that a List item names in `record_details[key]["image"]`.
-If the sweep cannot read the List root, any item or a review list, it logs one line and deletes no change picture.
-It still deletes the expired snapshots.
-It removes other change pictures after `change_image_unclaimed_days`.
+The sweep skips `change-images/` at any age. It deletes no change picture.
 
-1. The sweep lists the old pictures. If there are none, it does not read the List.
-2. It reads the names in use without the image lock.
-   A full List read in the server at that time waits for this read and then uses its items.
-3. If an old picture has no name in use, it takes `change_review.image_reference_lock`, reads the names again and deletes.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list old pictures that no source names.
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
-A save of a change row checks its picture and writes the row under the same lock.
-So a picture that a save links during the first read stays, and a save after the delete reports that the picture is unavailable.
-The server keeps the decoded List items (`read_kept_items`), so the second read decodes only the items that changed.
-A save of a change row can wait for this second read and the delete.
+The command counts real picture folders with names that match `image_store.IDENTITY`.
+It skips symlinks. It prints the count of unclaimed folders older than `change_image_unclaimed_days` and the total count.
+It prints the counts even for zero matches. Then it prints each full path in name order.
+
+The command checks these sources in order, even when no picture qualifies.
+
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
+
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
+
+It returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing, is a symlink or cannot be read.
+- The command cannot read a candidate folder. It skips a folder that disappears during the read.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
+- The List root is missing, the scan finds no item or the command cannot read an item.
+- The review folder is missing or contains no review list.
+- A review list is not a regular file, cannot be read or is in a missing folder.
+- The command cannot read the staff record or a production document.
+- A local live or wrapped production document is missing or is not a file.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.

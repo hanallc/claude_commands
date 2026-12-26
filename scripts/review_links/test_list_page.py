@@ -7900,42 +7900,142 @@ window.fetch=()=>new Promise(resolve=>{
         pending = change_review.review_snapshot(page.review_list).pending
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
 
-    def test_change_picture_sweep_needs_the_whole_list(self) -> None:
-        root = self.root / "reviews"
-        kept, unused = registered_fixture_image(root), registered_fixture_image(root)
-        for image in (kept, unused):
-            os.utime(root / image_store.CHANGE_FOLDER / image, (1, 1))
-        item = self.add("Check the picture")
-        store = list_records.item_store(MORTY.id)
-        fields, body = store.read(item.id)
-        fields["record_details"] = json.dumps({"sdlc/C1": {"image": kept}})
-        store.write(item.id, fields, body)
-        broken = store.path(self.add("Read the second item").id)
-        original = broken.read_bytes()
-        for fault, state in (("missing root", self.root / "missing"), ("broken item", self.root / "state")):
-            with self.subTest(fault=fault), patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)}):
-                if fault == "broken item":
-                    _ = broken.write_text("Incomplete item")
-                with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 0)
-                self.assertIn("review-links sweep:", errors.getvalue())
-                self.assertTrue(image_store.change_image(root, unused))
-        _ = broken.write_bytes(original)
-        self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 1)
-        self.assertTrue(image_store.change_image(root, kept))
-        self.assertFalse(image_store.change_image(root, unused))
+    def picture_repository(self, main_message: str) -> Path:
+        repo = self.root / "pictures-repo"
+        repo.mkdir()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
+        _ = self.enterContext(patch.object(worktree_records, "main_checkout_for_word", return_value=repo))
+        for arguments in (("init", "-q", "-b", "main"), ("commit", "--allow-empty", "-qm", main_message),
+                          ("update-ref", "refs/remotes/origin/main", "HEAD")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        return repo
 
-    def test_change_picture_sweep_stops_during_the_list_read(self) -> None:
+    def test_unclaimed_change_images(self) -> None:
+        from scripts.review_links import images
+
         root = self.root / "reviews"
-        unused = registered_fixture_image(root)
-        os.utime(root / image_store.CHANGE_FOLDER / unused, (1, 1))
+        pictures = root / image_store.CHANGE_FOLDER
+        detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
+            registered_fixture_image(root) for _ in range(9))
+        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {unused}")
+        for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
+            os.utime(pictures / identity, (1, 1))
+        os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
+        (pictures / "aaaaaaaaaaaa").symlink_to(pictures / unused)
+        (pictures / "other").mkdir()
+        item = self.add(f"Read the picture {text}")
+        done = self.add("Check the closed picture")
+        _ = the_list.close(MORTY.id, done.id, "Done.", source="nate")
+        store = list_records.item_store(MORTY.id)
+        for entry, image in ((item, detail), (done, closed)):
+            fields, body = store.read(entry.id)
+            fields["record_details"] = json.dumps({"sdlc/C1": {"image": image}})
+            store.write(entry.id, fields, body)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(
+            f"## To review\n\n| # | Image |\n| --- | --- |\n| C1 | {pending} |\n\n"
+            + f"## Reviewed\n\n| # | Image | Item |\n| --- | --- | --- |\n"
+            + f"| C2 | {linked} | {item.id} |\n| C3 | {reviewed} | |\n")
+        outside_list, doc = self.root / "outside.md", self.root / "production.md"
+        _ = outside_list.write_text(f"## To review\n\n| # | Image |\n| --- | --- |\n| C4 | {outside} |\n")
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{outside_list}`\n")
+        future = self.root / "future.md"
+        _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
+        owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
+                  replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
+        for selection in ((unused,), (text, unused), (pending, outside, unused)):
+            with self.subTest(selection=selection):
+                found = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=selection)
+                self.assertEqual(found.folders, (pictures / unused,))
+        _ = self.add(f"Use picture {unused}")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 9 picture folders have no name and are older than 14 days"])
+
+        first, second, planned = (registered_fixture_image(root) for _ in range(3))
+        for identity in (first, second, planned):
+            os.utime(pictures / identity, (1, 1))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(text, planned))
+        self.assertEqual(selected.folders, (pictures / planned,))
+        message = (f"Work in progress\n\nChange-Review: First | Open | Read | item L1 | image {first}\n"
+                   f"Change-Review: Second | Open | Read | item L2 | image {second}")
+        for arguments in (("checkout", "-qb", "topic"), ("commit", "--allow-empty", "-qm", message),
+                          ("checkout", "-q", "main")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        plans = root / ".change-publication"
+        plans.mkdir()
+        _ = (plans / "pending.json").write_text(json.dumps({"image": planned}))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(first, second, planned))
+        self.assertEqual(selected.folders, ())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 12 picture folders have no name and are older than 14 days"])
+
+    def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
+        from scripts.review_links import images
+
+        item = list_records.item_store(MORTY.id).path(self.add("Check the picture").id)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(change_review.BODY)
+        pictures = self.root / "reviews" / image_store.CHANGE_FOLDER
+        pictures.mkdir()
+        repo = self.picture_repository("Start")
+        main = repo / ".git/refs/remotes/origin/main"
+        plan = pictures.parent / ".change-publication/pending.json"
+        plan.parent.mkdir()
+        _ = plan.write_text("{}")
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{listing}`\n")
+        owner = replace(OWNER, doc=staff.WrappedDoc(local_machine(), doc))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
+        state = self.root / "state"
+        for fault, path, replacement in (
+                ("unreadable repository", main, "none"), ("missing production document", doc, "none"),
+                ("unreadable saved plan", plan, "broken"),
+                ("missing List root", state, "none"), ("empty List", state, "folder"),
+                ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
+                ("no review list", listing, "none"), ("unreadable review list", listing, "broken"),
+                ("missing staff record", self.root / "staff.json", "none"),
+                ("missing picture folder", pictures, "none"), ("picture symlink", pictures, "link")):
+            with self.subTest(fault=fault):
+                saved = path.rename(self.root / "saved")
+                if replacement == "folder":
+                    path.mkdir()
+                elif replacement == "broken":
+                    _ = path.write_bytes(b"\xff")
+                elif replacement == "link":
+                    path.symlink_to(saved)
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    code = images.main(["unclaimed"])
+                with self.assertRaises((OSError, ValueError, change_review.ChangeReviewError)):
+                    _ = images.unclaimed_change_images(pictures.parent, NOW.timestamp(), folder_names=("abcd01234567",))
+                if replacement == "folder":
+                    path.rmdir()
+                elif replacement != "none":
+                    path.unlink()
+                _ = saved.rename(path)
+                self.assertEqual(code, 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                if path in (main, doc, plan):
+                    self.assertIn(str(repo if path == main else path), errors.getvalue())
+
+    def test_stop_interrupts_the_list_scan(self) -> None:
         _ = self.add("Read the first item")
         with self.assertRaises(list_records.IncompleteListScan):
             _ = list_records.scan_list_records(stopping=lambda: True)
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(serve.sweep_change_images(root, NOW.timestamp(), stopping=lambda: True), 0)
-        self.assertEqual(errors.getvalue(), "")
-        self.assertTrue(image_store.change_image(root, unused))
 
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())
@@ -7973,11 +8073,6 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The check passed.', page.production,
                                                 validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            folder = status.root / image_store.CHANGE_FOLDER / image
-            if folder.is_dir():
-                expired = (NOW - timedelta(days=20)).timestamp()
-                os.utime(folder, (expired, expired))
-            _ = serve.sweep_change_images(status.root, NOW.timestamp())
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>thumb(1,'works').getAttribute('aria-pressed')==='true','Works');

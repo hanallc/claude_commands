@@ -61,7 +61,8 @@ class CleanupPlace(Enum):
     REVIEW_FOLDER = "old worktree folder for review"
     GATE_FOLDER = "gate folder"
     GATE_SIDECARS = "orphan gate sidecars"
-    UNREADABLE_GATE_ROOT = "unreadable gate root"
+    UNREADABLE_PLACE = "unreadable place"
+    RUST_FOLDER = "folder in ~/rust that config/rust_roots.txt does not name"
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,7 @@ class WouldRemove:
     fingerprint: str
 
 
-class GateEvidenceUnavailable(Enum):
+class EvidenceUnavailable(Enum):
     UNKNOWN = "unknown"
 
 
@@ -96,13 +97,23 @@ class LeaseStatus:
 @dataclass(frozen=True)
 class GateDetails:
     kind: str
-    newest_ns: int | GateEvidenceUnavailable
+    newest_ns: int | EvidenceUnavailable
     leases: tuple[LeaseStatus, ...]
     use: str
 
 
 class NoGateDetails(Enum):
     NOT_GATE_ROW = "not a gate row"
+
+
+@dataclass(frozen=True)
+class RustFolderDetails:
+    newest_ns: int | EvidenceUnavailable
+    owner: str
+
+
+class NoRustFolderDetails(Enum):
+    NOT_RUST_FOLDER = "not a row for a folder in ~/rust"
 
 
 class GateRootNotSelected(Enum):
@@ -123,6 +134,7 @@ class Row:
     sidecars: tuple[str, ...] = ()
     place: CleanupPlace = CleanupPlace.FOLDER
     gate: GateDetails | NoGateDetails = NoGateDetails.NOT_GATE_ROW
+    rust_folder: RustFolderDetails | NoRustFolderDetails = NoRustFolderDetails.NOT_RUST_FOLDER
 
 
 class GateRecord(TypedDict):
@@ -130,6 +142,11 @@ class GateRecord(TypedDict):
     newest_ns: int | None
     lease: tuple[tuple[str, str], ...]
     use: str
+
+
+class RustFolderRecord(TypedDict):
+    newest_ns: int | None
+    owner: str
 
 
 class RowRecord(TypedDict):
@@ -140,6 +157,7 @@ class RowRecord(TypedDict):
     git: str
     sidecars: NotRequired[tuple[str, ...]]
     gate: NotRequired[GateRecord]
+    rust_folder: NotRequired[RustFolderRecord]
 
 
 class HostRecord(TypedDict):
@@ -166,6 +184,10 @@ def row_record(row: Row) -> RowRecord:
         gate = row.gate
         record["gate"] = {"kind": gate.kind, "newest_ns": gate.newest_ns if isinstance(gate.newest_ns, int) else None,
                           "lease": tuple((lease.state.value, lease.owner) for lease in gate.leases), "use": gate.use}
+    if isinstance(row.rust_folder, RustFolderDetails):
+        newest = row.rust_folder.newest_ns
+        record["rust_folder"] = {"newest_ns": newest if isinstance(newest, int) else None,
+                                 "owner": row.rust_folder.owner}
     return record
 
 
@@ -176,8 +198,10 @@ class HostList:
     unreadable_processes: tuple[tuple[int, str], ...] = ()
 
     def record(self) -> HostRecord:
-        rows = [row_record(row) for row in self.rows]
-        return {"machine": self.machine.value, "rows": rows, "digest": digest((self.machine.value, rows))}
+        # No approval removes a RUST_FOLDER row, so a change in that folder must not cancel an approval.
+        approved = [row_record(row) for row in self.rows if row.place is not CleanupPlace.RUST_FOLDER]
+        return {"machine": self.machine.value, "rows": [row_record(row) for row in self.rows],
+                "digest": digest((self.machine.value, approved))}
 
 
 @dataclass(frozen=True)
@@ -262,6 +286,10 @@ FOLDER_BUSY = "a program holds the folder, or this tool cannot check that"
 RECORDS_CHANGED = "the folder records changed"
 GATE_GIT_STORAGE = "Git names a place on the memory disk; a person must check it first"
 TEST_GATE_KINDS = ("t", "targeted-test")
+RUST_ROOTS_FILE = "rust_roots.txt"
+RUST_SCRATCH = "scratch"
+NO_STAFF_ROW = "no staff row found"
+NO_GIT_CHECKOUT = "no Git checkout"
 GATE_PREFIXES = ("merge-gate-recovery", "gate-recovery", "phase-44ca-gate",
                  "merge-gate", "fc", "mg", "g", *TEST_GATE_KINDS)
 UNKNOWN_GATE_KIND = "unknown"
@@ -477,23 +505,8 @@ class CleanupBounds:
 
 
 @dataclass(frozen=True)
-class CheckedCleanup:
-    path: Path
-    parent: int
-    info: os.stat_result
-    parent_identity: removal_guard.Identity
-    mount: str
+class CheckedCleanup(removal_guard.HeldEntry):
     bounds: CleanupBounds
-
-    @property
-    def name(self) -> str:
-        return self.path.name
-
-
-    def recheck(self) -> None:
-        if removal_guard.identity(self.path.parent.stat()) != self.parent_identity:
-            raise removal_guard.ChangedEntry("the parent folder changed")
-        removal_guard.require_identity(self.parent, self.name, removal_guard.identity(self.info))
 
 
 @dataclass(frozen=True)
@@ -524,6 +537,16 @@ class CleanupGuard:
         if self.bounds.protects(path):
             raise removal_guard.Refused(removal_guard.RefusalReason.PROTECTED_PATH, str(path))
         with self._open_checked(path, link=link) as checked:
+            yield checked
+
+    @contextmanager
+    def check_repository(self, path: Path) -> Generator[CheckedCleanup]:
+        """Open a Git work folder in a listed folder, only to read its state."""
+        if self.paths.isdisjoint((path, *path.parents)) or ".." in path.parts:
+            raise removal_guard.Refused(removal_guard.RefusalReason.OUTSIDE_ROOT, str(path))
+        if self.bounds.protects(path):
+            raise removal_guard.Refused(removal_guard.RefusalReason.PROTECTED_PATH, str(path))
+        with self._open_checked(path) as checked:
             yield checked
 
     @contextmanager
@@ -1534,19 +1557,27 @@ def require_no_borrowers(path: Path, clone: LocalClone, bounds: CleanupBounds,
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
-        repository = bounds.storage_path(repository)
         try:
-            git_dir = checked_git_files(repository, bounds, exclude_gate=False).common_dir
-        except MissingGateGitDirectory:
-            continue
-        except git_files.NotACheckout:
-            git_dir = repository
-            if not os.path.lexists(git_dir / "objects") or not os.path.lexists(git_dir / "HEAD"):
+            repository = bounds.storage_path(repository)
+            try:
+                git_dir = checked_git_files(repository, bounds, exclude_gate=False).common_dir
+            except MissingGateGitDirectory:
                 continue
-        if git_dir in checked:
-            continue
-        checked.add(git_dir)
-        for objects in object_stores(git_dir / "objects", bounds, deadline, exclude_gate=False):
+            except git_files.NotACheckout:
+                git_dir = repository
+                if not os.path.lexists(git_dir / "objects") or not os.path.lexists(git_dir / "HEAD"):
+                    continue
+            if git_dir in checked:
+                continue
+            checked.add(git_dir)
+            stores = tuple(object_stores(git_dir / "objects", bounds, deadline, exclude_gate=False))
+        except (OSError, ValueError) as error:
+            if time.monotonic() >= deadline:
+                raise
+            raise removal_guard.ChangedEntry(
+                f"this tool cannot read the Git repository in {str(repository)!r}, "
+                + f"so it cannot check that no other repository needs this folder: {error}") from error
+        for objects in stores:
             if objects.is_relative_to(path):
                 raise removal_guard.ChangedEntry(f"Git object storage is used by {repository}: {objects}")
 
@@ -1628,7 +1659,7 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
     except OSError as error:
         assert isinstance(bounds.gate, Path)
         gate_error = f"this tool cannot read the folder on the memory disk: {removal_guard.single_line(error)}"
-        assignments[bounds.gate] = Candidate(bounds.gate, removal_guard.Kept(gate_error), CleanupPlace.UNREADABLE_GATE_ROOT)
+        assignments[bounds.gate] = Candidate(bounds.gate, removal_guard.Kept(gate_error), CleanupPlace.UNREADABLE_PLACE)
         gates = {}
 
     for path, place in gates.items():
@@ -1665,7 +1696,46 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
                 assignments[path] = Candidate(path, NO_CLEANUP_SETTING, place)
             elif place is CleanupPlace.LINK:
                 assignments[path] = Candidate(path, configured.decision, place)
+    rust = bounds.home / "rust"
+    try:
+        for path in tuple(rust_folders(rust, bounds)):
+            if path not in assignments:
+                assignments[path] = Candidate(path, NO_CLEANUP_SETTING, CleanupPlace.RUST_FOLDER)
+    except (OSError, UnicodeError) as error:
+        rust_error = ("this tool cannot find the folders in it that config/rust_roots.txt does not name: "
+                      + removal_guard.single_line(error))
+        assignments[rust] = Candidate(rust, removal_guard.Kept(rust_error), CleanupPlace.UNREADABLE_PLACE)
     return tuple(sorted(assignments.values(), key=candidate_order))
+
+
+def rust_folders(rust: Path, bounds: CleanupBounds) -> Iterator[Path]:
+    """Find the folders in ~/rust that the roots file does not name, and each folder in ~/rust/scratch."""
+    folders = own_folders(rust, bounds)
+    if not folders:
+        return
+    lines = (conf.directory() / RUST_ROOTS_FILE).read_text(encoding="utf-8").splitlines()
+    named = {line.split("#", 1)[0].strip() for line in lines}
+    scratch = rust / RUST_SCRATCH
+    yield from (path for path in folders if path != scratch and path.name not in named)
+    if scratch in folders:
+        yield from own_folders(scratch, bounds)
+
+
+def own_folders(root: Path, bounds: CleanupBounds) -> tuple[Path, ...]:
+    """List the real folders of this user directly in the root."""
+    folders: list[Path] = []
+    try:
+        with build_folder_lock.folder_parent(root / "entry", Path("/"), create=False) as parent:
+            for name in os.listdir(parent):
+                try:
+                    entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.geteuid() and not bounds.protects(root / name):
+                    folders.append(root / name)
+    except FileNotFoundError:
+        return ()
+    return tuple(folders)
 
 
 def top_worktrees(bounds: CleanupBounds) -> Iterator[tuple[Path, CleanupPlace]]:
@@ -2229,19 +2299,27 @@ def list_only(reason: removal_guard.Kept, outcome: WouldRemove | removal_guard.K
     return reason
 
 
-def review_worktree_folder(checked: CheckedCleanup, uses: CleanupProcessReview,
-                           membership: staff.StaffSnapshot | removal_guard.Kept) -> Row:
-    path = checked.path
+def find_folder_user(path: Path, uses: CleanupProcessReview, membership: staff.StaffSnapshot | removal_guard.Kept,
+                     machine: Machine) -> removal_guard.Kept | NoUseFound:
+    """Name the program that uses the folder and the staff row of its place."""
     for name, pid, action in sorted(uses.all_uses(), key=lambda use: (use[2] != tmp_sweep.WORKS_IN, use)):
         if Path(name).is_relative_to(path):
             reason = uses.use_reason(pid, action)
             if isinstance(membership, staff.StaffSnapshot):
-                row = membership.by_worktree(Machine.NATEDEV.value, Path(name))
-                reason += f"; staff row {removal_guard.single_line(row.name)}" if row is not None else "; no staff row found"
+                row = membership.by_worktree(machine.value, Path(name))
+                reason += f"; staff row {removal_guard.single_line(row.name)}" if row is not None else f"; {NO_STAFF_ROW}"
             else:
                 reason += f"; {membership.reason}"
-            outcome = list_only(NO_CLEANUP_SETTING, removal_guard.Kept(reason))
-            return Row(path, None, outcome, place=CleanupPlace.REVIEW_FOLDER)
+            return removal_guard.Kept(reason)
+    return NoUseFound.CLEAR
+
+
+def review_worktree_folder(checked: CheckedCleanup, uses: CleanupProcessReview,
+                           membership: staff.StaffSnapshot | removal_guard.Kept, machine: Machine) -> Row:
+    path = checked.path
+    use = find_folder_user(path, uses, membership, machine)
+    if isinstance(use, removal_guard.Kept):
+        return Row(path, None, list_only(NO_CLEANUP_SETTING, use), place=CleanupPlace.REVIEW_FOLDER)
     outcome = NO_CLEANUP_SETTING
     if isinstance(uses.path_failure, removal_guard.Kept):
         outcome = list_only(outcome, uses.path_failure)
@@ -2253,26 +2331,92 @@ def review_worktree_folder(checked: CheckedCleanup, uses: CleanupProcessReview,
     return Row(path, None, outcome, details, place=CleanupPlace.REVIEW_FOLDER)
 
 
+def review_rust_folder(path: Path, guard: CleanupGuard, uses: CleanupProcessReview,
+                       membership: staff.StaffSnapshot | removal_guard.Kept, machine: Machine) -> Row:
+    """Show what a person needs to judge the folder. No outcome lets this tool remove it."""
+    use = find_folder_user(path, uses, membership, machine)
+    if use is NoUseFound.CLEAR:
+        use = uses.path_failure
+    outcome = list_only(NO_CLEANUP_SETTING, use) if isinstance(use, removal_guard.Kept) else NO_CLEANUP_SETTING
+    size: int | None = None
+    newest: int | EvidenceUnavailable = EvidenceUnavailable.UNKNOWN
+    git = GATE_GIT_KEEP_REASON
+    try:
+        with guard.check(path) as checked:
+            entries: dict[Path, CleanupEntry] = {}
+            tree = inspect_cleanup_tree(checked, entries)
+        size, newest = tree.size, tree.newest_ns
+        git = rust_folder_git_state(path, entries, guard)
+    except (OSError, removal_guard.Refused, RuntimeError, ValueError) as error:
+        outcome = list_only(outcome, removal_guard.Kept(removal_guard.single_line(error)))
+    return Row(path, size, outcome, git, place=CleanupPlace.RUST_FOLDER,
+               rust_folder=RustFolderDetails(newest, folder_owner(path, membership, machine)))
+
+
+def folder_owner(path: Path, membership: staff.StaffSnapshot | removal_guard.Kept, machine: Machine) -> str:
+    """Name each staff row whose worktree is the folder or is in it."""
+    if isinstance(membership, removal_guard.Kept):
+        return membership.reason
+    names = sorted(removal_guard.single_line(row.name) for row in membership.all_rows
+                   if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine.value
+                   and row.worktree.path.is_relative_to(path))
+    return f"staff {'row' if len(names) == 1 else 'rows'} {', '.join(names)}" if names else NO_STAFF_ROW
+
+
+def rust_folder_git_state(folder: Path, entries: dict[Path, CleanupEntry], guard: CleanupGuard) -> str:
+    """Show the state of each repository in the folder, with its relative path."""
+    states: list[str] = []
+    for path in sorted(entries):
+        children = entries[path].children
+        if any(part.casefold() == ".git" for part in path.parts) or not git_metadata(children):
+            continue
+        if ".git" in children:
+            try:
+                with guard.check_repository(path) as checked:
+                    state = worktree_git_state(checked)
+            except (OSError, removal_guard.Refused, RuntimeError, ValueError) as error:
+                state = git_state_unavailable(error)
+        else:
+            state = GATE_GIT_KEEP_REASON
+        states.append(state if path == folder else f"{str(path.relative_to(folder))!r}: {state}")
+    return "; ".join(states) or NO_GIT_CHECKOUT
+
+
+def git_state_unavailable(error: BaseException) -> str:
+    return f"Git state unavailable: {table_text(removal_guard.single_line(error))}"
+
+
 def worktree_git_state(checked: CheckedCleanup) -> str:
+    """Show the changes and the commits not pushed.
+
+    A repository with its own .git directory counts HEAD and all its local branches, and shows its stash entries.
+    A linked worktree counts only HEAD, because the source repository holds the other branches and the stash.
+    """
     path = checked.path
     if not os.path.lexists(path / ".git"):
-        return "no Git checkout"
+        return NO_GIT_CHECKOUT
     try:
-        _ = checkout_for_git_status(checked)
+        checkout = checkout_for_git_status(checked)
         status = cleanup_git(path, f"--work-tree={path}", "status", "--porcelain=v2", "--branch", "--no-renames",
                              "--untracked-files=all", "-z")
         items = status.split("\0")
         dirty = sum(bool(item) and not item.startswith("# ") for item in items)
         branch = next(item.removeprefix("# branch.head ") for item in items if item.startswith("# branch.head "))
-        unpushed = (0 if "# branch.oid (initial)" in items
-                    else int(cleanup_git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")))
+        tips = [] if "# branch.oid (initial)" in items else ["HEAD"]
+        stashes = 0
+        if checkout.git_dir == checkout.common_dir:
+            tips.append("--branches")
+            if cleanup_git(path, "for-each-ref", "refs/stash"):
+                stashes = max(1, int(cleanup_git(path, "rev-list", "--walk-reflogs", "--count", "refs/stash")))
+        unpushed = int(cleanup_git(path, "rev-list", "--count", *tips, "--not", "--remotes")) if tips else 0
         checked.recheck()
         changes = f"{dirty} uncommitted {'change' if dirty == 1 else 'changes'}"
-        return f"Git work folder: {changes}, {commits_not_pushed(unpushed)}, branch: {branch!r}"
+        stash = f", {stashes} stash {'entry' if stashes == 1 else 'entries'}" if stashes else ""
+        return f"Git work folder: {changes}, {commits_not_pushed(unpushed)}{stash}, branch: {branch!r}"
     except GateGitStorage:
         raise
     except (OSError, ValueError, StopIteration, removal_guard.Refused) as error:
-        return f"Git state unavailable: {table_text(removal_guard.single_line(error))}"
+        return git_state_unavailable(error)
 
 
 class LeasePidCheck(Enum):
@@ -2361,7 +2505,7 @@ def related_sidecars(path: Path, machine: Machine, bounds: CleanupBounds) -> tup
 class WorktreeSidecars:
     stamps: dict[str, build_folders.SidecarIdentity]
     size: int
-    newest_ns: int | GateEvidenceUnavailable
+    newest_ns: int | EvidenceUnavailable
 
     def bind(self, fingerprint: str) -> str:
         return digest((fingerprint, self.stamps)) if self.stamps else fingerprint
@@ -2401,7 +2545,7 @@ def inspect_sidecars(parent: int, guard: CleanupGuard, related: tuple[Path, ...]
         stamps[path.name] = (*key, info.st_ctime_ns)
         size += info.st_blocks * 512
         modified.append(info.st_mtime_ns)
-    return WorktreeSidecars(stamps, size, max(modified) if modified else GateEvidenceUnavailable.UNKNOWN)
+    return WorktreeSidecars(stamps, size, max(modified) if modified else EvidenceUnavailable.UNKNOWN)
 
 
 def confirm_sidecars(checked: CheckedCleanup, guard: CleanupGuard, related: tuple[Path, ...],
@@ -2542,7 +2686,7 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
     elif uses.gate_paths is GatePathUse.UNREADABLE:
         use_notes += (uses.gate_paths.value,)
     lease_statuses = (LeaseStatus(LeaseState.UNREADABLE),)
-    newest: int | GateEvidenceUnavailable = GateEvidenceUnavailable.UNKNOWN
+    newest: int | EvidenceUnavailable = EvidenceUnavailable.UNKNOWN
     size: int | None = None
     names: tuple[str, ...] = ()
     outcome: removal_guard.Kept | WouldRemove
@@ -2570,7 +2714,7 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
                 raise removal_guard.ChangedEntry(
                     "this is a link, not a folder, so this tool does not remove it"
                     if stat.S_ISLNK(info.st_mode) else UNKNOWN_FILE)
-            size, newest = None, GateEvidenceUnavailable.UNKNOWN
+            size, newest = None, EvidenceUnavailable.UNKNOWN
             with guard.check(path) as checked:
                 tree = inspect_cleanup_tree(checked)
                 size = tree.size + sidecars.size
@@ -2609,26 +2753,30 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
         if candidate.place is CleanupPlace.ORPHAN_SIDECARS:
             prefixes.extend(candidate.path.with_name(name) for name in worktree_sidecar_names(candidate.path))
         elif (candidate.decision is RemovalAssessment.PENDING
-              or candidate.place in (CleanupPlace.REVIEW_FOLDER, CleanupPlace.GATE_FOLDER, CleanupPlace.GATE_SIDECARS)):
+              or candidate.place in (CleanupPlace.REVIEW_FOLDER, CleanupPlace.RUST_FOLDER,
+                                     CleanupPlace.GATE_FOLDER, CleanupPlace.GATE_SIDECARS)):
             prefixes.extend((candidate.path, *related_sidecars(candidate.path, machine, guard.bounds)))
         if candidate.place in (CleanupPlace.GATE_FOLDER, CleanupPlace.GATE_SIDECARS):
             gate_root = guard.bounds.gate
     uses = process_uses(prefixes, check_links=any(candidate.place is CleanupPlace.LINK for candidate in candidates),
                         gate_root=gate_root)
     membership = (worktree_staff()
-                  if any(candidate.place in (CleanupPlace.LINK, CleanupPlace.REVIEW_FOLDER)
+                  if any(candidate.place in (CleanupPlace.LINK, CleanupPlace.REVIEW_FOLDER, CleanupPlace.RUST_FOLDER)
                          for candidate in candidates)
                   else staff.StaffSnapshot(()))
     rows: list[Row] = []
     for candidate in candidates:
         path = candidate.path
-        if candidate.place is CleanupPlace.UNREADABLE_GATE_ROOT:
+        if candidate.place is CleanupPlace.UNREADABLE_PLACE:
             assert isinstance(candidate.decision, removal_guard.Kept)
             rows.append(Row(path, None, candidate.decision, place=candidate.place))
             continue
         related = related_sidecars(path, machine, guard.bounds)
         if candidate.place in (CleanupPlace.GATE_FOLDER, CleanupPlace.GATE_SIDECARS):
             rows.append(assess_gate(candidate, guard, uses, related))
+            continue
+        if candidate.place is CleanupPlace.RUST_FOLDER:
+            rows.append(review_rust_folder(path, guard, uses, membership, machine))
             continue
         pid_check = LeasePidCheck.ANY_LIVE_PID if related else LeasePidCheck.MATCH_START
         size = None
@@ -2647,7 +2795,7 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
                     rows.append(Row(path, size, link, place=candidate.place))
                     continue
                 if candidate.place is CleanupPlace.REVIEW_FOLDER:
-                    rows.append(review_worktree_folder(checked, uses, membership))
+                    rows.append(review_worktree_folder(checked, uses, membership, machine))
                     continue
                 if path.name.startswith(SAVED_TARGET_PREFIX):
                     entries: dict[Path, CleanupEntry] = {}
@@ -3021,12 +3169,28 @@ def decode_gate_details(raw: object) -> GateDetails | NoGateDetails:
         return NoGateDetails.NOT_GATE_ROW
     fields = message_object(raw)
     kind, newest, lease, use = (fields.get(key) for key in ("kind", "newest_ns", "lease", "use"))
-    if (not isinstance(kind, str) or kind not in (*GATE_PREFIXES, UNKNOWN_GATE_KIND)
-            or (newest is not None and (type(newest) is not int or not -(1 << 64) <= newest < (1 << 64)))
-            or not isinstance(use, str)):
+    if not isinstance(kind, str) or kind not in (*GATE_PREFIXES, UNKNOWN_GATE_KIND) or not isinstance(use, str):
         raise ValueError("invalid gate row details")
     leases = tuple(LeaseStatus(LeaseState(state), cast(str, owner)) for state, owner in message_rows(lease, (str, str)))
-    return GateDetails(kind, newest if newest is not None else GateEvidenceUnavailable.UNKNOWN, leases, use)
+    return GateDetails(kind, decode_newest(newest), leases, use)
+
+
+def decode_newest(raw: object) -> int | EvidenceUnavailable:
+    if raw is None:
+        return EvidenceUnavailable.UNKNOWN
+    if type(raw) is not int or not -(1 << 64) <= raw < (1 << 64):
+        raise ValueError("invalid time of the last change")
+    return raw
+
+
+def decode_rust_folder_details(raw: object) -> RustFolderDetails | NoRustFolderDetails:
+    if raw is None:
+        return NoRustFolderDetails.NOT_RUST_FOLDER
+    fields = message_object(raw)
+    owner = fields.get("owner")
+    if not isinstance(owner, str):
+        raise ValueError("invalid details for a folder in ~/rust")
+    return RustFolderDetails(decode_newest(fields.get("newest_ns")), owner)
 
 
 def decode_cleanup_rows(raw: object, machine: Machine) -> tuple[Row, ...]:
@@ -3045,21 +3209,25 @@ def decode_cleanup_rows(raw: object, machine: Machine) -> tuple[Row, ...]:
             raise ValueError("invalid cleanup path")
         seen.add(path)
         gate = decode_gate_details(fields.get("gate"))
+        rust_folder = decode_rust_folder_details(fields.get("rust_folder"))
         listed = message_array(fields.get("sidecars", []))
         sidecars = tuple(name for name in worktree_sidecar_names(path) if name in listed)
         if len(sidecars) != len(listed) or (machine is Machine.MAC and sidecars and isinstance(gate, NoGateDetails)
                                            and not path.as_posix().endswith("/" + MAC_OLD_WORKTREE)):
             raise ValueError("invalid cleanup sidecars")
         if machine is Machine.MAC:
-            place = CleanupPlace.GATE_FOLDER if isinstance(gate, GateDetails) else CleanupPlace.FOLDER
+            place = (CleanupPlace.GATE_FOLDER if isinstance(gate, GateDetails)
+                     else CleanupPlace.RUST_FOLDER if isinstance(rust_folder, RustFolderDetails) else CleanupPlace.FOLDER)
         else:
             place = CleanupPlace(fields.get("place"))
         if isinstance(gate, GateDetails) != (place in (CleanupPlace.GATE_FOLDER, CleanupPlace.GATE_SIDECARS)):
             raise ValueError("invalid gate row place")
+        if isinstance(rust_folder, RustFolderDetails) != (place is CleanupPlace.RUST_FOLDER):
+            raise ValueError("invalid place for a folder in ~/rust")
         if stamp and place not in (CleanupPlace.FOLDER, CleanupPlace.LINK, CleanupPlace.GATE_FOLDER):
             raise ValueError("invalid cleanup approval")
         outcome = removal_guard.Kept(keep) if keep else WouldRemove(stamp)
-        rows.append(Row(path, size, outcome, git, sidecars, place, gate))
+        rows.append(Row(path, size, outcome, git, sidecars, place, gate, rust_folder))
     return tuple(rows)
 
 
@@ -3158,11 +3326,18 @@ def row_result(row: Row, now_ns: int) -> str:
         ended = dict.fromkeys(lease.owner for lease in row.gate.leases if lease.state is LeaseState.DEAD)
         for owner in ended:
             result += f"; the recorded program ended ({owner})"
-        if isinstance(row.gate.newest_ns, int):
-            days = (now_ns - row.gate.newest_ns) // (86_400 * 10**9)
-            age = "today" if days <= 0 else f"{days} {'day' if days == 1 else 'days'} ago"
-            result += f"; last changed {age}"
+        result += last_change(row.gate.newest_ns, now_ns)
+    if isinstance(row.rust_folder, RustFolderDetails):
+        result += f"{last_change(row.rust_folder.newest_ns, now_ns)}; owner: {row.rust_folder.owner}"
     return table_text(result)
+
+
+def last_change(newest_ns: int | EvidenceUnavailable, now_ns: int) -> str:
+    if isinstance(newest_ns, EvidenceUnavailable):
+        return ""
+    days = (now_ns - newest_ns) // (86_400 * 10**9)
+    age = "today" if days <= 0 else f"{days} {'day' if days == 1 else 'days'} ago"
+    return f"; last changed {age}"
 
 
 def show(local: HostList, mac: HostList | MacListUnavailable | LocalListOnly) -> None:
@@ -3379,16 +3554,17 @@ def run_cli(argv: Sequence[str], *, run_ssh: SshRunner = run_remote) -> int:
     args = parse_arguments(argv)
     try:
         _ = local_machine()
-        checkout = Path(__file__).absolute().parents[2]
         child = (
             "from pathlib import Path\n"
             + "import sys\n"
-            + "sys.path.insert(0, sys.argv[1])\n"
+            + "del sys.argv[0]\n"
+            + "sys.path.insert(0, str(Path(sys.argv[0]).parents[2]))\n"
             + "from scripts.disks.cleanup_old_folders import masked_child\n"
-            + "raise SystemExit(masked_child(Path(sys.argv[2]), frozenset(map(Path, sys.argv[3:]))))"
+            + "raise SystemExit(masked_child(Path(sys.argv[1]), frozenset(map(Path, sys.argv[2:]))))"
         )
         mounts = protected_mounts(Path.home(), LINUX_BUILD_ROOT)
-        command = masked_cleanup_command(mounts, (sys.executable, "-B", "-c", child, str(checkout),
+        # The startup helper selects the checkout of argv[0], and the start folder when argv[0] is no script.
+        command = masked_cleanup_command(mounts, (sys.executable, "-I", "-B", "-c", child, os.path.abspath(__file__),
                                                   str(LINUX_BUILD_ROOT), *map(str, mounts)))
         return run_masked_cleanup(command, args, run_ssh)
     except (OSError, ValueError) as error:

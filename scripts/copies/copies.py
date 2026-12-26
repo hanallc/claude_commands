@@ -8,7 +8,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -50,7 +50,7 @@ from scripts.lib import (
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
-    COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError,
+    COPY_ERROR_STATUS as COPY_ERROR_STATUS, FULL_COMMIT, CopyError as CopyError,
     AllRepositories as AllRepositories,
     SelectedRepository as SelectedRepository,
     RepositoryScope as RepositoryScope,
@@ -84,7 +84,7 @@ if TYPE_CHECKING:
         precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
     )
     from scripts.build_queue import admission_wire, first_step, placement
-    from scripts.lib import build_copies, build_folders, process_supervisor, removal_guard
+    from scripts.lib import build_copies, build_folders, checkout_safety, process_supervisor, removal_guard
     from scripts.build_queue.pending_replacement import PendingReplacement
     from scripts.copies.copy_run_state import CopyAdmissionRelease, CopyRunWait
     from scripts.lint import tmp_sweep
@@ -2249,7 +2249,7 @@ def gate_command_source_check(command: Sequence[str], *,
 def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
-    check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
+    check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.NamedRun, ...] = (),
     prepare_code: Callable[[Path], None] | None = None,
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
@@ -2713,7 +2713,7 @@ def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:
     """Return the staff name of the showrunner allowed to remove the locks."""
     from scripts.production import staff
 
-    prefix = f"{parent.path}: kept: "
+    prefix = f"kept {parent.path}: "
     try:
         record = staff.snapshot()
     except (OSError, UnicodeError, conf.Unusable, staff.StaffRefused, staff.StaffNotFound) as error:
@@ -2738,17 +2738,66 @@ def record_unit_lock_removal(path: Path, caller: str) -> None:
             "path": str(path), "caller": caller,
         })
     except OSError as error:
-        raise CopyError(f"{path}: kept: could not sync the build log record: {error}") from error
+        raise CopyError(f"kept {path}: could not sync the build log record: {error}") from error
 
 
-class _FinishedOutputRemoval(Protocol):
+class _FinishedOutput(Protocol):
     def remove_finished_output(self, path: Path, *, parent: build_folders.AuthorizedRemovalParent,
                                ) -> removal_guard.Removed | removal_guard.Kept: ...
 
+    def check_numbered_checkout(self, path: Path, location: Path, on_kept: Callable[[Path, object], None], *,
+                                delete_started: bool, not_needed: Collection[str],
+                                on_commit: Callable[[checkout_safety.OwnCommit], None]) -> object: ...
 
-def remove_numbered_copy(path: Path) -> None:
-    """Remove an owned copy, leftover folder pair or test run folder."""
+
+def _finished_output(need: str) -> _FinishedOutput:
+    """Load the host's finished output module. The Hana guest runs numbered copies without it."""
+    from scripts.lib import build_copies
+
+    module_name = "scripts.lib.finished_output"
+    try:
+        return cast(_FinishedOutput, cast(object, import_module(module_name)))
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        raise build_copies.BuildFolderInUse(f"the folder exists; the {need} is unavailable") from error
+
+
+def _checkout_check(path: Path, not_needed: Collection[str] = ()) -> build_copies.CheckoutCheck:
+    """Give the checkout check of the disk cleanup for one numbered copy.
+
+    The check prints each commit that only the reflog of the copy names. not_needed holds the commits
+    that the owner gave as waste.
+    """
+    def keep_without_notice(_path: Path, _reason: object) -> None:
+        """The command prints the reason itself."""
+
+    def print_commit(commit: checkout_safety.OwnCommit) -> None:
+        print(f"only in {path}: {commit.commit} {commit.date} {commit.subject}")
+
+    def check(location: Path, /, *, delete_started: bool) -> None:
+        _ = _finished_output("checkout check").check_numbered_checkout(path, location, keep_without_notice,
+                                                                       delete_started=delete_started,
+                                                                       not_needed=not_needed, on_commit=print_commit)
+
+    return check
+
+
+def _kept_reason(path: Path, error: object) -> str:
+    """Give the reason with the path only one time."""
+    return str(error).removeprefix(f"{path}: ")
+
+
+def remove_numbered_copy(path: Path, *, not_needed: Collection[str] = ()) -> None:
+    """Remove an owned copy, leftover folder pair or test run folder.
+
+    not_needed holds the full hashes of the commits in the copy that the owner gives as waste.
+    """
     from scripts.lib import build_copies, build_folders, removal_guard
+
+    for commit in sorted(not_needed):
+        if not FULL_COMMIT.fullmatch(commit):
+            raise CopyError(f"--not-needed: {commit!r} is not a full commit hash")
 
     pair = build_folders.leftover_pair(path)
     if isinstance(pair, build_folders.BuildUnitParent) and not os.path.lexists(path):
@@ -2758,7 +2807,7 @@ def remove_numbered_copy(path: Path) -> None:
                 record_removal=record_unit_lock_removal,
             )
         except (OSError, ValueError) as error:
-            raise CopyError(f"{path}: kept: {error}") from error
+            raise CopyError(f"kept {path}: {_kept_reason(path, error)}") from error
         if removed_locks:
             print(f"removed {path}: locks of a gone unit")
         return
@@ -2772,7 +2821,8 @@ def remove_numbered_copy(path: Path) -> None:
     try:
         with build_folders.authorized_removal_parent(path) as parent:
             if pair is None:
-                removed = build_copies.remove_numbered_copy(path, parent=parent, require_owner=require_owner)
+                removed = build_copies.remove_numbered_copy(path, parent=parent, require_owner=require_owner,
+                                                            check_checkout=_checkout_check(path, not_needed))
             else:
                 fields = build_folders.leftover_lease_fields(path, parent=parent)
                 if fields.get("unit") not in (None, "", pair.unit):
@@ -2781,14 +2831,7 @@ def remove_numbered_copy(path: Path) -> None:
                 removed = build_copies.remove_leftover(pair, parent=parent) if not (
                     isinstance(pair, build_folders.NamedFolderPair) and parent.contains(path.name)) else None
             if removed is None:
-                # The Hana guest runs numbered copies without the host's finished output remover.
-                module_name = "scripts.lib.finished_output"
-                try:
-                    remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
-                except ModuleNotFoundError as error:
-                    if error.name != module_name:
-                        raise
-                    raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
+                remover = _finished_output("finished output remover")
                 parent.check_current(path)
                 result = remover.remove_finished_output(path, parent=parent)
                 if isinstance(result, removal_guard.Kept):
@@ -2797,7 +2840,7 @@ def remove_numbered_copy(path: Path) -> None:
                 removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
-        raise CopyError(f"{path}: kept: {error}") from error
+        raise CopyError(f"kept {path}: {_kept_reason(path, error)}") from error
     if isinstance(removed, build_folders.TestRunsParentPrune):
         print(f"kept {path}: {removed.value}")
         return
@@ -3880,15 +3923,15 @@ def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
 
 
 def release_unit_copies(unit: str, repo: Path | None, *, on_selected: Callable[[str], None] | None = None) -> None:
-    """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
+    """Remove the unit's idle numbered copies under the pool locks. A busy copy or a copy with unsaved work stays."""
     from scripts.lib import build_copies
 
     for folder in unit_copy_folders(unit, repo):
-        for result in build_copies.release_unit_copies(folder):
+        for result in build_copies.release_unit_copies(folder, check_for=_checkout_check):
             if on_selected is not None:
                 on_selected(str(result.path))
             if isinstance(result, build_copies.KeptCopy):
-                print(f"kept {result.path}: {result.reason}")
+                print(f"kept {result.path}: {_kept_reason(result.path, result.reason)}")
                 continue
             record_copy_release(result.path, result.bytes_freed)
             print(f"removed {result.path}")
@@ -4689,8 +4732,8 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
     return subprocess.CompletedProcess(command, status)
 
 
-def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
-    """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
+def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.NamedRun, ...]:
+    """Read the --replace run numbers; the start message of a run shows its number (List 590)."""
     from scripts.build_queue import admission_client
     try:
         return tuple(admission_client.replacement_run(value) for value in values)
@@ -4698,8 +4741,8 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
         raise CopyError(str(error)) from error
 
 
-def direct_replacement(replaces: tuple[admission_wire.RunIdentity, ...]) -> PendingReplacement:
-    """This run and the --replace run ids. The queue knows a run by its start time in /proc."""
+def direct_replacement(replaces: tuple[admission_wire.NamedRun, ...]) -> PendingReplacement:
+    """This run and the --replace run numbers. The queue knows a run by its start time in /proc."""
     from scripts.build_queue import admission_records, pending_replacement
     from scripts.build_queue.admission_wire import RunIdentity
 
@@ -5007,7 +5050,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 _ = (output / "paths.json").write_text(json.dumps(args.publish))
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
-            # A host with no /proc refuses the ids before the copy is made.
+            # A host with no /proc refuses --replace before the copy is made.
             pending = direct_replacement(replaces) if replaces else None
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
@@ -5978,6 +6021,7 @@ class CopyArguments(argparse.Namespace):
     verify_pid: int = 0
     scratch: bool = False
     copy: str = ""
+    not_needed: list[str] = []
     branch: str = TYPE_CHECK_BRANCH
     production: str = ""
 
@@ -6057,14 +6101,16 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = remove.add_argument("--repo")
     _ = remove.add_argument("--copy", default="", metavar="PATH",
                             help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
+    _ = remove.add_argument("--not-needed", nargs="+", action="extend", default=[], metavar="COMMIT",
+                            help="with --copy: the full hash of each commit in the copy that can go with it")
     _ = run.add_argument("--commit", required=True)
     _ = run.add_argument("--item", metavar="LNNNN")
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
-    _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
-                         help="replace a waiting run of your unit and keep the earliest place (List 590)")
+    _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_NUMBER", dest="replaces",
+                         help="replace a waiting run of your unit and keep the earliest place; the start message shows the number (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
@@ -6293,7 +6339,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "list":
             list_trees()
         elif args.copy:
-            remove_numbered_copy(Path(os.path.abspath(Path(args.copy).expanduser())))
+            remove_numbered_copy(Path(os.path.abspath(Path(args.copy).expanduser())), not_needed=args.not_needed)
+        elif args.not_needed:
+            raise CopyError("--not-needed applies to one copy; name it with --copy")
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))

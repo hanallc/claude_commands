@@ -39,6 +39,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.testing_marker import active_test_run_folder
 from scripts.message import review_hold
 from scripts.accounts import worker_names
 from scripts.production import staff
@@ -54,9 +55,10 @@ if TYPE_CHECKING:
 # A live worker moves only with an open task, so its tests are in test_worker_switch.py.
 LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
-# stderr that the test reads, so the folder is removed at exit instead (List 2840).
-_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+# The import makes no folder. The first fixture makes it below the run folder, when the run starts
+# before the import. The cleanup of that folder removes it after a stop (List 6475). A TemporaryDirectory
+# that is collected during a test writes a ResourceWarning into the stderr that the test reads (List 2840).
+_FIXTURE_ACCOUNTS = (active_test_run_folder() or Path(tempfile.gettempdir())) / f"staff-test-accounts-{secrets.token_hex(8)}"
 _ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 

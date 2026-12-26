@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 from typing import TextIO, cast, override
 import unittest
 from unittest import mock
@@ -165,6 +166,28 @@ class ConsoleShotTests(unittest.TestCase):
         before, after = console_shot.readings(str(self.folder))
         self.assertEqual(before, after)
         self.assertEqual((before.read_at, after.report), (123, b'{"value":12}'))
+
+    def test_each_picture_gets_the_chart_files_of_its_own_reading(self) -> None:
+        chart = "program_memory/run.json"
+        for side in ("", *console_shot.SIDES):
+            (self.folder / side / chart).parent.mkdir(parents=True)
+            _ = (self.folder / side / chart).write_text(side)
+        shared, _ = console_shot.readings(str(self.folder))
+        self.assertEqual(shared.charts, {"/" + chart: b""})
+        for side in console_shot.SIDES:
+            _ = (self.folder / side / "memory.json").write_bytes((self.folder / "memory.json").read_bytes())
+        before, after = console_shot.readings(str(self.folder))
+        self.assertEqual((before.charts, after.charts), ({"/" + chart: b"before"}, {"/" + chart: b"after"}))
+
+    def test_a_live_reading_with_an_absent_chart_is_read_again(self) -> None:
+        memory = self.folder / "memory.json"
+        _ = memory.write_text('{"read_at":123,"walk":[{"program_memory":"program_memory/ended.json"}]}')
+
+        def next_cycle(_seconds: float) -> None:
+            _ = memory.write_text('{"read_at":124,"walk":[]}')
+
+        with mock.patch.object(time, "sleep", side_effect=next_cycle):
+            self.assertEqual(console_shot.live_reading(self.folder, TEST_HANG_GUARD_SECS).read_at, 124)
 
     def test_each_page_uses_the_shared_code_of_its_own_commit(self) -> None:
         launcher = self.repo / "scripts/lib/py"

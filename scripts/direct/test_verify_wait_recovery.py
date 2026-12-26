@@ -164,7 +164,10 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         record, wait, diagnostics = self.stopped_exit_diagnostics()
         start = process_start(os.getpid())
         assert isinstance(start, Started)
-        _ = record.write_text(json.dumps({**wait, "owner": str(os.getpid()), "start": start.start}))
+        # Verify puts the process id of the owner in the file name.
+        diagnostics = diagnostics.rename(diagnostics.with_name(f"verify-exit.{os.getpid()}{diagnostics.suffix}"))
+        _ = record.write_text(json.dumps({**wait, "owner": str(os.getpid()), "start": start.start,
+                                          "exit_diagnostics": str(diagnostics)}))
         result = self.run_verify("check", "sample", "--target", "natedev")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(record.is_file())

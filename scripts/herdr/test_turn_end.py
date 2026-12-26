@@ -210,6 +210,32 @@ class NativeHookEntryTests(unittest.TestCase):
         self.assertIn("director-id", repr(options.selection))
         self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
 
+    def test_a_kept_notice_is_not_a_failure(self) -> None:
+        unit = SimpleNamespace(kind="unit")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner-id"), "showrunner", "test211", staff.StaffRoot(),
+                                    current_session=staff.native_id(fixture_runtime_id("showrunner-session")))
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", cwd="/fixture",
+                                     source_event_id="native-thread:turn-1")
+
+        def by_worktree(*_arguments: object) -> SimpleNamespace:
+            return unit
+
+        missing = cast(staff.StaffSnapshot, cast(object, SimpleNamespace(by_worktree=by_worktree)))
+        cases: tuple[tuple[send.Outcome, int], ...] = (("kept", 0), ("failed", 1))
+        for outcome, failures in cases:
+            with (self.subTest(outcome=outcome), patch.object(staff, "snapshot", return_value=self.failure_record()),
+                  patch.object(turn_end, "_log_hook_event") as log,
+                  patch.object(unit_runs, "environ", return_value=""),
+                  patch.object(worker_panes, "worker_run"), patch.object(worker_panes, "run_state"),
+                  patch.object(progress_history, "submitted_worker_thread", return_value=True),
+                  patch.object(unit_runs, "run_owner", return_value=showrunner),
+                  patch.object(send, "send", return_value=send.Result(outcome, "saved")) as sent):
+                turn_end._report_hook_failure(event, OSError("disk full"))  # pyright: ignore[reportPrivateUsage]
+                turn_end._report_missing_worker(event, missing)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(sent.call_count, 2)
+            texts = [cast(str, call.args[1]) for call in log.call_args_list]
+            self.assertEqual(len([text for text in texts if "notice failed" in text]), 2 * failures)
+
 
 @final
 class PassNoticeOrderTests(unittest.TestCase):
@@ -364,6 +390,24 @@ class TurnEndTests(unittest.TestCase):
             self.assertTrue(entry.get("kept_after_busy"))
             self.assertEqual(entry["key"], "worker-completion:exhausted:done")
             self.assertEqual(entry["text"], notice.text)
+
+    def test_a_notice_for_a_transferred_director_settles_in_its_outbox(self) -> None:
+        run = self.case.run_dir
+        director = staff.set_mailbox_owner(self.case.fixture.parent, staff.MailboxOwner.CARGO_COURIER)
+        route = pass_notices.Route("transferred", director.id, "writer")
+        notice = pass_notices.Notice("The work is complete.", "codex:worker", pass_notices.NoticeKind.RESULT)
+        pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "send.conf")
+        with (patch.object(send, "STATE", self.case.fixture.root / "message-state"),
+              patch.object(review_hold, "start_kept_delivery") as start, patch.object(send, "send") as transport):
+            pass_notices.deliver(run, route.instance_id, ("done",))
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, "done"))
+            pass_notices.retry_result(run, route.instance_id, "done")
+            entry, = send.read_queue(send.queue_path(send.staff_queue_key(send.outbox_identity(director.id))))
+        transport.assert_not_called()
+        start.assert_called_once()
+        self.assertEqual((entry["key"], entry["from"], entry["text"]),
+                         (send.PENDING_NOTICE + "worker-completion:transferred:done", "writer", notice.text))
 
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
         self.use_test_parent()

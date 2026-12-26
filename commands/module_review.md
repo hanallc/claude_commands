@@ -79,7 +79,7 @@ Use this inventory for every lens.
 
 The invoking session runs each lens itself, one after the other: A, B, then C.
 
-1. Create an absolute `${SESSION_DIR}` under `/tmp/claude/module_review/<uuid>/` for the findings.
+1. Create an absolute `${SESSION_DIR}` at `${TMPDIR}/module_review-<uuid>/` for the findings.
 
 Run this preamble once, before lens A.
 

@@ -34,7 +34,7 @@ from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
 from scripts.lib.build_folder_lock import (
-    ProtectedBuildNames, USER_REMOVAL_ROOTS, VERIFY_PREFIX, VERIFY_REPO, VERIFY_UNIT, names_verify_output,
+    ProtectedBuildNames, USER_REMOVAL_ROOTS, open_folder_parent, VERIFY_PREFIX, VERIFY_REPO, VERIFY_UNIT, names_verify_output,
 )
 
 OWNER_MARKER = ".build-folder-owner.json"
@@ -705,6 +705,26 @@ class ApprovedCleanup:
 
 
 @dataclass(frozen=True)
+class HeldEntry:
+    """One entry below its open parent folder."""
+
+    path: Path
+    parent: int
+    info: os.stat_result
+    parent_identity: Identity
+    mount: str
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    def recheck(self) -> None:
+        if identity(self.path.parent.stat()) != self.parent_identity:
+            raise ChangedEntry("the parent folder changed")
+        require_identity(self.parent, self.name, identity(self.info))
+
+
+@dataclass(frozen=True)
 class CleanupTarget:
     checked: CheckedCleanupPath
     approval: ApprovedCleanup
@@ -713,9 +733,10 @@ class CleanupTarget:
 class PartialCleanup(OSError):
     """Keep the completed deletions when a later removal fails."""
 
-    def __init__(self, error: OSError | Refused, deleted: Sequence[Path]) -> None:
+    def __init__(self, error: OSError | Refused, deleted: Sequence[Path], *, bytes_freed: int = 0) -> None:
         super().__init__(str(error))
         self.deleted: tuple[Path, ...] = tuple(deleted)
+        self.bytes_freed: int = bytes_freed
 
 
 class RemovalPass(Enum):
@@ -766,8 +787,13 @@ def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedClean
                             additional: tuple[CleanupTarget, ...]) -> None:
     deleted: list[Path] = []
 
-    def record(path: str, _info: os.stat_result) -> None:
+    bytes_freed = 0
+
+    def record(path: str, info: os.stat_result) -> None:
+        nonlocal bytes_freed
         deleted.append(Path(path))
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            bytes_freed += info.st_blocks * 512
 
     try:
         _remove(checked, approval, record)
@@ -775,7 +801,7 @@ def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedClean
             _remove(target.checked, target.approval, record)
     except (OSError, Refused) as error:
         if deleted:
-            raise PartialCleanup(error, deleted) from error
+            raise PartialCleanup(error, deleted, bytes_freed=bytes_freed) from error
         raise
 
 
@@ -785,6 +811,17 @@ def _matches_cleanup_stamp(expected: tuple[int, ...], info: os.stat_result, unli
         # Removing an approved hard link changes the other links' count and ctime.
         current = (*current[:4], current[4] + unlinked, *current[5:-1], expected[-1])
     return current == expected
+
+
+def _check_leaf(parent: int, name: str, path: Path, key: Identity, mount: str) -> None:
+    leaf = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if identity(os.fstat(leaf)) != key:
+            raise ChangedEntry(f"entry changed before open: {path}")
+        if mount_id(leaf) != mount:
+            raise Refused(RefusalReason.MOUNT, str(path))
+    finally:
+        os.close(leaf)
 
 
 def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | BuildRemoval,
@@ -857,14 +894,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 os.close(folder)
         else:
             if sys.platform == "linux":
-                leaf = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
-                try:
-                    if identity(os.fstat(leaf)) != key:
-                        raise ChangedEntry(f"entry changed before open: {path}")
-                    if mount_id(leaf) != checked.mount:
-                        raise Refused(RefusalReason.MOUNT, str(path))
-                finally:
-                    os.close(leaf)
+                _check_leaf(parent, name, path, key, checked.mount)
             if mode is RemovalPass.CHECK:
                 return
             check_position()
@@ -958,6 +988,7 @@ class Tool(Enum):
     CARGO = "scratch:cargo"
     RETIRED_GATE = "gate_folders_delete"
     PASS_END = "pass_end"
+    OUTSIDE = "outside"
 
 
 LIST_DIRECTORY = Path(".local/state/removal-lists")
@@ -1020,7 +1051,8 @@ class Survey:
     """What one walk of an entry records (List 2901).
 
     size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
-    newest change time of the root and its entries, in nanoseconds. A walk with no checked entry also records the
+    newest change time of the root and its entries, in nanoseconds. newest_file is the newest modification time of the files
+    that are not empty: a cleanup changes the times of folders and makes lock files. A walk with no checked entry also records the
     device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
     walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """
@@ -1032,6 +1064,7 @@ class Survey:
     mounts: frozenset[tuple[int, str]]
     has_git: bool
     test_repositories: bool
+    newest_file: int
 
 
 def refuse_near_git(checked: CheckedEntry) -> None:
@@ -1062,16 +1095,60 @@ def refuse_near_git(checked: CheckedEntry) -> None:
 BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
 
 
-def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+@dataclass(frozen=True)
+class SurveyedEntry:
+    """One entry of a walk, as ApprovedCleanup needs it."""
+
+    stamp: tuple[int, ...]
+    children: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PictureFolder(HeldEntry):
+    """The survey must find only regular files in this folder."""
+
+
+@contextmanager
+def check_picture(path: Path) -> Generator[tuple[PictureFolder, Survey, ApprovedCleanup]]:
+    """Hold the parent and check the exact entries that can go."""
+    from scripts.review_links import image_store, review_link
+
+    root = review_link.review_root().absolute()
+    if (sys.platform != "linux" or path.parent != root / image_store.CHANGE_FOLDER
+            or not image_store.IDENTITY.fullmatch(path.name) or root.resolve(strict=True) != root):
+        raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+    with open_folder_parent(path.parent, Path("/"), create=False) as base:
+        parent = os.open(image_store.CHANGE_FOLDER, DIRECTORY_FLAGS, dir_fd=base)
+        try:
+            parent_info = os.fstat(parent)
+            if os.fstat(base).st_uid != os.getuid() or parent_info.st_uid != os.getuid():
+                raise Refused(RefusalReason.UNVERIFIED_PATH, "another user owns the picture root")
+            mount = mount_id(base)
+            if mount_id(parent) != mount:
+                raise Refused(RefusalReason.MOUNT, str(path.parent))
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+            checked = PictureFolder(path, parent, info, identity(parent_info), mount)
+            entries: dict[Path, SurveyedEntry] = {}
+            found = survey(path, checked, refuse_bare=True, entries=entries)
+            yield checked, found, ApprovedCleanup(entries, CleanupRemoval.PLAIN)
+        finally:
+            os.close(parent)
+
+
+def survey(path: Path, checked: CheckedEntry | PictureFolder | None = None, *, refuse_bare: bool = False,
+           entries: dict[Path, SurveyedEntry] | None = None) -> Survey:
     """Record the identity, size and newest change of each entry without following links.
 
     With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
     When the entry allows Git data in TEST_REPOSITORIES and has some, a bare repository at another place keeps it, also
     without refuse_bare.
+    entries gets each entry of the walk, for a removal that takes only these entries.
     """
     digest = hashlib.sha256()
     size = 0
-    newest = 0
+    newest = newest_file = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
     has_git = in_tests = other_bare = False
@@ -1079,12 +1156,18 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
     stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
-        nonlocal size, newest, root, has_git, in_tests, other_bare
+        nonlocal size, newest, newest_file, root, has_git, in_tests, other_bare
         if stop_requested():
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if isinstance(checked, PictureFolder) and relative != ".":
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise Refused(RefusalReason.UNMATCHED_FORM, str(path / relative))
+            _check_leaf(parent, name, path / relative, identity(info), checked.mount)
         digest.update(json.dumps((relative, _stamp(info))).encode())
         newest = max(newest, info.st_mtime_ns)
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            newest_file = max(newest_file, info.st_mtime_ns)
         if relative == ".":
             root = _stamp(info)
         elif stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
@@ -1092,6 +1175,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
         elif (inode := (info.st_dev, info.st_ino)) not in linked:
             linked.add(inode)
             size += info.st_blocks * 512
+        names: list[str] = []
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
@@ -1101,12 +1185,12 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                     raise Refused(RefusalReason.MOUNT, str(path / relative))
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
-                with os.scandir(descriptor) as entries:
-                    names = sorted(entry.name for entry in entries)
+                with os.scandir(descriptor) as found:
+                    names = sorted(entry.name for entry in found)
                 git = any(child.casefold() == ".git" for child in names)
                 bare = BARE_REPOSITORY_NAMES.issubset(names)
                 if git or bare:
-                    if checked is not None and checked.allows_git(path / relative):
+                    if isinstance(checked, CheckedEntry) and checked.allows_git(path / relative):
                         in_tests = in_tests or git or refuse_bare
                     elif bare and refuse_bare or git and checked is not None:
                         raise ChangedEntry(GIT_METADATA)
@@ -1121,6 +1205,8 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                 os.close(descriptor)
         if _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stamp(info):
             raise ChangedEntry("entry changed during assessment")
+        if entries is not None:
+            entries[path / relative] = SurveyedEntry(_stamp(info), tuple(names))
 
     if checked is not None:
         if checked.path != path:
@@ -1135,7 +1221,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
             os.close(parent)
     if in_tests and other_bare:
         raise ChangedEntry(GIT_METADATA)
-    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests)
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests, newest_file)
 
 
 def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
@@ -1233,6 +1319,10 @@ class RemovalList:
                    evidence: ManualReviewEvidence = UnknownMaker.NO_EVIDENCE) -> bool:
         """Record an entry for which the guard grants no removal authority."""
         return self._add(tool, path, anchor, size, evidence, reason, "")
+
+    def add_reviewed(self, path: Path, size: int, reason: str, stamp: str) -> bool:
+        """Record an entry of a review with its fingerprint. The guard grants no removal authority for it."""
+        return self._add(self.tool, path, path, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
 
     def _add(self, tool: Tool, path: Path, anchor: Path, size: int, source: ManualReviewEvidence,
              reason: str, stamp: str) -> bool:

@@ -520,18 +520,49 @@ class MovesBoardTests(unittest.TestCase):
         failed = replace(move.members[1], member=moves.MoveMember(identity, "praxis"))
         old = replace(move, members=(move.members[0], failed))
         at = AT + timedelta(seconds=80)
-        retry = replace(old, batch_id="e" * 32, started=at, members=(
-            replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=10), target="claude1")),))
+        success = moves.MemberMoved(at, timedelta(seconds=10), target="claude1")
+        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", kept_stopped=True)
         reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
                           live_claude_accounts=frozenset({(identity, "claude2")}))
-        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(shutdown_record, "active", return_value=False),
-              patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
-            history, actions = accounts_page.checked_move_history((retry, old), reading)
-        board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
-        self.assertIn('aria-label="2 running"', board)
-        self.assertNotIn("mv-attention", board)
-        self.assertFalse(actions)
+        for route in (moves.LocalMoveRoute(), machines.MachineAlias("mac")):
+            for state, running, lines in ((success, 2, 0), (stopped, 1, 1)):
+                retry = replace(old, batch_id="e" * 32, started=at, members=(replace(failed, state=state),))
+                with (self.subTest(route=route, state=state),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                      patch.object(shutdown_record, "active", return_value=False),
+                      patch.object(moves, "recorded_move_routes", return_value={"": route})):
+                    history, actions = accounts_page.checked_move_history((retry, old), reading)
+                    board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
+                    self.assertIn(f'aria-label="{running} running"', board)
+                    self.assertEqual(board.count("praxis moved."), lines)
+                    self.assertNotIn("mv-attention", board)
+                    self.assertFalse(actions)
+
+    def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        for running, stopped, head in ((3, 2, "5 workers"), (0, 1, "1 worker"), (1, 0, "1 worker")):
+            with self.subTest(running=running, stopped=stopped):
+                move = replace(move_progress_fixture(), group="workers", members=tuple(
+                    moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), moves.MemberMoved(
+                        AT, timedelta(seconds=5), target="claude1", kept_stopped=index >= running), moves.MoveMemberKind.STAFF)
+                    for index in range(running + stopped)))
+                if running and stopped:
+                    record = moves.TrackedMove(move, moves.own_claim_owner(), AT)
+                    moves.finish_move_progress(record)
+                    # A record from before this fact has no field for it, and reads as running.
+                    self.assertEqual(moves.encode_move_progress(record).count('"kept_stopped"'), stopped)
+                    move, = moves.read_move_progress()
+                    self.assertEqual([row.state.kept_stopped for row in move.members if isinstance(row.state, moves.MemberMoved)],
+                                     [False] * running + [True] * stopped)
+                card = accounts_page.moves_board((move,), AT, timezone.utc)
+                self.assertIn(f"{head} · ", card)
+                self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],
+                                 [running > 0] * 3)
+                for page in (card, accounts_page.moves_dialog((move,), timezone.utc)):
+                    self.assertEqual(re.findall(r">(writer-\d) moved\.<", page), [f"writer-{running + index}" for index in range(stopped)])
+                    self.assertEqual(f'data-move-stage="running">{running}</b> running' in page, running > 0)
+                    self.assertNotIn("kept stopped", page)
 
     def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
         move = move_progress_fixture()
@@ -580,6 +611,45 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(text, card)
             self.assertIn(f'aria-label="{count}"', card)
             self.assertNotIn("mv-attention", card)
+
+    @staticmethod
+    def failed_worker_move() -> moves.MoveProgress:
+        move = move_progress_fixture()
+        return replace(move, group="workers", members=(replace(move.members[1], kind=moves.MoveMemberKind.STAFF),))
+
+    def test_a_later_good_move_settles_a_failed_move_and_its_retries_on_one_card(self) -> None:
+        parent = self.failed_worker_move()
+        retries = tuple(replace(parent, batch_id=batch * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                                started=AT + timedelta(minutes=minute)) for batch, minute in (("a", 2), ("b", 3)))
+        at = AT + timedelta(minutes=4)
+        for attempts in (0, 1, 2):
+            with self.subTest(attempts=attempts):
+                for saved in (parent, *retries[:attempts]):
+                    moves.finish_move_progress(moves.TrackedMove(saved, moves.own_claim_owner(), at))
+                boards: list[str] = []
+                for _ in range(2):
+                    history, actions = accounts_page.checked_move_history(moves.read_move_progress(), sort_reading())
+                    self.assertEqual([item.batch_id for item in history], [parent.batch_id])
+                    boards.append(accounts_page.moves_board(history, at, timezone.utc, actions))
+                    # The good move goes to another account than the failed moves.
+                    moves.settle_failed_rows("member-2", "claude2")
+                self.assertEqual([board.count('class="mv-current"') for board in boards], [1, 1])
+                self.assertEqual(["mv-attention" in board for board in boards], [True, False])
+                self.assertEqual(len(moves.read_move_progress()), attempts + 1)
+                _ = moves.clear_moves(None)
+
+    def test_a_good_move_keeps_a_running_retry_in_its_first_move(self) -> None:
+        parent = self.failed_worker_move()
+        at = AT + timedelta(minutes=2)
+        retry = replace(parent, batch_id="a" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE, started=at,
+                        members=(replace(parent.members[0], state=moves.MemberMoving(at, "claude1")),))
+        moves.finish_move_progress(moves.TrackedMove(parent, moves.own_claim_owner(), at))
+        moves.write_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), at))
+        before = moves.read_move_progress()
+        moves.settle_failed_rows("member-2", "claude2")
+        self.assertEqual(moves.read_move_progress(), before)
+        shown, = accounts_page.join_move_retries(before)
+        self.assertTrue(shown.active)
 
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
@@ -944,17 +1014,28 @@ class MovesBoardTests(unittest.TestCase):
                                       failure_kind=moves.MoveFailureKind.ROW_HELD)
         live_id = staff.native_id("c278a59b-8f28-4b73-9e28-32dbfca17648")
         target_dir = scratch / ".claude6"
-        live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
-                                     current_session=live_id, home=staff.SessionHome(target_dir),
-                                     unit_type=staff.UnitDetails("direct"))
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        # A saved pause does not stop the count of a session that the page finds.
+        live_member = staff.StaffRow(live_id, "worker", "live-on-target", staff.StaffRoot(),
+                                     current_session=live_id, home=staff.SessionHome(target_dir), paused=pause)
+        ended_ids = [staff.native_id(f"0000000{index}-8f28-4b73-9e28-32dbfca17648") for index in range(4)]
+        ended_members = (
+            staff.StaffRow(ended_ids[0], "worker", "paused worker", staff.StaffRoot(), current_session=ended_ids[0], paused=pause),
+            staff.StaffRow(ended_ids[1], "worker", "exited worker", staff.StaffRoot(), current_session=ended_ids[1],
+                           exited=staff.Exited("now", "user", "Fixture exit.")),
+            staff.StaffRow(ended_ids[2], "worker", "other worker", staff.StaffRoot(), current_session=ended_ids[2]),
+            # A paused director holds at its prompt, so its session runs.
+            staff.StaffRow(ended_ids[3], "unit", "paused unit", staff.StaffRoot(), current_session=ended_ids[3], paused=pause))
         move = replace(move_progress_fixture(), target="claude6", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
-            for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
-                moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
+            for reference in ("started-on-target", "still-elsewhere", "no-home")) + tuple(
+                moves.MoveMemberProgress(moves.MoveMember(row.id, row.name), held, moves.MoveMemberKind.STAFF)
+                for row in (live_member, *ended_members)))
         moves.finish_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
         record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
-                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member])
+                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member]
+                      + [replace(row, home=staff.SessionHome(target_dir)) for row in ended_members])
         session = session_records.SessionRecord(pid=456, sessionId=live_id, procStart="generation",
                                                 name="", messagingSocketPath="", updatedAt=0, tmux="", formerNames=[])
         registry = session_records.RegistryRead((session_records.RegistryObservation(session, {}),), ())
@@ -971,11 +1052,15 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[1:3], [held, held])
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
+        kept_stopped = replace(moved_later, kept_stopped=True)
+        self.assertEqual(states[4:], [kept_stopped, kept_stopped, moved_later, moved_later])
         board = accounts_page.moves_dialog((saved,), timezone.utc)
-        self.assertIn('data-move-stage="running">2</b> running', board)
+        self.assertIn('data-move-stage="running">4</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc)
-        self.assertIn('aria-label="1 waiting, 2 running, 2 not moved"', card)
+        self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
+        for page in (board, card):
+            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+) moved\.<', page), ["paused worker", "exited worker"])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
 
@@ -7494,7 +7579,8 @@ window.fetch=async(path,options)=>{
    field('[name=target][value=claude3]').checked,'Offer the accounts of the selected program only.');
   check([...dialog.querySelectorAll('[name=when]')].every(input=>input.getClientRects().length && !input.disabled),
    'Offer the three times.');
-  check(hint()==='There are no changes to save.' && field('[data-move-preview]').hidden && !requests.length,
+  check(hint()==='There are no changes to save.' && !field('[data-move-preview]').hidden &&
+   count()==='0 sessions restart' && !field('[data-move-preview-rows]').childElementCount && !requests.length,
    'An unchanged role asks for no preview.');
   field('[data-move-submit]').click();await flush();
   check(!dialog.open && !requests.length,'Save closes an unchanged window with no request.');
@@ -8000,7 +8086,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   openRole().click();
   delayPreview=true;
   choose('snt46');choose('op55');choose('sont');
-  check(model.value==='claude-sonnet-4-6' && submit.disabled,'Fuzzy search accepts partial model names on the keyboard.');
+  check(model.value==='claude-sonnet-4-6' && !submit.disabled,'Fuzzy search accepts partial model names on the keyboard.');
   previews[1]();await flush();previews[0]();await flush();delayPreview=false;
   check(everyWhen(),'A model change offers every timing choice.');
   check(!submit.disabled && !preview.hidden && field('[data-move-preview-count]').textContent==='14 members move',

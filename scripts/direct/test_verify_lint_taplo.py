@@ -138,7 +138,7 @@ run_lint_sequence
 '''
         return subprocess.run(
             ["bash", "-c", script], cwd=self.root / "src",
-            env={**self.environment, "WORKSPACE_ROOT": str(self.root / "src"),
+            env={**self.environment, "WORKSPACE_ROOT": str(self.root / "src"), "HOLD_WAIT_DIR": str(self.root),
                  "HOLD_LINT": str(int(held)), "CHECK_LINT": str(int(check)),
                  "LINT_COPY_TREE": str(copied) if copied else "",
                  "TEST_LATE_HOLD": str(int(late_hold))},
@@ -217,6 +217,7 @@ run_lint_sequence
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_workspace_taplo_check()
         self.assertIn("Cargo.toml is not formatted", result.stdout + result.stderr)
+        self.assertFalse((self.root / "runtime/lint-sweep").exists(), "a background sweep can outlive this test")
 
     def test_unformatted_toml_remains_a_cached_tree_failure(self) -> None:
         cache = self.enable_cache()

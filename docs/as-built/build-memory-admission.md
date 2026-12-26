@@ -123,12 +123,15 @@ Run `admission_client.py placement-status --episode E --attempt A` for one tab-s
 The fields are state, target, owner, session, claim ID, and reason.
 The owner uses `host:pid:start_time`.
 Absent fields use `-`.
-The command returns 0 for current, 1 for closed or unknown, and 2 for an unreachable service.
+The command returns 0 for current, 1 for closed or unknown, and 2 for a check without a placement answer.
+For a service that gives no answer, the state is `unreachable` and each other field is `-`. The Mac cargo gate reads this record as a failed link.
+A refusal of the service, an invalid answer and an unusable memory configuration return 2 without a record.
 A live service that answers slowly makes it wait, as the placement requests do. A missing socket or a refused connection returns 2 at once.
 A service that stays silent until `unreachable_limit_seconds` returns 2 with "build queue unreachable for <time>".
 A query holds no step and no cargo token, so its reason does not say "step stopped; cargo token given back".
 `_query` does not print a refusal. The caller prints the reason once.
 The Mac cargo gate runs this check over ssh. A failed check refuses the call with the status and the last error line of the check.
+When the link of the check fails in a queued Mac step, the step goes back to the queue. See "Cargo gate without an answer" in `mac-test-offload.md`.
 The check grants no permission and records no caller version.
 
 ### cargo-berth on Mac return
@@ -370,6 +373,8 @@ The queue allows one step to take over a kept Mac claim for cleanup.
 A live cleanup holder or an observed Mac process keeps the claim busy.
 Only an open step of the claim's own repository keeps the claim busy (L3119).
 The ended step that left the claim does not, when the probe shows no start for the claim.
+The same rule holds for a Mac claim of an attempt that ended as `unreachable`, for example after a lost link. The queue waits until the holder ends.
+After each other refusal, the steps wait until the claim goes. Examples are a process in the mirror and a takeover that found leftovers.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
@@ -486,13 +491,13 @@ The tooltip keeps label words intact. Long values wrap or clip in the value colu
 In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
 In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+A step tooltip with a Folder or a program memory chart is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
 The title spans the label and value columns, so a long title does not widen the label column.
 The title and each label stay on one line in this tooltip.
-The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The chart draws again at the measured width, so its text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line; `Past run` starts the chart group.
+The tooltip has no `Program memory` line. The color key starts the chart group. It shows `Past run · none recorded` when no run is recorded.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.
@@ -684,35 +689,42 @@ Older run records use empty defaults for the queue row ID and repository name.
 ### Waiting runs of one unit
 
 A unit can have several waiting runs in one repository.
-Use the run id `pid:start` from `BUILDLOG_RUN`.
+The start message of a detached run shows the run number, for example `20261225T082204-1464073-96dd`.
+Only this number names a run in `--replace` and `queue_place.py withdraw`. A staff ID after the number changes nothing.
+A run in an open shell has no start message, so it has no number. No command can name it in `--replace` or `withdraw`.
+`scripts/lib/run_number.py` owns the form. It reads the number of a process from the command scope in its cgroup.
+The service reads the number when the run enters the line, and keeps it with the run place and the kept place.
 Without `--replace`, a new run replaces no waiting run.
 
-1. Add `--replace <run id>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
+1. Add `--replace <run number>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
 2. Repeat the option for each run to replace.
 
-Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
-For another command, such as `cargo nextest run`, `copies.py run` keeps the ids in a file in the private folder of the run.
+Verify sends the numbers with its first placement request, including when it starts through `copies.py run` or detaches.
+For another command, such as `cargo nextest run`, `copies.py run` keeps the numbers in a file in the private folder of the run.
 `pending_replacement.py` owns this file, and `step_request` reads it.
-Each request of the same run sends the ids until the first grant of the run. That grant removes the file.
-The service ignores the ids of a run that has its place, so a repeated request changes nothing.
+Each request of the same run sends the numbers until the first grant of the run. That grant removes the file.
+The service ignores the numbers of a run that has its place, so a repeated request changes nothing.
 A refusal keeps the file, so a later step of the refused run gets the same refusal.
-Later steps of a run with a grant, and a program with its own run id, send no ids.
-A nested `copies.py run` with no `--replace` is part of the same run and can use the ids.
+Later steps of a run with a grant, and a program with its own run identity, send no numbers.
+A nested `copies.py run` with no `--replace` is part of the same run and can use the numbers.
 If the command passes and no step of it got a grant, the run ends with `copies: --replace had no effect: this run took no place in the build queue`.
 On a host with no `/proc`, `copies.py run` refuses `--replace` for such a command before it makes the copy.
 
-With `--replace`, such a command also has a run id in `BUILDLOG_RUN`. This id has four more effects:
+With `--replace`, such a command also has a run identity (`pid:start`) in `BUILDLOG_RUN`. This identity has four more effects:
 
 - The service can keep the run's slot between its steps.
 - `memory_gate.sh` does not declare the plan 1/1 for the command.
-- The build log rows have the run id.
+- The build log rows have the run identity.
 - If the command runs `verify.sh` two times, the first call ends the step plan of the run, so the second call keeps no slot between its steps.
 
-The ids do not change the command match, the build key or the saved result.
+The numbers do not change the command match, the build key or the saved result.
 The option works in each line, the AWS line included.
 
-Each named run must wait in the same unit and repository.
-If any id fails this check, the service refuses the new run before it enters the line.
+Each number must name exactly one waiting run of the same unit and repository.
+If any number fails this check, the service refuses the new run before it enters the line.
+The runs of one detached command share its number. After one of them gets its first grant, `--replace` refuses the number.
+`withdraw` refuses the number only while one of them works now.
+After the started run of the command ends, the number names the run that still waits, and both commands take it.
 A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
 A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
 The `macos` fact keeps the run off this machine.
@@ -724,15 +736,29 @@ Each old run ends with `Replaced: a newer run of <unit> took the place of this r
 
 At the first wait, the copies client reads the queue view once.
 It shows the total number of waiting steps and the other waiting runs of the unit in the repository.
-Each entry gives the run id, job, place and the message `Submit with --replace <run id> to keep place <N>.`
-The withdraw command follows.
+Each entry gives the run number, job, place and the message `Submit with --replace <run number> to keep place <N>.`
+An entry has no such message in these cases:
 
-Use `queue_place.py withdraw <run id>` to remove a waiting run or a kept place of your unit.
+- Its run has no number.
+- Two of these runs have the same number.
+- A running step of another run has the number.
+
+The withdraw command follows when at least one entry has a run number.
+
+Use `queue_place.py withdraw <run number>` to remove a waiting run or a kept place of your unit.
 The command sends a `RunWithdrawRequest` with the service account.
+A run between two steps is a waiting run. A run works while it holds a grant, a machine, its Mac Linux guest or its AWS place.
+The service frees the memory and the verify place of the run at once.
+The next step request of the run gets the refusal. Its process then ends and releases its numbered copy.
+The same number removes a waiting step outside the unit line, such as a plain Cargo command or a launch.
+The service finds the number in the command scope of the process.
+A run with an identity can also leave between steps.
+Without a run identity, the service refuses only the withdrawn step. The script can request a new step.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
-For a kept place, use the id of the failed run.
+For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.
-The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
+The service refuses a run of another unit, a run that works now or an ended run without a kept place.
+If the number names more than one waiting run or kept place of the unit, all of them leave together.
 
 A failed run keeps its place for the next run with the same unit, repository and job kind.
 If several runs match, only the oldest takes the place.
@@ -2513,13 +2539,15 @@ No paused record or thaw exists.
 `release_overdue(release, now)` decides whether a known release time has passed.
 Status shows `release overdue since HH:MM <zone>` for that hold.
 The hold status and holder text add `, overdue` after the ETA.
-The enforcer sends one overdue message through `send_holder_message`, which also serves `tell_wait_holder`.
-The message names the purpose, release time, continued hold, and commands to release or set a later ETA.
-An accepted send writes an atomic marker under the enforcer's `overdue-notices/` folder.
-The marker identifies the holder, hold start, and release instant across restarts.
-Failed sends retry after at least 60 seconds and use `hold_sender_timeout_seconds` from `build_targets.conf`.
-When no hold remains, the enforcer removes the marker folder.
-The message never changes a hold file or releases a hold.
+The enforcer ends a hold at its release time (`end_holds_at_end_time`).
+It releases the hold and then sends the holder one message through `send_holder_message`, which also serves `tell_wait_holder`.
+The message names the machine, the purpose and the release time, and says that new work can start.
+If a release fails and the hold remains, the enforcer tries again after 60 seconds.
+If the hold has ended but its release notices have an error, the notices stay pending, and the enforcer sends the holder no message.
+A failed message is printed to stderr and is not sent again.
+At its start, the enforcer removes the `overdue-notices/` folder of the former overdue message.
+On natedev, a pass judges the builds once while the holds do not change.
+An old gate from before a `clear` adds one judgment to each pass until the enforcer stops it or it ends.
 `scan` reads state without changes and prints allowed, kept, or would stop, with the owner, reason, and pass time.
 Status and the hold-start audit print kept runs and `--keep <pid>` for runs that would stop.
 A read-only pass after release on 2026-10-28 took 0.585030 seconds over 1,736 processes.
@@ -2727,7 +2755,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   `tmp_sweep.log_max_mib` sets the log size limit in MiB. The default is 16.
   A change review keeps its folder until the verdict.
   The temporary roots include `/tmp`, `$TMPDIR`, and the Mac's `CS_DARWIN_USER_TEMP_DIR`.
-  In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep checks whole session scratch folders after `tmp_sweep.task_idle_seconds` without a change.
+  In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; `lint/invoke.sh` keeps its logs in the `lint-run` folder of the run, so only an older copy of the script leaves one here) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; a scan that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the sweep does not judge it. A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep checks whole session scratch folders after `tmp_sweep.task_idle_seconds` without a change.
   A live session, any staff row with that id or that current session, worker use or process use keeps the folder.
   A folder that holds a file gets no row of the kind `scratch` (List 748).
   A path into the folder in an issue, a note or a List record also keeps it: see [build-folders.md](build-folders.md).
@@ -2750,11 +2778,7 @@ Measured over the 24 h after the target-first order went live (2026-10-06 16:33 
 The scratch code reads those values through `scripts/lib/conf.py` when an operation needs them.
 `CONF_DIR` selects the configuration folder.
 
-The folder audit reads clone age from `hana_instances.conf` and the Mac disk floor from `mac_test.conf`.
-It reads its other limits and default state folder from `lint.conf` through the same reader.
-The audit and temporary sweep share `folder_remove_after_seconds`.
-The audit and repository scan share `scratch.conf` `repo_skip`.
-`rust_roots.txt` remains a list file. All moved values retain their previous defaults.
+The temporary sweep reads `folder_remove_after_seconds` from `lint.conf`.
 
 Agents made loose repo copies, repros and test trees in /tmp and ~/rust, and nothing removed them.
 Sessions run for weeks, so a session end is no cleanup point (user, 2026-10-26/27).
@@ -2801,10 +2825,26 @@ A folder made without `--worker` uses `<scratch root>/<kind>-<name>-<word>-<6 ch
 The scratch root is `build_folders.conf` `roots.scratch`: `/tmp/claude/scratch` on natedev and on the Mac.
 An `until:` task's folder is `<word>-<6 chars>`, or `scratch-<6 chars>` with no word. Its record keeps the time.
 Each folder holds `.scratch.json` with its task, maker staff id, and times.
-A Git worktree uses `git worktree remove` for removal.
+The removal of a Git worktree also removes its Git registration.
 A failed removal prints a warning and does not fail the merge or the verdict.
 
-The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
+The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, mv of a folder, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. The file of a redirect is no argument of its command. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
+
+The guard also judges these places:
+
+- **A new folder directly in `/session/<name>`.** The same commands and a file write into a new folder are refused.
+  `unit`, `run`, `claude-<uid>` and each folder that exists stay allowed. A session with `TMPDIR` at `/session/<name>` can make folders there.
+  The refusal names `progress_history.py work-folder` when that session folder has the state of a unit run, and `$TMPDIR/<name>` for other files.
+- **A new file directly in /tmp, /tmp/claude or `/session/<name>`.** The guard judges `>`, `>>`, `>|`, `&>`, `&>>` and `>&`, tee, touch, cp, mv, mktemp, Write and NotebookEdit.
+  A file, socket or folder that exists stays allowed. A session with `TMPDIR` at `/session/<name>` can make files there.
+  The refusal names `$TMPDIR/<name>`.
+
+For a caller with no private `TMPDIR`, both refusals name `scratch.py new` in place of `$TMPDIR/<name>`.
+A folder or file that one of our programs makes does not pass the hook.
+Two rare forms of a command can get a wrong refusal:
+
+- A redirect after a group that changes the folder, for example `{ cd /tmp; } > file`. The guard uses the folder after the group for the file.
+- A background list with `${x}` or `$( )` in it. The guard loses the start of the list, so a `cd` before the `&` can count for the next command.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
@@ -2863,8 +2903,12 @@ The SessionStart hook updates the record and index under the root lock.
 A `/clear` records the new ID for the same folder.
 A timeout prints one line to stderr and skips the update.
 Bash tools inherit `TMPDIR` from Claude.
-Without the session root, the hook writes nothing.
-With the session root, the hook exports `/tmp/claude/session/<session id>` for Bash tools on a raw start.
+When Claude starts without `CLAUDE_SESSION_FOLDER`, the hook gives the session a folder in the session root (`session_folder.start_variables`).
+It uses the name rules of the launcher and writes the same record.
+It exports `TMPDIR` and `CLAUDE_SESSION_FOLDER` for Bash tools.
+That session holds no folder lock, so the session registry keeps its folder from other sessions.
+If the hook cannot make the folder, it makes no other folder. It tells the cause to the person and to the agent.
+No program makes a folder in `/tmp/claude/session`. The sweep still judges the old folders there.
 A folder setup error prints one line and Claude starts without a prepared folder.
 If another process holds the publication name, that line prints only when the launch fails.
 The message relay, the headless message and command checks, and the login probe start short helper sessions.
@@ -2877,29 +2921,7 @@ A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.
 It uses folder modification time in temporary roots because systemd can change folder ctime.
 
-The daily folder audit (`scripts/lint/folder_audit.py --send`) checks loose folders that can hold work.
-A `nate.jobs` job runs it on natedev and the Mac.
-It checks ~/rust, ~/rust/scratch, /tmp, /tmp/claude and `$TMPDIR`.
-In ~/rust, `config/rust_roots.txt` and `scratch` name kept folders.
-Every folder in ~/rust/scratch is loose.
-In temporary roots, system folders, session scratchpads, scratch roots and run roots stay.
-The audit also keeps `/tmp/codex-daemon-<uid>`, which holds sockets for running Codex processes.
-The sweep checks tempfile folders, `verify.sh` folders and folders that contain only folders.
-If the audit cannot read `config/rust_roots.txt`, it does not check ~/rust.
-Only folders owned by this user and idle for a day enter the audit.
-The audit checks modification times down to three folder levels and each repository's `HEAD`, `index` and `logs/HEAD`.
-It skips `target/`, `node_modules/` and `.git/` during that scan.
-It keeps folders with more than 50,000 entries at that depth.
-A loose folder idle for `folder_remove_after_seconds` can be removed after seven days.
-An open hold, process use, live socket or unsaved git work keeps it.
-On the Mac, any socket in a folder keeps it.
-A failed git check also keeps it.
-The audit prunes removed linked worktrees from their source repositories.
-It records each removal in `~/.local/state/folder-sweep/removed.jsonl`.
-`folder_audit.py arm` enables removal, and `disarm` disables it.
-Before arming, each selected folder prints `would remove`.
-The first dry runs on 2026-10-27 found 106 loose folders on natedev and 13 on the Mac.
-They selected 36 and eight folders for removal.
+The manual cleanup list shows the folders in ~/rust that `config/rust_roots.txt` does not name: see [build-folders.md](build-folders.md#cleanup-of-places-outside-the-model).
 
 Phase 44 moved the Mac runner from the standing `~/rust/hana_catalyst_mac` clone to scratch clones.
 The old standing clone had no lifetime after that change.
@@ -2907,26 +2929,6 @@ The director removed its 85.8 GiB target on 2026-11-08 with builds' approval.
 That removal closes the Phase 44 gap for the old target.
 Each folder creator must register its lifetime.
 `~/.cache` remains outside the Mac cleanup roots.
-
-The Mac audit log last changed on 2026-11-07 at 14:13:40 EST.
-Its saved runs predate the deployed `/usr/sbin` PATH repair.
-The old launchd PATH could not resolve the system `lsof`.
-The audit therefore kept due folders because process use was unavailable.
-The loaded `org.nixos.folder-audit` job now includes `/usr/sbin` in its PATH.
-Its plist has a change time of 2026-11-08 at 11:04:48 EST.
-The inspection does not expose the exact job load time.
-The 2026-11-08 inspection reports zero runs and no previous exit for the loaded job.
-The job has `RunAtLoad=false` and an 86400-second interval.
-No audit result after the PATH repair exists in that inspection.
-The next scheduled result must establish the removed count and the count of unavailable process-use rows.
-
-The maker is the earliest-started session whose own command creates the folder.
-The audit uses the scratch guard's `commands()` and `targets()` parser and resolves targets against the transcript row's `cwd`.
-Read-only commands, command output and message text do not prove ownership.
-One ripgrep pass selects possible transcript rows by folder name before the parser checks their commands.
-Each proven maker receives one message with its folders, outcomes, `scratch.py adopt` and `scratch.py hold`.
-A folder without a proven maker prints `maker unknown` and receives no message.
-
 
 ### Disk-floor alerts (`scripts/lint/sweep.py`, `scripts/buildlog/disk.py`)
 
@@ -3330,11 +3332,46 @@ An older reading leaves the request deferred.
 The reader sends exceptions to the loop and continues at the configured cadence.
 Direct test instances can supply a fixed reader.
 A second thread, `admission-memory-traces`, records program memory traces (`scripts/build_queue/memory_trace.py`).
-Admission writes one row for each traced local step in a trace table: at the grant, at the Hana test reserve, and at the release.
+Admission adds a row for each local trace at the grant. It updates the row at the Hana test reserve and at release.
 Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
 The release keeps the end time and the exit status in the row.
 Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
-The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
+The thread samples each running step every `sample.seconds`. A Mac test counter can start a trace before its first memory sample.
+Admission starts a remote trace when the caller consumes launch permission for an eligible Mac step, AWS gate test or Hana GPU step.
+
+For Mac placements, the thread shares each version of `mac-builds.json` across all attempts.
+It matches the placement label and the episode and attempt IDs. It excludes CI builds.
+Each sample sums the resident bytes of all matching build roots at `read_at`.
+The thread skips missing files, failed readings, repeated timestamps and empty matches.
+It reads a malformed file once per version. The next valid reading continues the trace.
+If any matching root lacks a memory value, the thread skips the memory sample and keeps the first test counter.
+The interval comes from `mac_activity_refresh_seconds`.
+The chart groups runs by Mac target, repository, step and command arguments from the placement constraints.
+All rows for one attempt share one chart without a reserve.
+Mac nextest changes from Compile to Test at the first `test:` counter on a matching root.
+Other steps in `MEMORY_CHART_STEPS` have one Compile part.
+
+For AWS gate tests and Hana GPU steps, the sample covers the whole machine.
+The trace thread reads `<sidecar>.remote-use.json` and records whole machine use from each new timestamp since permission.
+The first sample supplies the vCPU count. The chart groups past runs by target, vCPU count, repository, step or job, and arguments.
+The expected interval includes the log or progress interval and the result poll interval from `cloud_gate.conf`.
+The gate chart has one Test part. Hana GPU nextest changes from Compile to Test at the first test counter.
+Other eligible GPU steps have one Compile part. AWS charts have no memory reserve.
+
+For an active remote part, Now and Elapsed use the time from the part start to the current feed refresh.
+The feed uses one time for all remote charts, even when it reuses an admission snapshot.
+This rule includes Test before its first sample. Each point keeps its sample time.
+The feed uses the attempt ID in `RunningStep.trace_id` to read the same trace store as local charts.
+Admission ends the trace when it records the terminal report, even if settlement continues.
+The trace thread checks the sample source once more. It ignores samples after the report time.
+A trace without an exit status cannot supply a peak run. A Spot retry or a change in vCPU count also excludes the run.
+After a restart, the thread saves the old segment and starts a new one with the same attempt ID and permission time.
+The feed shows the chart again after the first new sample with a timestamp later than the restart.
+Neither segment can supply a peak run.
+If recovery removes a cached peak within the age limit, the feed reads all eligible files for that shape again.
+If the folder scan fails, the feed reports the error and shows no peak for that refresh.
+It keeps the cached history and retries the scan on the next refresh.
+
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
@@ -3422,7 +3459,7 @@ The command uses mirror leases, short claim reads, and the shared floor lock.
 It trims only the shortfall below `sweep_floor_gib`, without an offload request.
 `ensure_mac_disk_floor()` keeps its 100 GiB on-demand trigger.
 
-nixos 03c7c81 also removed the Mac folder-audit job and the launchd PATH of the removed jobs.
+nixos 03c7c81 also removed the launchd PATH of the removed jobs.
 The Mac floor finalizer uses the shared crossing path above and saves its receipts on the Mac.
 Its session message goes to the `disk-floor-alerts` duty holder. The phone title and body name `Mac`.
 When a crossing delivery is pending, the Mac measures each root's direct folder children and each cargo target the floor pass found.
@@ -3903,6 +3940,9 @@ The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+The row box shows `Spot price`, then `Download` with the size of the input files and the price to bring them to the box (List 2208, Nate approved 2026-12-03).
+The feed reads both `Download` values from `download` in the box's `request.json`. Only GPU rows have this line.
+Inputs in the region of the box cost `$0.00`, but the first booking after a regional copy has the price of that copy. A request with no known size shows no `Download` line.
 
 Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
 For an older saved gate command, the feed can show its box type.

@@ -23,7 +23,7 @@ from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts import accounts
 from scripts.lib import build_folders, copy_record, scratch, session_folder
-from scripts.lint import folder_audit, tmp_sweep
+from scripts.lint import tmp_sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from textwrap import dedent
 from scripts.mac_test import floor_claims, offload
@@ -471,14 +471,6 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertTrue(checkout.is_dir())
         self.assertEqual(result.kept.get("manual review"), [str(checkout)])
         self.assertEqual(tuple(path.read_bytes() for path in paths), before)
-
-    def test_folder_audit_clears_clone_trust(self) -> None:
-        paths = self.clone_trust_files()
-        checkout = copies.clone(self.source, "gate:audit-trust")
-        self.add_clone_project_settings(checkout, paths)
-        self.assertEqual(folder_audit.remove(checkout, time.time(), time.time()), folder_audit.REMOVED)
-        self.assertFalse(checkout.exists())
-        self.assert_clone_project_removed(checkout, paths)
 
     def test_task_end_clears_clone_trust(self) -> None:
         paths = self.clone_trust_files()

@@ -53,14 +53,14 @@ In a temp folder a folder's ctime is no change, since
 systemd-tmpfiles-clean moves it each day when it sets the folder's times back. In a temp folder (/tmp, $TMPDIR
 and the Mac's per-user temp folder) only a tempfile folder is an entry, the
 name a tempfile maker gives (TEMPFILE_NAME: Rust's tempfile crate, mktemp and
-Python's tempfile), which test runs leave behind, and a lint/invoke.sh log
-file (INVOKE_TEMP_NAME). A direct/verify.sh run folder (verify_temp_name()) is an entry
+Python's tempfile), which test runs leave behind, and a log file of an older
+lint/invoke.sh (INVOKE_TEMP_NAME). A direct/verify.sh run folder (verify_temp_name()) is an entry
 too. The sweep checks it for vetted manual removal after its named run ends. In /tmp alone (the
 wide root) every other empty folder this user owns, also one that holds only folders, is an entry
 too, whatever its name, and uses the configured folder removal age instead. A folder a system tool owns (SYSTEM_TEMP_NAMES,
 SYSTEM_TEMP_PREFIXES; an empty EMPTY_PREFIXES one aside), another root and a
-folder that holds one stay. A folder in /tmp that holds something is
-folder_audit.py's, which checks it for unsaved git work first. Roots are real paths on both machines.
+folder that holds one stay. A folder in /tmp that holds something stays,
+because it can hold work. Roots are real paths on both machines.
 The sweep lists an entry for vetted manual removal only if both conditions apply:
 
   * nothing in it changed for IDLE_SECONDS. A change is the newer of mtime and
@@ -141,7 +141,6 @@ from urllib.parse import unquote, urlparse
 from scripts.lib import build_folders, checkout_safety, conf, copy_record, file_lock, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
-from scripts.lib.scratch import delete_sweep_tree
 from scripts.lib.python_startup.sitecustomize import dataclass_code_root, dataclass_code_usable  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.message import sessions  # noqa: E402
@@ -155,8 +154,6 @@ if TYPE_CHECKING:
     from scripts.lint import scratch_references
     from scripts.production import staff
 
-delete_tree = delete_sweep_tree
-
 GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
@@ -168,15 +165,9 @@ SYSTEM_TEMP_ROOT = "/tmp"
 MEMORY_ROOT = "/dev/shm"
 # Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
 MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
-# The hook can use the former session root. A run and a session use the RUN_TEMP_NAME folder of their run folder.
-class SessionTemporaryRoot(Protocol):
-    ROOT: str
-
-    def temp_parent(self) -> Path: ...
-
-
-_session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
-SESSION_TEMP_ROOT = _session_temp.ROOT
+# Older sessions left their temporary folders in the former session root.
+SESSION_TEMP_ROOT = str(session_folder.FORMER_ROOT)
+# A run and a session use this folder of their run folder.
 RUN_TEMP_NAME = session_folder.TEMP
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
@@ -209,8 +200,8 @@ WRITES_FILE = "holds a file open for writing in it"
 SYSTEM_TEMP_NAMES = frozenset({"claude", ".X11-unix", ".ICE-unix", ".XIM-unix", ".font-unix", ".Test-unix"})
 SYSTEM_TEMP_PREFIXES = ("systemd-private-", "tmux-", "nix-", "ssh-", "claude-", "com.apple.", "powerlog")
 EMPTY_PREFIXES = ("nix-",)
-# lint/invoke.sh's own logs in $TMPDIR or /tmp; a killed run leaves them (1,308 lint_invoke and
-# 1,438 buildlog files in natedev /tmp on 2026-10-27).
+# The logs of older copies of lint/invoke.sh. The current script keeps its logs in the folder of
+# the run (build_folders.py tool).
 INVOKE_TEMP_NAME = re.compile(r"lint_invoke\.\d+\.\d+\.log|buildlog\.\d+\.\d+\.(?:log|peak|peak\.cgroup)")
 TEMPFILE_NAME = re.compile(r"\.tmp[A-Za-z0-9]{6}|tmp\.[A-Za-z0-9]{8,10}|tmp" + build_folders.MKDTEMP_SUFFIX_PATTERN)
 # direct/verify.sh's run folder (its copy folders sit inside it), named with the run's pid. Its EXIT
@@ -261,6 +252,7 @@ LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
+HOLDS_WORK = "a work folder in it stays"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
 NOT_EMPTY = "the folder holds a file or too many folders"
@@ -480,8 +472,8 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
     temp_real = tuple(os.path.realpath(root) for root in temp)
     wide = (SYSTEM_TEMP_ROOT,) if wide_roots is None else wide_roots
     if session_temp_roots is None:
-        session_parent = str(_session_temp.temp_parent()) if SESSION_TEMP_ROOT == _session_temp.ROOT else SESSION_TEMP_ROOT
-        session_temp_roots = (session_parent,)
+        former = str(session_folder.former_root()) if SESSION_TEMP_ROOT == str(session_folder.FORMER_ROOT) else SESSION_TEMP_ROOT
+        session_temp_roots = (former,)
     copies = (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT) if live else (Path(tmp_root) / "copies",)
     memory = ((MEMORY_ROOT,) if live else ()) if memory_roots is None else memory_roots
     return Roots((os.path.realpath(tmp_root),), tuple(os.path.realpath(root) for root in runs), projects,
@@ -1950,6 +1942,9 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
             return KeptEntry(name, "the work folder is not a real directory")
         if kept := work_use(work, use) or work_keep_marker(path):
             return KeptEntry(name, kept)
+        if any(isinstance(ended_work_folder(inner, items, kept_for, use, now, paths), KeptEntry)
+               for inner in ended_work.inner_work_folders(work)):
+            return KeptEntry(name, HOLDS_WORK)
     except (OSError, ValueError, recorder_state.OldRecorderState):
         return KeptEntry(name, UNREADABLE)
     idle = idle_run_data(path, now, paths)
@@ -1961,7 +1956,7 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
 def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
                paths: ProcessUsesKnown) -> Iterator[KeptEntry | RunData]:
     """Judge each work folder. A retired run goes as one folder, so its work folders get no row."""
-    records = (work_record.read(work.path) for work in works)
+    records = (work_record.read(folder.path) for work in works for folder in (work, *ended_work.inner_work_folders(work)))
     items = ended_work.item_ends(record.item for record in records
                                  if isinstance(record, work_record.WorkRecord) and record.item)
     kept_for = ended_work.keep_seconds()

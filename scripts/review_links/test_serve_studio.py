@@ -2785,12 +2785,15 @@ window.fetch=(url,options)=>{
     def test_only_a_browser_read_of_the_builds_data_marks_an_open_page(self) -> None:
         folder = self.root / "builds"
         self.publish_kill_rows()
-        for path in (folder / "notes.txt", self.root / memory_files.DATA_NAME):
+        chart = folder / memory_files.CHART_FOLDER / "run.json"
+        chart.parent.mkdir()
+        for path in (folder / "notes.txt", chart, self.root / memory_files.DATA_NAME):
             _ = path.write_text("{}")
         viewed = folder / memory_files.VIEWED_NAME
         # No feed runs, so the first read waits for the whole age limit.
         with patch.object(memory_files, "page_age_limit", return_value=0.1):
             for method, path, marked in (("HEAD", "/builds/memory.json", False), ("GET", "/builds/notes.txt", False),
+                                         ("GET", "/builds/program_memory/run.json", False),
                                          ("GET", "/memory.json", False), ("GET", "/builds/memory.json", True)):
                 with self.subTest(method=method, path=path):
                     connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)

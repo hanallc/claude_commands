@@ -211,7 +211,36 @@ Change images use `change-images/` and never appear on the Mockups page.
 `| image <id>` accepts a change image id or a Mockups page id.
 An Mockups page id copies its file into `change-images/` and uses the new id in the row.
 For a pair, it copies the after image. The source stays on the Mockups page.
-The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
+The hourly sweep deletes no change picture.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list unclaimed pictures older than `change_image_unclaimed_days`.
+The default is 14 days.
+
+The command checks these sources in order, even when no picture qualifies.
+
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
+
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
+
+The command returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing or is a symlink. The command cannot read it or a candidate folder.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
+- The List root or review folder is missing or has no items or lists.
+- The command cannot read an item, review list, staff record or production document.
+- A local live or wrapped production document is missing or is not a file.
+- A review list is not a regular file or its folder is missing.
+
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
 ## list-ready and live
 

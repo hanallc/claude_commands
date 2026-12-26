@@ -79,6 +79,7 @@ Both reply writes and dispatch reply paths use the checked `Arguments.reply_file
 Worker lists and automatic selection check all saved passes for each worker.
 An older pass can hold the worker while it waits for `DONE`.
 Automatic selection skips a held worker even if its pane is idle.
+It also skips a paused or exited worker. [Tasks for a paused or exited worker](#tasks-for-a-paused-or-exited-worker) describes this.
 If all reusable panes are held, the selector can choose a free worker name.
 The launcher checks the selected worker under its lock before it records a new pass or starts compaction.
 Detached run records identify the owner by staff ID.
@@ -140,8 +141,6 @@ The intentional second review stage keeps its existing pass across its separate 
 Only `worker.py restore` retries a recorded assign pass.
 When the pane has no receipt of the prompt, restore reruns the saved `assign.sh` command with `--retry-pass <pass id>`.
 The retry submits the saved prompt once, and refuses when the recorded assignment or prompt changed.
-An identical rerun of a completed managed Astra review uses the saved pass notice.
-It saves the reply without typing another prompt.
 The saved completion includes the reason and pane for a close anomaly.
 A completed rerun sets its status file to `done` before it checks the notice.
 A replay of a settled hook event sends no second message.
@@ -150,7 +149,6 @@ Each completion notice ends its first line with `; pass <dispatch instance id>`.
 An explicit rerun can retry a pending notice with its original delivery key.
 An explicit rerun leaves settled notices alone.
 Each notice uses the worker's native identity and name, including a notice from the director's rerun.
-The saved completion supplies the sender identity for a retired managed Astra reviewer.
 The sender identity remains the same after a session change and retirement.
 Each status transition gets a sequence ID and a delivery key.
 A repeated native turn ID uses its existing event.
@@ -331,14 +329,14 @@ The hook saves each retained scratch path and reason separately from the notice 
 Each send checks the saved paths and omits confirmed missing folders.
 The notice omits legacy scratch details that have only text.
 A failure to read or check the saved paths leaves the notice pending without a send.
-`progress_history.complete_dispatch` records both completed passes and failed managed Astra review passes.
+`progress_history.complete_dispatch` records completed and failed passes.
 It matches the slot and dispatch instance id before it records an outcome.
 A refused launcher retry retains the existing pass and its run, including a run with one worker.
 When DONE arrives during launcher error recovery, the hook finishes the saved actions.
 The director's notice names the earlier state.
 The recorder preserves the status of each ended pass.
 A DONE that arrives after recovery has finished sends a late notice.
-`astra_review.py --read` reads a reply when the saved completion names its file and the final DONE matches the dispatch.
+`progress_history.read_completed_reply` reads a reply when the saved completion names its file and the final DONE matches the dispatch.
 It reads the reply file once and prints the text from that read after validation.
 The check includes second-stage IDs and late reply files.
 The hook saves the completion before it sends the notice.
@@ -650,28 +648,42 @@ Missing readings, credits or checkpoints produce explicit unavailable results.
 
 ## Fresh document jobs
 
-Producers, showrunners and unit directors can start a designer or reviewer job with or without an open phase.
-Test callers use the same commands.
+Each Claude or Codex session in a Herdr pane can start a designer or reviewer job, with or without an open phase.
+`document_callers.py` names the caller. A verified producer, showrunner or unit is a caller with a staff row.
+Each other session is a caller with a session address: `session:<id>` for Claude and `codex:<id>` for Codex.
+A session whose staff row has no proved owner is refused, for example during an owner transfer.
+The brief saves the session address. The job of such a caller has no worker row, so an account move does not include it.
+A session with no readable native ID is refused.
 Use `assign.sh --role designer` or `assign.sh --role reviewer` with a request ID, prompt and checkout.
 The caller supplies the allowed plan paths for a designer.
 A producer can list writable paths for a Codex reviewer with `--paths <file>`.
-A producer's `/astra_review` also permits writes to `review.md` in the run folder.
 Other reviewers have read-only access.
 A producer's Codex designers and reviewers can send staff messages through `plan_write`.
 The staff authority reserves each writable path for one open job.
+Before the reservation, the launcher checks no-worker mode, the worker holds and the caller pane. A refused start reserves no path.
+If a later error leaves the job with no client, the job ends as interrupted and its paths are free.
+The launcher prints the request ID and the command that continues the job before the reservation.
+After the reservation, it reads the saved reply. A job that has a reply starts no client, and the command prints that reply.
 The launcher checks the native permissions before it sends the brief.
 
 The caller and request ID identify one job.
-An account move restarts the open job in the same pane on the new account with its saved brief.
+For a caller with a staff row, an account move restarts the open job in the same pane on the new account with its saved brief.
 `astra_work.py` saves the brief, input revisions, selected profile and launch state.
 Repeat the command with the same inputs to recover the job after an uncertain result.
 The job stays pending while the launcher checks the evidence for the first launch.
 Use a new request ID for another assignment.
-For an explicit Astra review, use `/astra_review --retry <run folder>` to recover the result.
+Use `assign.sh --role <role> --request-id <request ID>` to continue the job or read its result.
+When the job ends, a notice goes to the staff row or to the session address of the caller.
+The notice to a session address stops when the live session check proves that the session has ended.
+If the check cannot prove it, or the native ID still has a staff row, the notice stays pending.
+The saved result stays in both cases.
+A job whose pane closes before its reply ends as interrupted, and the caller gets that notice.
+The start output names the receipt folder and `document-job.json`, the file that holds the reply.
+A session whose native ID changed can read its result there.
 
 A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
 If a handoff changes the native ID before cleanup, the live job stays pending.
-Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
+Cleanup keeps the native transcript and saves a copy and a usage receipt. It retires the job worker when the job has one.
 
 ## Worker listings
 
@@ -701,7 +713,7 @@ Stored account history resolves only the unit group and reads its history once.
 ## Detached worker results
 
 `detached_runs.py start` reads the caller's worker role from staff.
-It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
+It refuses a worker with the role `review` or reviewer before it creates a folder, takes a lock, or saves a run record.
 The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
@@ -1103,8 +1115,8 @@ The check does not cover arbitrary shell or Python writes.
 `read_header` checks exact keys, schema, role and the UTC assignment time.
 The brief command creates the prompt exclusively and refuses an existing reply.
 An identical brief retry keeps the original file and assignment time.
-`astra_review.py` requires both phase flags or neither.
-An unresolved phase returns exit 2.
+For a job with `--document` and no `--prompt`, `assign.sh` requires `--session-dir` and `--phase` together or neither.
+It refuses an unresolved phase.
 
 ## Worker operation fencing
 
@@ -1176,7 +1188,7 @@ DONE closure preserves worker rows and conversations.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 A worker name is a role and the lowest free number, for example `impl2`.
 `worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.
-An existing worker and an Astra worker keep their names.
+An existing worker, a designer and a reviewer keep their names.
 A new name becomes the idle worker, or the lowest free number when no worker of the role is idle. One line names the worker.
 The style launcher asks for `style-ticket-<id>` and gets a worker the same way. `ticket_dispatch` finds the ticket's worker by the phase title.
 A retry of a ticket goes back to its worker.
@@ -1192,6 +1204,23 @@ The sweep uses staff ownership and pane states to retain live run folders.
 Stopped or closed workers can supply end evidence.
 Unknown or incomplete evidence retains the folder and names the cause.
 Detached command records retain their own process and working directory checks.
+
+### Tasks for a paused or exited worker
+
+A task does not start a paused or exited worker. Only `agents resume <worker>` starts it, and then it gets tasks again.
+`staff.must_stay_stopped` is the condition, and `worker.task_refusal` gives the reason with the resume command.
+The reason does not say if the session runs, because the refusal does not read the pane.
+`select_worker` reads such a worker as absent, also when its session runs. The worker does not count as free or as busy.
+Its name stays in use. If no other worker of the role exists, the selector gives the lowest free name and a new worker starts.
+If the other workers of the role are busy, `worker.py assign` refuses with exit 6 and `assign.sh` with exit 2.
+An assignment or `worker.py add` by name refuses with exit 2 and prints the resume command.
+`assign.sh` refuses before it writes the assignment files or records a pass.
+`worker.dispatch` and `worker.add` check the row again under the worker lock, because the worker can pause after the selection.
+An Astra review also makes this check under the lock, before it starts its reviewer.
+A repeat of an open pass gets the same refusal, also with `--retry-pass` or `--resume-pass`. The pass stays open and unchanged.
+`agents resume <worker>` ends the pause or the exit before it continues the pass, so the saved command then starts the same pass.
+A repeat of a completed pass with `--retry-pass` or `worker.py assign` starts nothing. It sends only the notice of the pass, also for a paused or exited worker.
+A second `assign.sh` command without `--retry-pass` opens a new pass, so the rules for a new task apply to it.
 
 ## Shared helpers
 

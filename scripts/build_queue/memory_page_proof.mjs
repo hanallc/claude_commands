@@ -48,37 +48,18 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync, writeSync} from 'node:fs';
-import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
+import {writeSync} from 'node:fs';
+import {copyFile, cp, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {inflateSync} from 'node:zlib';
-import {delimiter, join, dirname, resolve} from 'node:path';
+import {join, dirname, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 
 const memoryTenths = text => text.startsWith("<") ? 1 : Math.round(parseFloat(text) * 10);
 
-function chromeExecutable() {
-  if (process.env.CHROME) return process.env.CHROME;
-  const directories = (process.env.PATH ?? '').split(delimiter);
-  for (const name of ['google-chrome-stable', 'google-chrome', 'chromium']) {
-    for (const directory of directories) {
-      const path = resolve(directory, name);
-      try {
-        if (!statSync(path, {throwIfNoEntry:false})?.isFile()) continue;
-        accessSync(path, constants.X_OK);
-        return path;
-      } catch (error) {
-        if (!['EACCES', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
-      }
-    }
-  }
-  throw new Error('No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.');
-}
-
-const chromePath = chromeExecutable();
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 const gateMode = args[0] === '--gate';
@@ -1151,28 +1132,38 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
+// CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
+// Otherwise one process holds the run folder and Chrome. It ends both when this proof ends, also after a SIGKILL.
+const sharedDebugger = process.env.CHROME_DEBUGGER;
+const browser = sharedDebugger ? undefined : spawn(process.env.PYTHON || 'python3', ['-c',
+  'from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()'],
+  {cwd:repo, detached:true, stdio:['pipe','pipe','inherit']});
+const browserEnded = browser && new Promise(resolve => {
+  browser.once('exit', resolve);
+  browser.once('error', resolve);
+});
+const [temporaryFolder, endpoint] = sharedDebugger ? [tmpdir(), sharedDebugger]
+  : JSON.parse(await Promise.race([
+    new Promise(resolve => browser.stdout.once('data', resolve)),
+    browserEnded.then(() => { throw new Error('The browser of the proof did not start.'); }),
+  ]));
 const folder = callerFolder && !runningCardShots && !runningHeaderShot ? resolve(callerFolder)
-  : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+  : await mkdtemp(join(temporaryFolder, 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource || runningCardShots ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
+    await cp(join(sharedFixture, 'program_memory'), join(folder, 'program_memory'), {recursive:true});
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
   const runningFixtures = runningCardShots
     ? 'from scripts.build_queue.test_memory_hover import write_running_card_fixture; write_running_card_fixture(Path(sys.argv[1])); ' : '';
-  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
-  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
-  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
-    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
-    : sharedFixture && process.env.CHROME_DEBUGGER && process.env.PAGE_PROOF_SOCKET_SETTINGS
-    ? JSON.parse(process.env.PAGE_PROOF_SOCKET_SETTINGS)
-    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
-      'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
-      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
+  if (!liveAwsCostSource && (fixtureBuild || runningFixtures)) execFileSync(process.env.PYTHON || 'python3', ['-c',
+    'from pathlib import Path; import sys; ' + fixtureBuild + runningFixtures, folder],
+    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, stdio:['ignore','ignore','inherit']});
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -1424,7 +1415,17 @@ try {
     if (unnamedPlace >= 0) members.splice(unnamedPlace, 0, unnamed);
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
+  // The chart file of a run: from the fixture folder, or from chartFiles when a check gives its own. chartHold delays the reply.
+  let chartReads = 0, chartHold;
+  const chartFiles = new Map();
   const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/program_memory/')) {
+      chartReads++;
+      await chartHold;
+      const chart = chartFiles.get(req.url) ?? await readFile(join(folder, req.url), 'utf8').catch(() => null);
+      res.writeHead(chart === null ? 404 : 200, {'Content-Type':'application/json'}).end(chart ?? '{}');
+      return;
+    }
     if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
       // The page confirms each final reply. This request is not a Kill result.
       res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
@@ -1627,25 +1628,10 @@ try {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
+    let debuggerError;
     try {
-      const temporary = join(profile, chromeTemp);
-      await mkdir(temporary);
-      // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
-      const sharedDebugger = process.env.CHROME_DEBUGGER;
-      const chrome = sharedDebugger ? undefined : spawn(chromePath, [
-        '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-        '--no-first-run', '--disable-extensions', '--disable-background-networking',
-        '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
-      const exited = new Promise(resolve => {
-        chrome?.once('exit', resolve);
-        chrome?.once('error', resolve);
-      });
       let targetId;
       let ws;
-      let debuggerError;
       // Set when the proof tab is attached; the stop reads the page state through it.
       let readPageState;
       const pending = new Map();
@@ -1657,8 +1643,6 @@ try {
         pending.clear();
         events.clear();
       };
-      chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
-      chrome?.once('error', rejectPending);
       // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
       process.once('SIGTERM', () => {
         const opened = Date.now();
@@ -1677,19 +1661,13 @@ try {
           error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
       });
       browserProof: try {
-        const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
-          let output = '';
-          chrome.stderr.on('data', chunk => {
-            output += chunk;
-            const match = output.match(/DevTools listening on (ws:\/\/\S+)/);
-            if (match) resolve(match[1]);
-          });
-          chrome.once('error', reject);
-          chrome.once('exit', () => reject(new Error('Chrome closed before its debugger started.\n' + output.trim())));
-        });
         ws = new WebSocket(endpoint);
-        ws.addEventListener('close', () => rejectPending(new Error('Chrome debugger connection closed.')));
-        await Promise.race([once(ws, 'open'), exited.then(() => { throw debuggerError; })]);
+        ws.addEventListener('close', ({code, reason}) => rejectPending(
+          new Error(`Chrome debugger connection closed. Code ${code}.${reason && ` ${reason}`}`)));
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve);
+          ws.addEventListener('close', () => reject(debuggerError));
+        });
         let id = 0;
         ws.addEventListener('message', event => {
           const message = JSON.parse(event.data);
@@ -4241,20 +4219,10 @@ try {
           await checkPage(navigate, evaluate, call);
         }
       } finally {
-        if (!chrome) {
-          // A tab left open would keep its page timers running in the shared Chrome.
-          // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
-          if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
-          ws?.close();
-        } else {
-          if (killProof && ws?.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({id:0,method:'Browser.close'}));
-          } else {
-            if (ws) ws.close();
-            chrome.kill('SIGTERM');
-          }
-          await exited;
-        }
+        // A tab left open would keep its page timers running in the shared Chrome.
+        // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
+        if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+        ws?.close();
       }
 
       async function checkSwapFocus(navigate, evaluate) {
@@ -5023,7 +4991,7 @@ try {
         const source = base.walk.find(row => row.queued && !row.ci);
         assert.ok(source);
         const key = 'row:running-tip';
-        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const programMemoryPath = 'program_memory/running-tip.json';
         const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
           title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
           about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
@@ -5033,13 +5001,144 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory, cpu:{seconds:1412.4}};
+          program_memory:programMemoryPath, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        // One chart of each height that the parts of a run can give, a chart that is missing, and last the chart of the run.
+        const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
+        const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
+          past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
+        const modules = {...withoutTests, part_name:'Test'};
+        const awsRows = {
+          'program_memory/aws-gate.json':{machine:'claude-aws', scaler_run:{target:'claude-aws'}, verify:null,
+            title:{unit:'demo', step:'test all'}, targets:['claude-aws']},
+          'program_memory/aws-gpu.json':{machine:'hana-gpu', assignment_target:'hana-gpu', targets:[]},
+        };
+        awsRows['program_memory/aws-merge.json'] = {...awsRows['program_memory/aws-gate.json'],
+          merge_group:{repository:'demo', changes:2, units:2, merged:0, sent_back:0, pending:2, since:run.started_at}};
+        awsRows['program_memory/aws-unavailable.json'] = {...awsRows['program_memory/aws-gpu.json'],
+          used:{kind:'RemoteMemoryUnavailable'}, progress:null, read_at:null};
+        const macRows = {
+          'program_memory/mac-compile.json':{stage:{kind:'MacBuilding'}, progress:run.progress},
+          'program_memory/mac-test.json':{stage:{kind:'MacTesting'},
+            progress:{kind:'RowProgress', phase:'testing', done:7, total:10, percent:70, unit:'tests'}},
+        };
+        const macSamples = [[0, 1024 ** 3], [30000, 2 * 1024 ** 3]];
+        const macPhase = {state:'sampling', duration_ms:42000, segments:[macSamples], peak:macSamples[1]};
+        const macChart = {...chart, compile_reserve:null, test_reserve:null};
+        const gpuSamples = [[0, 1024 ** 3], [60000, 2 * 1024 ** 3]];
+        const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'mac-compile':{...macChart, live:{...chart.live, compile:macPhase}},
+          'mac-test':{...macChart, live:{...chart.live, compile:{...chart.live.compile, state:'complete'}, test:macPhase}},
+          'aws-gate':{...modules, whole_machine:true, compile_reserve:null, past:null, peak_run:null,
+            live:{...modules.live, compile:{...modules.live.compile, segments:[[modules.live.compile.peak]]}}},
+          'aws-gpu':{...chart, whole_machine:true, compile_reserve:null, test_reserve:null,
+            live:{...chart.live, compile:{...chart.live.compile, state:'complete'},
+              test:{state:'sampling', duration_ms:60000, segments:[gpuSamples], peak:gpuSamples[1]}}},
+          'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+          'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        chartCases['aws-merge'] = chartCases['aws-gate'];
+        chartCases['aws-unavailable'] = chartCases['aws-gpu'];
+        for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
+        const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
+        async function checkChartArrival(width) {
+          assert.equal(chartReads, 0, 'The page must read no chart file while no tooltip is open.');
+          for (const path of chartPaths) {
+            let release;
+            chartHold = new Promise(resolve => { release = resolve; });
+            const aws = awsRows[path];
+            const mac = macRows[path];
+            const remote = mac ? {kind:'mac-build', machine:'mac', targets:['mac'], ...mac} : aws;
+            const box = `(() => { const card = document.querySelector('#tip');
+              const {left, top, width, height} = card.getBoundingClientRect();
+              const memory = [...card.querySelectorAll('dt')].filter(dt => dt.textContent === 'Memory');
+              const scope = memory.map(dt => {
+                const value = dt.nextElementSibling, next = value.nextElementSibling;
+                return [value.textContent, next.matches('.program-keys') ? 'chart' : next.textContent,
+                  dt.classList.contains('group'), next.classList.contains('group')];
+              });
+              const table = card.querySelector('.program-phase-values');
+              const keys = card.querySelector('.program-keys');
+              const labels = [...card.querySelectorAll('dt')];
+              const progress = labels.at(-1).nextElementSibling;
+              return {fields:labels.map(dt => dt.textContent).slice(-4),
+                belowProgress:keys.getBoundingClientRect().top >= progress.getBoundingClientRect().bottom,
+                reserveLines:card.querySelectorAll('polyline.program-reserve').length,
+                box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                scope, reserved:keys.textContent.includes('Reserved') || table.textContent.includes('Reserved'),
+                tableGap:table.getBoundingClientRect().bottom - table.rows[table.rows.length - 1].getBoundingClientRect().bottom,
+                empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
+            const before = await evaluate(`(() => { hideTip();
+              Object.assign(latest.walk[0], {kind:null, stage:null, scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
+                ${JSON.stringify(remote ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...remote} : {})}, {program_memory:'${path}'});
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
+            const read = chartReads;
+            release();
+            const after = await evaluate(`(async () => { while (programChart.reading) await new Promise(resolve => setTimeout(resolve, 5));
+              return ${box}; })()`);
+            const missing = path.includes('missing');
+            assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
+            if (missing) assert.equal(after.words, 'Chart not available.');
+            const next = ['program_memory/aws-merge.json', 'program_memory/aws-unavailable.json'].includes(path)
+              ? 'chart' : 'Reading age';
+            for (const state of [before, after]) {
+              assert.deepEqual(state.scope, aws ? [['whole machine', next, true, false]] : [], path);
+              if (mac) {
+                const progress = path === 'program_memory/mac-test.json' ? 'Testing' : 'Building';
+                assert.deepEqual(state.fields, ['Reading age', 'In queue cap', 'CPU used', progress], path);
+                assert.ok(state.belowProgress, path);
+              }
+              if (aws || mac) {
+                assert.equal(state.reserveLines, 0, path);
+                assert.equal(state.reserved, false, path);
+                assert.ok(state.tableGap < 2, path);
+              }
+            }
+            if (path === 'program_memory/aws-gate.json') {
+              const radius = await evaluate("document.querySelector('#tip .program-phase circle.live')?.r.baseVal.value");
+              assert.ok(radius > 0, 'Show the only gate sample as a dot.');
+            } else if (path === 'program_memory/aws-gpu.json') {
+              const points = await evaluate("document.querySelector('#tip .program-phase polyline.program-live-line:last-of-type')?.points.length");
+              assert.equal(points, 2, 'Connect the two GPU test samples with a straight line.');
+            }
+            if (path === 'program_memory/modules.json' || path === 'program_memory/no-reserve.json') {
+              const tip = await evaluate(`(() => {
+                const card = document.querySelector('#tip');
+                const labels = selector => [...card.querySelectorAll(selector)].map(node => node.textContent);
+                return {parts:labels('.program-phase-name'), columns:labels('.program-phase-values th[scope="col"]'),
+                  label:card.querySelector('.program-phase svg').getAttribute('aria-label'),
+                  words:card.innerText, lines:card.querySelectorAll('polyline.program-reserve').length};
+              })()`);
+              assert.deepEqual([tip.parts, tip.columns, tip.label], [['Test'], ['Test'], 'Test memory by elapsed time'], path);
+              if (path === 'program_memory/no-reserve.json') {
+                assert.doesNotMatch(tip.words, /Reserved/);
+                assert.equal(tip.lines, 0);
+              } else {
+                assert.match(tip.words, /Reserved/);
+                assert.equal(tip.lines, 1);
+              }
+            }
+            assert.deepEqual([after.box, after.svg], [before.box, before.svg],
+              `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
+          }
+          chartHold = undefined;
+          // The next reading reads the chart file of the open tooltip one time, and reads none when no tooltip is open.
+          const reads = [];
+          for (const open of [true, false]) {
+            chartReads = 0;
+            // navigate() stops the drawing of new readings, so this draws one itself.
+            await evaluate(`(async () => { ${open ? '' : 'hideTip();'} renderReading(structuredClone(proofData)); await programChart.reading; })()`);
+            reads.push(chartReads);
+          }
+          assert.deepEqual(reads, [1, 0], 'Only an open tooltip reads its chart file with a new reading.');
+        }
         try {
           for (const width of [1440, 390]) {
             const capture = runningTipProof && width === 1440;
             await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            chartReads = 0;
             await navigate('memory_live.html');
+            await checkChartArrival(width);
             const layout = await evaluate(`(() => {
               const bounds = element => element.getBoundingClientRect();
               const row = document.querySelector('tr[data-tip="${key}"]');
@@ -5090,6 +5189,14 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                chartParts:[...card.querySelectorAll('.program-phase-name')].map(name => name.textContent),
+                // Each peak label and the Now label is inside the chart and over no other text.
+                badLabels:[...card.querySelectorAll('.program-peak text, .program-current-label')].filter(label => {
+                  const box = bounds(label), frame = bounds(label.ownerSVGElement);
+                  return box.left < frame.left || box.right > frame.right || box.top < frame.top - 1 || box.bottom > frame.bottom ||
+                    [...label.ownerSVGElement.querySelectorAll('text')].some(other => { const taken = bounds(other); return other !== label &&
+                      box.left < taken.right && box.right > taken.left && box.top + 2 < taken.bottom && box.bottom - 2 > taken.top; });
+                }).map(label => label.textContent),
                 fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
                 // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
                 textWidth:(() => {
@@ -5114,8 +5221,10 @@ try {
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
             assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
-            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,1,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            assert.deepEqual([layout.chartParts,layout.badLabels], [['Compile','Test'],[]],
+              'The memory chart must show both parts, and each label must have free space.');
             // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
             const shownLabels = layout.fields.map(([label]) => label);
             for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
@@ -5129,7 +5238,7 @@ try {
               assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
                 'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
                   tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
-              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+              assert.deepEqual(layout.chartScale, [1], 'The desktop chart must draw at its own width, so text keeps its size.');
             }
             if (capture) {
               assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
@@ -5200,7 +5309,7 @@ try {
               'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
-          // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
+          // The tooltip is taller than a 540 px window.
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const short = await evaluate(`(() => {
@@ -5213,6 +5322,47 @@ try {
           })()`);
           assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
             'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+          // The New item dialog opens at the press. It gets only chart values that this opening of the tooltip read;
+          // values that are not here yet come later. test_new_item_dialog.py checks the dialog with late evidence.
+          await navigate('memory_live.html');
+          await evaluate(`(() => {
+            const evidenceLimits = window.reviewNewItem?.evidenceLimits ?? {tipEntries:64, label:200, title:200, text:400};
+            const hasChart = ({evidence, tipPreview}) => ['Compile · Reserved', 'Test · Now'].map(label =>
+              evidence.tip.some(entry => entry.label === label) && tipPreview.textContent.includes(label));
+            window.reviewNewItem = {evidenceLimits, open:options => {
+              window.opened.push({now:hasChart(options), later:options.laterEvidence?.then(added => added && hasChart(added))});
+              return null;
+            }};
+            window.pressNewItem = () => {
+              window.opened = [];
+              document.querySelector('tr[data-tip="${key}"] .row-add').click();
+              return {opened:window.opened.length, now:window.opened[0]?.now, waits:!!window.opened[0]?.later, tip:tips.key() ?? ''};
+            };
+            window.openChart = async () => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8);
+              await programChart.reading;
+            };
+          })()`);
+          const noChart = [false, false], withChart = [true, true];
+          const checkHeldPress = async (step, expected) => {
+            let release;
+            chartReads = 0;
+            chartHold = new Promise(resolve => { release = resolve; });
+            assert.deepEqual(await evaluate('pressNewItem()'), {opened:1, now:noChart, waits:true, tip:''},
+              step + ': the dialog must open before the chart reply, without chart values.');
+            release();
+            chartHold = undefined;
+            assert.deepEqual(await evaluate('(async () => ({later:await opened[0].later, opened:opened.length, tip:tips.key() ?? ""}))()'),
+              {later:expected, opened:1, tip:''}, step + ': the chart reply must only give the later evidence.');
+            assert.equal(chartReads, 1, step + ': the press must read the chart file one time.');
+          };
+          await checkHeldPress('No open tooltip', withChart);
+          assert.deepEqual(await evaluate('(async () => { await openChart(); return pressNewItem(); })()'),
+            {opened:1, now:withChart, waits:false, tip:''}, 'The chart of the open tooltip must go in at once.');
+          await checkHeldPress('Chart of an earlier opening', withChart);
+          await evaluate("latest.walk[0].program_memory = 'program_memory/missing.json'");
+          await checkHeldPress('Failed read', null);
         } finally {
           servedReading = base;
           await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
@@ -6054,7 +6204,8 @@ try {
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
                 machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
-                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
+                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'},
+                download:{size_bytes:10415295693,usd:'0.20830591386'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
             tokenReview.tokens={kind:'TokenPool',total:31,free:4,memory_floor_bytes:12*2**30,paused:false};
@@ -6171,7 +6322,7 @@ try {
                   [cell.textContent,cell.nextElementSibling.textContent]);
                 const regionIndex=costFields.findIndex(([label])=>label==='AWS region');
                 const costHover={ownTip:cost.hasAttribute('data-tip'),key:tips.key(),
-                  awsFields:costFields.slice(regionIndex,regionIndex+2),
+                  awsFields:costFields.slice(regionIndex,regionIndex+3),
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
@@ -6350,7 +6501,7 @@ try {
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
-              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr']],priceLines:1});
+              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr'],['Download','9.7 GiB · $0.21']],priceLines:1});
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
@@ -8300,7 +8451,8 @@ try {
               rows:tooltipRows(${JSON.stringify(key)},latest)};
           })()`);
           const {rows, labels, values} = shape;
-          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,2,1,true,true],name);
+          // The box of a running row has a third column for its status. The other boxes have two columns.
+          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,name==='running' ? 3 : 2,1,true,true],name);
           assert.ok(labels.every(([align,left])=>align==='left' && left===labels[0][1]),name);
           assert.ok(values.every(([align,right])=>align==='right' && right===values[0][1]),name);
           assert.ok(rows.every(({label,value})=>!label.includes(':') && !/[.!?]$/.test(value)),name);
@@ -8566,7 +8718,8 @@ try {
         console.log(JSON.stringify({pass:true,views:themes.length*widths.length,...(callerFolder ? {output:folder} : {})}));
       }
     } finally {
-      await rm(profile,{recursive:true,force:true,maxRetries:3});
+      browser?.stdin.end(debuggerError?.message);
+      await browserEnded;
     }
   } finally {
     // A shared Chrome keeps its connections to this server open after its tab closes, and they keep node running.

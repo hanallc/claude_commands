@@ -32,6 +32,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -53,6 +54,7 @@ from scripts.lib import (atomic_file, cancellation, conf, process_group, process
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_stop import run_file_lock
+from scripts.lib.run_number import RUN_ID
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.production import staff
 
@@ -116,7 +118,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
     "scripts.lib.recorder_snapshot", "scripts.lib.registry_rows", "scripts.lib.removal_guard",
-    "scripts.lib.resume_message", "scripts.lib.scratch", "scripts.lib.script_envelope",
+    "scripts.lib.resume_message", "scripts.lib.run_number", "scripts.lib.scratch", "scripts.lib.script_envelope",
     "scripts.lib.script_prompts", "scripts.lib.session_folder", "scripts.lib.session_footer",
     "scripts.lib.session_paths", "scripts.lib.showrunner_state", "scripts.lib.ssh_command", "scripts.lib.ssh_text",
     "scripts.lib.terminal_cells", "scripts.lib.testing_marker", "scripts.lib.time_limit",
@@ -130,8 +132,8 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.notify.push_catalog", "scripts.notify.push_reference", "scripts.notify.push_texts",
     "scripts.notify.question_pushes", "scripts.notify.silence", "scripts.notify.user_action", "scripts.production",
     "scripts.production.claude_table_layout", "scripts.production.development_roles",
-    "scripts.production.display_cells", "scripts.production.duty_alert", "scripts.production.hold_registry",
-    "scripts.production.hold_words", "scripts.production.issues", "scripts.production.nate_turns",
+    "scripts.production.display_cells", "scripts.production.document_callers", "scripts.production.duty_alert",
+    "scripts.production.hold_registry", "scripts.production.hold_words", "scripts.production.issues", "scripts.production.nate_turns",
     "scripts.production.nightly_schedule", "scripts.production.production_doc",
     "scripts.production.production_names", "scripts.production.record_store", "scripts.production.session_staff",
     "scripts.production.showrunners", "scripts.production.staff", "scripts.production.stall_watch_config",
@@ -1317,7 +1319,12 @@ class OrphanReapResult:
             try:
                 record = _read_record_if_present(path)
                 if record:
-                    _send_result(path, record)
+                    try:
+                        _send_result(path, record)
+                    finally:
+                        _remove_waiter_pin(record.get("waiter_pin", {}))
+            except WaiterPinCleanupInterrupted:
+                raise
             except (Exception, SystemExit) as error:
                 if isinstance(error, WorkerLockTimeout):
                     _request_result_delivery(path, error.worker)
@@ -2016,7 +2023,7 @@ def _start_ended_before_its_run(path: Path) -> bool:
     The proof has three parts. No live supervisor names the record. No process holds the record lock.
     The start process in the file name is gone, or its number belongs to a process that started after the record.
     """
-    name = _RUN_ID.fullmatch(path.stem)
+    name = RUN_ID.fullmatch(path.stem)
     supervisors = detached_run_process.supervisor_records()
     if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
             or path.resolve() in supervisors):
@@ -2556,12 +2563,11 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
     return copies.resolve_item(value, command, run=run)
 
 
-# The run ID that _new_supervisor_log makes.
-_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
-
-
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:
-    """Create the supervisor log of a new run ID. The ID of an earlier run would replace the record of that run."""
+    """Create the supervisor log of a new run ID in the form of RUN_ID.
+
+    The ID of an earlier run would replace the record of that run.
+    """
     while True:
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}{owner}"
         with contextlib.suppress(FileExistsError):
@@ -3548,9 +3554,11 @@ def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
     if not isinstance(pin, verify_script_pin.VerifyScriptPin) or not (pin.folder / ".detached").is_file():
         return
     with contextlib.ExitStack() as signals:
-        for number in CANCELLATION_SIGNALS:
-            previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
-            _ = signals.callback(signal.signal, number, previous)
+        # Only the main thread can set a signal handler.
+        if threading.current_thread() is threading.main_thread():
+            for number in CANCELLATION_SIGNALS:
+                previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
+                _ = signals.callback(signal.signal, number, previous)
         try:
             pin.remove()
         except WaiterPinCleanupInterrupted as error:
