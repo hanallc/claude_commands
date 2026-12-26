@@ -308,7 +308,7 @@ def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, rec
 
 def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.LaunchSettings, label: str, machine: str) -> str:
     """Name the machine of the session and the command to run there."""
-    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
+    role = row.role.shown if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
     command = shlex.join(["set-model", role, settings.model, *([settings.effort] if settings.effort else []),
                           "--member", row.id, "--account", label])
     return f"{row.name}: its session runs on {machine}. On {machine}, run `agents {command}`."
@@ -3363,9 +3363,9 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 row = current_record.by_id(identity)
                 if row is None or base_kind(row.kind) != "worker" or row.role != staff.KnownWorkerRole(policy.role):
                     changed.add(identity)
-                    role = row.role.value if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
+                    role = row.role.shown if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
                     _anomaly(row or record.rows_by_id[identity],
-                             f"worker role changed from {policy.role} to {role}; worker kept running")
+                             f"worker role changed from {staff.shown_worker_role(policy.role)} to {role}; worker kept running")
         return changed
 
     def stop_holder(holder: staff.StaffRow, previous: Event, recorded: Event) -> tuple[bool, tuple[staff.StaffId, ...]] | None:

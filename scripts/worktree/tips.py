@@ -23,14 +23,18 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 
 from scripts.agents import remote
+from scripts.agents.detached_run_record import read_detached_record_if_present
+from scripts.agents.worker_lifecycle import DETACHED_RUNS_DIR
 from scripts.build_queue import admission_client, admission_protocol, admission_records
 from scripts.buildlog import store
-from scripts.lib import build_folders, conf, file_lock, git_files, origin_deletion, step_report
+from scripts.lib import build_folders, conf, file_lock, git_files, origin_deletion, step_report, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
 from scripts.lib.process_failure import failure_detail
+from scripts.message import send_budget, send_result, session_send
 from scripts.production import development_roles, session_staff
-from scripts.production import checkpoint_gate, land_queue, land_runs, merge_checkpoint, production_doc, staff
+from scripts.production import checkpoint_gate, duty_alert, land_queue, land_runs, merge_checkpoint, producer_map, production_doc
+from scripts.production import retired_units, staff
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -72,6 +76,10 @@ class Tip:
     origin: str
     state: TipState = TipState.PUSHED
     deleted_at: datetime | None = None
+
+    @property
+    def reported_line(self) -> str:
+        return f"{self.branch} {self.commit}"
 
     @classmethod
     def read(cls, data: object) -> Tip:
@@ -136,6 +144,11 @@ class TipLedger:
 
     def save(self, rows: list[Tip], now: datetime) -> None:
         write_text_atomic(self.path, "".join(json.dumps(row.ledger_row()) + "\n" for row in self.retain(rows, now)))
+
+    @property
+    def reported_path(self) -> Path:
+        """The branches of ended runs that a producer already knows, one `branch commit` line for each."""
+        return self.path.with_suffix(".reported")
 
 
 def git(repository: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -434,15 +447,19 @@ def contains(repository: Path, keeper: str, commit: str) -> bool:
     return not git(repository, "merge-base", "--is-ancestor", commit, keeper).returncode
 
 
-def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
+def origin_main(repository: Path, origin: Origin) -> str:
+    main_tip = origin_deletion.exact_tip(partial(git, repository), "refs/heads/main", origin.push_url)
+    if not main_tip:
+        raise Refused("origin has no main branch")
+    return main_tip
+
+
+def end_landed(repository: Path, ledger: TipLedger, origin: Origin, main_tip: str) -> None:
     """End each recorded tip whose commit is on origin main.
 
     Main holds the commit, so a queue run can still read it: the queue check stays out.
     The deletions run outside the ledger lock, so a unit push does not wait for them.
     """
-    main_tip = origin_deletion.exact_tip(partial(git, repository), "refs/heads/main", origin.push_url)
-    if not main_tip:
-        raise Refused("origin has no main branch")
     with ledger.locked() as rows:
         landed = [tip for tip in rows if tip.state is not TipState.DELETED and contains(repository, main_tip, tip.commit)]
     now = datetime.now(UTC)
@@ -450,6 +467,120 @@ def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
     with ledger.locked() as rows:
         # A row that changed since the first read keeps its newer state.
         ledger.save([ended.get(row, row) for row in rows], now)
+
+
+@dataclass(frozen=True)
+class EndedRun:
+    """A branch that stays after its run ended, because main does not hold each of its commits."""
+
+    tip: Tip
+    ended_at: datetime
+    missing: int
+
+    @property
+    def end(self) -> str:
+        return self.ended_at.astimezone(user_zone.user_zone()).strftime("%b %d %H:%M %Z")
+
+
+def run_end(tip: Tip, members: staff.StaffSnapshot) -> datetime | None:
+    """Read the end of the run of a tip. A run that still runs, or a record that cannot be read, gives None."""
+    path = Path(tip.use_id or "")
+    if not path.is_absolute():
+        owner = members.by_id(staff.StaffId(tip.staff_id))
+        if owner is None or not isinstance(owner.run, staff.OpenRun):
+            return None
+        path = Path(owner.run.path) / DETACHED_RUNS_DIR / f"{tip.use_id}.json"
+    try:
+        record = read_detached_record_if_present(path)
+        if record is None or record["status"] != "finished":
+            return None
+        return datetime.fromisoformat(record.get("finished_at", ""))
+    except (OSError, ValueError, SystemExit):
+        return None
+
+
+def ended_run(repository: Path, origin: Origin, tip: Tip, main_tip: str, members: staff.StaffSnapshot) -> EndedRun | None:
+    """Give the ended run of a tip whose branch still has commits that main does not hold."""
+    ended_at = run_end(tip, members)
+    if ended_at is None or contains(repository, main_tip, tip.commit):
+        return None
+    if origin_deletion.exact_tip(partial(git, repository), branch_ref(repository, tip.branch), origin.push_url) != tip.commit:
+        return None
+    return EndedRun(tip, ended_at, int(good(git(repository, "rev-list", "--count", f"{main_tip}..{tip.commit}"))))
+
+
+def ended_runs_message(runs: Sequence[EndedRun]) -> str:
+    if len(runs) == 1:
+        run, = runs
+        missing = "1 of its commits is" if run.missing == 1 else f"{run.missing} of its commits are"
+        return (f"The run of branch {run.tip.branch} (unit {run.tip.unit}, item {run.tip.item}) ended {run.end}. "
+                + f"{missing} not on main. The branch stays. Decide with the showrunner of {run.tip.unit}: "
+                + "bring the commits to main, or give up the branch. "
+                + "The tool deletes the branch when each commit is on main.")
+    return "\n".join((
+        f"The runs of {len(runs)} branches ended, and some of their commits are not on main. The branches stay.",
+        *(f"- {run.tip.branch}: unit {run.tip.unit}, item {run.tip.item}, run ended {run.end}, "
+          + f"{run.missing} commit{'' if run.missing == 1 else 's'} not on main" for run in runs),
+        "Decide with the showrunner of each unit: bring the commits to main, or give up the branch. "
+        + "The tool deletes a branch when each of its commits is on main."))
+
+
+def send_ended_runs(recipient: duty_alert.Recipient, runs: Sequence[EndedRun]) -> None:
+    """Send one message about all these branches. A message that nobody has is an error."""
+    key = "ended-runs:" + sha256("\n".join(run.tip.reported_line for run in runs).encode()).hexdigest()
+    result = subprocess.run(
+        session_send.send_argv("--to", recipient.address, "--from", "tips", "--text", recipient.message(ended_runs_message(runs)),
+                               "--key", key, "--once-per-key", urgent=False),
+        capture_output=True, text=True, check=False, timeout=send_budget.seconds())
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    # The sender delivers a queued message later.
+    queued = isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
+    if not queued and not send_result.handed_over(result.returncode, result.stdout, accept_skipped=True):
+        raise Refused(f"the report about {len(runs)} branch{'' if len(runs) == 1 else 'es'} was not sent: {failure_detail(result)}")
+
+
+def read_reported(path: Path) -> set[str]:
+    try:
+        return set(path.read_text(encoding="utf-8").splitlines())
+    except FileNotFoundError:
+        return set()
+    except UnicodeDecodeError as error:
+        raise Refused(f"{path}: {error}") from error
+
+
+def report_ended_runs(repository: Path, ledger: TipLedger, origin: Origin, main_tip: str) -> None:
+    """Report each branch of an ended run to the producer of its unit. Delete nothing."""
+    path = ledger.reported_path
+    with file_lock.exclusive(path.with_name(path.name + ".lock")):
+        with ledger.locked() as rows:
+            tips = [row for row in rows if row.kind is TipKind.RUN and row.state is not TipState.DELETED]
+        if not tips:
+            path.unlink(missing_ok=True)
+            return
+        known = read_reported(path) & {tip.reported_line for tip in tips}
+        members = staff.authority_snapshot()
+        reports: dict[duty_alert.Recipient, list[EndedRun]] = {}
+        failures: list[str] = []
+        for tip in tips:
+            if tip.reported_line in known:
+                continue
+            try:
+                if run := ended_run(repository, origin, tip, main_tip, members):
+                    unit = staff.StaffId(tip.staff_id)
+                    member = unit if members.by_id(unit) is not None else retired_units.parent_of_id(unit)
+                    reports.setdefault(producer_map.kept_branch_recipient(member, members), []).append(run)
+            except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused) as error:
+                failures.append(f"{tip.branch}: {error}")
+        for recipient, runs in reports.items():
+            try:
+                send_ended_runs(recipient, runs)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                failures.append(str(error))
+                continue
+            known |= {run.tip.reported_line for run in runs}
+            write_text_atomic(path, "".join(f"{line}\n" for line in sorted(known)))
+        if failures:
+            raise Refused("; ".join(failures))
 
 
 # Use the installed readers on the other machine, including for worktrees without a staff row.
@@ -689,7 +820,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         ledger = TipLedger.for_origin(origin)
         if args.verb == "landed":
-            end_landed(repository, ledger, origin)
+            main_tip = origin_main(repository, origin)
+            end_landed(repository, ledger, origin, main_tip)
+            report_ended_runs(repository, ledger, origin, main_tip)
             return 0
         owner = caller_unit()
         if args.verb == "push":

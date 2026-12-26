@@ -2495,6 +2495,7 @@ After launch, the feed uses the actual type from the selected box's `launch.json
 For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
 The feed uses those local records for the Cost cell.
+The worker saves `download` in the box's `request.json` before the booking: `size_bytes` of the inputs, and `usd` from the transfer price of that booking.
 The feed uses the instance ID in `launch.json` when present.
 For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.

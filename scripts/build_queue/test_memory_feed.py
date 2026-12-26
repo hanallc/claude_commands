@@ -274,7 +274,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_outside_queue_excludes_a_detached_verify_between_steps(self) -> None:
         members, step = self.outside_verify_fixture(detached=True)
-        self.assertFalse(gate.running_has_reservation(step))
+        self.assertFalse(admission_records.running_has_reservation(step))
         inputs = captured_reading(running=(step,)).explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
             self.assertEqual(memory_feed.outside_queue_processes(inputs, memory_feed.FeedStaff(members), for_table=True), [])
@@ -2868,8 +2868,10 @@ process.stdout.write($("leftover-rows").innerHTML);
                 row, = (row for row in page["walk"] if row.get("machine") == target)
                 self.assertEqual(row.get("machine_name"), size)
                 self.assertNotIn("launch", row)
-        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
-        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
+        download = {"size_bytes": 10_415_295_693, "usd": "0.20830591386"}
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt, "download": download}))
+        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused",
+                                                                "download": {"size_bytes": 1, "usd": "9"}}))
         _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
 
         region, zone, instance = "eu-south-2", "eu-south-2b", "i-current-gpu"
@@ -2905,6 +2907,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                     row, = (row for row in page["walk"] if row.get("machine") == target)
                     displayed_size = launch.get("instance_type", size)
                     self.assertEqual(row.get("machine_name"), displayed_size)
+                    self.assertEqual(row.get("download"), download)
                     if seconds is None:
                         self.assertEqual(row.get("launch"), {"launch_id": launch_id})
                     else:
@@ -2918,12 +2921,23 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertIn(f'<span class="machine" data-machine="{target}">{displayed_size}</span>', table)
                     self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
 
+            request = {"instance_type": size, "attempt": attempt}
+            for case, saved in (("older request", {}), ("no price", {"download": {"size_bytes": 1}}),
+                                ("wrong size", {"download": {"size_bytes": -1, "usd": "0"}})):
+                with self.subTest(case=case):
+                    _ = (box / "request.json").write_text(json.dumps({**request, **saved}))
+                    page = self.read_aws_rows_without_processes(reading)
+                    row, = (row for row in page["walk"] if row.get("machine") == target)
+                    self.assertNotIn("download", row)
+                    self.assertIn("spot_price", row)
+            read_book.reset_mock()
+
             with book.transaction() as evidence:
                 evidence.gate_reservations[0] = replace(evidence.gate_reservations[0],
                     state=ledger.GateTerminated(int(now), instance))
             launch_path.unlink()
             page = self.read_aws_rows_without_processes(reading)
-            self.assertEqual(read_book.call_count, 2)
+            self.assertEqual(read_book.call_count, 1)
             row, = (row for row in page["walk"] if row.get("machine") == target)
             self.assertEqual(row.get("machine_name"), "—")
             self.assertNotIn("launch", row)

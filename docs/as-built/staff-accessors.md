@@ -154,7 +154,7 @@ The home alone does not prove a successful start.
 `StaffRow.role` is `KnownWorkerRole(value)` or `WorkerRoleUnknown()`.
 `WorkerRole` accepts `impl`, `test`, `fix`, `review`, `astra-designer`, and `astra-reviewer`.
 `ORDINARY_WORKER_ROLES` holds the first four. `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` accept only these.
-`astra-reviewer` is the role of the `/astra_review` worker. An old row can hold either Astra role.
+`astra-designer` and `astra-reviewer` are the saved values for a designer and a reviewer. `KnownWorkerRole.shown` gives the name that a person sees.
 Live worker readers use this staff field without a role-history fallback.
 Stored references keep the staff id and resolve current staff facts when used.
 
@@ -192,7 +192,7 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/production/staff.py` | `_with_owner_receipt`, `record_start` | Save dated start evidence for test producers. |
 | `scripts/production/staff.py` | `reserve_delivery` | Reserve a delivery only for a test role at the staff authority. |
 | `scripts/production/staff.py` | `publish_document_job`, `bind_document_job`, `resolve_document_job`, `retire_document_job` | Bind a fresh test or live document job to a proved native worker generation. Resolve and retire that binding by its job and owner. |
-| `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a document job's writable paths across hosts. Allow a new job on those paths after the authority saves the reply. |
+| `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a document job's writable paths across hosts. Allow a new job on those paths after the authority saves the reply. For a caller with no staff row, save its session address and accept the reply from the reserved launch host. |
 | `scripts/production/staff.py` | `rename` | Keep the stored kind, recorded ownership, and delivery state when the name changes. |
 | `scripts/agents/stop_resume.py` | `code_mode_opening`, `confirm_director_opening` | Save and check the observed owner for a test director. |
 | `scripts/message/roster.py` | `_current_owner_entries` | Use resolved proof for recorded addresses, host checks, and parent links. |
@@ -297,7 +297,6 @@ It records its start time when the process read succeeds.
 The process clears its record before it releases the lock.
 A joined child leaves that record intact.
 The busy-row error includes the PID and command when it can read the record.
-`reviewer_startup` serializes reviewer starts for one caller and limits the wait for the caller's row.
 `staff.child_environment` removes inherited row-lock proofs and the staff ID before an agent starts.
 It also removes the [operation configuration](agent-registry.md#agent-environment-boundary).
 Staff lock and remote waits read `operation_lock_seconds` and `remote_seconds` from `config/staff.conf` at use.
@@ -361,7 +360,7 @@ They also include `set_doc`, `set_worktree`, `update_current_session`, `set_hold
 `set_home(..., only_unknown=True)` completes only an unknown home.
 Its CLI form uses `--only-unknown`.
 The setter checks the current row inside the staff transaction, so a stale receipt cannot overwrite a recorded home.
-`progress_history.begin_dispatch` writes every dispatch role, including Astra policies.
+`progress_history.begin_dispatch` writes every dispatch role, including designer and reviewer policies.
 The shared pane launch builder uses `set_home`.
 `add_unit.ensure_staff_unit`, worker pane admission, and `staff_sources.ensure_staff_showrunner` complete earlier pane publications.
 
@@ -434,7 +433,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/memory_feed.py` | read | `snapshot` and `supplied_snapshot` supply staff rows. `active` and `serving_merge_unit` identify the merge owner. |
 | `scripts/build_queue/scheduled_runs.py` | read | local_snapshot, StaffId, by_id, qualified_name. Show the assigned unit for a failed nightly run. |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
-| `scripts/direct/assign.py` | read and write | runtime_id, reviewer_startup, snapshot and reserve_document_job_host |
+| `scripts/direct/assign.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
 | `scripts/direct/assign_claude.py` | read | local_snapshot |
 | `scripts/direct/assign_claude_test_support.py` | read | staff.json path |
 | `scripts/direct/assign_launcher_test_support.py` | write | by_id, local_snapshot, rename, set_worktree |
@@ -512,10 +511,10 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
-| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree of each staff row must stay |
+| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
 | `scripts/lint/scratch_references.py` | read | StaffId names the List keeper of an item file |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
-| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
+| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.kept_branch_recipient` finds the receiver of a saved commit |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
 | `scripts/list_copy/full_run.py` | read | local_snapshot, by_id, snapshot, list_keeper_id, StaffId, StaffRow, StaffSnapshot (type), OpenRun; reads the staff file of the sealed copy to find the owners to move, the test roles, the List producer and the name of the producer that gets the Go. Before the box starts, it reads the open runs in the staff file of this machine. |
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
@@ -584,7 +583,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/list_settings.py` | read | `StaffId` names the owner whose work source setting is read or written. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
-| `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
+| `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map; `Duty.KEPT_BRANCHES` gives the receiver of a kept branch without a live producer |
 | `scripts/production/producer_wakeup.py` | read | snapshot and active select the current producers. StaffId identifies the recipient and the saved time. `Duty.MESSAGE_OWNER_NOTICES` selects the receiver of the failure notice through `duty_alert.recipient`. |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
@@ -808,7 +807,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/whoami/quota_alert_test_support.py` | read | PresentWorktree, backend, ClaudeBackend, CodexBackend (fixture) |
 | `scripts/worktree/finished_worktrees.py` | read | StaffSnapshot, PresentWorktree, StaffRefused; the snapshot comes from worktrees.staff_record. `snapshot`, `duty_holder` and `Duty.KEPT_BRANCHES` name the receiver of a kept branch line. |
-| `scripts/worktree/tips.py` | read | caller_identity and local_snapshot identify the unit. authority_snapshot supplies branch protection. operation_fds retains Git operation locks. |
+| `scripts/worktree/tips.py` | read | caller_identity and local_snapshot identify the unit. authority_snapshot supplies branch protection, and finds the run and the receiver for a branch whose run ended. operation_fds retains Git operation locks. |
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
@@ -852,7 +851,8 @@ Deferred retirement removes the row when the checkout is absent and Git proves t
 Deferred retirement reports remote units as waiting on their worktree host.
 Parked configuration files retain only the retirement date and session.
 
-The staff authority binds a fresh document job to the temporary worker and its native owner generation.
+The staff authority binds the document job of a caller with a staff row to the temporary worker and its native owner generation.
+The document job of a caller with a session address has no worker row.
 The caller keeps the saved result after cleanup retires the worker.
 
 Folder moves use the staff row lock.

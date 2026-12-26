@@ -7559,7 +7559,7 @@ class ReplyPublicationTests(unittest.TestCase):
             assert isinstance(reply, wire.ViewReply)
             inputs = server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            memory, = (step.measured for step in inputs.running if gate.running_has_reservation(step))
+            memory, = (step.measured for step in inputs.running if records.running_has_reservation(step))
             assert isinstance(memory, records.MeasuredMemory)
             self.assertEqual(memory.observed_peak, 8 * GIB)
 
@@ -7589,7 +7589,7 @@ class ReplyPublicationTests(unittest.TestCase):
             _ = server.run_pass()
             inputs = server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            memory, = (step.measured for step in inputs.running if gate.running_has_reservation(step))
+            memory, = (step.measured for step in inputs.running if records.running_has_reservation(step))
             assert isinstance(memory, records.MeasuredMemory)
             self.assertIsInstance(memory.peak_history, records.TestPhaseStarted)
             assert isinstance(memory.peak_history, records.TestPhaseStarted)
@@ -14322,7 +14322,7 @@ class ServiceTests(unittest.TestCase):
                 reply = fixture.server.handle_request(wire.ViewRequest())[0]
                 assert isinstance(reply, wire.ViewReply)
                 self.assertFalse(reply.reading.view.waiting)
-                step, = (step for step in reply.reading.view.running if gate.running_has_reservation(step))
+                step, = (step for step in reply.reading.view.running if records.running_has_reservation(step))
                 assert isinstance(step.measured, records.MeasuredMemory)
                 self.assertEqual(step.measured.bytes, resident)
             _ = fixture.server.handle_request(wire.ReleaseRequest("end", granted.reservation, 0))
@@ -15914,7 +15914,7 @@ class CutoverServiceTests(unittest.TestCase):
                 inputs = fixture.server.last_inputs
                 assert isinstance(inputs, records.QueueInputs)
                 self.assertEqual(len(inputs.running), 2)
-                memory, = (step for step in inputs.running if gate.running_has_reservation(step))
+                memory, = (step for step in inputs.running if records.running_has_reservation(step))
                 self.assertEqual(memory.promise, 11 * GIB)
                 fixture.fault.stage = stage
                 with self.assertRaises(InjectedCrash):

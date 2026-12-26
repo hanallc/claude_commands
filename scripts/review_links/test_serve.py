@@ -2249,7 +2249,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
             self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before[1])
             with redirect_stdout(StringIO()) as output:
-                code = shutdown.main(["set-model", "astra-reviewer", "fable", "high", "--member", job_name, "--dry-run"])
+                code = shutdown.main(["set-model", "reviewer", "fable", "high", "--member", job_name, "--dry-run"])
             self.assertEqual(code, 0)
             cli = cast(moves.ModelPreview, json.loads(output.getvalue()))
             self.assertEqual((cli["key"], cli["actual_profile"]),
@@ -4685,7 +4685,7 @@ class SnapshotSweepTests(unittest.TestCase):
         _ = write_config_fixture(settings, "snapshot_retention_seconds=604800\nsnapshot_sweep_seconds=3600\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
-    def test_change_image_sweep_keeps_named_and_recent_images(self) -> None:
+    def test_snapshot_sweep_keeps_each_change_picture(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
         now = 1_800_000_000.0
         listing = self.root / "lists"
@@ -4701,13 +4701,11 @@ class SnapshotSweepTests(unittest.TestCase):
         state = self.root.with_name(self.root.name + "-list-state")
         with (patch("scripts.production.change_review.lists_directory", return_value=listing),
               patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root)})):
-            # An absent List can hide the name of a picture, so the sweep keeps each one.
-            self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
-            self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
             state.mkdir()
             self.addCleanup(state.rmdir)
-            self.assertEqual(serve.sweep_snapshots(self.root, now), 1)
-        self.assertFalse((self.root / "change-images" / "000000000000").exists())
+            # No row and no List item names the first picture.
+            self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
+        self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
         self.assertTrue((self.root / "change-images" / "111111111111").is_dir())
         self.assertTrue((self.root / "change-images" / "222222222222").is_dir())
 
@@ -5003,6 +5001,7 @@ class SnapshotSweepTests(unittest.TestCase):
         unreadable = list_records.ListError("first line\nsecond line")
         with (redirect_stderr(StringIO()) as errors,
               patch.object(serve, "claimed_change_images", side_effect=unreadable)):
+            self.assertEqual(serve.sweep_change_images(self.root, time.time()), 0)
             self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
         self.assertTrue(picture.is_dir())
         self.assertFalse(expired.exists())
@@ -5031,14 +5030,14 @@ class SnapshotSweepTests(unittest.TestCase):
         picture = self.old_change_image("111111111111")
         entered, pause = threading.Event(), threading.Event()
 
-        def read_until_stop(stopping: Callable[[], bool]) -> set[str]:
+        def sweep_until_stop(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
             entered.set()
             while not stopping():
                 _ = pause.wait(0.01)
-            return set()
+            return 0
 
         with (redirect_stderr(StringIO()) as errors,
-              patch.object(serve, "claimed_change_images", side_effect=read_until_stop)):
+              patch.object(serve, "sweep_snapshots", side_effect=sweep_until_stop)):
             with self.serving() as server:
                 self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             ended = server.snapshot_sweep

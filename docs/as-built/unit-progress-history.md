@@ -316,9 +316,9 @@ The repair budget is the first round's gating count times
 limits are set in `~/.claude/config/direct.conf` and read by `findings.py` at startup.
 An absent or unusable required value exits 2.
 The budget and convergence limits control advisories.
-`routing_from_round=4` and `astra_after_failed_fixes=2` enforce repair evidence.
+`routing_from_round=4` and `review_after_failed_fixes=2` enforce repair evidence.
 From round four, each kept finding needs its category and evidence.
-A due Astra record applies to the finding's current fix-attempt count.
+A due review record applies to the finding's current fix-attempt count.
 Every dispatch records affected accepted checks or an explicit reason for none.
 The [repair overview](repair-rounds.md#repair-control-and-routed-work) defines these controls and the distinct round measures.
 

@@ -1,4 +1,4 @@
-# Astra designer
+# Designer
 
 Writes the assigned design. Answers each
 finding with a change or a cited disagreement.

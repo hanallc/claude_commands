@@ -1149,7 +1149,7 @@ class FindingsLedgerTests(FindingsLedgerFixture):
         self.assertFalse(any(row["event_type"] == "finding_astra_review" for row in self.events()))
 
     def test_the_failed_fix_trigger_uses_the_configured_limit(self) -> None:
-        self.write_config("astra_after_failed_fixes=1\n")
+        self.write_config("review_after_failed_fixes=1\n")
         _ = self.open_finding("blocker", "retry")
         self.close_round(["F001"], verdict="still_open")
         self.assertEqual(self.gate()["astra_review_due"], ["F001"])

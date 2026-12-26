@@ -1197,7 +1197,7 @@ def measure_doc_pipeline(plans: Sequence[PlanHistory]) -> tuple[DocMilestone, ..
             evidence = "\n".join(commit.message for commit in commits)
             if commits:
                 evidence += "\n" + commits[0].text.split("## Delegation Context", 1)[0]
-            commands = sorted(set(re.findall(r"/(?:(?:plan|producer|showrunner|unit):[a-z_]+|team_review|adversarial|api_review|module_review|astra_review|adhoc_review|issue)\b", evidence)))
+            commands = sorted(set(re.findall(r"(?<!\w)/(?:(?:plan|producer|showrunner|unit):[a-z_]+|team_review|adversarial|api_review|module_review|astra_review|designer|reviewer|adhoc_review|issue)\b", evidence)))
             result.append(DocMilestone(plan.path, path, first, plan.started, plan.first_phase,
                                        ", ".join(commands) or "not recorded (git messages/doc header)", plan.problem))
     return tuple(result)
