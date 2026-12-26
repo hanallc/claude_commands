@@ -1910,6 +1910,7 @@ class Holds:
                         path.unlink(missing_ok=True)
                         with self._lock:
                             _ = self._replaces.pop(path.stem, None)
+                            _ = self._page_copy_keys.pop(path.stem, None)
                 except (OSError, KeyError, TypeError) as error:
                     print(f"review-links send hold cleanup {path.name}: {error}", file=sys.stderr)
 

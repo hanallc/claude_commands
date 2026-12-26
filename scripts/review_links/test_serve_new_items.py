@@ -5406,7 +5406,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         with (patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
-            for case in ("empty", "image failed", "retry", "expired", "prior reason", "interrupted", "stop", "late"):
+            for case in ("empty", "image failed", "retry", "expired", "prior reason", "interrupted", "stop", "late",
+                         "during capture", "retry at reserve", "queue", "resume"):
                 with self.subTest(case=case):
                     hold = send_hold.new_hold_id()
                     draft = replace(request, request_id="r6-" + uuid4().hex)
@@ -5422,6 +5423,51 @@ addEventListener('DOMContentLoaded', async () => {
                     path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
                     options = {"Content-Type": "image/png"}
                     key = headers["X-Save-Page-Copy"]
+                    if case in ("during capture", "retry at reserve", "queue", "resume"):
+                        target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                        captures = server.page_captures
+
+                        def reserve_copy() -> serve.CaptureReservation:
+                            return captures.reserve(key, serve.PageCapturePending(live_capture()),
+                                                    limit=FIXTURE_CAPTURE_LIMIT, failure_items=(target,))
+
+                        self.assertEqual(reserve_copy(), serve.CaptureReservation.STARTED)
+                        error = item_details.UnavailableScreenshot(item_details.ScreenshotFailure.FIREFOX)
+                        if case == "during capture":
+                            status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            _ = captures.complete(key, error)
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                content = detail(identity)
+                                self.assertIn('alt="Attachment 1"', content)
+                                self.assertNotIn(prefix, content)
+                            continue
+                        if case == "resume":
+                            def run_worker(name: str, operation: Callable[[], None]) -> bool:
+                                self.assertEqual(name, "Page capture")
+                                operation()
+                                return True
+
+                            with (patch.object(server, "page_captures", serve.PageCaptures(folder)),
+                                  patch.object(server, "start_capture_worker", side_effect=run_worker),
+                                  patch.object(shutil, "which", side_effect=fake_firefox),
+                                  patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed"))):
+                                server.retry_page_attachments()
+                                self.assertIn(firefox, detail(identity))
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                self.assertIn(firefox, detail(identity))
+                            continue
+                        if case == "retry at reserve":
+                            # The first worker fails just before the second request reserves the key.
+                            _ = captures.complete(key, error)
+                            self.assertIn(firefox, detail(identity))
+                            _ = reserve_copy()
+                        with (patch.object(time, "time", return_value=time.time() + serve.PAGE_CAPTURE_TTL_SECONDS)
+                              if case == "queue" else nullcontext()):
+                            with patch.object(server.capture_slot, "acquire", return_value=False):
+                                server.capture_queued_page(key, "/test/firefox", "/", live_capture())
+                        self.assertIn(f"{prefix} Too many screenshots waited before it.", detail(identity))
+                        continue
                     if case in ("image failed", "retry"):
                         post_copy(key, failed=True)
                         with self.subTest(step="closed page"):
@@ -5433,6 +5479,7 @@ addEventListener('DOMContentLoaded', async () => {
                             content = detail(identity)
                             self.assertNotIn(prefix, content)
                             self.assertEqual(content.count('alt="Attachment '), 1)
+                            self.assertEqual(content.count("<img "), 1)
                             continue
                         post_copy(key, failed=True)
                     if case == "expired":
@@ -5502,7 +5549,7 @@ addEventListener('DOMContentLoaded', async () => {
 
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.receipt_alert_minutes=60\n")
             for method, order in (("alert", (0, 1)), ("alert", (1, 0)), ("empty", (0, 1)), ("empty", (1, 0)),
-                                  ("null", (0, 1)), ("Firefox", (0, 1))):
+                                  ("null", (0, 1)), ("Firefox", (0, 1)), ("partial retry", (0, 1))):
                 with self.subTest(method=method, order=order):
                     state = request.page_state
                     assert state is not None
@@ -5540,9 +5587,9 @@ addEventListener('DOMContentLoaded', async () => {
                         elif method == "empty":
                             options = {"Content-Type": "image/png", "X-No-Page-Copy": "1"}
                             self.assertEqual(self.held_http("POST", paths[index], b"", headers=options)[0], 200)
-                    if method == "Firefox":
+                    if method in ("Firefox", "partial retry"):
                         post_copy(key, failed=True)
-                    expected = firefox if method == "Firefox" else line
+                    expected = firefox if method in ("Firefox", "partial retry") else line
                     for identity in identities:
                         with self.subTest(item=identity):
                             self.assertIn(expected, detail(identity))
@@ -5556,6 +5603,18 @@ addEventListener('DOMContentLoaded', async () => {
                                 self.assertIn(expected, restored.body().decode())
                         if method == "null":
                             continue
+                        if method == "partial retry":
+                            self.assertEqual(self.held_http("POST", paths[0], b"", headers={"Content-Type": "image/png"})[0], 200)
+                            post_copy(key)
+                            with self.subTest(step="retry"):
+                                self.assertIn(firefox, detail(identities[0]))
+                                self.assertNotIn(prefix, detail(identities[1]))
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                for index, identity in enumerate(identities):
+                                    restored = server.item_detail_build(identity)
+                                    assert isinstance(restored, item_details.ItemDetail)
+                                    self.assertEqual(firefox in restored.body().decode(), index == 0)
+                            continue
                         if method in ("alert", "Firefox"):
                             status, _, result = self.held_http("POST", paths[order[0]], base64.b64decode(PNG),
                                                               headers={"Content-Type": "image/png"})
@@ -5565,6 +5624,7 @@ addEventListener('DOMContentLoaded', async () => {
                         post_copy(key)
                         for identity in identities:
                             self.assertNotIn(expected, detail(identity))
+                        server.page_captures.discard(key)
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096

@@ -724,6 +724,7 @@ class PageCaptures:
     def _active(self, key: str) -> PageCapture | None:
         capture = self._sessions.get(key)
         if (capture is not None and capture.target is new_item_dialog.NoBoundCaptureTarget.UNBOUND
+                and not (capture.failure_items and isinstance(capture.state, (PageCapturePending, PageCaptureToResume)))
                 and not capture.filing and capture.expires <= time.time()):
             self._remove(key)
             return None
@@ -747,8 +748,11 @@ class PageCaptures:
         """Reserve one worker for the key from the dialog."""
         with self._lock:
             self._expire()
-            if key in self._sessions:
-                current = self._sessions[key]
+            current = self._sessions.get(key)
+            if current and failure_items and isinstance(current.state, UnavailableScreenshot):
+                # Keep the reason for items outside this retry under a separate key.
+                self._clear_failures(key, current, set(failure_items), release_key=True)
+            elif current:
                 if (failure_items and current.failure_items != failure_items
                         and isinstance(current.state, (PageCapturePending, PageCaptureToResume))):
                     current.failure_items = failure_items
@@ -799,35 +803,45 @@ class PageCaptures:
     def missing_copy(self, key: str, submission: str) -> None:
         self.unavailable(key, new_item_dialog.read_submission_key(submission), ScreenshotFailure.BROWSER_SENT_NO_COPY)
 
-    def picture_arrived(self, key: str, submission: str = "", *, retry: bool = False) -> None:
-        """Clear the reason for one picture or for all items that share the page copy."""
+    def _clear_failures(self, key: str, capture: PageCapture, items: set[new_item_dialog.ScopedSubmissionKey],
+                        *, release_key: bool = False) -> None:
+        """Clear only the specified items. The caller holds the lock."""
+        targets = capture.failure_items
+        if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
+            targets = (capture.target, *targets)
+        remaining = tuple(target for target in targets if target not in items)
+        self._failures = self._failures.copy()
+        for target in targets:
+            evidence = capture_evidence_key(target)
+            if target in items and self._failures.get(evidence) == capture.state:
+                del self._failures[evidence]
+        if remaining:
+            capture.target, capture.failure_items = remaining[0], remaining[1:]
+            saved_key = secrets.token_hex(16) if release_key else key
+            self._sessions[saved_key] = capture
+            self._save(saved_key, capture)
+        if release_key or not remaining:
+            self._remove(key)
+
+    def picture_arrived(self, key: str, submission: str = "") -> None:
+        """Record a stored picture or the arrival of a missing page copy."""
         with self._lock:
             capture = self._sessions.get(key)
-            if (not capture or not isinstance(capture.state, UnavailableScreenshot)
-                    or not isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
+            if not capture:
                 return
-            if not (submission or retry) and capture.state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY:
-                return
-            items = (capture.target, *capture.failure_items)
             if submission:
                 item = new_item_dialog.read_submission_key(submission)
-                if item not in items:
-                    return
-                removed = (item,)
-                remaining = tuple(target for target in items if target != item)
-            else:
-                removed = items
-                remaining = ()
-            self._failures = self._failures.copy()
-            for item in removed:
-                evidence = capture_evidence_key(item)
-                if self._failures.get(evidence) == capture.state:
-                    del self._failures[evidence]
-            if remaining:
-                capture.target, capture.failure_items = remaining[0], remaining[1:]
-                self._save(key, capture)
-            else:
-                self._remove(key)
+                if isinstance(capture.state, (PageCapturePending, PageCaptureToResume)):
+                    if item in capture.failure_items:
+                        capture.failure_items = tuple(target for target in capture.failure_items if target != item)
+                        self._save(key, capture)
+                elif isinstance(capture.state, UnavailableScreenshot) and (
+                        item == capture.target or item in capture.failure_items):
+                    self._clear_failures(key, capture, {item})
+            elif (isinstance(capture.state, UnavailableScreenshot)
+                  and capture.state.cause is ScreenshotFailure.BROWSER_SENT_NO_COPY
+                  and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
+                self._clear_failures(key, capture, {capture.target, *capture.failure_items})
 
     def unavailable(self, key: str, target: new_item_dialog.ScopedSubmissionKey,
                     cause: ScreenshotFailure = ScreenshotFailure.UNKNOWN) -> None:
@@ -864,6 +878,12 @@ class PageCaptures:
                 capture = self._sessions[key] = PageCapture(time.time(), image, target)
                 capture.completed.set()
                 self._save(key, capture)
+
+    def pending_page_copies(self) -> tuple[str, ...]:
+        """Find late copies that still need a worker after a restart."""
+        with self._lock:
+            return tuple(key for key, capture in self._sessions.items()
+                         if capture.failure_items and isinstance(capture.state, PageCaptureToResume))
 
     def bound_work(self) -> tuple[tuple[str, PageCaptureToResume | new_item_dialog.PageScreenshot,
                                         new_item_dialog.ScopedSubmissionKey], ...]:
@@ -9190,6 +9210,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Schedule unfinished captures and attachments."""
         if self._stopping.is_set():
             return
+        for key in self.page_captures.pending_page_copies():
+            self.resume_page_capture(key)
         for key, capture, target in self.page_captures.bound_work():
             if self._stopping.is_set():
                 return
@@ -9529,7 +9551,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                             submissions: tuple[str, ...], *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""
         items = tuple(new_item_dialog.read_submission_key(submission) for submission in submissions)
-        self.page_captures.picture_arrived(key, retry=bool(items))
+        if not items:
+            self.page_captures.picture_arrived(key)
         firefox = shutil.which("firefox")
         if not firefox and not items:
             return False
