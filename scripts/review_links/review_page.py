@@ -1476,11 +1476,16 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
 def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
                              zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
     """Use the same List rows for the paths and the Review items."""
-    wanted = [key for key in keys if key.startswith(candidates.KEY_START)]
+    wanted = dict.fromkeys(key for key in keys if key.startswith(candidates.KEY_START))
     if not wanted:
         return []
+    documents = review_items.local_review_documents(members)
     saved_candidates = tuple(candidates.list_candidates())
-    paths = {saved.key: saved.path for saved in saved_candidates}
+    paths: dict[str, Path] = {}
+    for saved in saved_candidates:
+        if saved.key in wanted:
+            sources.append(saved.path)
+            paths[saved.key] = saved.path
     grouped: dict[Path, set[str]] = {}
     for key in wanted:
         ledger, _, position = key.removeprefix(candidates.KEY_START).rpartition("/")
@@ -1490,7 +1495,6 @@ def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
     if not grouped:
         return []
     selection = review_items.ReviewRecordPaths({path: frozenset(group) for path, group in grouped.items()})
-    documents = review_items.local_review_documents(members)
     return review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection,
                                          saved_candidates=saved_candidates)
 

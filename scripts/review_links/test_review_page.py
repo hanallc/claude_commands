@@ -3059,6 +3059,10 @@ function installCardTransport(view){
             self.assert_studio_report(after, key, page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': key}))
 
     def test_delivered_efficiencies_share_list_reads(self) -> None:
+        def full_scans(reads: Mock) -> int:
+            all_items = list_records.AllItems.INCLUDED
+            return sum(call.kwargs.get("only_items", all_items) is all_items for call in reads.call_args_list)
+
         keeper = fixture_member("producer", name="morty").id
         list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.EFFICIENCY: list_settings.Route.MOVED})
         ledger = self.fixture.temporary / "ledger.md"
@@ -3084,18 +3088,15 @@ function installCardTransport(view){
             with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as reads:
                 refreshed = review_page.refresh_list_handoffs(
                     before, {index: review_page.source_stamp(index)}, review_root=self.root)
-                refresh_reads = sum("only_items" not in call.kwargs for call in reads.call_args_list)
+                refresh_reads = full_scans(reads)
                 reads.reset_mock()
                 full = review_page.build_snapshot(self.root)
-                full_reads = sum("only_items" not in call.kwargs for call in reads.call_args_list)
+                full_reads = full_scans(reads)
                 counts.append((refresh_reads, full_reads))
             for snapshot in (refreshed, full):
                 for key in keys:
                     self.assertEqual(snapshot.list_detail_records[key].state, review_items.ReviewState.DONE)
-        baseline, one, four = counts
-        self.assertLessEqual(one[0], baseline[0] + 1)
-        self.assertLessEqual(one[1], baseline[1] + 1)
-        self.assertEqual(one, four)
+        self.assertEqual(counts, [(0, 1), (1, 2), (1, 2)])
 
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
