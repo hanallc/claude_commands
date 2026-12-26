@@ -396,7 +396,7 @@ It reads the owners again before it writes, because an old name must not get the
 The check of the Berth claims asks natedev under the lock for a ticket that has no recorded worktree (`_legacy_berth_worktree`).
 A merge and the release of a pending claim do this check for the open tickets of other units. A merge also does it for its own ticket.
 A merge does the check when the repository has a Berth journal, also when no claim is pending.
-A new assignment records the worktree, so only an old ticket makes this wait.
+An assignment records the worktree when the branch has a checkout or the staff record has a worktree. Thus few tickets make this wait.
 An old staff record can hide such a ticket, and Berth can then release its claim.
 
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
