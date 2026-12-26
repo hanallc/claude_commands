@@ -94,13 +94,23 @@ class LimitStopsTests(unittest.TestCase):
         self.assertTrue((home / ".local/state" / limit_stops.RECORD_NAME).is_file())
 
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
-        _ = (self.root / "state").write_text("not a folder", encoding="utf-8")
-        errors = io.StringIO()
-        with redirect_stderr(errors):
-            limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 20, "accounts list on mac")
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
-        self.assertTrue(errors.getvalue().startswith(
-            "limit stop not recorded: accounts.conf role_map_timeout_seconds: accounts list on mac: "))
+        state = self.root / "state"
+        _ = state.write_text("not a folder", encoding="utf-8")
+        limit = limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds")
+        for closed in (False, True):
+            with self.subTest(stderr_closed=closed), io.StringIO() as errors:
+                if closed:
+                    errors.close()
+                with redirect_stderr(errors):
+                    result = limit_stops.save_stop(limit, 20, "accounts list on mac")
+                    if not isinstance(result, limit_stops.StopNotSaved):
+                        self.fail("The recorder reported success for an unwritable path")
+                    self.assertIn(str(state), result.reason)
+                    limit_stops.record(limit, 20, "accounts list on mac")
+                if not closed:
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertTrue(errors.getvalue().startswith(
+                        "limit stop not recorded: accounts.conf role_map_timeout_seconds: accounts list on mac: "))
 
     def test_print_shows_the_stops_of_both_machines_since_the_time_in_time_order(self) -> None:
         path = self.root / "state" / limit_stops.RECORD_NAME

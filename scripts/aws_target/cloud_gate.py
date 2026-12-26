@@ -99,11 +99,15 @@ def alert_gate_fault(key: str, message: str) -> None:
         result = subprocess.run(command, input=recipient.message(message), capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(values.number('sweep_sender_timeout_seconds')))
         outcome = send_result.send_outcome(result.returncode, result.stdout)
-        if not isinstance(outcome, send_result.ConfirmedSendOutcome) or outcome.header.outcome not in (
+        if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in (
                 'sent', 'kept', 'queued', 'skipped'):
-            print(f'AWS gate alert did not reach {recipient.address} (exit {result.returncode})', file=sys.stderr, flush=True)
+            return
+        diagnostic = f'AWS gate alert did not reach {recipient.address} (exit {result.returncode})'
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f'AWS gate alert failed ({type(error).__name__})', file=sys.stderr, flush=True)
+        diagnostic = f'AWS gate alert failed ({type(error).__name__})'
+    if sys.stderr is not None:
+        with suppress(OSError, ValueError):
+            print(diagnostic, file=sys.stderr, flush=True)
 
 
 def worker_declined(declined: CloudDeclined) -> dict[str, object]:
@@ -175,10 +179,25 @@ LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
 ESTIMATE_HEADROOM_PERCENT_KEY: Final = 'estimate_headroom_percent'
 
 
+def record_gate_stop(attempt: str, limit: limit_stops.ConfigLimit, value: Callable[[], float], work: str) -> None:
+    """Record the stop and alert the builds team if the record fails."""
+    try:
+        amount = value()
+    except (OSError, ValueError) as error:
+        result = limit_stops.StopNotSaved(str(error))
+    else:
+        result = limit_stops.save_stop(limit, amount, work)
+    if isinstance(result, limit_stops.StopNotSaved):
+        result.report(limit, work)
+        alert_gate_fault(f'aws-gate-stop-record-{attempt}',
+                         f'AWS gate {attempt} could not save the stop record for {limit.name()}: {result.reason}')
+
+
 def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
-    """Write one limit stop line: the lifetime of this gate attempt stopped or refused its work."""
-    limit_stops.record(LIFETIME_LIMIT, settings().whole('lifetime_minutes'),
-                       f"cloud gate attempt {ledger.text(request, 'attempt')}: {stop}")
+    """Record when the lifetime limit stops work or prevents a gate launch."""
+    attempt = ledger.text(request, 'attempt')
+    record_gate_stop(attempt, LIFETIME_LIMIT, lambda: settings().whole(LIFETIME_LIMIT.key),
+                     f"cloud gate attempt {attempt}: {stop}")
 
 
 def rank_live_gate_offers(
@@ -2043,10 +2062,12 @@ class GateWorker:
                 return min(booking.expires, expires - reserve_seconds() - shortest) - self.clock()
 
             def upload_refusal() -> CloudDeclined:
-                record_lifetime_stop(request, 'launch refused')
                 if self.clock() <= last_valid_send:
-                    return estimate_refusal(shortest, reserve_seconds())
-                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                    refusal = estimate_refusal(shortest, reserve_seconds())
+                else:
+                    refusal = CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                record_lifetime_stop(request, 'launch refused')
+                return refusal
 
             if remaining() <= 0:
                 return upload_refusal()
@@ -2073,8 +2094,9 @@ class GateWorker:
                 if self.clock() > last_valid_send:
                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                 if self.clock() > expires - reserve - shortest:
+                    post_upload_refusal = estimate_refusal(shortest, reserve)
                     record_lifetime_stop(request, 'launch refused')
-                    return estimate_refusal(shortest, reserve)
+                    return post_upload_refusal
 
         prepared = start.inputs
         readings = (prepared.prices if isinstance(prepared, _LaunchInputs) and prepared.candidates == candidates
@@ -2485,10 +2507,10 @@ class GateWorker:
             if with_headroom and without_headroom and self.clock() <= last_valid_send:
                 return None
             if skipped_for_time:
+                if capacity_refused or self.clock() > last_valid_send:
+                    time_refusal = CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                 record_lifetime_stop(request, 'launch refused')
-                if not capacity_refused and self.clock() <= last_valid_send:
-                    return time_refusal
-                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                return time_refusal
             if permission_refusal and not capacity_refused:
                 return permission_refusal
             return CloudDeclined(NO_REGIONAL_SPOT_CAPACITY)
@@ -3046,7 +3068,8 @@ def record_history_limit_stop(request: dict[str, object], launch: dict[str, obje
     factor = launch.get('gate_time_limit_factor')
     if request.get('task') != 'paired' and isinstance(factor, float) and factor > 0:
         work = f"{ledger.text(request, 'mode')} {ledger.text(request, 'commit')[:12]}"
-        limit_stops.record(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), factor, work)
+        record_gate_stop(ledger.text(request, 'attempt'), limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'),
+                         lambda: factor, work)
 
 
 def validate_run_modules(run: gate_routes.GateRun, request: dict[str, object]) -> None:

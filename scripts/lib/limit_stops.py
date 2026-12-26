@@ -3,8 +3,8 @@
 
 A caller at a limit calls `record` with the limit, its value and the work it stopped.
 The line holds the time with its zone, the machine, the limit, the value, the work and a count.
-It holds no email, token or file content. A failed write prints one anomaly line and never
-changes what the caller does. A test run that reaches the live record gets LiveRecordInTest.
+It holds no email, token or file content. The recorder tries to print one line if a write fails.
+A test run that reaches the live record gets LiveRecordInTest.
 
 Usage: limit_stops.py --since 2026-12-01T09:00   the stops of each workstation since then
        limit_stops.py --since ... --here --json  the stops in this machine's record, as JSON lines
@@ -23,6 +23,7 @@ import pwd
 import shlex
 import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -98,8 +99,23 @@ def _this_machine() -> str:
         return sys.platform
 
 
-def record(limit: Limit, value: float, work: str, *, machine: str = "", count: int = 1) -> None:
-    """Append one line for `count` stops of `work` by `limit` on `machine` (default: this machine)."""
+@dataclass(frozen=True)
+class StopSaved:
+    """The recorder wrote the complete stop line."""
+
+
+@dataclass(frozen=True)
+class StopNotSaved:
+    reason: str
+
+    def report(self, limit: Limit, work: str) -> None:
+        if sys.stderr is not None:
+            with suppress(OSError, ValueError):
+                print(f"limit stop not recorded: {limit.name()}: {work}: {self.reason}", file=sys.stderr)
+
+
+def save_stop(limit: Limit, value: float, work: str, *, machine: str = "", count: int = 1) -> StopSaved | StopNotSaved:
+    """Append one line for the stops and return the result without printing it."""
     try:
         moment = datetime.now().astimezone()
         line: StopLine = {"time": moment.isoformat(timespec="seconds"), "zone": moment.strftime("%Z"),
@@ -109,11 +125,21 @@ def record(limit: Limit, value: float, work: str, *, machine: str = "", count: i
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            _ = os.write(descriptor, (json.dumps(line) + "\n").encode())
+            data = (json.dumps(line) + "\n").encode()
+            if os.write(descriptor, data) != len(data):
+                raise OSError("incomplete stop record write")
         finally:
             os.close(descriptor)
     except (OSError, ValueError) as error:
-        print(f"limit stop not recorded: {limit.name()}: {work}: {error}", file=sys.stderr)
+        return StopNotSaved(str(error))
+    return StopSaved()
+
+
+def record(limit: Limit, value: float, work: str, *, machine: str = "", count: int = 1) -> None:
+    """Record the stops and report a failed write on stderr."""
+    result = save_stop(limit, value, work, machine=machine, count=count)
+    if isinstance(result, StopNotSaved):
+        result.report(limit, work)
 
 
 def record_spent(limit: Limit, value: float, allowed: float, elapsed: float, work: str) -> None:
