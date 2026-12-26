@@ -30,7 +30,7 @@ from scripts.review_links import (
     console_paths, go_ledger, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
     new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
-    review_submissions, save_receipts, send_hold,
+    review_submissions,
 )
 from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -580,35 +580,6 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(review_page.linked_change_answers(change.source, change.log), [])
         self.assertEqual(page.review_list.read_bytes(), original)
 
-    def test_review_refuses_a_repeat_check_before_the_move(self) -> None:
-        item, page, status = self.linked_change_records()
-        holder = list_records.load(MORTY.id, item.id)
-        the_list.save_item(list_records.item_store(MORTY.id), replace(
-            holder, state=list_records.ItemState.CLOSED, closed=NOW, closed_by="nate", closing_words="Done."))
-        key = "sdlc/C1"
-        snapshot = review_page.build_snapshot(status.root)
-        members = staff.snapshot()
-
-        def check() -> change_page.MessageDelivery:
-            current = review_items.read_current(status.root, snapshot.records[key], members)
-            fields = {"row": key, "token": change_browser.row_token(snapshot.browser, key),
-                      "revision": review_page.record_revision(current, {}, members), "outcome": "validate", "feedback": ""}
-            action = review_page.submit(status.root, urlencode(fields), status, snapshot=snapshot)
-            assert isinstance(action.delivery, change_page.MessageDelivery)
-            status.record(action.delivery)
-            return action.delivery
-
-        first = check()
-        result = change_review.save_verdict(page.review_list, "C1", "not works: Filters reset.", page.production,
-                                            validation_id=first.attempt)
-        self.assertIsInstance(result, change_review.VerdictSaved)
-        with self.assertRaisesRegex(review_actions.ReviewActionChanged, "Open the report on the List"):
-            _ = check()
-        request, = the_list.records(MORTY.id)
-        self.assertEqual(request.title, 'Check the change "Keep the List filters and scroll position"')
-        assert isinstance(request.report, list_records.ListReport)
-        self.assertEqual(request.report.words, "Keep the List filters and scroll position")
-
     def test_moved_reports_keep_the_change_key_and_validation_result(self) -> None:
         item, page, status = self.linked_change_records()
         original = page.review_list.read_bytes()
@@ -654,11 +625,7 @@ class ListPageTests(ListPageFixture):
         assert isinstance(delivery, change_page.MessageDelivery)
         status.record(delivery)
         request, = the_list.records(MORTY.id)
-        title = 'Check the change "Keep the List filters and scroll position"'
-        with self.subTest(first=True):
-            self.assertEqual(request.title, title)
-        request = replace(request, title="Check both windows")
-        the_list.save_item(store, request)
+        self.assertEqual(request.title, 'Check the change "Keep the List filters and scroll position"')
         for closed in (False, True):
             with self.subTest(closed=closed):
                 if closed:
@@ -667,33 +634,6 @@ class ListPageTests(ListPageFixture):
                 current = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
                 card_item, = answer_sources.apply_review_handoffs([current], user_zone(), members=members)
                 self.assertEqual(card_item.moved_report, list_destination.ListDestination(MORTY.id, request.number))
-
-                result = change_review.save_verdict(page.review_list, "C1", "not works: The window closes.",
-                                                    page.production, validation_id=delivery.attempt)
-                self.assertIsInstance(result, change_review.VerdictSaved)
-                press = urlencode({"row": key, "token": change_browser.row_token(browser, key),
-                                   "outcome": "validate", "feedback": "Check the window."}).encode()
-                for path in (review_page.PAGE_PATH, "/console/changes.html"):
-                    receipt = save_receipts.check(path, {}, press, delivery.attempt)
-                    self.assertIsInstance(receipt, send_hold.Done, path)
-                with change_page.file_change_actions(review_actions.file_change_work):
-                    second = change_page.submit(assigned, body, status)
-                    assert isinstance(second, change_page.MessageDelivery)
-                    self.assertEqual(second.recipients, (OWNER.id,))
-                    self.assertNotEqual(second.attempt, delivery.attempt)
-                    status.record(second)
-                    with self.assertRaisesRegex(change_page.ChangeHandoffRefused, "Open the report on the List"):
-                        _ = change_page.submit(assigned, body, status)
-                saved_request, = the_list.records(MORTY.id)
-                self.assertEqual(saved_request.id != request.id, closed)
-                log = review_events.decode(change_page.answer_row(assigned, "C1")["Review log"])
-                self.assertEqual(log[-1].words, f"moved to List item {saved_request.number}")
-                self.assertIn(f"Validation id: {second.attempt}", second.message)
-                self.assertIn("User feedback: Check the window.", second.message)
-                self.assertEqual(saved_request.title, title if closed else request.title)
-                self.assertTrue(status.slots(page, "C1").validation_requested)
-                delivery = second
-                request = saved_request
 
     def test_moved_reports_from_one_request_link_to_their_own_items(self) -> None:
         first, page, _ = self.linked_change_records()
@@ -1428,16 +1368,36 @@ class ListPageTests(ListPageFixture):
 
     def test_verdict_after_a_check_on_a_closed_item(self) -> None:
         item, page, status = self.closed_item_with_changes()
-        for number, outcome in enumerate(("works", "not works"), 1):
+        for number, outcome in ((3, "validate"), (1, "works"), (2, "not works")):
             with self.subTest(outcome=outcome):
                 row = f"C{number}"
-                self.save_linked_change_request(item, status, row, "validate", "Check the filters.")
+                feedback = "" if outcome == "validate" else "Check the filters."
+                self.save_linked_change_request(item, status, row, "validate", feedback)
                 validation = status.slots(page, row).validation
                 assert isinstance(validation, change_page.ValidationRequested)
                 result = change_review.save_verdict(page.review_list, row, "not works: The filters reset.",
                                                     page.production, validation_id=validation.attempt)
                 self.assertIsInstance(result, change_review.VerdictSaved)
                 self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.CLOSED)
+                if outcome == "validate":
+                    request, = the_list.records(MORTY.id)
+                    assert isinstance(request.report, list_records.ListReport)
+                    self.assertEqual(request.report.words, "Explain why a recipient is selected")
+                    words = "Check the filters again."
+                    delivery = self.press_change(item, status, number, outcome, words).delivery
+                    assert isinstance(delivery, change_page.MessageDelivery)
+                    self.assertNotEqual(delivery.attempt, validation.attempt)
+                    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                        change_page.deliver(delivery, status)
+                    self.assertEqual([call.args[0] for call in send.call_args_list], [OWNER.id])
+                    self.assertIn(words, cast(str, send.call_args.args[2]))
+                    items = the_list.records(MORTY.id, include_closed=True)
+                    self.assertCountEqual([entry.id for entry in items], [item.id, request.id])
+                    updated, = the_list.records(MORTY.id)
+                    self.assertEqual(updated.id, request.id)
+                    assert isinstance(updated.report, list_records.ListReport)
+                    self.assertEqual(updated.report.words, words)
+                    continue
                 _ = self.press_change(item, status, number, outcome, "")
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/" + row)).words, outcome)

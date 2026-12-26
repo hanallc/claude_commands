@@ -75,8 +75,7 @@ from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIE
 from scripts.review_links.review_keys import review_delivery_key as review_delivery_key
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback, ReviewItem, NO_SAVED_CHANGE_ANSWERER,
-    can_repeat_validation, change_history_fields, change_on_list, change_slots, decode_change_delivery, failed_question,
-    validation_recipients, validation_request_words,
+    change_history_fields, change_on_list, change_slots, decode_change_delivery, failed_question, validation_recipients, validation_request_words,
 )
 
 MANIFEST = ".review-link-changes.json"
@@ -3217,11 +3216,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
             if linked is None and change_on_list(current):
-                if outcome != "validate" or not can_repeat_validation(current):
-                    raise ChangeHandoffRefused("Open the report on the List.")
-                # The List replaces this card in /next. Use the same queue as the change browser.
-                if isinstance(prepared, next_item.ReadChangeLists):
-                    prepared = change_review.change_queue(change_review.scope_list(page.production), page.production)
+                raise ChangeHandoffRefused("Open the report on the List.")
             reviewed_without_works = linked is not None and change_review.linked_reviewed_without_works(current)
             if current.get("Verdict") and not reviewed_without_works:
                 raise ChangeHandoffRefused("this row already has a saved answer")

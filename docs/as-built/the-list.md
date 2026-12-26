@@ -362,8 +362,6 @@ Each validation keeps its own attempt ID and result. A repeat of a validation gi
 **Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
 If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
 The new item has the title **Check the change "<title of the change>"**. An open item keeps its title.
-While a check is open, Review refuses a second request with **Open the report on the List.**
-After the check has the result **Check found a problem**, Review files the next request in the same way.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
