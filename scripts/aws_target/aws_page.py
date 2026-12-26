@@ -27,15 +27,17 @@ from html import escape
 from math import inf
 from pathlib import Path
 from statistics import median
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, overload
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
     admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, machines, measurement,
-    quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
+    plan_identity, quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
-from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
+from scripts.aws_target.aws_target import (
+    PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, ReadFailureCause, read_failure,
+)
 from scripts.aws_target.launch_evidence import (
     LAUNCH_REQUEST_RESULTS, LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence,
 )
@@ -736,6 +738,8 @@ NO_QUOTA_HISTORY = 'The snapshot has no quota request history for this region.'
 
 def quota_history_failure(reading: quota_requests.QuotaRequestReading) -> ReadFailure | None:
     if isinstance(reading, quota_requests.QuotaRequestReadFailed | quota_requests.QuotaRequestsNotMeasured):
+        if reading.reason in plan_identity.PLAN_KEY_NOT_OPENED:
+            return ReadFailure(ReadFailureCause.KEY_NOT_OPENED)
         if reading.reason != NO_QUOTA_HISTORY:
             return read_failure(AwsUnavailable(reading.reason), QUOTA_HISTORY_ACTION)
     return None
@@ -761,7 +765,9 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
         if failure is not None:
             detail = f'Quota request history read failed: {failure.detail()}.'
             unavailable.update(detail=detail, note=detail)
-        if isinstance(reading, quota_requests.QuotaRequestsNotMeasured):
+        if failure is not None and failure.cause is ReadFailureCause.KEY_NOT_OPENED:
+            unavailable['detail'] = unavailable['note'] = f'{failure.cause}.'
+        elif isinstance(reading, quota_requests.QuotaRequestsNotMeasured):
             unavailable['note'] = quota_request_note(reading.reason)
     return unavailable
 
@@ -1260,7 +1266,9 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     cached = {} if force else _cached_image_reads(path, signature, now)
     missing = [scope for scope in scopes if scope.region not in cached]
     if missing:
-        with ThreadPoolExecutor(max_workers=8) as workers:
+        # Each worker runs one AWS program of about 100 MB, and the hourly job itself uses about 200 MB at this point.
+        # Two workers keep the job under 500 MB (List 3008).
+        with ThreadPoolExecutor(max_workers=2) as workers:
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
                 if observed_reads is not None:
@@ -1275,10 +1283,22 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     return _image_storage_data(directory, at, now, scopes, readings)
 
 
+@overload
 def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
             image_api: AwsCli | None = None, force_image_read: bool = False,
-            notice_sender: aws_reads.NoticeSender | None = None) -> Path:
-    """Write the page with the tables of the local snapshot and run ledger."""
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: Literal[False] = False) -> Path: ...
+
+
+@overload
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None,
+            return_images: Literal[True]) -> ImageStorageData: ...
+
+
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli | None = None, force_image_read: bool = False,
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: bool = False) -> Path | ImageStorageData:
+    """Write the page and return its path or the inventory from this publication."""
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
@@ -1286,11 +1306,15 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
         gate_configuration = cloud_gate.settings()
         journal = ledger.GateSpendingReader(directory).read_page_launch_history()
         with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
-            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
-                                 settings_path, image_api, force_image_read, private_notices=notice_sender is None)
+            data = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                            settings_path, image_api, force_image_read, private_notices=notice_sender is None)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration, notice_sender=notice_sender)
-    return page_path
+    if return_images:
+        if 'image_storage' not in data:
+            raise ValueError('The AWS page has no image inventory.')
+        return data['image_storage']
+    return folder / PAGE_NAME
 
 
 def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
@@ -1305,7 +1329,7 @@ def _read_spend(settings_path: Path, directory: Path, now: int, today: str, jour
 
 def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
              journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
-             force_image_read: bool, *, private_notices: bool) -> Path:
+             force_image_read: bool, *, private_notices: bool) -> PageData:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
@@ -1363,20 +1387,32 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
     write_text_atomic(page_path, page, new_file_mode=0o644)
     if observed_reads is not None:
         aws_reads.record(directory, observed_reads, private=private_notices)
-    return page_path
+    return data
 
 
 def publish_configured(*, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None) -> int:
     """Publish the configured AWS page."""
+    directory, folder, settings_path, api = _publication_inputs()
+    _ = publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                force_image_read=force_image_read, notice_sender=notice_sender)
+    return 0
+
+
+def read_images_now() -> ImageStorageData:
+    """Return the inventory from this publication, even if another writer replaces the page."""
+    directory, folder, settings_path, api = _publication_inputs()
+    return publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                   force_image_read=True, notice_sender=aws_reads.send_notice, return_images=True)
+
+
+def _publication_inputs() -> tuple[Path, Path, Path, AwsCli]:
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
     settings_path = conf.path('aws_target')
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
-    _ = publish(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
-                image_api=api, force_image_read=force_image_read, notice_sender=notice_sender)
-    return 0
+    return ssh_target_state_directory('aws'), folder, settings_path, api
 
 
 def page_url() -> str:

@@ -11,6 +11,7 @@ from typing import TypedDict, cast
 
 from scripts.copies import copies
 from scripts.production.production_doc import Refusal
+from scripts.style import _rule_request, style_reader
 
 OWNER_FILE = "owner.json"
 # The verifier records its group before it starts verify.sh.
@@ -19,6 +20,27 @@ VERIFIER_FILE = "verifier.pgid"
 # either reads the group (and keeps the dir) or this check stops the wrapper before verify.sh starts.
 VERIFIER_WRAPPER = ('printf %s "$$" > "$1.part" && mv "$1.part" "$1" && kill -0 "$2" 2>/dev/null'
                     ' && shift 2 && exec "$@"')
+
+
+def supervise(event: str, **facts: object) -> dict[str, object]:
+    with _rule_request.session():
+        reply = _rule_request.read("lint_supervision", event=event, **facts)
+    if "refusal" in reply:
+        reason = style_reader.json_text(reply["refusal"])
+        if event in ("owner", "group"):
+            raise ValueError(reason)
+        raise Refusal(reason)
+    return reply
+
+
+def verifier_group(directory: Path) -> int:
+    path = directory / VERIFIER_FILE
+    reply = supervise("group", path=str(path))
+    if reply.get("missing"):
+        raise FileNotFoundError(path)
+    if "invalid" in reply:
+        return int(style_reader.json_text(reply["invalid"]))
+    return style_reader.json_integer(reply["group"])
 
 
 def lint_prefix() -> str:
@@ -48,14 +70,8 @@ class OwnerRecord:
 
     @staticmethod
     def read(directory: Path) -> OwnerRecord:
-        payload = cast(object, json.loads((directory / OWNER_FILE).read_text()))
-        if not isinstance(payload, dict):
-            raise ValueError("owner record is not an object")
-        fields = cast(dict[str, object], payload)
-        owner, repo = fields.get("owner"), fields.get("repo")
-        if not (isinstance(owner, int) and owner > 0 and isinstance(repo, str)):
-            raise ValueError("owner record fields are invalid")
-        return OwnerRecord(owner, Path(repo))
+        record = supervise("owner", path=str(directory / OWNER_FILE))
+        return OwnerRecord(cast(int, record["owner"]), Path(style_reader.json_text(record["repo"])))
 
 
 def verifier_command(directory: Path, owner: int, *, verify: Path) -> list[str]:

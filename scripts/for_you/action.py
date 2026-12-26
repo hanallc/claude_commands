@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
-FOR_YOU_QUERY = "?page=for-you"
-PRICE_READ_REQUESTER = "aws-unit"
+# The For you actions show in the Needs me list of the Studio (List 3193).
+FOR_YOU_QUERY = "?" + urlencode({"page": "studio", "at.studio": "/console/studio.html#show=needs-me"})
+PRICE_READ_REQUESTER = "aws-price-read"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 _TAB_DIRECTIONS = re.compile(
@@ -238,23 +239,18 @@ class ActionStore:
 
     folder: Path = field(default_factory=actions_folder)
 
-    def list(self, *, watch: Callable[[Path], None] | None = None,
-             skipped: Callable[[Path, Exception], None] | None = None,
+    def list(self, *, skipped: Callable[[Path, Exception], None] | None = None,
              allow_invalid_created_at: bool = False) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
-        if watch is not None:
-            watch(self.folder)
         try:
             paths = sorted(path for path in self.folder.iterdir() if path.suffix == ".json")
         except FileNotFoundError:
-            if watch is not None and (self.folder.exists() or self.folder.is_symlink()):
+            if self.folder.is_symlink():
                 raise
             return ()
         records: list[UserAction] = []
         for path in paths:
             try:
-                if watch is not None:
-                    watch(path)
                 record = UserAction.decode(path.read_text(encoding="utf-8"),
                                            allow_invalid_created_at=allow_invalid_created_at)
                 if path.stem != action_id(record.key):
@@ -271,6 +267,10 @@ class ActionStore:
     def _write(self, record: UserAction) -> UserAction:
         path = self.folder / f"{action_id(record.key)}.json"
         atomic_file.write_text_atomic(path, json.dumps(record.record_fields(), indent=2) + "\n", new_file_mode=0o600)
+        if record.status == "open" and record.dedupe_key == "github-access":
+            from scripts.whoami import github_unlock
+
+            github_unlock.request_check(record.machine)
         return record
 
     def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:
@@ -362,14 +362,6 @@ class ActionStore:
             return self._write(replace(record, status="done", updated_at=now, completed_at=now, evidence=evidence))
 
 
-def review_place(key: str = "") -> str:
-    """Link to the open actions or select one action."""
-    fields = {"type": "for-you", "show": "open"}
-    if key:
-        fields["item"] = key
-    return REVIEW_PATH + "?" + urlencode(fields)
-
-
 def card_url() -> str:
     """Return the absolute URL of the For you page."""
     from scripts.review_links import review_link
@@ -439,13 +431,20 @@ def _check_word_card(args: Arguments, requester: ActionRequester, folder: Path,
         raise ActionStoreError("Put the tab in --tab, not in the command.")
 
     errors: list[str] = []
-    keys: list[review.QuestionKey] = []
+    card = console_text.draft_key("for-you", str(folder.resolve()), requester.key, args.dedupe_key)
+    # The three sentences are one text: after one refusal, no sentence gets a model review.
+    keys = console_text.draft_field_refusals(card)
+    refused_before = bool(keys)
     for option, sentence in (("--you-approve", args.approves), ("--after-go", args.after_go),
                              ("--if-nothing", args.if_nothing)):
         if not sentence.strip():
             errors.append(f"{option}: provide a sentence.")
             continue
-        key = console_text.draft_key("for-you", str(folder.resolve()), requester.key, args.dedupe_key, option)
+        if refused_before:
+            if reason := console_text.fast_refusal(sentence, "reply"):
+                errors.append(f"{option}: {reason}")
+            continue
+        key = console_text.draft_field_key(card, option)
         keys.append(key)
         result = console_text.check(sentence, "reply", key=key, runner=runner)
         match result:

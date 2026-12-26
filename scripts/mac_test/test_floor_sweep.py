@@ -19,7 +19,7 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.agents import worker_lifecycle
 from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
@@ -97,7 +97,7 @@ class FloorSweepTests(unittest.TestCase):
 
         settings = eligibility.probe_settings(conf.read(self.settings))
         old, new, absent, malformed = (
-            offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+            offload.MacClaimProbe(name, offload_folder_record.SavedOffloadFolder(self.root / (name + ".folder")))
             for name in ("old", "new", "absent", "malformed")
         )
         _ = malformed.folder.path.write_text("relative/path\n")
@@ -146,7 +146,7 @@ class FloorSweepTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
         settings = eligibility.probe_settings(conf.read(self.settings))
         record = self.root / "hana.folder"
-        claim = offload.MacClaimProbe("hana", offload.SavedOffloadFolder(record))
+        claim = offload.MacClaimProbe("hana", offload_folder_record.SavedOffloadFolder(record))
         commands = (
             "osascript() { printf '176093659136\\n'; }\n"
             + "hostname() { printf 'fixture-mac\\n'; }\n"
@@ -262,6 +262,16 @@ class FloorSweepTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), f"mac_test: {cause}\n")
                 probe.assert_called_once()
 
+    def test_a_mac_with_deletion_off_starts_no_floor_sweep(self) -> None:
+        with self.settings.open("a") as settings:
+            _ = settings.write("delete_build_output=off\n")
+        with mock.patch.object(self.controller, "capture") as command:
+            self.assertEqual(self.sweep(), offload.SweepShort(50))
+            self.assertEqual(offload.ensure_mac_disk_floor(
+                self.controller, eligibility.probe_settings(conf.read(self.settings)), self.repository, self.before),
+                offload.SweepShort(50))
+        command.assert_not_called()
+
     def test_recheck_failure_keeps_the_disk_exclusion(self) -> None:
         with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "rc=0\n", "")),
               mock.patch.object(offload, "probe_mac", return_value=offload.UNAVAILABLE_PROBE)):
@@ -285,7 +295,7 @@ class FloorSweepTests(unittest.TestCase):
         write_shell(shim, FIXTURE_PY)
         script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
-        script += offload.probe_script(self.repository)
+        script += offload.probe_script()
         mirror = home / offload.mac_mirror_root().relative / self.repository.name
         answer = subprocess.run(["sh", "-c", script], env={**os.environ, "HOME": str(home)},
                                 capture_output=True, text=True, timeout=10, check=False)
@@ -300,6 +310,7 @@ from pathlib import Path
 from scripts.copies import copies
 with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
     print("run started", flush=True)
+    assert sys.stdin.readline() == "finish\\n"
 """
         launch = shlex.join([sys.executable, "-B", "-c", program, str(mirror)])
         remote = offload.after_mac_floor_group(str(mirror), launch)
@@ -318,6 +329,11 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
                     ready, _, _ = select.select([stdout], [], [], 10)
                     self.assertTrue(ready)
                     self.assertIn("waiting for the Mac floor sweep", stdout.readline())
+                # The next removal cannot pass the waiting run.
+                with sweep.mac_floor_mirror_leases({mirror}) as acquired:
+                    self.assertFalse(acquired)
+                _ = process.stdin.write("finish\n")
+                process.stdin.flush()
                 output, _ = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, 0, output)
                 self.assertEqual(output, "run started\n")
@@ -346,7 +362,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
             relative = root.removeprefix("~/")
             near = relative.replace(".", "X", 1) if "." in relative else relative.replace("-", "X", 1)
-            for scope in (offload.ALL_MIRRORS, self.repository):
+            for scope in (offload_folder_record.ALL_MIRRORS, self.repository):
                 with self.subTest(root=root, scope=type(scope).__name__):
                     script = offload.mirror_selector_script(scope)
                     suffix = "/hana" if isinstance(scope, eligibility.KnownRepository) else ""
@@ -436,7 +452,7 @@ select_leftovers
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
         self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
-        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
+        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload_folder_record.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
 

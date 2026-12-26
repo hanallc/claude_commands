@@ -92,11 +92,29 @@ assert_fails() {
     fi
 }
 
+test_failed_registry_write_removes_candidate() (
+    local MODELS_REGISTRY_PATH="$TEST_DIR/write-failure/models.conf"
+    mkdir -p "$TEST_DIR/write-failure"
+    cp "$TEST_DIR/base.conf" "$MODELS_REGISTRY_PATH"
+    models_registry_text() {
+        cat "$MODELS_REGISTRY_PATH"
+        return 1
+    }
+    models_registry_store() {
+        fail "The editor tried to save a failed write."
+    }
+    assert_fails "The registry write" _agents_save_role_edits "worker.model=claude:opus:high" "test write failure"
+    if compgen -G "$MODELS_REGISTRY_PATH.??????" >/dev/null; then
+        fail "The failed registry write left a candidate."
+    fi
+)
+test_failed_registry_write_removes_candidate
+
 test_status_rejects_invalid_role_effort() (
     CONF_DIR="$TEST_DIR/invalid-status-effort"
     write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/worker=claude:opus:bad
     local output
-    if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+    if output="$(bash "$SCRIPT_DIR/default_models.sh" worker 2>&1)"; then
         fail "direct status accepted an invalid worker effort"
     fi
     [[ "$output" == *"effort 'bad' is not allowed for agent 'opus'"* ]] \
@@ -112,7 +130,7 @@ test_status_rejects_invalid_or_unresolved_active_roles() (
     while IFS='|' read -r profile expected; do
         write_test_registry "$CONF_DIR/models.conf" --replace-section roles \
             roles/worker=claude:opus:high "roles/worker.review=$profile" codex.families/sol=gpt-test
-        if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+        if output="$(bash "$SCRIPT_DIR/default_models.sh" worker 2>&1)"; then
             echo "direct status accepted worker.review=$profile" >&2
             failed=1
         elif [[ "$output" != *"$expected"* ]]; then
@@ -142,8 +160,8 @@ test_status_rejects_invalid_launch_options() (
             failed=1
         fi
     done <<'EOF'
-production|unit=claude:opus:high|production.options/claude_account.director=invalid|models.conf: obsolete section [production.options]. Use [roles]
-direct|worker.test=codex:gpt-test:high|service_tiers/worker.test=invalid|ERROR: [direct.test] service tier 'invalid' is invalid.
+unit|unit=claude:opus:high|production.options/claude_account.director=invalid|models.conf: obsolete section [production.options]. Use [roles]
+worker|worker.test=codex:gpt-test:high|service_tiers/worker.test=invalid|ERROR: [worker.test] service tier 'invalid' is invalid.
 EOF
     return "$failed"
 )
@@ -155,8 +173,8 @@ test_production_status_displays_the_claude_alias() (
         roles/unit=claude:opus:high claude.families/opus=claude-opus-fixture \
         || fail "cannot write the director alias fixture"
     local output
-    output="$(bash "$SCRIPT_DIR/default_models.sh" production)" || fail "production status failed"
-    [[ "$output" == *'task=production.director family=claude agent=opus effort=high active=yes'* ]] \
+    output="$(bash "$SCRIPT_DIR/default_models.sh" unit)" || fail "production status failed"
+    [[ "$output" == *'task=unit family=claude agent=opus effort=high active=yes'* ]] \
         || fail "production status did not display the director alias: $output"
 )
 
@@ -222,7 +240,7 @@ print(RegistryEditBase(path, path.read_text(), ()).environment({})["MODELS_REGIS
 PYTHON
     )"
     registry_read_probe "$TEST_DIR" "$CONF_DIR/models.conf"
-    bash "$SCRIPT_DIR/default_models.sh" direct.impl gpt-test:medium > "$TEST_DIR/editor-output" \
+    bash "$SCRIPT_DIR/default_models.sh" worker.implement gpt-test:medium > "$TEST_DIR/editor-output" \
         || fail "the inherited editor write failed"
     # The local save reads under the lock and returns the text it saved.
     [[ "$(wc -l < "$TEST_REGISTRY_READS")" -eq 1 ]] \
@@ -366,9 +384,9 @@ EOF
         || fail "invalid family effort was reported as an unknown model"
     assert_fails "cache family absent from [codex.families]" agents_resolve design_roles.reviewer
 
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
+    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" worker)" \
         || fail "/default_models could not display family assignments"
-    family_display="$(printf '%s\n' "$admin_output" | awk '$1 == "task=direct.impl" { print }')"
+    family_display="$(printf '%s\n' "$admin_output" | awk '$1 == "task=worker.implement" { print }')"
     [[ "$family_display" == *" word=sol"* && "$family_display" == *" agent=gpt-6.10-sol "* ]] \
         || fail "/default_models did not display both the family word and its current slug"
 
@@ -517,8 +535,8 @@ EOF
     models_registry_text > "$TEST_DIR/family-row-before.conf"
     sed 's/^worker.review=codex:gpt-6.1-sol:high,/worker.review=codex:sol:max,/' \
         "$TEST_DIR/family-row-before.conf" > "$TEST_DIR/family-row-expected.conf"
-    bash "$SCRIPT_DIR/default_models.sh" direct.review sol:max > "$TEST_DIR/family-admin-output" \
-        || fail "/default_models direct.review sol:max rejected a valid family edit"
+    bash "$SCRIPT_DIR/default_models.sh" worker.review sol:max > "$TEST_DIR/family-admin-output" \
+        || fail "/default_models worker.review sol:max rejected a valid family edit"
     assert_registry_matches "$TEST_DIR/family-row-expected.conf" \
         || fail "family row edit stored a slug or changed another registry row"
     agents_resolve direct.review || fail "stored family review row did not resolve"
@@ -537,18 +555,22 @@ EOF
     [[ "$AGENT_MODEL" == gpt-6.1-sol && "$AGENT_EFFORT" == xhigh ]] \
         || fail "family sweep changed the implementation effort"
 
-    bash "$SCRIPT_DIR/default_models.sh" direct.fix haiku:high > "$TEST_DIR/family-admin-output"
+    bash "$SCRIPT_DIR/default_models.sh" worker.review sol:high > "$TEST_DIR/family-admin-output"
+    grep -Fq 'task=worker.review family=codex agent=gpt-6.1-sol effort=high active=yes' "$TEST_DIR/family-admin-output" \
+        || fail "worker.review did not use the selected effort"
+
+    bash "$SCRIPT_DIR/default_models.sh" worker.fix haiku:high > "$TEST_DIR/family-admin-output"
     write_test_registry "$CONF_DIR/models.conf" --update \
         roles/worker.implement=claude:haiku:high roles/worker.test=claude:haiku:high \
         roles/worker.review=codex:gpt-6.1-sol:max
     rm "$CODEX_MODELS_CACHE_FILE"
     no_model_message="the models cache could not be read: $CODEX_MODELS_CACHE_FILE"
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
+    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" worker)" \
         || fail "missing cache blocked status for a function running on Claude"
-    dormant_display="$(printf '%s\n' "$admin_output" | awk '/^task=direct.fix family=codex /')"
+    dormant_display="$(printf '%s\n' "$admin_output" | awk '/^task=worker.fix family=codex /')"
     [[ "$dormant_display" == *"sol (unresolved: $no_model_message"* && "$dormant_display" == *"active=no"* ]] \
         || fail "status omitted the unresolved dormant family and its recovery reason: $admin_output"
-    [[ "$admin_output" == *"task=direct.fix family=claude agent=haiku effort=high active=yes"* \
+    [[ "$admin_output" == *"task=worker.fix family=claude agent=haiku effort=high active=yes"* \
         && "$admin_output" == *"# current family: mixed"* ]] \
         || fail "unresolved Codex status stopped before the active Claude row"
     agents_resolve direct.fix || fail "unresolved dormant family blocked a Claude launch"
@@ -623,7 +645,7 @@ EOF
     [[ "$output" == *'task=cli.merge_branch family=codex agent=gpt-test effort=medium tier=default'* ]] \
         || fail "canonical CLI selection did not appear in assignment status"
     output="$(agents_list_function production)"
-    [[ "$output" == *'task=production.director family=claude agent=opus effort=high'* ]] \
+    [[ "$output" == *'task=unit family=claude agent=opus effort=high'* ]] \
         || fail "canonical unit default did not appear in function status"
 
     cp "$CONF_DIR/models.conf" "$CONF_DIR/before-production-refusal.conf"
@@ -634,8 +656,8 @@ EOF
         [[ "$output" == 'ERROR: units and showrunners start only on Claude until the pilot ends' ]] \
             || fail "the production edit gave the wrong error: $output"
     done <<'EOF'
-production gpt-test
-production.director gpt-test:medium
+unit gpt-test
+unit gpt-test:medium
 EOF
     cmp "$CONF_DIR/before-production-refusal.conf" "$CONF_DIR/models.conf" \
         || fail "the production edit changed the registry"
@@ -730,23 +752,33 @@ gpt-test=low,medium,high
 opus=low,medium,high
 sonnet=low,medium,high
 EOF
-    admin direct claude > "$CONF_DIR/status"
+    admin unit sonnet > "$CONF_DIR/status"
+    grep -Fxq 'showrunner=claude:opus:high' "$CONF_DIR/models.conf" || fail "unit sonnet changed the showrunner"
+    grep -Fxq 'unit=claude:sonnet:' "$CONF_DIR/models.conf" || fail "unit did not use the native effort"
+    admin unit opus:high > "$CONF_DIR/status"
+    grep -Fxq 'showrunner=claude:opus:high' "$CONF_DIR/models.conf" || fail "unit changed the showrunner"
+    admin unit fast > "$CONF_DIR/status"
+    grep -Fxq 'unit=fast' "$CONF_DIR/models.conf" || fail "unit did not save the tier"
+    admin design_reviewer sonnet:high > "$CONF_DIR/status"
+    grep -Fxq 'design_reviewer=claude:sonnet:high, codex:gpt-test:medium' "$CONF_DIR/models.conf" \
+        || fail "design_reviewer did not keep its Codex entry"
+    admin worker claude > "$CONF_DIR/status"
     grep -Fx 'worker=claude:opus:high, codex:gpt-test:high' "$CONF_DIR/models.conf" \
         || fail "the family switch did not reorder the worker row"
-    admin design_roles claude > "$CONF_DIR/status"
-    grep -F '# kept [roles] designer on codex: no claude pair for design_roles.designer' "$CONF_DIR/status" \
+    admin designer claude > "$CONF_DIR/status"
+    grep -F '# kept [roles] designer on codex: no claude pair for designer' "$CONF_DIR/status" \
         || fail "a role with one entry must keep its family when the switch names no model"
-    admin design_roles.designer sonnet:high > "$CONF_DIR/status"
+    admin designer sonnet:high > "$CONF_DIR/status"
     grep -Fx 'designer=claude:sonnet:high, codex:gpt-test:medium' "$CONF_DIR/models.conf" \
         || fail "the named model switch did not retain the previous entry"
-    if admin production.director gpt-test:high > "$CONF_DIR/status" 2>&1; then
+    if admin unit gpt-test:high > "$CONF_DIR/status" 2>&1; then
         fail "the unit default changed during the Codex pilot"
     fi
     grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
-    admin production.showrunner gpt-test:high > "$CONF_DIR/status"
+    admin showrunner gpt-test:high > "$CONF_DIR/status"
     grep -Fxq 'showrunner=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
         || fail "the named model move did not add the showrunner's Codex entry"
-    admin direct.test flex > "$CONF_DIR/status"
+    admin worker.test flex > "$CONF_DIR/status"
     grep -Fx '[service_tiers] worker.test=flex' < <(registry_records < "$CONF_DIR/models.conf") \
         || fail "the tier edit did not write the approved section"
 
@@ -784,6 +816,18 @@ EOF
     test_cli_family_switch "$checkout"
     admin cli.merge_branch fast > "$checkout/status"
     grep -Fxq 'merge_branch.codex.service_tier=fast' "$CONF_DIR/cli.conf" || fail "the CLI tier was not saved"
+    admin cli.hand_made opus:medium > "$checkout/status" || fail "the hand_made edit failed"
+    grep -Fxq 'hand_made.claude.model=opus:medium' "$CONF_DIR/cli.conf" || fail "the hand_made edit did not save"
+    grep -q '^task=cli.interactive ' "$checkout/status" || fail "the CLI edit omitted interactive"
+    grep -q '^task=cli.merge_branch ' "$checkout/status" || fail "the CLI edit omitted merge_branch"
+    cp "$CONF_DIR/models.conf" "$checkout/models-before-error.conf"
+    cp "$CONF_DIR/cli.conf" "$checkout/cli-before-error.conf"
+    if bash -c 'if source "$0"; then exit 0; else exit 1; fi' "$SCRIPT_DIR/default_models.sh" missing opus > "$checkout/status" 2>&1; then
+        fail "the conditional command accepted an unknown role"
+    fi
+    grep -q 'unknown role' "$checkout/status" || fail "the conditional command omitted the role error"
+    cmp "$checkout/models-before-error.conf" "$CONF_DIR/models.conf" || fail "an unknown role changed models"
+    cmp "$checkout/cli-before-error.conf" "$CONF_DIR/cli.conf" || fail "an unknown role changed CLI choices"
 )
 test_approved_role_writes
 

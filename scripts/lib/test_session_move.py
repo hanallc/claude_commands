@@ -1681,7 +1681,7 @@ finally:
               session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member),
               session_folder.prepare_launch(requested, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member) as prepared,
               mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current)))):
-            launcher = Path(prepared["TMPDIR"])
+            launcher = launcher_root / prepared[session_folder.FOLDER_ENV]
             status, output, errors = self.invoke("--dry-run")
             self.assertEqual(status, 0, errors)
             self.assertIn(str(self.root / launcher.name), output)

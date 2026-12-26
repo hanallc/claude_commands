@@ -27,12 +27,10 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         failed.touch()
         with open({str(package_root)!r}) as package_root: exec(package_root.read(), {{"__file__": package_root.name}})
         from scripts.build_hold import build_hold
-        from scripts.build_hold.build_hold_test_support import fixture_hold_words
         from datetime import datetime
         build_hold.start_hold(
             Path(os.environ["BUILD_HOLD_DIR"]), build_hold.HolderIdentity("hana", "hana"),
             "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(),
-            words=fixture_hold_words(),
         )
         print("natedev builds and tests are held by hana for render checks; this run was stopped. "
               "You get a notice at the release; run it again then.", file=sys.stderr)

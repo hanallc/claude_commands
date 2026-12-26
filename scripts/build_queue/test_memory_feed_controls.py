@@ -1,40 +1,49 @@
 """Test memory feed controls."""
 from __future__ import annotations
-from typing import ClassVar
-from typing import cast
-from scripts.build_queue.memory_feed_test_support import BuildsPageProofFixture, setUpModule as setUpModule
+from typing import ClassVar, cast, override
+from scripts.build_queue.test_memory_feed_render import BuildsPageProofFixture, setUpModule as setUpModule
 
 
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
-              "U1", "U2")
+              "R1", "S1", "S2", "S3", "U1", "U2")
 
 
 class BuildsPageProofTests(BuildsPageProofFixture):
     kill_cell_results: ClassVar[dict[str, str] | None] = None
 
+    focus_checks: ClassVar[dict[str, str] | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        cls.focus_checks = None
+        super().setUpClass()
+
+    def check_focus(self, name: str) -> None:
+        results = type(self).focus_checks
+        if results is None:
+            _, verdict = self.run_page_proof(gate=True, mode="--focus-controls")
+            results = cast(dict[str, str], verdict["proofs"])
+            type(self).focus_checks = results
+        self.assertIn(name, results, name)
+        self.assertEqual(results[name], "pass", f"{name}: {results[name]}")
+
     def test_stage_shows_the_next_planned_step(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--step-count-shot")
         self.assertEqual(verdict.get("stage"), "step 2 of 4")
 
-    def test_builds_saves_one_lane_limit_and_disables_cells_without_settings(self) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--lane-limits")
-        self.assertEqual(verdict.get("proof"), "Build limits")
-
     def test_builds_updates_keep_the_new_item_draft(self) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
-        self.assertEqual(verdict.get("proof"), "New item focus")
+        self.check_focus("New item focus")
 
     def test_builds_cap_refresh_eases_the_chart_and_table(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--cap-motion")
         self.assertEqual(verdict.get("proof"), "Cap motion")
 
     def test_builds_updates_restore_focus_to_a_replaced_swap_button(self) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--swap-focus")
-        self.assertEqual(verdict.get("proof"), "Swap focus")
+        self.check_focus("Swap focus")
 
     def test_builds_ignores_parent_space_after_focus_moves_to_a_control(self) -> None:
-        _, verdict = self.run_page_proof(gate=True, mode="--parent-space")
-        self.assertEqual(verdict.get("proof"), "Parent Space")
+        self.check_focus("Parent Space")
 
     def test_builds_shows_the_refusal_after_a_long_queue_drag(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--queue-conflict")
@@ -107,6 +116,18 @@ class BuildsPageProofTests(BuildsPageProofFixture):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_the_next_dialog_shows_the_words_of_a_refused_kill(self) -> None:
+        self.check_kill_cell("R1")
+
+    def test_a_refused_kill_keeps_its_words_when_the_browser_cannot_store_them(self) -> None:
+        self.check_kill_cell("S1")
+
+    def test_a_kill_shows_its_words_until_the_server_has_them_when_the_browser_cannot_store_them(self) -> None:
+        self.check_kill_cell("S2")
+
+    def test_a_kill_without_a_reply_waits_under_the_outage_page(self) -> None:
+        self.check_kill_cell("S3")
 
     def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
         self.check_kill_cell("U1")

@@ -19,11 +19,9 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, real_review_question, using_console_reviewer
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents.remote import local_machine
 from scripts.notify import review
-from scripts.notify.test_review import FakeReviewer, verdict
-from scripts.notify.user_action import NoActionRequired
 from scripts.production import proposal_issue
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import proposals_folder, record_store, staff, unit_names
@@ -105,14 +103,11 @@ class ProposalIssueTests(unittest.TestCase):
         token = "r" + "b" * 42
         details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
             reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(token))))
-        with self.assertRaisesRegex(proposal_issue.Refusal, "omit-file-path: /tmp/layout.png"):
-            _ = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Read /tmp/layout.png.",
-                                                    "hana answers this", details)
-        self.assertEqual(list(folder.glob("*.md")), [original])
-        issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Words",
+        issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Read /tmp/layout.png.",
                                                     "hana answers this", details)
         self.assertEqual(issue.value("proposal_id"), "P2")
         note = issue.path.read_text(encoding="utf-8")
+        self.assertTrue(note.endswith("\n\nRead /tmp/layout.png.\n"))
         self.assertFalse(token in note)
         self.assertFalse("reply_token_sha256" in note)
         self.assertEqual(proposal_issue.number([issue.path], date(2026, 11, 17)), ["number next proposal.md: P2"])
@@ -124,7 +119,7 @@ class ProposalIssueTests(unittest.TestCase):
         self.assertEqual(saved.path, archived)
         self.assertEqual(proposal_issue.review_submission(saved), details)
 
-    def test_browser_proposal_sends_the_title_once_and_saves_the_words(self) -> None:
+    def test_browser_proposal_saves_the_words_without_a_text_check(self) -> None:
         folder = self.root / "issues"
         folder.mkdir()
         recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
@@ -132,19 +127,9 @@ class ProposalIssueTests(unittest.TestCase):
         words = f"{title}\n\nThe List keeps the original words."
         details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
             reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("r" * 43))))
-        runner = FakeReviewer(verdict(review.Draft("example", "0", "", NoActionRequired(), words, False)))
-
-        def read(key: review.QuestionKey, draft: str, **options: str) -> review.QuestionOutcome:
-            return real_review_question(key, draft, runner=runner, console_kind=options["console_kind"])
-
-        with (mock.patch.object(review, "review_question", side_effect=read),
-              mock.patch.object(review, "GUIDE", self.root),
-              mock.patch.object(review, "reviewer_environment", return_value=({}, "fixture")),
-              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(self.root / "claude"))):
+        with mock.patch.object(review, "review_question") as text_check:
             issue = proposal_issue.file_review_proposal(folder, recipient, title, words, "hana answers this", details)
-        model, = (call for call in runner.calls if Path(call.argv[0]).name == "claude")
-        self.assertEqual(model.argv[-1].count(title), 1)
-        self.assertTrue(model.argv[-1].endswith(f"\nDraft:\n{words}"))
+        text_check.assert_not_called()
         self.assertTrue(issue.path.read_text().endswith(f"\n\n{words}\n"))
 
     def test_f099_proposal_filing_reports_the_missing_document_before_writing(self) -> None:
@@ -467,12 +452,13 @@ class ProposalIssueTests(unittest.TestCase):
         _ = self.issue.write_text(draft)
         with (mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               mock.patch.object(review, "review_question",
-                                return_value=review.QuestionAccepted("Use the new layout.")) as reader):
+                                return_value=review.QuestionReviewFailed("", ("Name the layout.",))) as reader):
             code, _, errors = self.run_cli("number", str(self.issue))
             self.assertEqual(code, 2)
-            self.assertIn("Revise the proposal draft. omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("Name the layout.", errors)
             self.assertEqual(self.issue.read_text(), draft)
-            reader.assert_not_called()
+            reader.assert_called_once()
 
             _ = self.issue.write_text(VAULT_ISSUE + "\nUse the new layout.\n")
             code, _, errors = self.run_cli("number", str(self.issue))
@@ -497,6 +483,25 @@ class ProposalIssueTests(unittest.TestCase):
 
     def text(self) -> str:
         return self.issue.read_text(encoding="utf-8")
+
+    def test_mac_decision_commands_write_the_note(self) -> None:
+        _ = self.issue.write_text("---\nstatus: open\nstage: backlog\nstyle_count: 1\n---\n# Decision\n\nProposed ranking: \n")
+        issue = str(self.issue)
+        self.assertEqual(self.run_cli("fill-ranking", issue, "--proposed-ranking=2 of 5")[:2],
+                         (0, f"fill-ranking {self.issue.name}: set the ranking\n"))
+        self.assertIn("Proposed ranking: 2 of 5", self.text())
+        self.assertEqual(self.run_cli("fill-ranking", issue, "--proposed-ranking=3 of 5")[:2],
+                         (0, f"fill-ranking {self.issue.name}: unchanged\n"))
+        with (mock.patch.object(proposal_issue, "refresh_decision", return_value=["style_count"]) as refresh,
+              mock.patch.object(proposal_issue, "approve_unanswered", return_value=[]) as ruled,
+              mock.patch.object(proposal_issue, "ensure_decision_list_report") as report):
+            self.assertEqual(self.run_cli("refresh", issue, "--count", "3", "--body=- One\n- Two", "--proposed-ranking=")[0], 0)
+            self.assertEqual(refresh.call_args.args[:4], (self.issue, 3, "- One\n- Two", ""))
+            self.assertEqual(self.run_cli("approve-unanswered", issue, "--unit", "names", "--by", "showrunner",
+                                          "--approved-in", "sample")[1], f"approve-unanswered {self.issue.name}: unchanged\n")
+            self.assertEqual(ruled.call_args.args[:4], (self.issue, {"unit": "names"}, "showrunner", "sample"))
+            self.assertEqual(self.run_cli("list-report", issue, "--folder", str(self.root))[0], 0)
+            report.assert_called_once_with(self.issue, self.root, owner=None)
 
     def test_create_fills_template_and_protects_the_decision_key(self) -> None:
         template = self.root / "issue.yaml"

@@ -43,6 +43,8 @@ LINT_LEFT_QUEUE_STATUS=75; SWEEP_EVERY_S=0
 XDG_RUNTIME_DIR="$TEST_ROOT/runtime"
 mkdir -p "$XDG_RUNTIME_DIR/lint-sweep"
 step_state() { :; }
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 step_stopped_by_hold() { return 1; }
 step_was_killed_for_memory() { return 1; }
 buildlog_step_compiles() { [[ "$1" == cargo* ]]; }

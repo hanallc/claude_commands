@@ -17,12 +17,15 @@ from unittest.mock import patch
 
 from scripts.agents import detached_runs
 from scripts.build_queue import admission_protocol as wire
+from scripts.direct.test_verify_admission_signals import PLACEMENT_WAIT
+from scripts.direct.verify_hold_wait_test_support import install_release_check, wait_for_hold
 from scripts.direct.verify_tree_cancel_test_support import VerifyTreeCancelFixture
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.process_supervisor import ManagedProcess
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
@@ -112,6 +115,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         occupied = self.admission.occupy_host()
         memory = Path(self.environment["BUILDLOG_MEMINFO"])
         _ = memory.write_text("MemAvailable: 0 kB\n")
+        install_release_check(self.environment, self.root / "release-check.py", self.control, PLACEMENT_WAIT)
         process = self.start_supervised_verify("lint")
         wait_until(lambda: bool(self.admission.server.waiters) or process.poll() is not None,
                    self.admission.state_dir, processes=(process,))
@@ -121,6 +125,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertTrue(owners, "lint did not enter the admission queue")
         for pid in owners:
             self.remember_group(os.getpgid(pid))
+        # The queue place comes before the end of the request, so an exec without traps can follow it.
+        wait_for_hold(self.admission, self.environment, process, owners[0])
         command = self.terminate_command_group()
         try:
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -143,6 +149,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         record = cast(CompletedLintRun, json.loads((self.control / "lint-run.json").read_text()))
         log = (self.control / "lint-run.log").read_text()
         self.assertEqual((record["status"], record["exit_code"]), ("finished", 143), log)
+        self.assertIn("exit 143", (self.control / "lint-run.result").read_text())
         for group in self.started_groups:
             self.assertEqual(self.live_group_processes(group), [], "lint kept a verify process")
         with self.admission.loop_turn():
@@ -154,7 +161,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(list((self.root / "verify-steps").glob("*.json")), [])
         self.assert_no_cache_verdict()
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery):
+              patch.object(detached_runs, "_send_result") as delivery):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_not_called()
 
@@ -191,7 +198,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
         path = self.control / "lint-run.json"
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery,
+              patch.object(send, "queue_run_result") as delivery,
+              patch.object(review_hold, "request_kept_delivery"),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
@@ -206,8 +214,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
-            delivered = cast(detached_runs.CompletedCommand, delivery.call_args.args[1])
-            self.assertEqual(delivered.code, 143)
+            self.assertIn("exit 143", cast(str, delivery.call_args.args[2]))
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 
@@ -285,6 +292,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
     raise SystemExit(101)
 if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         _ = cargo.write_text(source)
+        # Lint passes on its repairs only when the writer still has a commit to make.
+        _ = (self.workspace / "sample/src/lib.rs").write_text("pub fn draft() -> u8 { 1 }\n", encoding="utf-8")
         process = self.start_verify("lint", TEST_BLOCK_STAGE="clippy", TEST_FINISH="1",
                                     TEST_REWRITE_STAGES="mend,fix,fmt", TEST_FAIL_FIRST_JUDGMENT="1")
         self.release_lint_rewrites(process)

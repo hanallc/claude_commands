@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -24,14 +24,14 @@ from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.copies.copies_test_support import publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, publish_mirror
 from scripts.herdr import pane_reader, herdr, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr import test_worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import folder_publication
 from scripts.lib import (
-    atomic_file, build_folder_lock, build_folders, build_copies_test_support, conf, conf_fixture,
+    atomic_file, berth_board, build_folder_lock, build_folders, build_copies_test_support, conf, conf_fixture,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -49,14 +49,14 @@ from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname, fixture_member, SharedStaffOwner, StaffTestCase, fixture_runtime_id,
 )
-from scripts.agents import shutdown, remote, stop_resume, pane_record as staff_pane_record, pane_record
+from scripts.agents import shutdown, remote, stop_resume, pane_record as staff_pane_record, pane_record, unit_retirement
 from scripts.worktree import worktree_links, worktrees
 
 
 DIRECTOR = "11111111-1111-1111-1111-111111111111"
 
 
-RUN_COMMAND = shutdown.retirement_run
+RUN_COMMAND = unit_retirement.retirement_run
 
 
 SEAT = "22222222-2222-2222-2222-222222222222"
@@ -77,8 +77,6 @@ producer_folder_root=~/rust/hanadocs
 stop_grace_seconds=2
 # whole: 1..300
 kill_grace_seconds=5
-# whole: 1..300
-move_stop_margin_seconds=3
 # range: 5e-324..
 start_seconds=20
 # range: 5e-324..
@@ -382,7 +380,32 @@ def setup_pinned_panes(world: PaneWorld, test: StaffTestCase) -> None:
         SETUP_PANES(world, test)
 
 
-class ShutdownStaffFixture(StaffTestCase):
+class ShutdownFixture(unittest.TestCase):
+    root: Path = Path()
+
+    @cached_property
+    def nested_cleanups(self) -> ExitStack:
+        return ExitStack()
+
+    @override
+    def addCleanup[**P](self, function: Callable[P, object], /, *args: P.args, **kwargs: P.kwargs) -> None:
+        # unittest discards cleanup errors when a nested fixture has no test result.
+        if getattr(self, "_outcome", None) is None:
+            _ = self.nested_cleanups.callback(function, *args, **kwargs)
+        else:
+            super().addCleanup(function, *args, **kwargs)
+
+    @override
+    def doCleanups(self) -> None:
+        super().doCleanups()
+        try:
+            self.nested_cleanups.close()
+        except Exception as error:
+            error.add_note(f"Failed to clean up fixture at {self.root}")
+            raise
+
+
+class ShutdownStaffFixture(ShutdownFixture, StaffTestCase):
     owner_server: ClassVar[SharedStaffOwner]
 
     @cached_property
@@ -391,11 +414,9 @@ class ShutdownStaffFixture(StaffTestCase):
         return self.owner_server
 
 
-class ShutdownRepositoryFixture(unittest.TestCase):
-    repository_root: ClassVar[Path]
-    repository_snapshot: ClassVar[Path]
-    snapshot_available: ClassVar[bool] = False
+class ShutdownRepositoryFixture(ShutdownFixture):
     root: Path = Path()
+    available_roots: ClassVar[list[Path]] = []
     checkout: Path = Path()
     worktree: Path = Path()
     doc: Path = Path()
@@ -404,34 +425,36 @@ class ShutdownRepositoryFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         folder = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="shutdown-repository-"))
-        cls.repository_root = Path(folder).resolve() / "case"
-        cls.repository_snapshot = cls.repository_root.with_name("snapshot")
-        cls.repository_root.mkdir()
-        builder = cls()
-        builder.root = cls.repository_root
-        with mock.patch.dict(os.environ, {"HOME": str(builder.root)}):
-            builder.build_repository()
-        _ = shutil.copytree(cls.repository_root, cls.repository_snapshot)
-        shutil.rmtree(cls.repository_root)
-        cls.snapshot_available = True
-        cls.addClassCleanup(setattr, cls, "snapshot_available", False)
+        cls.available_roots = []
+        cls.addClassCleanup(cls.available_roots.clear)
+        for name in ("nested", "case"):
+            root = Path(folder).resolve() / name
+            root.mkdir()
+            builder = cls()
+            builder.root = root
+            with mock.patch.dict(os.environ, {"HOME": str(root)}):
+                builder.build_repository()
+            _ = root.rename(root.with_suffix(".snapshot"))
+            cls.available_roots.append(root)
 
     def bind_repository(self) -> None:
         self.checkout = self.root / "checkout"
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
 
+    def release_repository(self, root: Path) -> None:
+        shutil.rmtree(root)
+        type(self).available_roots.append(root)
+
     def restore_repository(self) -> None:
         cls = type(self)
-        if cls.snapshot_available:
-            cls.snapshot_available = False
-            self.addCleanup(setattr, cls, "snapshot_available", True)
-            self.root = cls.repository_root
-            self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-            _ = shutil.copytree(cls.repository_snapshot, self.root)
+        if cls.available_roots:
+            self.root = cls.available_roots.pop()
+            self.addCleanup(self.release_repository, self.root)
+            _ = shutil.copytree(self.root.with_suffix(".snapshot"), self.root)
             self.bind_repository()
         else:
-            # Nested fixtures need separate roots to preserve the outer repository.
+            # Give each additional fixture a private repository.
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
             with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
                 self.build_repository()
@@ -485,7 +508,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         row = staff.by_id(self.unit_staff_id)
         assert row is not None
         _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         journal.parent.mkdir(parents=True)
         write_text_atomic(journal, json.dumps({
             "session": row.current_session, "worktree": str(self.worktree), "checkout": str(self.checkout),
@@ -603,7 +626,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         def slow_origin(checkout: Path, branch: str) -> str | staff.OriginBranchAbsent:
             with (mock.patch.object(subprocess, "run", side_effect=slow_reply),
-                  mock.patch.object(shutdown, "retirement_run", new=RUN_COMMAND)):
+                  mock.patch.object(unit_retirement, "retirement_run", new=RUN_COMMAND)):
                 return read_origin(checkout, branch)
 
         def slow_peer(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
@@ -738,8 +761,8 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
     def setUp(self) -> None:
         _ = self.enterContext(fake_cargo_output_roots(children=True))
         self.staff = ShutdownStaffFixture()
-        self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        self.staff.setUp()
         self.restore_repository()
         from scripts.production.staff_test_support import private_publication_peer
 
@@ -776,7 +799,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         def nothing_inside(_worktree: Path) -> list[int]:
             return []
 
-        def no_reservations(_worktree: Path) -> tuple[str, ...]:
+        def no_reservations(_unit: unit_retirement.RetiringUnit) -> tuple[berth_board.Reservation, ...]:
             return ()
 
         def session_processes(session_id: str) -> sessions.SessionProcesses:
@@ -793,12 +816,10 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         self.enterContext(mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
                                                        "RETIRE_UNIT_RUN_ROOT": str(runs),
-                                                       "BUILD_HOLD_DIR": str(holds),
-                                                       "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-                                                       "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership")}))
+                                                       "BUILD_HOLD_DIR": str(holds)}))
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
-        _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))
+        _ = self.enterContext(mock.patch.object(unit_retirement, "retirement_run", self.fake_run))
         _ = self.enterContext(mock.patch.object(shutdown, "read_peer_retirement_mirrors", side_effect=self.peer_mirror_call))
         _ = self.enterContext(mock.patch.object(stop_resume, "stop", self.stop_session))
         _ = self.enterContext(mock.patch.object(unit_move, "processes_inside", nothing_inside))
@@ -912,9 +933,11 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         with (mock.patch.object(sys, "stdin", io.StringIO(stdin)),
               mock.patch.object(shutdown, "local_machine", return_value=receiver),
+              mock.patch.object(unit_retirement, "local_machine", return_value=receiver),
               mock.patch.object(remote, "local_machine", return_value=receiver),
               mock.patch.object(production_doc, "_remote_protection_command", side_effect=read_protection),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="natedev"),
               mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "remote-shutdown")}),
               redirect_stdout(output)):
             code = shutdown.main(args)
@@ -974,14 +997,22 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             self.assertIsInstance(record.retirement_cleanup.get(row.id), staff.RetiredUnitCopyCleanup)
         else:
             self.assertNotIn(row.id, record.retirement_cleanup)
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn(f"removed {tree}", output)
         self.assertFalse(tree.exists())
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
 
+    def saved_branch_lines(self, tip: str) -> list[str]:
+        """The fixture merges alpha-branch into the local main only, so retirement saves its tip and prints these lines."""
+        ref = f"refs/rescue/discarded/alpha-branch/{tip[:12]}"
+        self.assertEqual(git(self.checkout, "rev-parse", ref), tip)
+        return ["Saved the commits of alpha-branch that origin main does not contain.",
+                f"{ref}: git push origin {tip}:refs/heads/alpha-branch"]
+
     def check_remote_cleanup_retry(self, failure: str) -> None:
+        tip = git(self.checkout, "rev-parse", "refs/heads/alpha-branch")
         row = self.move_to_other_machine()
         journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
         self.pane_world.add(row, "w1:p1", live=False)
@@ -1005,17 +1036,18 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertIsNone(staff.by_id(row.id))
         self.assertEqual(self.worktree.exists(), failure == "pane session read")
         self.assertEqual(output.splitlines(), [
+            *([] if failure == "pane session read" else self.saved_branch_lines(tip)),
             f"{reason} Cleanup journal retained. Run agents retire {row.id} again.",
         ])
         self.assertTrue(journal.exists())
         self.assertNotIn('"cleanup_complete": true', journal.read_text())
-        self.assertTrue(shutdown.retirement_journal(row).exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
         self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
         self.assertFalse(journal.exists())
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
 
     def orphan_child(self, session_id: str) -> ManagedProcess[bytes]:
@@ -1063,7 +1095,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertIn(f"Run agents retire {row.id} again.", output)
         self.assertIsNone(staff.by_id(row.id))
         self.assertTrue(tree.is_dir())
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
         old_request, = delayed
         old_record = staff.authority_snapshot()
@@ -1101,6 +1133,10 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         else:
             self.assertEqual(staff.by_id(row.id), replacement)
 
+    def prepare_mirror_receiver(self) -> None:
+        _ = write_shutdown_fixture_setting(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
+
     def check_deferred_retired_mirror(self, *, dashless: bool, linux_receiver: bool) -> None:
         self.park_without_worktree()
         row = staff.by_id(self.unit_staff_id)
@@ -1120,7 +1156,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **kwargs)
 
         with remote_test_support.local_remote_transport(self.root):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             with mock.patch.object(subprocess, "run", unavailable):
                 code, output = self.retire()
@@ -1194,7 +1230,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertEqual(staff.authority_snapshot().retirement_cleanup, staff_before.retirement_cleanup)
         self.assertEqual(self.claude, sessions_before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
         move_items.assert_not_called()

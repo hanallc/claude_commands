@@ -4,7 +4,7 @@
 Usage: proposals_table.py [--production <production name>] [--next]
 
 Without `--production`, the doc is the one held by the update timer of the calling session
-(`CLAUDE_CODE_SESSION_ID`). Three sources, in this order:
+(`staff.lead_identity`). Three sources, in this order:
 
   1. issues: each `*.md` directly in the issues folder the production doc's `Proposals` line
      names, while its frontmatter's status is open and its tags hold `proposal`;
@@ -32,7 +32,6 @@ import re
 import sys
 from dataclasses import replace
 from datetime import date, datetime
-from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -117,7 +116,7 @@ def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple
     return rows
 
 
-@lru_cache(maxsize=128)
+@record_store.newest_revision
 def _indexed_proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
     saved = record_store.load_review_source_index(path, IMPROVEMENT_INDEX, revision)
     if not isinstance(saved, record_store.ReviewSourceIndex):
@@ -233,7 +232,8 @@ def proposal_score(issue: Issue, *, sources: list[Path] | None = None) -> float:
     goal_text = issue.value("backlog_goal")
     values = {name: stars(issue.value(f"backlog_{name}")) for name in STAR_FIELDS}
     if not goal_text or not all(values.values()):
-        line = RANKING_LINE.search(read_body(issue.path, sources=sources))
+        body = issue.value("body") if "body" in issue.fields else read_body(issue.path, sources=sources)
+        line = RANKING_LINE.search(body)
         parts = {part.strip().split(" ", 1)[0]: part.strip() for part in (line["values"] if line else "").split("·")}
         goal_text = parts.get("goal", "").removeprefix("goal ")
         values = {name: stars(parts.get(name, "")) for name in STAR_FIELDS}
@@ -274,12 +274,12 @@ def issue_urgency(issue: Issue, *, sources: list[Path] | None = None) -> urgency
 
 
 def issue_row(issue: Issue, record: staff.StaffSnapshot, *, sources: list[Path] | None = None) -> IssueRow:
-    """The issue's row, its title the P number and the file's name, with its progress read once."""
+    """Use the issue file name as the proposal title."""
     progress = proposal_progress(issue)
     level = issue_urgency(issue, sources=sources) if isinstance(progress, AwaitingApproval) else urgency.Urgency()
     shown = urgency.cell(level)
     proposer = proposal_proposer(issue, record)
-    row = Row(staff_name(proposer, record) if proposer else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
+    row = Row(staff_name(proposer, record) if proposer else NONE, issue.path.stem,
               issue.value("date_created") or NONE,
               issue_state(issue, progress) + (f" · {shown}" if shown else ""))
     waits = isinstance(progress, AwaitingApproval)
@@ -362,6 +362,8 @@ def unit_add_on_rows(unit: str, plan: Path) -> list[Row]:
     for path in unit_plans(plan):
         for run in plan_history.plan_runs(path):
             rows.extend(row for root in unit_runs.run_roots() for row in add_on_rows(unit, root / run.stem / PENDING_NAME))
+    rows.extend(row for folder in unit_runs.unit_folders() if folder.parent.name == unit
+                for row in add_on_rows(unit, folder / PENDING_NAME))
     return rows
 
 
@@ -482,7 +484,7 @@ def main(arguments: list[str]) -> int:
             if isinstance(row.doc, staff.DocUnfilled): raise Refusal(f"{row.name}: no production document")
             doc: Path | None = row.doc.path
         case []:
-            doc = showrunners.production_of(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+            doc = showrunners.production_of(staff.lead_identity())
             if doc is None:
                 print("proposals_table: this session is no production's showrunner; pass --production <name>",
                       file=sys.stderr)

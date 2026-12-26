@@ -12,16 +12,17 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import re
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_records, admission_wire as wire
 from scripts.build_queue import placement
 from scripts.build_targets import target_config
+from scripts.lib import unit_runs
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
@@ -32,11 +33,16 @@ RESERVATION_WORDS = re.compile(
     r"(^|[^a-z])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^a-z]|$)")
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
+PROC_ROOT = Path("/proc")
+# The program of the editor Zed. Its task terminals start the commands of the user (List 6096).
+ZED_PROGRAM = Path.home() / ".local/zed.app/libexec/zed-editor"
+# The kernel adds this text when an update replaced the program file of a live process.
+REPLACED_PROGRAM = " (deleted)"
 # detached_runs sets this in the command environment of each detached run.
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (bob 17:00).
+# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (producer 17:00).
 NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
 # The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
 FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
@@ -55,17 +61,19 @@ class NotProducer:
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
     mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
-    The full path is compared, so a unit of the same name in another tree is not a Mac job (bob 17:00).
+    The full path is compared, so a unit of the same name in another tree is not a Mac job (producer 17:00).
     Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
     holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
-    The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
+    The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
+    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
     """
 
     reason: str
     member_id: str = ""
     mac_job: bool = False
     session_id: str = ""
+    staff_id: str = ""
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -84,12 +92,32 @@ class _ProcessStat:
     name: str
     parent: int
     start: str
+    tty: int
+
+
+@dataclass(frozen=True)
+class UserTerminal:
+    """A terminal with a complete process chain and no agent."""
+
+
+type HoldCaller = staff.StaffRow | UserTerminal | NotProducer
+
+
+def user_terminal(lineage: Iterable[tuple[str, Mapping[str, str], bool]]) -> bool:
+    markers = {"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR", "UNIT_SESSION_DIR",
+               "PLAN_DELEGATE_BOARD_DIR", "PLAN_DELEGATE_SESSION_DIR", DETACHED_RECORD_ENVIRONMENT}
+    terminal = False
+    for command, environment, attached in lineage:
+        if command == "claude" or command.startswith(CODEX_PROCESS_PREFIX) or any(environment.get(key) for key in markers):
+            return False
+        terminal |= attached
+    return terminal
 
 
 # Each placement request sends its command kind (List 2760).
 NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
 
-# A Mac copy that the queue cannot bind to a test step of the caller's own run (bob 00:54, point 5).
+# A Mac copy that the queue cannot bind to a test step of the caller's own run (producer 00:54, point 5).
 COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: it is not the nextest command of a live "
                 + "test step of the caller's own run.")
 
@@ -98,7 +126,7 @@ def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | Non
     """The step fact that the request's facts field claims (List 2760).
 
     macos sends the step to the one macOS target, so the queue proves it. linux-only keeps the step on the Linux
-    machines and names none of them, so it needs no proof (L2602 part a, bob 11:22).
+    machines and names none of them, so it needs no proof (L2602 part a, producer 11:22).
     """
     facts = request.identity.facts
     if "macos" in facts:
@@ -115,12 +143,18 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
+    if request.constraints.command_kind == placement.HAND_MADE_KIND and isinstance(request.route, target_config.LocalRequired):
+        # hand_made sends a local route when its checks found that no other machine can take the run (L5798).
+        return request.route
     candidates = request.constraints.candidates
     if ("linux-only" in request.identity.facts and candidates
             and all(candidate.destination.provider == "local" for candidate in candidates)):
         # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
         # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
         return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
+    if admit_only(request):
+        # An admit shows the route that an AdmitRequest shows: no new text (L5641).
+        return admission_records.DIRECT_CARGO
     if writes_tree(request):
         return target_config.WRITES_TREE
     if "macos" in request.identity.facts:
@@ -130,7 +164,7 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
 
 
 def unreadable_step(request: wire.PlacementRequest) -> str:
-    """Why the queue cannot read the step's configuration from the request, or empty when it can (bob 22:29, K3).
+    """Why the queue cannot read the step's configuration from the request, or empty when it can (producer 22:29, K3).
 
     The queue reads the configuration from the step's repository and command kind. Without them the request keeps
     the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
@@ -153,6 +187,16 @@ def writes_tree(request: wire.PlacementRequest) -> bool:
     return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
 
 
+def admit_only(request: wire.PlacementRequest) -> bool:
+    """True for the check-once admit of a cargo wrapper step: an admit is a request of a process on its own machine.
+
+    The wait of the step can run only a local grant, as for the AdmitRequest that it replaces (L5641). No caller names
+    a machine: the request kind gives the local machine.
+    """
+    return (isinstance(request.local, wire.LocalAdmissionContext) and request.local.admit_only
+            and request.identity.gate_targets is None)
+
+
 def local_machine() -> str:
     """The machine that runs the queue: a local route of the caller's own choice names it."""
     return target_config.local_target().name
@@ -169,6 +213,11 @@ def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermi
                             + "and this step cannot run there")
     return replace(request, route=permission_route(permission), constraints=replace(
         constraints, candidates=candidates, selection=placement.PinnedHost(permission.machine)))
+
+
+def offers_mac(request: wire.PlacementRequest) -> bool:
+    """True when one of the candidates is a macOS target."""
+    return any(candidate.destination.provider == "mac" for candidate in request.constraints.candidates)
 
 
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
@@ -198,7 +247,7 @@ def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
 
 
 def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:
-    """True when the run's process is the peer or a parent of it (bob 15:01, point 5).
+    """True when the run's process is the peer or a parent of it (producer 15:01, point 5).
 
     The run identity is a field the caller sends; a --run of another run proves nothing for this caller.
     """
@@ -221,7 +270,7 @@ def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
         if not separator:
             return None
         words = fields.split()
-        return _ProcessStat(head.partition(b"(")[2].decode(errors="replace"), int(words[1]), words[19].decode("ascii"))
+        return _ProcessStat(head.partition(b"(")[2].decode(errors="replace"), int(words[1]), words[19].decode("ascii"), int(words[4]))
     except (OSError, ValueError, IndexError, UnicodeDecodeError):
         return None
 
@@ -245,22 +294,13 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+                           staff_id=str(row.id))
     return ProducerCaller(row.name)
 
 
-def _environment_value(proc: Path, pid: int, name: str) -> str:
-    try:
-        entries = (proc / str(pid) / "environ").read_bytes().split(b"\0")
-    except OSError:
-        return ""
-    prefix = f"{name}=".encode()
-    return next((entry[len(prefix):].decode(errors="replace") for entry in entries if entry.startswith(prefix)), "")
-
-
-def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> CallerRole:
-    """The staff row of the detached run whose supervisor is on this chain."""
-    path = next(filter(None, (_environment_value(proc, pid, DETACHED_RECORD_ENVIRONMENT) for pid in chain)), "")
+def _detached_role(path: str, chain: dict[int, str], owner: MemberReader) -> staff.StaffRow | NotProducer:
+    """Check the supervisor and the run folder before accepting the staff ID."""
     if not path:
         return NotProducer("no Claude session on its process chain")
     try:
@@ -269,30 +309,35 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
         record = None
     if record is None:
         return NotProducer("a detached run with no readable run record")
-    if chain.get(record["pid"]) != record.get("supervisor_started"):
+    started = record.get("supervisor_started", "")
+    if not started or chain.get(record["pid"]) != started:
         return NotProducer("a detached run whose supervisor is not on its process chain")
     row = owner(record["staff_id"])
     if row is not None and not _in_own_run_folder(Path(path), row, owner):
         return NotProducer("a detached run whose record is not in the run folder of its staff row")
-    return _role(row, "a detached run with no staff row")
+    return row or NotProducer("a detached run with no staff row")
 
 
 def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
-    """True when the record is in the detached runs folder of the row's open run (bob 15:01, point 4).
+    """True when the record is in the detached runs folder of the row's open run or of its staff folder (producer 15:01, point 4).
 
-    The environment value is the caller's own; only a record that the row's run keeps names that row.
-    A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).
+    The environment value is the caller's own; only a record in a folder of the row names that row.
+    A run that started with no open run keeps its record in the staff folder, also after an open run starts.
+    The staff folder does not count for a producer: no tool starts a director run for one, so a record there is forged.
+    A worker's detached run can keep its record in the open run folder of its unit, the row it reports to (List 2762).
+    The staff folder of the unit does not count for a worker.
     """
-    folders = [row]
+    holders = [row]
     if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
         parent = owner(str(row.parent.id))
         if parent is not None:
-            folders.append(parent)
+            holders.append(parent)
+    folders = [holder.run.path for holder in holders if isinstance(holder.run, staff.OpenRun)]
+    if row.kind != "producer":
+        folders.append(unit_runs.staff_run_folder(str(row.id)))
     try:
         record = path.resolve().parent
-        return any(isinstance(holder.run, staff.OpenRun)
-                   and record == (Path(holder.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
-                   for holder in folders)
+        return any(record == (folder / worker_lifecycle.DETACHED_RUNS_DIR).resolve() for folder in folders)
     except OSError:
         return False
 
@@ -312,34 +357,105 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     `member` reads a row by its current session; `owner` reads a row by its staff id.
     A caller that is not a producer also gets the Mac job fact of its cgroup (List 2602).
     """
-    role, _ = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    caller = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    role = caller if isinstance(caller, NotProducer) else _role(
+        caller if isinstance(caller, staff.StaffRow) else None, "no Claude session on its process chain")
     if isinstance(role, NotProducer) and (in_service(pid, proc=proc)
                                            or in_service(pid, proc=proc, cgroup=FOLDER_SWEEP_CGROUP)):
         return replace(role, mac_job=True)
     return role
 
 
-def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader
-          ) -> tuple[CallerRole, dict[int, str]]:
+def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader,
+          check_terminal: bool = False) -> HoldCaller:
     current = pid
     chain: dict[int, str] = {}
-    # The walk ends at init; the chain stops a parent loop in an unreadable or changing tree.
+    lineage: list[tuple[str, Mapping[str, str], bool]] = []
+    detached = ""
+    caller_environment_readable = True
+    codex_thread = ""
     while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
-            return NotProducer("a process that is gone or unreadable"), chain
+            return NotProducer("a process that is gone or unreadable")
         chain[current] = process.start
-        if process.name.startswith(CODEX_PROCESS_PREFIX):
-            return NotProducer("a Codex worker"), chain
+        codex = process.name.startswith(CODEX_PROCESS_PREFIX)
+        if codex and not check_terminal:
+            return NotProducer("a Codex worker")
         try:
-            session = _session_id(sessions, current, process.start)
+            session = "" if codex else _session_id(sessions, current, process.start)
         except (OSError, ValueError) as error:
-            # A failed read refuses this caller only; the service keeps serving.
-            return NotProducer(f"unproved: the session registry is unreadable ({error})"), chain
+            return NotProducer(f"unproved: the session registry is unreadable ({error})")
         if session:
-            return _role(member(session), "a session with no staff row"), chain
+            return member(session) or NotProducer("a session with no staff row")
+        folder = proc / str(current)
+        try:
+            entries = (folder / "environ").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            # A login process or the user manager can hide its environment.
+            entries = []
+            if current == pid:
+                caller_environment_readable = False
+        environment: dict[str, str] = {}
+        for entry in entries:
+            name, separator, value = entry.partition("=")
+            if separator:
+                environment[name] = value
+        if check_terminal:
+            codex_thread = codex_thread or environment.get("CODEX_THREAD_ID", "")
+            if codex:
+                row = member(codex_thread) if codex_thread else None
+                return row or NotProducer("a Codex worker")
+        detached = detached or environment.get(DETACHED_RECORD_ENVIRONMENT, "")
+        if check_terminal:
+            lineage.append((process.name, environment, process.tty != 0))
         current = process.parent
-    return _detached_role(proc, chain, owner), chain
+    if check_terminal and caller_environment_readable and current == 1 and user_terminal(lineage):
+        return UserTerminal()
+    return _detached_role(detached, chain, owner)
+
+
+def hold_caller(members: staff.StaffSnapshot, *, proc: Path = PROC_ROOT) -> HoldCaller:
+    """Use the actual caller. The audit command's --proc-root cannot select this tree."""
+    return _walk(os.getpid(), proc=proc, sessions=sessions_directory(), member=members.by_current_session,
+                 owner=lambda key: members.by_id(staff.StaffId(key)), check_terminal=True)
+
+
+def _agent_process(name: str) -> bool:
+    return name.startswith(("claude", CODEX_PROCESS_PREFIX))
+
+
+def below_editor(pid: int, *, proc: Path, sessions: Path, editor: Path) -> bool:
+    """A process above this one runs the editor program, with no agent between them. A doubt gives False.
+
+    The check reads the program file and not the name, so a program with the same name is not the editor.
+    It reads no variable: an editor that an agent opened keeps the variables of that agent.
+    """
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        process = _process_stat(proc, pid)
+        if process is None or _agent_process(process.name):
+            return False
+        try:
+            if _session_id(sessions, pid, process.start):
+                return False
+            program = os.readlink(proc / str(pid) / "exe")
+        except (OSError, ValueError):
+            return False
+        if program.removesuffix(REPLACED_PROGRAM) == str(editor):
+            return True
+        pid = process.parent
+    return False
+
+
+def user_command(pid: int, start: str, *, proc: Path, sessions: Path, editor: Path = ZED_PROGRAM) -> bool:
+    """The user started this command at a terminal with no agent above it, or in the editor. A doubt gives False."""
+    process = _process_stat(proc, pid)
+    if process is None or process.start != start:
+        return False
+    caller = _walk(pid, proc=proc, sessions=sessions, member=lambda _: None, owner=lambda _: None, check_terminal=True)
+    return isinstance(caller, UserTerminal) or below_editor(pid, proc=proc, sessions=sessions, editor=editor)
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:

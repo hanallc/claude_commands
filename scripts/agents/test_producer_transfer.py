@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import io
 import os
-import tempfile
+import time
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -17,14 +17,15 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts
-from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
+from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders, models_registry, folder_publication
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id
 
 OLD_PANE = "w1:p7"
 OLD_SESSION = staff.native_id(fixture_runtime_id("previous-dwight"))
@@ -144,7 +145,8 @@ class ProducerTransferTests(unittest.TestCase):
                 world = fixture.world
                 workspace, build = world.folder.parent, world.case.root / "build"
                 if not managed:
-                    outside = Path(scope.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+                    # The private tree of the test run can hold the whole TMPDIR. The socket folder is outside it.
+                    outside = Path(scope.enter_context(shared_socket_directory())).resolve()
                     workspace, build = outside / "worktrees", outside / "build"
                     account_home = world.case.root / "account-home"
                     account_home.mkdir()
@@ -229,7 +231,13 @@ class ProducerTransferTests(unittest.TestCase):
                     row = staff.transfer_producer(fixture.producer(world.identity).id, OLD_SESSION,
                         staff.SessionHome(world.case.root / ".claude9"),
                         staff.PresentWorktree(remote.local_machine(), world.case.root))
-                output = fixture.transfer()
+                with (patch.object(world.case.client, "pane_activity",
+                                   side_effect=[herdr.PaneRunning(("python3",)), herdr.PaneAtShell()]) as activity,
+                      patch.object(herdr, "time", Mock(wraps=time, monotonic=lambda: world.case.clock.elapsed,
+                                                       sleep=world.case.advance))):
+                    output = fixture.transfer()
+                    self.assertEqual(activity.call_count, 2)
+                    activity.assert_called_with(OLD_PANE)
                 moved = replace(row, current_session=staff.native_id(world.identity), home=staff.SessionHome(world.home),
                                 worktree=staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(staff.initial_snapshot().by_id(row.id), moved)
@@ -286,6 +294,7 @@ class ProducerTransferTests(unittest.TestCase):
             ("family", "producers use codex; this conversation uses claude", []),
             ("profile", "missing-agent", []),
             ("account", "agents move", []),
+            ("pending", "producer admission is pending. Run agents resume dwight first", []),
             ("stop", "did not stop", ["panes", f"stop {OLD_SESSION}"]),
             ("close", "did not close", ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"]),
         )
@@ -297,6 +306,10 @@ class ProducerTransferTests(unittest.TestCase):
                     _ = fixture.producer()
                 if case == "member":
                     _ = fixture_member("producer", name="brain", runtime_id=world.identity)
+                if case == "pending":
+                    admission = stop_resume.producer_admission_record("dwight")
+                    admission.parent.mkdir(parents=True, exist_ok=True)
+                    _ = admission.write_text("{}")
                 fixture.stops, fixture.closes = case != "stop", case != "close"
                 before = fixture.state()
                 with ExitStack() as scope:
@@ -365,6 +378,7 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:
+            _ = fixture_list_producer()
             name = "dwight-unit"
             _ = staff.rename(fixture.producer().id, name)
             before = fixture.state()

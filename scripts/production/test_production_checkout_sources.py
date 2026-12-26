@@ -12,10 +12,10 @@ class ProductionCheckoutSourcesTests(unittest.TestCase):
         names = r"Repository|Merge branch|Showrunner checkout"
         references = re.compile(rf"""(['"])(?:{names})\1|(?:\\?\*){{2}}(?:{names}):(?:\\?\*){{2}}""")
         allowed = {
-            "build_queue/limits_view.py": {'"repository": "Repository",'},
             "production/production_doc.py": {
                 'prefixes = ("- **Repository:**", "- **Merge branch:**", "- **Showrunner checkout:**")',
             },
+            "review_links/machines_page.py": {"headings = ('Repository',"},
         }
         failures: list[str] = []
         for path in sorted(root.rglob("*")):

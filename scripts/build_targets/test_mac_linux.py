@@ -40,6 +40,7 @@ from scripts.lib import build_folders, conf, process_group, process_start, scrat
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
@@ -89,6 +90,8 @@ if real := os.environ.get('FIXTURE_REAL_BWRAP'):
     for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
         path = Path(os.environ[name])
         setup.extend(['--bind', str(path), str(path)])
+    if report := os.environ.get('DEVTOOLS_TEST_MESSAGE_REPORT'):
+        setup.extend(['--bind', report, report])
     os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
 command = sys.argv[offset:]
 os.execvp(command[0], command)
@@ -133,7 +136,8 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
+        # The gate can set TMPDIR inside a scratch root, and a scratch root refuses the fixed build root of the guest.
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.guest_home = self.root / 'guest'
         self.guest_home.mkdir()
         (self.root / 'target-state').mkdir()
@@ -189,7 +193,7 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
             'FIXTURE_SOURCE_TREE': str(CHECKOUT),
             'FIXTURE_SOURCE_BYTES': str(self.root / 'source.bytes'),
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
-            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
+            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass', 'FIXTURE_FORK_RUN_COPY': '1',
             'FIXTURE_RUN_SECONDS': '7', 'FIXTURE_RUN_GROUP': str(self.root / 'run.group'),
             'FIXTURE_TRANSFER_SECONDS': str(execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS),
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
@@ -596,7 +600,7 @@ class GuestFactCacheTests(unittest.TestCase):
     def test_other_gate_state_stays_in_the_run_folder(self) -> None:
         with self.cache():
             _ = self.run_cache.write_bytes(b'first facts')
-            _ = self.run_cache.with_name('full-required').write_text('run state')
+            _ = self.run_cache.with_name('other-state').write_text('run state')
         self.assertEqual(set(self.kept.parent.iterdir()), {self.kept, self.kept.with_suffix('.lock')})
 
     def test_copy_out_failure_preserves_the_kept_file(self) -> None:
@@ -1084,6 +1088,8 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
         (self.root / 'bin/dbus-run-session').unlink()
+        # This test keeps the real start of the run copy, with the arguments of the interpreter.
+        del os.environ['FIXTURE_FORK_RUN_COPY']
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result
@@ -1342,7 +1348,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertIsInstance(mac_linux.settlement(episode, 23), placement.Pending)
         self.assertEqual(self.trace.read_text().splitlines(), ['fence'])
 
-        delay = conf.read('mac_test').number('unreachable_backoff_s')
+        delay = conf.read(self.registry.parent / 'mac_test.conf').number('unreachable_backoff_s')
         with patch.object(mac_linux, 'time', return_value=time.time() + delay + 1):
             mac_linux.reconcile_guest_end(episode, 23)
         self.assertEqual(mac_linux.settlement(episode, 23), placement.Settled())
@@ -1918,7 +1924,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                  'result': 'unproven', 'detail': 'The guest did not answer', 'written_at': time.time(),
                  'armed': armed.to_record()}
         _ = journal.write_text(json.dumps(saved) + '\n', encoding='utf-8')
-        delay = conf.read('mac_test').number('unreachable_backoff_s')
+        delay = conf.read(self.registry.parent / 'mac_test.conf').number('unreachable_backoff_s')
         now = time.time()
         self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
 

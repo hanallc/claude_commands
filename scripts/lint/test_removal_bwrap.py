@@ -18,6 +18,7 @@ from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, BuildMount, RemovalSandbox
+from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import floor_claims
 
@@ -67,13 +68,311 @@ from scripts.disks import cleanup_old_folders as cleanup
 
 def fake_ssh(args):
     assert args[:4] == ("ssh", "-o", "BatchMode=yes", "mac"), args
-    assert args[-1].endswith(" --json"), args
+    assert args[-1].splitlines()[1].endswith(" --json"), args
     assert (Path.home() / "rust/hanadocs/payload").read_text() == "keep this content\\n"
     mac = cleanup.HostList(cleanup.Machine.MAC, ()).record()
-    return subprocess.CompletedProcess(args, 0, json.dumps(mac), "")
+    return subprocess.CompletedProcess(args, 0, json.dumps(mac) + "\\n\\nrc=0\\n", "")
 
 cleanup.PROC_ROOT = proc
 raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
+"""
+
+
+RETIRED_BUILD_PROOF = r"""
+import shlex
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout = Path(sys.argv[1])
+sys.path.insert(0, str(checkout))
+from scripts.lib import build_copies, removal_approval, removal_guard
+from scripts.lib.git_test_support import commit_repository
+from scripts.lib.removal_bwrap_test_support import inventory
+from scripts.lint import sweep
+from scripts.production import retired_units
+
+home = Path.home()
+root = Path("/build/proof")
+source = home / "rust/proof"
+staff = home / "staff.json"
+data = json.loads(staff.read_text())
+data["rows"][0]["duties"] = ["kept-branches"]
+data["rows"][1]["duties"] = ["build-folder-sweep-alerts"]
+unit = data["rows"][-1]
+data["rows"].append(dict(unit, id="s00000000021", name="exited",
+                         exited=dict(since="2026-01-01T00:00:00+00:00", by="operator", why="test")))
+data["rows"].append(dict(unit, id="s00000000022", name="reused"))
+staff.write_text(json.dumps(data))
+records = retired_units.record_folder()
+records.mkdir(parents=True)
+paths = {}
+for index, name in enumerate(("gone", "busy", "ahead", "reused", "claimed", "unknown", "linted")):
+    identity = f"s{index:011d}"
+    paths[name] = records / (identity + ".json")
+    paths[name].write_text(json.dumps(dict(staff_id=identity, name=name, former_names=[], retired_ns=1)))
+for name in ("unit", "exited", "reused"):
+    (home / "worktrees/proof" / name / "work").mkdir(parents=True)
+for name in ("unit", "exited", "reused", "gone", "busy", "claimed"):
+    output = root / name / "work/debug"
+    output.mkdir(parents=True)
+    (output / "file").write_text(name)
+(root / "gone/empty").mkdir()
+(root / "linted/work/package/verify-lint-copy").mkdir(parents=True)
+(root / "gone/prodnames.lock").touch()
+(root / "unknown").mkdir()
+(root / "unknown/save").write_text("keep")
+(root / "unknown/Cargo.lock").write_text("version = 4")
+(root / "unknown/late.lock").touch()
+(root / "unknown/changed.lock").touch()
+(root / "unknown/work").mkdir()
+private = home / "worktrees/proof/unknown"
+private.mkdir()
+private.chmod(0)
+(source / "file").write_text("main")
+commit = commit_repository(source, "Create the source")
+subprocess.run(["git", "-C", source, "update-ref", "refs/remotes/origin/main", commit], check=True)
+for name in ("gone", "ahead"):
+    with build_copies.take_copy(source, commit, showrunner="proof", unit=name, work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(1)) as copy:
+        if name == "ahead":
+            (copy.path / "file").write_text("private")
+            first = commit_repository(copy.path, "Keep this commit")
+            (copy.path / "file").write_text("second")
+            tip = commit_repository(copy.path, "Keep the second commit")
+for number in (1, 2):
+    with build_copies.take_copy(source, commit, showrunner="proof", unit="linted", work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(number)):
+        pass
+# Git status shows no empty folder.
+copied = "target/package/verify-lint-copy"
+(root / "linted/1" / copied).mkdir(parents=True)
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", source, *args], text=True).strip()
+
+ref = "refs/rescue/discarded/ahead-1/" + tip[:12]
+inbox = home / "inbox"
+(home / "receive.py").write_text('''import sys
+from pathlib import Path
+with Path.home().joinpath("inbox").open("a") as inbox:
+    print(sys.argv[sys.argv.index("--text") + 1], file=inbox)
+''')
+
+kind = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
+approval = home / removal_approval.SANDBOX_APPROVALS / (kind.value + ".json")
+saved = approval.read_bytes()
+command = [sys.executable, str(checkout / "scripts/lint/sweep.py")]
+claim = '''
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
+def claim(event, args):
+    if event == "os.remove" and args[0] == "prodnames.lock":
+        assert "STAFF_OPERATION_FD" not in os.environ
+    late = Path("/build/proof/unknown/late.keep")
+    # The first publication of the list comes after the judgment and before the first removal.
+    if event == "os.rename" and Path(args[1]).suffix == ".jsonl" and not late.exists():
+        late.touch()
+        Path("/build/proof/unknown/changed.lock").write_text("private data")
+        Path("/build/proof/linted/2/target/package/verify-lint-copy").mkdir(parents=True)
+        staff = Path.home() / "staff.json"
+        data = json.loads(staff.read_text())
+        data["rows"].append(dict(data["rows"][-1], name="claimed", id="s00000000023"))
+        staff.write_text(json.dumps(data))
+sys.addaudithook(claim)
+sys.exit(sweep.main(["--unused-folders"]))
+'''
+
+def run(*args, take=False):
+    cmd = [sys.executable, "-c", claim, str(checkout)] if take else command + list(args)
+    result = subprocess.run(cmd, cwd=home, capture_output=True, text=True, timeout=45)
+    text = result.stdout + result.stderr
+    assert not result.returncode, text
+    return text
+
+os.chdir(root / "busy/work")
+before = inventory(root)
+original = staff.read_bytes()
+staff.write_text("{")
+text = run("--unused-folders")
+assert "cannot check staff" in text and inventory(root) == before, text
+staff.write_bytes(original)
+text = run("--unused-folders", "--dry-run")
+assert str(root / "gone/1") in text and inventory(root) == before, text
+assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
+text = run("--unused-folders")
+assert "proof record is missing" in text and inventory(root) == before, text
+approval.unlink()
+with (root / "ahead/1.lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    text = run("--unused-folders")
+    assert "a lease lock is active" in text and "notice failed" not in text, text
+lists = []
+for mode in ("report", "report", "report", "remove"):
+    config = home / "config/build_folders.conf"
+    config.write_text(config.read_text().replace("removal.mode=remove", "removal.mode=" + mode)
+                      .replace("removal.mode=report", "removal.mode=" + mode))
+    if mode == "remove":
+        run("prove", kind.value, *lists)
+    text = run("--unused-folders")
+    assert "report only" in text and inventory(root) == before, text
+    assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
+    assert not list(sweep.rescue_directory().glob("*.json"))
+    listing = Path(next(line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("removal list: ")))
+    lists.append(str(listing))
+    rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+    assert {r.path for r in rows} == {root / p for p in (
+        "ahead", "ahead/1", "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "linted/2", "unknown/late",
+        "unknown/changed")}, (text, rows)
+    assert all(sweep.row_kind(row) is kind for row in rows)
+approval.write_bytes(saved)
+text = run(take=True)
+assert "no longer free" in text, text
+assert "Cargo.lock is not a build folder lock" in text, text
+assert (root / "unknown/Cargo.lock").read_text() == "version = 4"
+assert (root / "unknown/changed.lock").read_text() == "private data"
+assert "keep file" in text and (root / "unknown/late.lock").read_bytes() == b"", text
+assert "worktree is present" in text and (root / "unknown/work").is_dir(), text
+for name, copy in (("work", "package/verify-lint-copy"), ("1", copied), ("2", copied)):
+    assert f"kept '{root / 'linted' / name}': the folder holds a lint copy" in text, text
+    assert (root / "linted" / name / copy).is_dir(), text
+assert sorted(p.name for p in root.iterdir()) == ["busy", "claimed", "exited", "linted", "reused", "unit", "unknown"], text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
+assert git("rev-parse", ref) == tip and git("rev-parse", ref + "^") == first
+assert git("show", ref + ":file") == "second" and git("show", ref + "^:file") == "private"
+message = inbox.read_text()
+assert first + " Keep this commit" in message and tip + " Keep the second commit" in message, message
+branch = next(line for line in message.splitlines() if line.startswith("git -C "))
+subprocess.run(shlex.split(branch), check=True)
+assert git("rev-parse", "refs/heads/ahead-1") == tip
+(home / "worktrees/proof/claimed/work").mkdir(parents=True)
+after = inventory(root)
+text = run("--unused-folders")
+assert inventory(root) == after, text
+os.chdir(home)
+text = run("--unused-folders", "--repo", str(source))
+assert inventory(root) == {p: v for p, v in after.items() if p.parts[0] != "busy"}, text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
+text = run("--unused-folders")
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"], paths["busy"]}, text
+private.chmod(0o700)
+"""
+
+
+SAVED_COMMIT_PROOF = r"""
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+checkout = Path(sys.argv[1])
+sys.path.insert(0, str(checkout))
+from scripts.lib import build_copies
+from scripts.lib.git_test_support import commit_repository
+from scripts.lint import sweep
+from scripts.production import retired_units
+
+home = Path.home()
+root = Path("/build/proof")
+source = home / "rust/proof"
+staff = home / "staff.json"
+data = json.loads(staff.read_text())
+producer, showrunner = data["rows"][0], data["rows"][1]
+showrunner["duties"] = ["build-folder-sweep-alerts"]
+other = dict(id="s00000000031", parent=None, kind="producer", name="other", duties=["kept-branches"])
+data["rows"].append(other)
+staff.write_text(json.dumps(data))
+with (home / "config/producer_map.conf").open("a") as rows:
+    print(f"{showrunner['id']} = {producer['id']}", file=rows)
+records = retired_units.record_folder()
+records.mkdir(parents=True)
+(source / "file").write_text("main")
+commit = commit_repository(source, "Create the source")
+subprocess.run(["git", "-C", source, "update-ref", "refs/remotes/origin/main", commit], check=True)
+tips = {}
+for index, name in enumerate(("one", "two", "lone", "clean")):
+    identity = f"s{index:011d}"
+    record = dict(staff_id=identity, name=name, former_names=[], retired_ns=1)
+    if name in ("one", "two"):
+        record["parent"] = showrunner["id"]
+    (records / (identity + ".json")).write_text(json.dumps(record))
+    with build_copies.take_copy(source, commit, showrunner="proof", unit=name, work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(1)) as copy:
+        if name != "clean":
+            (copy.path / "file").write_text(name)
+            tips[name] = commit_repository(copy.path, "Work of " + name)
+
+(home / "receive.py").write_text('''import json, sys
+from pathlib import Path
+to, text = (sys.argv[sys.argv.index(name) + 1] for name in ("--to", "--text"))
+present = sorted(path.parent.name for path in Path("/build/proof").glob("*/1"))
+with Path.home().joinpath("inbox").open("a") as inbox:
+    print(json.dumps([to, text, present]), file=inbox)
+failing = Path.home() / "failing"
+sys.exit(3 if failing.exists() and failing.read_text() == to else 0)
+''')
+program = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
+sys.exit(sweep.main(["--unused-folders", *sys.argv[2:]]))
+'''
+
+def run(*args):
+    result = subprocess.run([sys.executable, "-c", program, str(checkout), *args], cwd=home, capture_output=True,
+                            text=True, timeout=45)
+    text = result.stdout + result.stderr
+    assert not result.returncode, text
+    inbox = home / "inbox"
+    messages = [json.loads(line) for line in inbox.read_text().splitlines()] if inbox.exists() else []
+    inbox.unlink(missing_ok=True)
+    return text, messages
+
+def copies():
+    return sorted(path.parent.name for path in root.glob("*/1"))
+
+def refs():
+    return subprocess.check_output(["git", "-C", source, "for-each-ref", "refs/rescue"], text=True)
+
+every = ["clean", "lone", "one", "two"]
+text, messages = run("--dry-run")
+assert not messages and not refs() and copies() == every, (text, messages)
+
+mapped, fallback = "staff:" + producer["id"], "staff:" + other["id"]
+(home / "failing").write_text(mapped)
+text, messages = run()
+assert sorted(to for to, _, _ in messages) == sorted((mapped, fallback)), (text, messages)
+assert all(present == every for _, _, present in messages), messages
+assert copies() == ["one", "two"], text
+for name in ("one", "two"):
+    assert f"kept '{root / name / '1'}': the message about its commit {tips[name]} failed" in text, text
+    assert tips[name] in refs()
+alone, = (sent for to, sent, _ in messages if to == fallback)
+assert tips["lone"] + " Work of lone" in alone and "Work of one" not in alone, alone
+
+(home / "failing").unlink()
+text, messages = run()
+(to, sent, present), = messages
+assert to == mapped and present == ["one", "two"], messages
+for name in ("one", "two"):
+    ref = f"refs/rescue/discarded/{name}-1/{tips[name][:12]}"
+    assert f"{root / name / '1'} (unit {name})\n{tips[name]} Work of {name}\nSaved in {source} as {ref}." in sent, sent
+    subprocess.run(shlex.split(next(line for line in sent.splitlines() if line.endswith(ref))), check=True)
+    branch = subprocess.check_output(["git", "-C", source, "rev-parse", f"refs/heads/{name}-1"], text=True)
+    assert branch.strip() == tips[name], branch
+assert not copies() and not list(sweep.rescue_directory().glob("*.json")), text
+text, messages = run()
+assert not messages, messages
+print(sent)
 """
 
 
@@ -445,6 +744,19 @@ assert result.removed > 0, result
             os.utime(sandbox.host_path(path), (old, old))
         self.prove(sandbox, "scripts/lint/tmp_sweep.py", (), manual=(candidate,))
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Bubblewrap")
+    def test_retired_build_sweep_requires_free_names_and_approval(self) -> None:
+        sandbox = self.sandbox()
+        result = sandbox.python("-c", RETIRED_BUILD_PROOF, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Bubblewrap")
+    def test_retired_build_sweep_tells_each_producer_before_it_removes_a_folder(self) -> None:
+        sandbox = self.sandbox()
+        sandbox.write_proof(sweep.RETIRED_BUILD_RULE.record)
+        result = sandbox.python("-c", SAVED_COMMIT_PROOF, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_build_sweep_removes_only_the_reviewed_build_form(self) -> None:
         sandbox = self.sandbox()
         self.prove(sandbox, BUILD, ("--target-dir", str(sandbox.build / "proof/unit/short")))
@@ -486,12 +798,13 @@ assert result.removed > 0, result
                 f"Uid: {os.geteuid()} {os.geteuid()}\nState: S\nThreads: 1\n")
             _ = sandbox.host_path(pid / "environ").write_bytes(b"")
             sandbox.host_path(pid / "cwd").symlink_to(candidate)
+            _ = sandbox.host_path(pid / "comm").write_text("cargo\n")
             busy = run_parent()
             self.assertEqual(busy.returncode, 0, busy.stdout + busy.stderr)
             self.assertIn(f"{str(candidate)!r}", busy.stdout)
-            self.assertIn("pid 42 works in it", busy.stdout)
+            self.assertIn("stays: the program cargo (pid 42) works in this folder", busy.stdout)
             self.assertNotIn("would remove", busy.stdout)
-            self.assertIn("mac total: 0 bytes", busy.stdout)
+            self.assertEqual(busy.stdout.splitlines()[0], "No folders would be removed.")
             shutil.rmtree(sandbox.host_path(pid))
 
         def run_cleanup(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -502,12 +815,17 @@ assert result.removed > 0, result
         preview = run_cleanup()
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertIn(f"{str(candidate)!r}", preview.stdout)
-        self.assertEqual(preview.stdout.count("would remove"), 1, preview.stdout)
+        self.assertEqual(preview.stdout.count("\twould remove:"), 1, preview.stdout)
         for git_work in (worktree, bare.parent):
-            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t[0-9]+\tholds Git work: the owner saves it,")
-        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tcontains a model folder", preview.stdout)
+            with self.subTest(folder=git_work):
+                self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: "
+                                 + "holds Git work; the owner saves it first")
+                self.assertNotIn("the owner saves it, then removes the folder by hand", preview.stdout)
+        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tstays: contains a model folder", preview.stdout)
         self.assert_canaries(sandbox, (payload, *keep))
-        approval = next(line.removeprefix("Digest: ") for line in preview.stdout.splitlines() if line.startswith("Digest: "))
+        command = preview.stdout.splitlines()[-1]
+        self.assertRegex(command, r" --go [0-9a-f]{64}$")
+        approval = command.rsplit(" --go ", 1)[-1]
         refused = run_cleanup("--go", "0" * 64)
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("list digest changed", refused.stderr)

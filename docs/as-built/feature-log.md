@@ -81,7 +81,7 @@ state: live
 summary: A number row shows the live value arriving through its cable.
 tags: [feature-log]
 unit:
-  - organon
+  - <unit name>
 ---
 <behavior>
 
@@ -129,7 +129,7 @@ unit:
 | `lock` | `fcntl.flock` target | `locked()` |
 | `events.jsonl` | one `FeatureLogEvent` per line, append-only | every writing verb |
 | `digest.json` | `DigestCursor {"line": int, "at": str}` | `digest` without `--since` |
-| `proposals/<ROW>.json`, `proposals/<list>/<ROW>.json` | one `FeatureLogProposal` | `propose`, `add`/`supersede --review`, `drop` |
+| `proposals/<ROW>.json`, `proposals/<list>/<ROW>.json`, `proposals/change/<staff id>/L<n>/<merge>.json` | one `FeatureLogProposal` | `propose`, `add`/`supersede --review`, `drop` |
 | `backfill/<project>.jsonl` | the frozen ledger | `inventory.py` |
 | `release/<crate>.json` | `ReviewedReleaseContents {"crate": str, "titles": list[str]}`, on the host that ran the comparison | `changelog --compare --save`; the path comes from `commands/release.md` |
 
@@ -224,14 +224,15 @@ Release refusals, each checked before any write:
 | `add`/`supersede --review ROW` | lands with the saved arguments, the saved `completed` included; prints the write lines, then `[[<title>]]` | `unchanged: [[<note>]]` | refused | `no proposal for <ROW>; run propose first` |
 | `drop --review ROW --verdict TEXT` | becomes dropped | refused | `unchanged: <ROW>` | refused |
 
-A feature-log review ID uses `A<n>` or `C<n>` on hana's list.
-Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`, such as `natedev/C3`.
+A feature-log review ID uses `A<n>`, `C<n>` or `D<n>` on hana's list.
+Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`.
+A change that the List made uses its full name, such as `change/<staff id>/L<n>/<merge>`.
 Each list numbers its rows from 1.
 The qualifier separates equal row numbers in different lists.
-The proposal path is `proposals/<list>/<ROW>.json`.
+The proposal path is `proposals/<list>/<ROW>.json`, or `proposals/<full name>.json` for a change that the List made.
 `propose` refuses a bare row for projects other than hana.
 `add`, `supersede`, and `drop` use the ID that `propose` saved.
-These stored IDs remain valid when the review page or `/next` displays the responsible showrunner, such as `sdlc/C3`.
+These stored IDs remain valid when the reply argument names another showrunner, such as `--row <showrunner>/C3`.
 
 A verb that differs from the proposal's fails and names the right verb. `propose` also requires every `--old` note to exist and be live.
 

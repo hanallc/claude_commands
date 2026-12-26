@@ -104,9 +104,6 @@ sys.exit(workers.finish_prepared_session(Path(sys.argv[3]), tuple(map(Path, sys.
     for run in "${RUNS[@]}"; do
       REMOVE_ARGS+=(--session-dir "${run}")
     done
-    for run in "${RUNS[@]}"; do
-      cleanup "$PY" "${SCRIPT_DIR}/../astra/design_roles.py" unbind-run "${run}"
-    done
     cleanup "$PY" "${SCRIPT_DIR}/remove_workers.py" "${REMOVE_ARGS[@]}"
     cleanup "$PY" "${SCRIPT_DIR}/remove_run_scratch.py" --tracked --owned-workspaces "${RUNS[@]}"
   fi

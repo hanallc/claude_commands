@@ -358,13 +358,16 @@ def _send(run: Path, route: Route, key: str, notice: Notice) -> send.Result:
         separator = "" if body.endswith("\n") else "\n"
         body += f"{separator}{route.worker_name}: the worker conversation ended; this result is final."
     delivery_key = _delivery_key(route, key, notice)
+    stamp = send.read_sender_stamp(notice.sender_native_id)
+    if director.mailbox_owner == staff.MailboxOwner.CARGO_COURIER:
+        # The outbox of the director owns the tries, so this program can end.
+        return send.keep_failed_worker_notice(route.director_id, route.worker_name, body, stamp, delivery_key)
     options = send.parse(session_send.send_arguments(
         "--to", prefix + str(director.current_session), "--from", route.worker_name,
         "--text", body, "--key", delivery_key,
         "--recipient-key", send.staff_queue_key(route.director_id),
         "--repeat-minutes", str(REPEAT_MINUTES), urgent=False,
     ))
-    stamp = send.read_sender_stamp(notice.sender_native_id)
     result = send.send(options._replace(sender_origin=send.ForwardedSender(stamp),
                                         shown_sender=send.ShownSender(route.worker_name)))
     if result.outcome == "failed" and result.detail == send.RELAY_FAILED:
@@ -426,6 +429,11 @@ def _deliver(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
         _deliver_held(path, keys, retry=retry)
 
 
+def _report_retry_error(path: Path, error: BaseException) -> None:
+    reason = error.reason if isinstance(error, send.RecipientResolutionFailed) else str(error)
+    unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {reason}".splitlines()))
+
+
 def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
     status_blocked = False
     for key in keys:
@@ -454,11 +462,11 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                         continue
                     raise ValueError(result.detail)
             _settle(path, key, notice)
-        except (OSError, ValueError, staff.StaffRefused) as error:
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
             if not retry:
                 raise
             status_blocked |= notice.kind == NoticeKind.STATUS
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+            _report_retry_error(path, error)
 
 
 def deliver(run: Path, instance: str, keys: Collection[str]) -> None:
@@ -530,5 +538,5 @@ def retry(run: Path, worker: str = "", *, exclude_instance: str = "",
                             and (not excluded or retry_excluded_diagnostics and notice.kind == NoticeKind.DIAGNOSTIC))
             if pending:
                 _deliver(path, pending, retry=True)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
+            _report_retry_error(path, error)

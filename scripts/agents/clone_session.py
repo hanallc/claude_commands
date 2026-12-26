@@ -8,10 +8,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Literal
-from urllib.parse import quote
 
 from scripts.accounts import accounts
-from scripts.agents import member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
@@ -172,12 +171,9 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
     launched = claude_flags.parse_claude_arguments(source.launch.arguments)
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),
-        launched.plugin_directories, remote_control=True, fork=True)
+        launched.plugin_directories, remote_control=True, fork=True,
+        mode=code_mode.live_mode(None, source.launch.process.environment))
     return [*arguments, "--", prompt]
-
-
-def _clone_record(name: str) -> Path:
-    return pane_record.record_directory() / f".clone-{quote(name.casefold(), safe='')}"
 
 
 def _publish_clone(name: str, native: str, folder: Path, home: Path,
@@ -190,7 +186,7 @@ def _publish_clone(name: str, native: str, folder: Path, home: Path,
 
 
 def _finish_clone(name: str, client: herdr.Herdr, pane: str, row: staff.StaffRow) -> None:
-    _clone_record(name).unlink()
+    producer_creation.clone_path(name).unlink()
     try:
         client.remember_row_tab(row.id, pane)
     except (herdr_types.HerdrFailure, OSError, ValueError) as error:
@@ -207,7 +203,7 @@ def _recover_clone(reference: str, name: str, saved: dict[str, object]) -> int:
             raise ValueError(f"{name}: the saved clone record does not match this request")
     native = staff.native_id(native)
     folder, home = Path(directory), Path(account)
-    path = _clone_record(name)
+    path = producer_creation.clone_path(name)
     with build_folders.hold_checkout_publication(folder), producer_creation.operation(name):
         if producer_creation.read_record(path) != saved or _source_id(reference, staff.initial_snapshot()) != source:
             raise ValueError(f"{name}: the saved fork changed or has a different source")
@@ -276,7 +272,7 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         entry = pane_record.launch(pane, native, clone.cwd, clone.process.environment, clone.arguments, kind=source.kind)
         entry.update(name=name, pid=clone.pid, proc_start=clone.process.started, config_dir=str(home))
         pane_launch.retain_implicit_claude_home(entry, clone.process.environment)
-        path = _clone_record(name)
+        path = producer_creation.clone_path(name)
         try:
             pane_record.write(client.session, entry)
             provenance = source.producer_clone
@@ -320,14 +316,14 @@ class _AdmissionUnconfirmed(RuntimeError):
 def run(reference: str, name: str) -> int:
     staff.validate_name("session", name)
     producer_creation.check_name(name)
-    if saved := producer_creation.read_record(_clone_record(name)):
+    if saved := producer_creation.read_record(producer_creation.clone_path(name)):
         return _recover_clone(reference, name, saved)
     record = staff.initial_snapshot()
     producer_lifecycle.require_free_name(name, record)
     source, client = _source(reference, record)
     checkout = Path(source.launch.cwd).resolve()
     with build_folders.hold_checkout_publication(checkout), producer_creation.operation(name):
-        if _clone_record(name).exists():
+        if producer_creation.clone_path(name).exists():
             raise ValueError(f"{name}: a fork is saved. Run the clone command again.")
         record = staff.initial_snapshot()
         producer_lifecycle.require_free_name(name, record)
@@ -368,6 +364,13 @@ def run(reference: str, name: str) -> int:
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
         if configuration is not None:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
+        if source.kind == "claude":
+            # A clone continues the conversation of its source, so it keeps the mode of its source.
+            mode = code_mode.live_mode(None, source.launch.process.environment)
+            removed = frozenset({code_mode.CODE_MODE_ENV}) if isinstance(mode, staff.NoCodeMode) else frozenset[str]()
+            prepared = replace(prepared, env=code_mode.launch_environment(mode, prepared.env),
+                               unset_environment=prepared.unset_environment | removed)
+            code_mode.ensure_launch(prepared.env)
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
         arguments = _arguments(source, settings, name)

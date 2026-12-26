@@ -288,8 +288,8 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
               session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
                                             turn.cwd, member=owner) as folder):
             start_env = folder.copy()
-            if fresh and session_folder.FOLDER_ENV in start_env:
-                pending = session_folder.PendingWorkerFolder(Path(start_env["TMPDIR"]), conversation.session_id)
+            if fresh and folder.folder is not None:
+                pending = session_folder.PendingWorkerFolder(folder.folder, conversation.session_id)
             for name in ("TMPDIR", session_folder.FOLDER_ENV):
                 if name in start_env:
                     settings[name] = start_env[name]
@@ -385,14 +385,14 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
             agents_log.append(native_id, cast(agents_log.Role, turn.role), None, datetime.now(timezone.utc))
         except Exception as error:
             print("agents_log: " + " ".join(str(error).splitlines()), file=sys.stderr)
-    script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.SEND_SCRIPT)
+    script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.default_send_script(environment))
     result = subprocess.run(session_send.send_argv("--to", f"session:{native_id}", "--from", "launcher",
                              "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER,
                              urgent=False),
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)
-    if not send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
+    if not send_result.received(result.returncode, result.stdout, accept_skipped=True):
         print(f"claude_worker: opening prompt was not delivered: {result.stdout.strip()}", file=sys.stderr)
         raise _LaunchFailed(2)
 

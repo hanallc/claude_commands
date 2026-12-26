@@ -39,7 +39,6 @@ USES_THE_MACHINE_ZONE = {
     "notify/pushover.py": "a log stamp written with its offset",
     "notify/review.py": "a log stamp written with its offset",
     "whoami/agent_notes.py": "reset times written with their offset, and the note's date as the vault's linter writes it",
-    "whoami/codex_pacer.py": "Codex names its session folders by the machine's date",
     "whoami/note_file.py": "reads a reset time stored before the offset was, in the machine's zone",
 }
 SKIPPED_DIRS = {"__pycache__", "fixtures", "tests", "testdata", "node_modules"}

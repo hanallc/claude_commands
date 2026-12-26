@@ -17,11 +17,11 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Literal, overload
+from typing import Literal, NamedTuple, overload
 
 _BRANCH_PREFIX = "ref: refs/heads/"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -335,6 +335,49 @@ def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
     return (registration / target).resolve()
 
 
+def _registered_git_file(registration: Path) -> Path:
+    parent = os.open(registration.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return worktree_back_pointer(registration, parent=parent)
+    finally:
+        os.close(parent)
+
+
+def registration_names(registration: Path, checkout: Path) -> bool:
+    """Check that a worktree registration names the checkout."""
+    try:
+        return _registered_git_file(registration) == (checkout / ".git").resolve()
+    except (OSError, ValueError):
+        return False
+
+
+class MovedCheckout(NamedTuple):
+    """The present folder of a linked checkout, and its registration."""
+    folder: Path
+    registration: Path
+
+
+def moved_checkout(old: Path, new: Path) -> MovedCheckout | None:
+    """Find the linked checkout that is at only one of two paths, also after a stopped move.
+
+    The paths can be equal, or one can be a link. The registration can name a path that is now absent.
+    A relative pointer can still start from the path that the checkout left.
+    """
+    paths = dict.fromkeys((old.resolve(), new.resolve()))
+    present = [folder for folder in paths if folder.exists()]
+    if len(present) != 1:
+        return None
+    folder = present[0]
+    with suppress(FileNotFoundError, GitFilesError):
+        entry = _read_entry(folder / ".git")
+        for registration in (linked_registration_path(path, entry) for path in paths):
+            with suppress(OSError, GitFilesError):
+                registered = _registered_git_file(registration)
+                if registered == (folder / ".git").resolve() or not os.path.lexists(registered):
+                    return MovedCheckout(folder, registration.resolve())
+    return None
+
+
 def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:
     """Read the checkout whose `.git` entry is in this folder, with no search of parent folders."""
     dot_git = toplevel / ".git"
@@ -376,6 +419,76 @@ def head(checkout: Checkout) -> OnBranch | DetachedHead:
     except FileNotFoundError as error:
         raise UnreadableGitFiles(path, f"cannot read: {error}") from error
     return OnBranch(text.removeprefix(_BRANCH_PREFIX)) if text.startswith(_BRANCH_PREFIX) else DetachedHead(text)
+
+
+def _invalid_ref_path(name: str) -> bool:
+    return (name.endswith(".") or ".." in name
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/")))
+
+
+def standard_checkout(folder: Path) -> tuple[Checkout, OnBranch]:
+    """Read a standard checkout. Let Git handle other layouts and report its own errors.
+
+    Malformed global or repository settings can give a value here; the next Git command reports the error.
+    """
+    try:
+        if any(key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_REFERENCE_BACKEND",
+                                             "GIT_CEILING_DIRECTORIES", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_PARAMETERS")):
+            raise GitFilesError("Git environment overrides")
+        if os.environ.get("GIT_CONFIG_COUNT", "0") != "0" and not (
+                os.environ["GIT_CONFIG_COUNT"] == "1" and os.environ.get("GIT_CONFIG_KEY_0") == "maintenance.auto"
+                and "GIT_CONFIG_VALUE_0" in os.environ):
+            raise GitFilesError("Git settings in the environment")
+        start = folder.resolve(strict=True)
+        checkout = locate(start)
+        common = checkout.common_dir
+        entry = checkout.toplevel / ".git"
+        if (common.name != ".git" or entry.is_symlink() or ".git" in start.parts
+                or not (common / "objects").is_dir() or not (common / "refs").is_dir()):
+            raise GitFilesError("nonstandard Git storage")
+        device = checkout.toplevel.stat().st_dev
+        for parent in (start, *start.parents):
+            if parent == checkout.toplevel:
+                break
+            if (parent / "HEAD").is_file() or parent.stat().st_dev != device:
+                raise GitFilesError("Git must discover the repository")
+        if checkout.git_dir == common:
+            if entry != common or not entry.is_dir():
+                raise GitFilesError("separate Git directory")
+        elif (checkout.git_dir.parent != common / "worktrees"
+              or _read_entry(entry).rstrip("\r\n") != f"gitdir: {checkout.git_dir}"
+              or _read_entry(checkout.git_dir / "commondir").rstrip("\r\n") != "../.."):
+            raise GitFilesError("nonstandard worktree registration")
+        if any(path.stat().st_uid != os.geteuid() for path in (entry, checkout.toplevel, checkout.git_dir)):
+            raise GitFilesError("Git must check the repository owner")
+        config = _read_entry(common / "config").lower()
+        config, worktree_config = re.subn(
+            r"(?m)^\s*\[extensions\]\s*\n\s*worktreeconfig[ \t]*=[ \t]*true\s*(?=^\[|\Z)", "", config, count=1)
+        if worktree_config:
+            try:
+                config += "\n" + _read_entry(checkout.git_dir / "config.worktree").lower()
+            except FileNotFoundError:
+                pass
+        if re.search(r"(?m)^\s*(?:\ufeff|\[.*\][ \t]*[^\s#;]|bare\b(?![ \t]*=[ \t]*false[ \t]*$)"
+                     + r"|repositoryformatversion\b(?![ \t]*=[ \t]*[01][ \t]*$)"
+                     + r"|worktree\b|\[extensions|\[include)", config):
+            raise GitFilesError("Git must read the repository settings")
+        text = _read_entry(checkout.git_dir / "HEAD").rstrip()
+        match = re.fullmatch(re.escape(_BRANCH_PREFIX) + r"([A-Za-z0-9_-][A-Za-z0-9_./-]*)", text)
+        if not match or _invalid_ref_path(match[1]):
+            raise GitFilesError("Git must resolve HEAD")
+        branch = OnBranch(match[1])
+        ref = common / "refs/heads" / branch.name
+        if ref.is_symlink():
+            raise GitFilesError("Git must resolve the branch")
+        try:
+            if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\n?", _read_entry(ref)):
+                raise GitFilesError("Git must resolve the branch")
+        except FileNotFoundError:
+            pass
+        return checkout, branch
+    except (OSError, RuntimeError) as error:
+        raise GitFilesError(str(error)) from error
 
 
 def check_internal_head(checkout: Checkout) -> None:
@@ -428,8 +541,7 @@ def _check_symbolic_ref(path: Path, parent: int, inspected: os.stat_result) -> N
         present = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
     except OSError as error:
         raise UnreadableGitFiles(path, f"cannot read symbolic ref: {error}") from error
-    if (not target.startswith("refs/") or target.endswith(".") or ".." in target or "@{" in target
-            or any(not part or part.startswith(".") or part.endswith(".lock") for part in target.split("/"))
+    if (not target.startswith("refs/") or _invalid_ref_path(target) or "@{" in target
             or any(ord(char) <= 32 or ord(char) == 127 or char in "~^:?*[\\" for char in target)):
         raise UnreadableGitFiles(path, "expected a symbolic ref target under refs/")
     if not os.path.samestat(inspected, present) or inspected.st_ctime_ns != present.st_ctime_ns:
@@ -684,6 +796,14 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         files.update(evidence.files)
         unreadable = unreadable or evidence.unreadable
     return stores, files, unreadable
+
+
+def direct_alternates(objects: Path, deadline: float) -> tuple[Path, ...]:
+    """Read the stores that this repository borrows from."""
+    evidence = _read_alternates(objects, deadline, None)
+    if evidence.unreadable:
+        raise ValueError(evidence.unreadable)
+    return evidence.paths
 
 
 def _read_alternates(objects: Path, deadline: float, hold: Callable[[Path], None] | None) -> AlternateEvidence:

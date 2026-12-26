@@ -24,6 +24,7 @@ import unittest
 from typing import cast, override
 from unittest.mock import MagicMock, patch
 
+from scripts.lib.ast_walk import walk_nodes
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_group, process_start
 from scripts.lib.process_supervisor import launch
@@ -161,10 +162,10 @@ def group_signal_findings(path: Path, relative: Path, source: str, tree: ast.Mod
                                    or shell_group_kills(line)):
                 lines.add(number)
     if relative == Path("lib/process_group.py"):
-        allowed = next((node for node in ast.walk(tree if tree is not None else ast.parse(source))
+        allowed = next((node for node in walk_nodes(tree if tree is not None else ast.parse(source))
                         if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
         if allowed is not None:
-            send_line = next((node.lineno for node in ast.walk(allowed)
+            send_line = next((node.lineno for node in walk_nodes(allowed)
                               if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                               and isinstance(node.func.value, ast.Name)
                               and node.func.value.id == "os" and node.func.attr == "killpg"), 0)
@@ -210,6 +211,18 @@ class ProcessGroupTests(PrivateGroupFixture):
             process_group.stop_process_group(child)
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(child.returncode, 0)
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "the test checks the wait status without reaping")
+    def test_stop_accepts_the_macos_error_for_a_group_with_only_its_exited_leader(self) -> None:
+        child = self.private_child()
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(process_group, "send_process_group", side_effect=PermissionError)):
+            with self.assertRaises(PermissionError):
+                process_group.stop_process_group(child)
+            child.kill()
+            process_group.wait_for_group_leader_exit(child, timeout=TEST_HANG_GUARD_SECS)
+            process_group.stop_process_group(child)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
 
     def test_invalid_ids_raise_without_sending_a_signal(self) -> None:
         invalid: tuple[object, ...] = (MagicMock(), True, False, 0, 1, -2, os.getpgrp())

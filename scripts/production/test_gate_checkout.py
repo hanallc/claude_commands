@@ -164,12 +164,14 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
             with (self.subTest(branch=branch),
                   mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
-                  mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
+                  mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep") as submit):
+                old_main = self.git(self.origin, "rev-parse", "main")
                 result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
                 if branch == "main":
-                    submit.assert_called_once_with(checkout)
+                    submit.assert_called_once_with(checkout, output_sweep_request.MergedCommits(
+                        old_main, self.git(checkout, "rev-parse", "HEAD")))
                 else:
                     submit.assert_not_called()
 
@@ -375,7 +377,7 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
         self.assert_not_pushed()
 
-    def test_rollback_restores_the_index_before_a_competing_commit_can_land(self) -> None:
+    def test_rollback_refuses_a_competing_commit_until_the_index_is_in_place(self) -> None:
         hook = self.checkout / ".git/hooks/reference-transaction"
         attempts = self.checkout / ".git/rollback-commit-attempts"
         self.write(hook, f'''#!/bin/sh
@@ -395,13 +397,11 @@ exit 0
         with mock.patch.object(gate, "run_gate_suites", side_effect=GateRefused("fixture suite failure")):
             result = self.run_gate()
 
-        self.assertEqual(attempts.read_text().splitlines(), ["prepared 128", "committed 0"])
-        self.assertEqual(self.git(self.checkout, "ls-tree", "HEAD", "--", "unit.txt"), "",
-                         "The competing commit contains the rejected checkpoint.")
+        # Git's index lock stays held until the rollback puts the baseline index in place (List 5889).
+        self.assertEqual(attempts.read_text().splitlines(), ["prepared 128", "committed 128"])
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git(self.checkout, "ls-files", "--", "unit.txt"), "")
         self.assertFalse((self.checkout / "unit.txt").exists())
-        self.assertEqual(self.git(self.checkout, "log", "-1", "--format=%s"), "concurrent change")
-        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD^"), self.base)
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("merge undone, not pushed", result.stderr)
@@ -470,7 +470,8 @@ gate.run_gate_suites = fail_suites
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(f"fixture stop {when} the ref commit", result.stderr)
                 self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), merged if when == "before" else self.base)
-                self.assertEqual(self.git(checkout, "ls-files", "--", "unit.txt"), "")
+                # The index moves with HEAD (List 5889): before the ref commit it still names the merge.
+                self.assertEqual(self.git(checkout, "ls-files", "--", "unit.txt"), "unit.txt" if when == "before" else "")
                 self.assertFalse((checkout / "unit.txt").exists())
 
                 with mock.patch.dict(os.environ, self.environment, clear=True), \

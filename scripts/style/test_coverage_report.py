@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
@@ -21,17 +22,12 @@ from zoneinfo import ZoneInfo
 
 from scripts.style import coverage_report, style_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner, unit_membership
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @dataclass(frozen=True)
@@ -89,6 +85,7 @@ class CoverageReportTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.repository_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         builder = cls(methodName="runTest")
         builder.repo = cls.repository_seed
@@ -110,6 +107,7 @@ class CoverageReportTests(unittest.TestCase):
             "USER_ZONE": "America/New_York",
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="report")
 
@@ -119,6 +117,7 @@ class CoverageReportTests(unittest.TestCase):
         _ = self.git("config", "user.name", "Coverage report tests")
         _ = self.git("config", "user.email", "coverage@example.invalid")
         _ = self.git("config", "commit.gpgsign", "false")
+        _ = self.git("config", "core.fsync", "none")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
         for crate in ("alpha", "beta"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
@@ -495,10 +494,11 @@ class CoverageReportTests(unittest.TestCase):
                     ledger.ticket_checkpoint(ticket, self.tip)
         output = self.report("--rule", "selected").stdout
         self.assertEqual(set(self.rows(output)), {"selected"})
-        self.assertIn("1 · assigned ·", output)
-        self.assertIn("2 · checkpointed ·", output)
-        self.assertNotIn("3 · queued ·", output)
-        self.assertNotIn("2001", output)
+        tickets = output.partition("Open tickets:\n")[2].partition("\n\n")[0]
+        self.assertCountEqual(
+            [line.split(" · ")[:2] for line in tickets.splitlines()],
+            [["1", "assigned"], ["2", "checkpointed"]],
+        )
 
     def test_crate_filter_limits_cells_and_prints_the_oldest_open_ticket(self) -> None:
         read = self.rule("read")
@@ -507,19 +507,22 @@ class CoverageReportTests(unittest.TestCase):
         for path in self.sources[:2]:
             self.record(read, path)
         with style_ledger.open_ledger(self.repo) as ledger:
-            for identity, unit, crate in (("1", "names", "alpha"), ("2", "sample-style-names", "alpha"), ("2001", "types", "beta")):
-                with mock.patch.object(style_ledger, "_now", return_value=(
-                    "2026-10-01T12:00:00+00:00" if unit == "names" else "2026-10-02T12:00:00+00:00"
-                )):
+            # The oldest ticket belongs to the other crate.
+            for identity, unit, crate, day in (
+                ("1", "names", "alpha", "2026-10-01"),
+                ("2", "sample-style-names", "alpha", "2026-10-02"),
+                ("2001", "types", "beta", "2026-09-30"),
+            ):
+                with mock.patch.object(style_ledger, "_now", return_value=f"{day}T12:00:00+00:00"):
                     path = self.sources[1] if identity == "2" else f"crates/{crate}/src/lib.rs"
                     ledger.ticket_add(identity, ticket_owner_id(unit), "read", "names", "crates/" + crate, [path], [read])
                 ledger.ticket_assign(identity, "main")
         output = self.report("--crate", "crates/alpha").stdout
         row = self.rows(output)["read"]
         self.assertEqual((row.current, row.open, row.done), ("2 (100%)", "0", "yes"))
-        oldest_line = next(line for line in output.splitlines() if "oldest" in line.lower())
-        self.assertIn("1", oldest_line)
-        self.assertNotIn("2001", output)
+        oldest = output.partition("Oldest open ticket: ")[2].partition("\n\n")[0]
+        self.assertEqual(oldest.split(" · ")[:2], ["1", "assigned"])
+        self.assertEqual(len(oldest.splitlines()), 1)
 
     def test_report_counts_coverage_once_and_adds_one_pass_only_for_a_crate(self) -> None:
         read = self.rule("read")
@@ -532,7 +535,7 @@ class CoverageReportTests(unittest.TestCase):
             for crate, passes in (("", 1), ("crates/alpha", 2)):
                 with self.subTest(crate=crate):
                     with (
-                        mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage,
+                        mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage,
                         mock.patch.object(ledger, "status", side_effect=AssertionError("report parsed status text")),
                     ):
                         output = coverage_report.render_report(ledger, crate=crate)

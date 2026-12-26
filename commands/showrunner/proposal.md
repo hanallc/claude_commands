@@ -4,8 +4,9 @@ description: File and manage a production proposal.
 
 # Proposal
 
-A proposal is a hanadocs issue with the `proposal` tag.
-The production document's `Proposals` field names its folder.
+On `source`, the production document names the proposal folder. Each proposal has the `proposal` tag.
+On `moved`, the List item holds the proposal. The original file stays read-only.
+Use the List path or the original file path for `<issue>`.
 Use `/showrunner:proposals` to list open proposals.
 
 Use this command for each field change:
@@ -14,16 +15,10 @@ Use this command for each field change:
 "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/proposal_issue.py" <verb> <issue> …
 ```
 
-The command locks the issue and sets `date_modified`.
-Report command failures.
-Use the proposal number and title when you name a proposal to the user.
-
-| State | Fields | Command |
-| --- | --- | --- |
-| Waiting | `status: open`, `stage: backlog` | File or `unapprove` |
-| In progress | `status: open`, `stage: active` | `approve` or `start` |
-| Built | `status: closed`, `as_built` | `close --as-built <path>` |
-| Declined | `status: closed`, `reason` | `/close_issue` |
+The command locks the proposal. On `moved`, it saves edits under the List lock.
+The List item supplies the state. An approval records the unit and approver without changing the state or queue.
+Use `close --as-built <path>` or `close --reason <words>` to close the item.
+Report failures. Show the List number and title when available.
 
 ## File
 
@@ -32,8 +27,9 @@ File other proposals through `/issue` with the tags `[issue, proposal]`.
 Store the writer's fixed staff id in `proposed_by`.
 Remove `showrunner` and `plan` from proposal frontmatter.
 Keep plan details in the unit configuration.
-Use `number <issue>…` to assign a P number.
-The command reserves numbers across the issues folder and its adjacent archive.
+On `source`, use `number <issue>…` for existing files.
+On `moved`, use `number --draft-file <draft> <issue>` for a new proposal.
+The command gives the List number. It creates no issue file.
 
 Leave ranking fields empty until the user confirms the ranking.
 Put the proposed ranking on one `Proposed ranking:` line in the body.
@@ -57,10 +53,10 @@ A user approval replaces a showrunner approval.
 A showrunner approval preserves a user approval.
 Readers show current staff names.
 
-The Review page's Approve sends this command to the owner showrunner with the user's words.
-The words can change a ranking value.
-The page's Decline stores the declined answer and asks the owner to close the issue with `/close_issue`.
-The page keeps its log in the `review_log` front matter list and its mark in `review_state`.
+On `source`, Review sends the approval command and the user’s words to the showrunner.
+Decline records the answer and requests closure.
+On `moved`, an old Review form saves the button name and the user’s words on the List item.
+An owner change gives no approval.
 
 Use `unapprove <issue> [--dry-run]` from the approving showrunner to remove a showrunner approval.
 Only the user's decline removes a user approval.

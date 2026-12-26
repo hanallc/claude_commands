@@ -5,6 +5,8 @@ from decimal import Decimal
 from enum import StrEnum
 from html import escape
 
+from scripts.review_links import latest_save
+
 
 class SwitchHook(StrEnum):
     """Name the data attribute that a switch action reads."""
@@ -44,7 +46,7 @@ def switch(label: str, *, on: bool, binding: SwitchData | SwitchSubmit, disabled
 
 
 def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, step: Decimal,
-           value: Decimal, live: Decimal, decimals: int, unit: str = "", live_note: str = "") -> str:
+           value: Decimal, live: Decimal, decimals: int, unit: str = "") -> str:
     """Render the choice and the current setting on the same scale.
 
     A unit such as "s" or "days" follows each shown value after a space.
@@ -52,7 +54,7 @@ def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, ste
     identity = escape(identity)
     suffix = f" {unit}" if unit else ""
     chosen = f"{value:.{decimals}f}{suffix}"
-    current = f"{live:.{decimals}f}{suffix}" + (f", {live_note}" if live_note else "")
+    current = f"{live:.{decimals}f}{suffix}"
     fill = _position(value, minimum, maximum)
     mark = _position(live, minimum, maximum)
     return (
@@ -157,20 +159,20 @@ border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%
 '''
 
 REQUEST_SCRIPT = r'''
-async function requestSettingSave(fields,undoText=''){
+async function requestSettingSave(fields){
  const path='/console/tune';
  const tokenResponse=await fetch(path,{cache:'no-store'});
  const {token,reason}=await tokenResponse.json();
  if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
  const request={method:'POST',body:new URLSearchParams({...fields,token})};
- const response=await (undoText ? heldFetch(path,{...request,undoText},null) : fetch(path,request));
+ const response=await (window.heldFetch
+  ? window.heldFetch(path,{...request,allowUndo:false},null)
+  : fetch(path,request));
  return {response,result:await response.json()};
 }
 '''
 
-REQUEST_ASSET = f"<script>{REQUEST_SCRIPT}</script>"
-
-SCRIPT = REQUEST_SCRIPT + r'''
+SCRIPT = latest_save.SCRIPT + REQUEST_SCRIPT + r'''
 const pageSettingControls=(()=>{
  function connectSlider(root){
   const input=root.querySelector('input');
@@ -194,40 +196,36 @@ const pageSettingControls=(()=>{
    get value(){return input.valueAsNumber;},
    get live(){return live;},
    setValue(value){input.valueAsNumber=value;draw();},
-   setLive(value,note=''){
+   setLive(value){
     live=Number(value);
-    now.textContent='Now '+format(live)+(note ? ', '+note : '');
+    now.textContent='Now '+format(live);
     root.style.setProperty('--setting-live',position(live));
    }
   };
  }
 
- function connectGo(root,slider,amount,describe){
+ function connectGo(root,slider,describe){
   const go=root.querySelector('[data-setting-go]');
   const line=root.querySelector('[data-setting-confirm]');
   const summary=root.querySelector('[data-setting-summary]');
   const confirm=root.querySelector('[data-setting-save]');
   const cancel=root.querySelector('[data-setting-cancel]');
   const error=root.querySelector('[data-setting-error]');
-  const currency=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'});
-  let chosen, saving=false;
+  let chosen;
   function close(){
    line.hidden=true;
    go.setAttribute('aria-expanded','false');
   }
   function cancelConfirmation(){
-   if(!saving && !line.hidden){
+   if(!line.hidden){
     const moveFocus=line.contains(document.activeElement);
     close();
     if(moveFocus) go.focus();
    }
   }
   go.addEventListener('click',()=>{
-   // A control with no Amount box gives its own summary sentence.
-   const {newValue,monthlyChange,liveNote,summary:sentence}=describe();
-   chosen={value:slider.input.value,live:slider.live,amount:amount?.value,liveNote};
-   summary.textContent=sentence ?? 'Change from '+slider.format(chosen.live)+' to '+newValue+'. The estimate changes by '+
-    currency.format(monthlyChange)+' a month.';
+   chosen={value:slider.input.value,live:slider.live};
+   summary.textContent=describe();
    error.textContent='';
    line.hidden=false;
    go.setAttribute('aria-expanded','true');
@@ -238,42 +236,40 @@ const pageSettingControls=(()=>{
    if(event.key==='Escape'){event.preventDefault();cancelConfirmation();}
   });
   slider.input.addEventListener('input',cancelConfirmation);
-  amount?.addEventListener('input',cancelConfirmation);
-  confirm.addEventListener('click',async()=>{
-   if(saving || line.hidden) return;
-   if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount?.value){
+  // The Now mark moves at the press of Confirm; a failed save moves it back and shows the failure.
+  const save=pageLatestSave({
+   saved:slider.live,
+   show:value=>slider.setLive(value),
+   send:async value=>{
+    const {response,result}=await requestSettingSave({page:root.dataset.page,key:root.dataset.key,value:String(value)});
+    if(result.replaced) return result;
+    if(result.applied && result.live_value===undefined) return value;
+    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
+    if(!response.ok || result.state!=='saved'){
+     // A refusal can name the live value; the Now mark goes there.
+     if(Number.isFinite(live)) save.saved(live);
+     throw new Error(typeof result.reason==='string' ? result.reason : '');
+    }
+    if(!Number.isFinite(live)) throw new Error('The live value is not available.');
+    root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:live}}));
+    return live;
+   },
+   failed:failure=>{
+    error.textContent=failure instanceof Error && failure.message.trim()
+     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
+   },
+  });
+  confirm.addEventListener('click',()=>{
+   if(line.hidden) return;
+   if(chosen.value!==slider.input.value || chosen.live!==slider.live){
     cancelConfirmation();
     return;
    }
-   saving=true;
-   const controls=[go,confirm,cancel,slider.input,amount].filter(Boolean);
-   const disabled=controls.map(control=>control.disabled);
-   controls.forEach(control=>control.disabled=true);
-   let saved=false;
-   try{
-    const {response,result}=await requestSettingSave({
-     page:root.dataset.page,key:root.dataset.key,value:chosen.value
-    });
-    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
-    if(Number.isFinite(live) && live!==slider.live){
-     slider.setLive(live,live===Number(chosen.value) ? chosen.liveNote : '');
-    }
-    if(!response.ok || result.state!=='saved'){
-     throw new Error(typeof result.reason==='string' ? result.reason : '');
-    }
-    saved=Number.isFinite(live);
-    if(!saved) error.textContent='The live value is not available.';
-   }catch(failure){
-    error.textContent=failure instanceof Error && failure.message.trim()
-     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
-   }finally{
-    saving=false;
-    const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
-    close();
-    controls.forEach((control,index)=>control.disabled=disabled[index]);
-    if(moveFocus) go.focus();
-   }
-   if(saved) root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:slider.live}}));
+   const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
+   close();
+   if(moveFocus) go.focus();
+   error.textContent='';
+   save(Number(chosen.value));
   });
   return {setLabel(label){go.textContent=label;},cancelConfirmation};
  }

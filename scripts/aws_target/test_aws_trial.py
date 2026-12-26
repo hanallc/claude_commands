@@ -32,7 +32,8 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
+from scripts.aws_target.cloud_gate_test_support import fixture_pack
+from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -85,13 +86,46 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 @final
+class HostRevisionTests(unittest.TestCase):
+    def revision(self, output: str, status: int = 0) -> str:
+        command = ['/run/current-system/sw/bin/nixos-version', '--json']
+        result = subprocess.CompletedProcess(command, status, stdout=output)
+        with mock.patch.object(subprocess, 'run', return_value=result) as run:
+            revision = trial.host_nixpkgs_revision()
+        run.assert_called_once_with(command, capture_output=True, text=True)
+        return revision
+
+    def test_running_system_revision(self) -> None:
+        revision = '0123456789abcdef0123456789abcdef01234567'
+        self.assertEqual(self.revision(json.dumps({'nixpkgsRevision': revision})), revision)
+
+    def test_failed_command(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('{"nixpkgsRevision":"unused"}', status=1)
+
+    def test_invalid_json(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('invalid JSON')
+
+    def test_missing_or_empty_revision(self) -> None:
+        for output in ('{}', '{"nixpkgsRevision":""}', '{"nixpkgsRevision":null}'):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                _ = self.revision(output)
+
+    def test_missing_program(self) -> None:
+        with mock.patch.object(subprocess, 'run', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            _ = trial.host_nixpkgs_revision()
+
+
+@final
 class GuestTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
+        # The guest settings use this root for sockets, so the path must be short.
+        root = Path(self.enterContext(short_socket_directory()))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
+        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\nwhole_machine_jobs_per_cpu=1.0\n')
         _ = (root / 'buildlog.conf').write_text(
             '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
@@ -251,7 +285,7 @@ class GuestTests(unittest.TestCase):
             suite = repo / 'scripts' / 'fixture'
             suite.mkdir(parents=True)
             copy_startup(repo)
-            links = {'step': 'size', 'commit': 'fixture-head', 'source': 'https://fixture.invalid/source',
+            links = {'step': 'size', 'commit': 'fixture-head', 'style': 'fixture', 'source': 'https://fixture.invalid/source',
                      'log': 'https://fixture.invalid/log', 'result': 'https://fixture.invalid/result',
                      'module_seconds': 'https://fixture.invalid/module_seconds'}
             _ = (root / 'links.json').write_text(json.dumps({**links, 'module_time_limit_s': module_limit_s}))
@@ -315,6 +349,7 @@ class GuestTests(unittest.TestCase):
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
                            suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
+                self.assertNotIn(str(root / 'style'), os.environ['PATH'].split(os.pathsep))
                 self.assertEqual(machine.module_seconds, timings)
                 # The box suites go under the configured gate root, not the box disk.
                 self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
@@ -376,6 +411,7 @@ class GuestTests(unittest.TestCase):
                 call = ledger.mapping(cast(object, json.loads((root / path.name).read_text())))
                 self.assertEqual(call['args'], [str(suite), path.name])
                 environment = ledger.mapping(call['env'])
+                self.assertIn(str(root / 'style'), str(environment['PATH']).split(os.pathsep))
                 self.assertEqual(environment['HERDR_BIN'], MISSING_HERDR_BIN)
                 for key in ('TEST_TIMES_OUT', 'TMPDIR', 'STAFF_FILE', 'BUILDLOG_DIR', 'BUILDLOG_LIVE_MEMORY_TRIPWIRE'):
                     self.assertIn(key, environment)
@@ -432,8 +468,11 @@ class PairedTrialTests(CostFixture):
         for args in (('init', '-q'), ('config', 'user.name', 'Fixture'), ('config', 'user.email', 'fixture@example.invalid')):
             _ = trial.checked_git(self.repo, *args)
         copy_test_runner(self.repo)
+        _ = fixture_pack(self.state, repo=self.repo)
         for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
-                         'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
+                         'scripts/aws_target/spot_notice.py', 'scripts/aws_target/style_tools.py',
+                         'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/progress_profile.py',
+                         'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
                          'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
@@ -460,6 +499,7 @@ class Sample(unittest.TestCase):
         pathlib.Path('generated').touch()
         with open(os.environ['PAIRED_TRACE'], 'a') as trace:
             trace.write(json.dumps(dict(pid=os.getpid(), cwd=os.getcwd(), home=os.environ['HOME'],
+                                       style=os.environ['PATH'].split(os.pathsep)[0],
                                        temporary=os.environ['TMPDIR'], config=os.environ['CONF_DIR'])) + '\\n')
 ''')
         _ = trial.checked_git(self.repo, 'add', '.')
@@ -626,6 +666,7 @@ class Sample(unittest.TestCase):
             return 0
 
         with (mock.patch.object(trial, 'paired_service', side_effect=service),
+              mock.patch.object(admission_records, 'request_owner', return_value=admission_records.OwnerNotGiven('fixture')),
               mock.patch.object(time, 'time', return_value=1700000000)):
             self.assertEqual(self.invoke_trial(), 0)
         self.assertEqual(self.remote_branches(), branches)
@@ -1132,13 +1173,14 @@ else:
         request['module_time_limit_s'] = guest_deadline_s if limit is None else limit
         links: dict[str, object] = {'production': True, 'step': 'size', 'log': 'log', 'result': 'result',
                                     'instance_type': 'm7a.8xlarge'}
+        links.update(style='changed pack', style_base='base pack')
         if private:
             request.update(source_form=gate_source.SOURCE_FORM, origin_main=self.base,
                            origin_main_tree=gate_source.git(self.repo, 'rev-parse', self.base + '^{tree}'),
                            clone_url='https://github.com/denied')
             gate_source.archive(self.repo, box, (self.base, self.changed))
             archive = box / gate_source.SOURCE_ARCHIVE
-            links.update(commit=request['commit'], tree=request['tree'],
+            links.update(commit=request['commit'], tree=request['tree'], origin=request['origin'],
                          source='package', source_sha256=gate_source.archive_sha256(archive))
             if missing_package:
                 archive.unlink()
@@ -1219,7 +1261,8 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         previous = self.remote_branches()
         cloud_gate.save(self.state / 'gate-deployment.json', {'template': 'fixture',
             'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
-        with (mock.patch.object(trial, 'sweep_trial_branches', side_effect=AssertionError('remote branch sweep')),
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'sweep_trial_branches', side_effect=AssertionError('remote branch sweep')),
               mock.patch.object(trial, 'delete_trial_branches', side_effect=AssertionError('remote branch deletion')),
               mock.patch.object(trial, 'paired_service', return_value=0) as service):
             status = trial.paired_main(['--base', self.base, '--changed', self.changed, '--repo', str(self.repo),
@@ -1232,6 +1275,7 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         request = cloud_gate.read(request_path)
         self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
         self.assertEqual(request['origin_main'], self.base)
+        self.assertEqual(cloud_gate.saved_gate_job(request), StepJob('test-modules', 'tools', modules=1))
         archive = folder / gate_source.SOURCE_ARCHIVE
         self.assertEqual(tuple(folder.rglob('*.pack')), (archive,))
         self.assertEqual(archive.read_bytes()[:4], b'PACK')
@@ -1249,13 +1293,15 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
         arguments = ['--commit', commit, '--cpu-box-type', 'c7a.large', '--cpu-trial-id', 'list2484', '--repo', str(self.repo),
                      '--modules', 'fixture/test_sample.py', 'fixture/test_second.py']
-        with (mock.patch.object(trial, 'paired_service', return_value=0) as service,
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'paired_service', return_value=0) as service,
               mock.patch.object(trial, 'network_git', side_effect=AssertionError('remote Git'))):
             self.assertEqual(trial.main(arguments, self.settings, self.state), 0)
         service.assert_called_once()
         path, = (self.state / 'paired-trials').glob('*/*/request.json')
         request = cloud_gate.read(path)
         self.assertNotIn('task', request)
+        self.assertEqual(cloud_gate.saved_gate_job(request), StepJob('test-modules', 'tools', modules=2))
         self.assertEqual(request['cpu_trial_type'], 'c7a.large')
         self.assertEqual(request['cpu_trial_id'], 'list2484')
         self.assertEqual(request['box_type_pin'], 'c7a.large')
@@ -1263,6 +1309,22 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         self.assertEqual(request['modules'], ['scripts/fixture/test_sample.py', 'scripts/fixture/test_second.py'])
         self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
         self.assertTrue((path.parent / gate_source.SOURCE_ARCHIVE).is_file())
+
+        cargo = [*arguments[:-3], '--nextest', '--workspace']
+        with (mock.patch.object(trial, 'paired_service', return_value=0),
+              mock.patch.object(cargo_box, 'request', return_value={'task': 'cargo'}) as make_request):
+            self.assertEqual(trial.main(cargo, self.settings, self.state), 0)
+            make_request.assert_called_once_with(self.repo, commit, mock.ANY, ['--workspace'], {})
+            cargo_request, = (cloud_gate.read(item) for item in (self.state / 'paired-trials').glob('*/*/request.json')
+                              if item != path)
+            self.assertEqual(cargo_request['cpu_trial_id'], request['cpu_trial_id'])
+            self.assertEqual(cargo_request['cpu_trial_type'], request['cpu_trial_type'])
+            exact = ['--', '--exact', 'my_test']
+            self.assertEqual(trial.main([*cargo, *exact], self.settings, self.state), 0)
+            make_request.assert_called_with(self.repo, commit, mock.ANY, ['--workspace', *exact], {})
+            for mixed in ([*arguments, '--nextest', '--workspace'], [*cargo, '--modules', 'fixture/test_sample.py']):
+                with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                    _ = trial.paired_main(mixed, self.state)
 
     def test_cpu_trial_stops_before_a_launch_that_exceeds_the_total_limit(self) -> None:
         book = ledger.CostLedger(self.state)
@@ -1280,14 +1342,18 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
             finally:
                 connection.close()
 
-        for name, trial_id, expected in (('over-limit', 'list2484', 'abort'),
+        cargo = ledger.GateReservation('cargo-earlier', now, now + 1800, Decimal(0), Decimal('1.80'),
+                                       mode=trial.cpu_trial_scope('list5845'))
+        self.assertIsInstance(book.reserve_gate(self.settings, cargo), ledger.GateReserved)
+        for name, trial_id, expected in (('cargo', 'list5845', 'abort'), ('over-limit', 'list2484', 'abort'),
                                          ('stopped', 'list2484', 'abort'), ('other', 'separate', 'launch')):
             with self.subTest(name=name):
                 cohort = self.state / 'paired-trials' / name
                 path = cohort / name
                 path.mkdir(parents=True)
                 cloud_gate.save(path / 'request.json', {'attempt': name, 'expires': now + 1200,
-                    trial.CPU_TRIAL_TYPE: 'c7a.large', trial.CPU_TRIAL_ID: trial_id})
+                    trial.CPU_TRIAL_TYPE: 'c7a.large', trial.CPU_TRIAL_ID: trial_id,
+                    **({'task': 'cargo'} if name == 'cargo' else {})})
                 errors = StringIO()
                 with (mock.patch.object(trial, 'paired_module', new=module),
                       mock.patch.object(trial, 'sweep_trial_resources'),
@@ -1300,7 +1366,10 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
                 self.assertEqual((path / 'decision').read_text(), expected)
                 rows = book.read_snapshot().gate_reservations
                 self.assertEqual(any(row.attempt == name for row in rows), expected == 'launch')
-                if name == 'over-limit':
+                if name == 'cargo':
+                    self.assertIn('would exceed the $2 CPU trial spend limit', errors.getvalue())
+                    book.resolve_gate('cargo-earlier', ledger.GateAbsent(now))
+                elif name == 'over-limit':
                     self.assertIn('would exceed the $2 CPU trial spend limit', errors.getvalue())
                     book.resolve_gate('earlier', ledger.GateAbsent(now))
                 elif name == 'stopped':
@@ -1408,6 +1477,9 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         self.assertEqual(len({row['temporary'] for row in traces}), 8)
         self.assertEqual(len({row['home'] for row in traces}), 8)
         self.assertEqual(len({row['cwd'] for row in traces}), 2)
+        for row in traces:
+            name = 'style_base' if Path(str(row['cwd'])).name == 'base' else 'style'
+            self.assertEqual(row['style'], str(self.root / 'box' / name))
         self.assertTrue(all(row['tests'] == 1 and row['status'] == 0 for row in runs))
         self.assertTrue(all(isinstance(row['cpu_s'], float) and isinstance(row['peak_mib'], float) for row in runs))
         self.assertTrue((self.root / 'box/measure').exists())
@@ -1579,6 +1651,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             folder.mkdir(parents=True)
             cloud_gate.save(folder / 'request.json', {'attempt': name, 'module': name, 'rounds': 1})
         context = multiprocessing.get_context('fork')
+        cloud_gate.save(cohort / 'second/outcome.json', {'status': 'run word refused', 'reason': 'style import failed'})
         cost_check = context.Event()
         pipe_closed = context.Event()
         received = cohort / 'received'
@@ -1609,6 +1682,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
               redirect_stdout(StringIO()), redirect_stderr(errors)):
             self.assertEqual(trial.coordinate_trial(cohort, self.state, self.settings), 1)
         self.assertIn('second: The module ended before launch', errors.getvalue())
+        self.assertIn('style import failed', errors.getvalue())
         self.assertEqual(received.read_text(), 'abort')
 
     def test_paired_launch_send_failure_aborts_only_workers_still_waiting(self) -> None:

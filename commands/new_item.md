@@ -9,26 +9,42 @@ argument-hint: "<type> <assignee> <description> [extra, such as a time]"
 
 The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py"`. Run it with the sandbox off.
 
-The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
-Keep the same type, assignee, and session for the edit.
-The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.
-A Bug or Enhancement skips the text check and the title limit. The requester's words are its description.
+If you filed an item in error and it is still New, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/investigation.py remove --owner <recipient staff ID> --id I<n>`.
+
+The command keeps nate's words as the description. It skips the title limit and the text check for his words.
+This applies to `--for-nate`, a call without a session, and words that the session identifies as nate's.
+A Bug, Enhancement or Feature skips both checks for every caller.
+For other types, the command checks the session's own words. The default title limit is 200 characters.
+The model can refuse one draft per item. The same refusal includes any title or fixed text findings.
+Keep the same type, assignee and session for the edit.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
+## Type
+
+- Bug: functionality is broken or degraded past the defined limits.
+- Enhancement: an improvement of existing functionality.
+- Proposal: work that is not minor, such as a really new feature. This includes such work that you find while you do a long plan.
+- Investigation: a study. Find out and report.
+- Question: nate or an agent asks it. It needs an answer.
+- Task: work with no mockup. It starts when it is ready and ends with a proof.
+- Feature: an old type that nate can ask for. For a really new feature, an agent files a Proposal.
+
 ## Title
 
-A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
-For the other types, a title states the work to do. Put results and details in the status.
-Use the first line for the title. The default limit is 200 characters.
-For a Scheduled item, use the instruction as the title.
+The List makes a title from the first line with words.
+The title limit is 100 characters for a Question and 120 for other types.
+If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
+If no word fits, the List cuts the first word. The limit includes the ellipsis.
+For a Scheduled item, the List uses the instruction and keeps the full instruction in the run.
+If nate chose a showrunner or a unit as the assignee, that assignee writes a short summary title. If not, the producer writes it. A Bug or Enhancement title starts with "Fix:".
 
 ## Steps
 
 1. With no arguments, run the CLI with no arguments. It shows the usage and exits 5. Show its output as is and stop.
 2. Split the arguments into the type, the assignee, the description and the extra. Keep the requester's words as written.
-   A Bug or Enhancement that nate asks for needs a mockup first. Keep the words "no mockup" if nate uses them.
+   A Bug, Enhancement or Feature that nate asks for needs a mockup first. Keep the words "no mockup" if nate uses them.
    For `scheduled`, put the instruction, `Start`, and optional `Repeat` in the description.
    For other types, put the final time or order in the extra.
 3. Run the CLI with each part as a separate quoted argument.
@@ -42,15 +58,16 @@ For a Scheduled item, use the instruction as the title.
    `/new_item scheduled natedev Check the account predictions. Start Mon Nov 30 09:00. Repeat every 2 weeks on Monday and Thursday.`
 4. On exit 0 for `scheduled`, show the filing receipt and any notice warning. Then stop.
    For other types, send nate the filing receipt. With an extra, add one line that says how you read it. Then do step 8.
-   The Review item is saved if the output says "no List item exists" or "exists without its Review link".
+   The receipt shows the List number or the title.
+   “No List row was filed” means Review saved the item without a List row.
    A second run files a second item. Do not run the CLI again.
 5. Exit 3: the output asks which producer. Nothing is filed. Send nate the output as is and wait for his answer. Save it with his exact words:
    `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/producer_map.py" set <assignee> <producer> --user-words "<nate's answer>"`
    Add `--unit-only` when nate says "<producer> for <unit> only". Send nate the "Saved:" line, then do step 3 again. On a nonzero exit, show nate the error line and stop.
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
-7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words.
+7. If the model refuses your own words, revise them and repeat the command.
    On another exit 1 or 2, show nate the error and stop.
-8. If the result line says "this session", do the work now.
+8. If the result line says "this session", do the work now. Found work is an exception: nate starts it.
    Otherwise, return to the open point in plain words only if nate is present.
    While nate waits, let the List carry the result.
 

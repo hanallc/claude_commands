@@ -30,7 +30,7 @@ from unittest import mock
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
-from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
+from scripts.aws_target import aws_page, cloud_gate, gate_retirement, gate_source, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target import machines
 from scripts.aws_target.test_machines import machine_entries
@@ -41,6 +41,7 @@ from scripts.lint.memory_test_support import write_config_fixture, write_private
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import atomic_file, conf, file_lock, user_zone
 from scripts.mac_test import mac_test
+from scripts.review_links import machines_page
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -710,6 +711,42 @@ class CloudTrailExportTests(CostFixture):
                     self.assertNotIn('--next-token', arguments)
 
 
+class PublicCloneTests(CostFixture):
+    def run_command(self) -> tuple[int, str, str]:
+        argv = ['deploy.py', 'use-public-clone', '--directory', str(self.state)]
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(admin_secrets, 'credentials_file', side_effect=AssertionError('admin credentials')),
+              mock.patch.object(admin_secrets, 'read_hidden', side_effect=AssertionError('passphrase prompt')),
+              mock.patch.object(deploy.Deployment, '_api', side_effect=AssertionError('AWS call')),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            status = deploy.main()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_use_public_clone_without_credentials(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        saved: dict[str, object] = {'deployment_id': 'fixture', 'regions': [{'region': 'us-east-2'}]}
+        cloud_gate.save(path, {**saved, 'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-tool']})
+        self.assertEqual(self.run_command(), (0, 'Gates now use the public clone. The next gate takes the public clone.\n', ''))
+        manifest = remote.read_record(path)
+        self.assertEqual(manifest, saved)
+        self.assertIs(gate_source.deployment_source(manifest), gate_source.PUBLIC_CLONE_SOURCE)
+        with mock.patch.object(cloud_gate, 'save') as save:
+            self.assertEqual(self.run_command(), (0, 'Gates already use the public clone.\n', ''))
+            save.assert_not_called()
+
+    def test_use_public_clone_busy_lock(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'source_tool_paths': ['fixture']})
+        before = path.read_bytes()
+        with account_stack_lock(self.state, shared=True) as access:
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+            self.assertEqual(self.run_command(), (1, '', 'aws_deploy: use-public-clone: Gate launches hold the AWS account lock. Try again in a minute.\n'))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_use_public_clone_missing_deployment(self) -> None:
+        self.assertEqual(self.run_command(), (1, '', 'use-public-clone: no gate deployment\n'))
+
+
 class DeploymentTests(CostFixture):
     now: int = 0
     bundle: Path = Path()
@@ -1191,7 +1228,9 @@ sys.exit(7)
                     self.assertEqual(errors.getvalue(),
                                      f'aws_deploy: {command}: Gate launches hold the AWS account lock. '
                                      + 'Try again in a minute.\n')
-                    self.assertEqual(output.getvalue(), '')
+                    verdict = (f'Deploy failed: {command}: Gate launches hold the AWS account lock. '
+                               + 'Try again in a minute. Exit code 1.\n') if arguments[0] == 'up' else ''
+                    self.assertEqual(output.getvalue(), verdict)
         credentials.assert_not_called()
         api.assert_not_called()
         prompt.assert_not_called()
@@ -1437,9 +1476,17 @@ sys.exit(7)
                      resource_specific_simulation: bool = False,
                      scaler_arn: str = 'arn:aws:iam::fixture-account:user/fixture-scaler',
                      regional_stacks: dict[str, dict[str, str]] | None = None,
-                     cpu_images: bool = False
+                     cpu_images: bool = False, prompt: bool = False
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
+        if prompt:
+            credentials = subject.admin.get()
+
+            def unlock() -> admin_secrets.AdminCredentials:
+                print('Admin passphrase:')
+                return credentials
+
+            _ = self.enterContext(mock.patch.object(subject.admin, 'get', side_effect=unlock))
         self.set_clock(self.now + 1)
         self.configure_gate('machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\n'
             + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
@@ -1507,7 +1554,7 @@ sys.exit(7)
             elif cpu_images and operation == 'describe-images' and '--image-ids' in args:
                 reply = {'Images': [{'ImageId': args[args.index('--image-ids') + 1], 'State': 'available'}]}
             elif operation == 'describe-change-set':
-                reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': {'LogicalResourceId': change}}]}
+                reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': {'LogicalResourceId': change, 'Action': 'Modify'}}]}
             elif operation == 'simulate-principal-policy':
                 self.assertEqual(args[:7], ['aws', '--profile', 'build-admin', '--region', 'us-east-1',
                                             'iam', 'simulate-principal-policy'])
@@ -1545,6 +1592,8 @@ sys.exit(7)
         _ = self.enterContext(mock.patch.object(subject, '_api', return_value=self.gate_admin_api))
         _ = self.enterContext(mock.patch.object(subject, '_stack', return_value=outputs))
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'))
+        _ = self.enterContext(mock.patch.object(gate_source, 'prepare_tools',
+                                               return_value=('/nix/store/' + 'a' * 32 + '-fixture',)))
 
         def scaler(arguments: Sequence[str], *, env: dict[str, str] | None = None,
                    **_options: object) -> subprocess.CompletedProcess[str]:
@@ -1651,6 +1700,340 @@ sys.exit(7)
         _ = self.enterContext(mock.patch.object(deploy, 'read_price_snapshot', return_value=0))
         _ = self.enterContext(mock.patch.object(ledger, '_send_cost_notice', return_value=True))
         return subject, commands
+
+    def gate_command(self, subject: deploy.Deployment, code: int, *, approved: bool = True,
+                     refresh: Callable[[], None] = lambda: None) -> str:
+        argv = ['deploy.py', 'up', '--workload', 'gates']
+        if approved:
+            argv.append('--approve-resources')
+
+        def notice(_args: deploy.DeploymentArguments) -> None:
+            print('Page refresh notice', file=sys.stderr)
+            refresh()
+
+        with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(deploy, '_refresh_image_page', side_effect=notice),
+              redirect_stdout(StringIO()) as output, redirect_stderr(output)):
+            self.assertEqual(deploy.main(), code, output.getvalue())
+        return output.getvalue()
+
+    def test_up_defaults_to_gate_deploy(self) -> None:
+        with (mock.patch.object(sys, 'argv', ['deploy.py', 'up', '--approve-resources']),
+              mock.patch.object(deploy.Deployment, 'gate_up', return_value=True) as gates,
+              mock.patch.object(deploy.Deployment, 'apply', return_value={}) as foundation,
+              mock.patch.object(deploy, '_refresh_image_page'), redirect_stdout(StringIO()) as output):
+            self.assertEqual(deploy.main(), 0)
+        gates.assert_called_once_with(approve_resources=True)
+        foundation.assert_not_called()
+        self.assertEqual(output.getvalue(), 'Deploy passed.\n')
+
+    def test_first_image_refusal_survives_another_read_error(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'regions': [{'region': 'us-east-2', 'cpu_image': 'ami-east'},
+                        {'region': 'us-west-2', 'cpu_image': 'ami-west'}],
+            'cpu_gate_packages': list(cloud_gate.settings().words('packages'))}))
+        with mock.patch.object(deploy, 'cpu_gate_image_available',
+                               side_effect=[False, aws_target.AwsUnavailable('west denied')]):
+            output = self.gate_command(subject, 1)
+        self.assertIn('aws_deploy: west denied', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: us-east-2: no registration: run the image step. '
+                         + 'Run the gate-image step or name the image in --image-removal-list. Exit code 1.')
+
+    def test_missing_image_survives_cleanup_failure(self) -> None:
+        subject, _ = self.gate_fixture()
+        subject.image_removal = teardown.ImageRemovalList(frozenset({'old'}))
+        with mock.patch.object(teardown, 'remove_regional_images', side_effect=aws_target.AwsUnavailable('cleanup failed')):
+            output = self.gate_command(subject, 1)
+        self.assertIn('aws_deploy: cleanup failed', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: us-east-2: no registration: run the image step. Exit code 1.')
+
+    def test_wait_failure_survives_event_timeout(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        assert self.gate_admin_api is not None
+        call = self.gate_admin_api.call
+
+        def fail_wait(operation: str, *args: str, service: str = 'ec2',
+                      timeout_s: float | None = None) -> dict[str, object]:
+            if operation == 'wait' and args[0] == 'stack-update-complete':
+                raise aws_target.AwsUnavailable('stack wait failed')
+            if operation == 'describe-stack-events':
+                raise aws_target.AwsUnavailable('event timeout')
+            return call(operation, *args, service=service, timeout_s=timeout_s)
+
+        with mock.patch.object(self.gate_admin_api, 'call', side_effect=fail_wait):
+            output = self.gate_command(subject, 1)
+        self.assertIn('aws_deploy: event timeout', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: stack wait failed. Exit code 1.')
+
+    def test_execute_failure_and_failed_deletion_do_not_imply_an_unused_change_set(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        assert self.gate_admin_api is not None
+        call = self.gate_admin_api.call
+        failed: list[str] = []
+
+        def lose_reply(operation: str, *args: str, service: str = 'ec2',
+                       timeout_s: float | None = None) -> dict[str, object]:
+            if operation in ('execute-change-set', 'delete-change-set'):
+                failed.append(operation)
+                raise aws_target.AwsUnavailable(operation + ' failed')
+            return call(operation, *args, service=service, timeout_s=timeout_s)
+
+        with mock.patch.object(self.gate_admin_api, 'call', side_effect=lose_reply):
+            output = self.gate_command(subject, 1)
+        self.assertEqual(failed, ['execute-change-set', 'delete-change-set'])
+        self.assertNotIn('an unused change set stays in AWS', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: execute-change-set failed. Exit code 1.')
+
+    def test_gate_reads_retry_settings_before_the_first_probe(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        whole = conf.ConfigRead.whole
+
+        def missing_timeout(values: conf.ConfigRead, key: str) -> int:
+            if key == 'gpu_setup_dry_run_retry_timeout_s':
+                raise ValueError('missing retry timeout')
+            return whole(values, key)
+
+        with mock.patch.object(conf.ConfigRead, 'whole', missing_timeout):
+            output = self.gate_command(subject, 1)
+        self.assertNotIn('gate-setup probe:', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: missing retry timeout. Exit code 1.')
+
+    def test_unused_change_set_warning_preserves_success(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        assert self.gate_admin_api is not None
+        call = self.gate_admin_api.call
+
+        def leave_change(operation: str, *args: str, service: str = 'ec2',
+                      timeout_s: float | None = None) -> dict[str, object]:
+            if operation == 'describe-change-set':
+                return {'Status': 'FAILED', 'StatusReason': 'No changes'}
+            if operation == 'delete-change-set':
+                raise aws_target.AwsUnavailable('delete denied')
+            return call(operation, *args, service=service, timeout_s=timeout_s)
+
+        with mock.patch.object(self.gate_admin_api, 'call', side_effect=leave_change):
+            output = self.gate_command(subject, 0)
+        self.assertIn('cloud-gate: the stack is up to date', output)
+        self.assertEqual(output.count('cloud-gate: an unused change set stays in AWS. It has no effect.'), 1)
+        self.assertEqual(output.splitlines()[-1], 'Deploy passed.')
+
+    def test_prepare_tools_reports_only_failed_nix_calls(self) -> None:
+        path = '/nix/store/' + 'a' * 32 + '-fixture'
+
+        def nix(args: Sequence[str], *, stderr: int | None = None, **_options: object) -> str:
+            operation = args[3]
+            message = operation + ' diagnostic\n'
+            if stderr != subprocess.PIPE:
+                print(message, end='', file=sys.stderr)
+            if operation == failure:
+                raise subprocess.CalledProcessError(1, args, stderr=message if stderr == subprocess.PIPE else None)
+            return json.dumps([path])
+
+        for failure in ('', 'eval', 'path-info'):
+            with (self.subTest(failure=failure), mock.patch.object(subprocess, 'check_output', side_effect=nix),
+                  redirect_stderr(StringIO()) as errors):
+                if failure:
+                    with self.assertRaises(gate_source.GateToolsUnavailable):
+                        _ = gate_source.prepare_tools('a' * 40, ['git'])
+                else:
+                    self.assertEqual(gate_source.prepare_tools('a' * 40, ['git']), (path,))
+                self.assertEqual(errors.getvalue(), failure + ' diagnostic\n' if failure else '')
+
+    def test_gate_usage_verdict_after_parsing(self) -> None:
+        for flags in (['--check'], ['--dry-run'], ['--trial-instance-type', 'fixture'], ['--unknown']):
+            with (self.subTest(flags=flags), mock.patch.object(sys, 'argv', ['deploy.py', 'up', '--workload', 'gates', *flags]),
+                  redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+                with self.assertRaises(SystemExit) as stopped:
+                    _ = deploy.main()
+                self.assertEqual(stopped.exception.code, 2)
+                cause = errors.getvalue().splitlines()[-1].split(': error: ')[1]
+                expected = '' if flags == ['--unknown'] else f'Deploy failed: {cause} Exit code 2.\n'
+                self.assertEqual(output.getvalue(), expected)
+
+    def test_omitted_and_empty_image_lists(self) -> None:
+        path = self.root / 'empty-list'
+        write_text_atomic(path, '')
+        for options in ([], ['--image-removal-list', str(path)]):
+            with (self.subTest(options=options), mock.patch.object(sys, 'argv', ['deploy.py', 'up', '--workload', 'gates', *options]),
+                  mock.patch.object(deploy.Deployment, 'gate_up', return_value=True),
+                  mock.patch.object(deploy, 'Deployment', wraps=deploy.Deployment) as create, redirect_stdout(StringIO())):
+                self.assertEqual(deploy.main(), 0)
+                names = cast(frozenset[str] | None, create.call_args.kwargs['image_removal'])
+                self.assertEqual(names, frozenset() if options else None)
+                self.assertEqual(teardown.ImageRemovalList(names).supplied, bool(options))
+
+    def test_gate_command_two_regions(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True, prompt=True)
+        west = 'us-west-2'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 ' + west)
+        network = deploy.RegionalNetwork(west, 'fixture-vpc', [], 'ami-fixture')
+        stack: dict[str, object] = {'region': west, 'image': 'ami-fixture', 'subnets': []}
+        regions = [{'region': region, 'cpu_image': 'ami-fixture-cpu'} for region in ('us-east-2', west)]
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'regions': regions, 'cpu_gate_packages': list(cloud_gate.settings().words('packages'))}))
+        write_text_atomic(self.state / 'regional-images.json', json.dumps({
+            row['region']: {'region': row['region'], 'cpu_gate': True, 'image': row['cpu_image'],
+                            'release': 'nixos-cpu-gate-fixture'} for row in regions}))
+        with (mock.patch.object(subject, 'regional_network', return_value=network),
+              mock.patch.object(subject, 'regional_gate_stack', return_value=stack),
+              mock.patch.object(teardown, 'saved_image_name', side_effect=AssertionError('Unexpected image name read'))):
+            output = self.gate_command(subject, 0)
+        self.assertNotRegex(output, 'kept|remov|skip|superseded', output)
+        self.assertEqual(re.sub(r'done in \d+ s', 'done in N s', output), """Admin passphrase:
+Gates clone the repository.
+cloud-gate: checking the network and image in 1 regions: expected total is not yet measured
+cloud-gate: us-west-2: checking the network and image (1 of 1)
+cloud-gate: us-west-2: checking the network and image done in N s
+up: updating the stack (can take several minutes)
+cloud-gate: preparing the stack change (about 1 minute)
+cloud-gate: the change updates GateBucket
+cloud-gate: applying the change (several minutes)
+up: updating the stack done in N s
+cloud-gate: updating the gate stack in 1 regions: expected total is not yet measured
+cloud-gate: us-west-2: updating the gate stack (1 of 1)
+cloud-gate: us-west-2: updating the gate stack done in N s
+cloud-gate: the stacks and images are ready
+cloud-gate: Spot prices and quotas read
+gate-setup probe: get-caller-identity: pass (OK)
+gate-setup probe: describe-instances: pass (OK)
+gate-setup probe: describe-instance-type-offerings: pass (OK)
+gate-setup probe: describe-spot-price-history: pass (OK)
+gate-setup probe: get-service-quota: pass (OK)
+gate-setup probe: get-cost-and-usage: pass (OK)
+gate-setup probe: run-instances g4dn.2xlarge: pass (test request, no box started)
+gate-setup probe: run-instances g6.2xlarge: pass (test request, no box started)
+gate-setup probe: terminate-instances: pass (test request, no box ended)
+gate-setup probe: termination us-east-2: pass (permission test, no box ended)
+gate-setup probe: export-credentials: pass (OK)
+gate-setup probe: put-object: pass (OK)
+gate-setup probe: list-objects-v2: pass (OK)
+gate-setup probe: get-object: pass (OK)
+gate-setup probe: put-object inputs: pass (OK)
+gate-setup probe: get-object inputs: pass (OK)
+gate-setup probe: create/abort-multipart-upload: pass (OK)
+CPU gate image: us-east-2: available
+CPU gate image: us-west-2: available
+CPU gate images: 2 of 2 regions
+Page refresh notice
+Gates now use the packed files.
+Deploy passed.
+""")
+
+    def test_gate_command_source(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        pack: dict[str, object] = {'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']}
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def check(output: str, start: str, end: str) -> None:
+            lines = output.splitlines()
+            self.assertEqual([line for line in lines if line.startswith('Gates ')], [start, end])
+            self.assertEqual(lines[-2], end)
+
+        packed = 'Gates use the packed files.'
+        clone = 'Gates clone the repository.'
+        with self.subTest('pack stays'):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 0), packed, 'Gates still use the packed files: the deploy passed.')
+        with self.subTest('setup fails'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 1), packed, 'Gates now clone the repository.')
+        with self.subTest('clone stays'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
+            path.unlink(missing_ok=True)
+            check(self.gate_command(subject, 1), clone, 'Gates still clone the repository: the deploy failed.')
+        with self.subTest('refusal'), mock.patch.object(gate_source, 'prepare_tools',
+                                                       side_effect=gate_source.GateToolsUnavailable('fixture')):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 1), packed, 'Gates still use the packed files: the deploy failed.')
+        for error, code in ((RuntimeError('fixture'), 1), (KeyboardInterrupt(), 130)):
+            with self.subTest(error=error), mock.patch.object(subject, '_fill_prices', side_effect=error):
+                cloud_gate.save(path, pack)
+                check(self.gate_command(subject, code), packed, 'Gates now clone the repository.')
+
+    def test_gate_command_last_save(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        save = cloud_gate.save
+
+        def replace(path: Path, row: dict[str, object]) -> None:
+            save(path, row)
+            if 'source_tool_paths' in row:
+                raise atomic_file.AtomicDurabilityUnconfirmed('folder sync failed')
+
+        with mock.patch.object(cloud_gate, 'save', side_effect=replace):
+            output = self.gate_command(subject, 1)
+        self.assertEqual(output.splitlines()[-2:], ['Gates now use the packed files.',
+                                                   'Deploy failed: folder sync failed. Exit code 1.'])
+
+    def test_gate_command_refresh_interrupt(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        output = self.gate_command(subject, 130, refresh=interrupt)
+        self.assertEqual(output.splitlines()[-3:], ['Page refresh notice', 'Gates now use the packed files.',
+                                                   'Deploy failed: interrupted. Exit code 130.'])
+        self.assertEqual(output.count('Gates now'), 1)
+
+    def test_gate_command_unreadable_end(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def fail() -> None:
+            write_text_atomic(self.state / 'gate-deployment.json', '{')
+            raise RuntimeError('original failure')
+
+        output = self.gate_command(subject, 1, refresh=fail)
+        self.assertIn('Gates clone the repository.', output)
+        self.assertIn('aws_deploy: cannot read the final gate source.', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: original failure. Exit code 1.')
+
+    def test_gate_command_needs_approval(self) -> None:
+        subject = self.deployment()
+        output = self.gate_command(subject, 1, approved=False)
+        self.assertNotIn('Gates ', output)
+        with mock.patch.object(subject.admin, 'get', side_effect=KeyboardInterrupt):
+            stopped = self.gate_command(subject, 130)
+        self.assertEqual(stopped, 'Deploy failed: interrupted. Exit code 130.\n')
+        self.assertEqual(output.splitlines()[-1],
+                         'Deploy failed: the user must pass --approve-resources at their terminal. Exit code 1.')
+
+    def test_gate_command_busy_lock(self) -> None:
+        with account_stack_lock(self.state, shared=True):
+            output = self.gate_command(self.deployment(), 1)
+        self.assertEqual(output.splitlines()[-1],
+                         'Deploy failed: up --workload gates: Gate launches hold the AWS account lock. Try again in a minute. Exit code 1.')
+
+    def test_gate_command_wrong_passphrase(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        with mock.patch.object(subject, '_stack', side_effect=admin_secrets.SecretsRefused('check the passphrase')):
+            output = self.gate_command(subject, 1)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: check the passphrase. Exit code 1.')
+
+    def test_gate_command_aws_failure(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        with mock.patch.object(subject, '_stack', side_effect=aws_target.AwsUnavailable('AWS failed...\nsecret_key=private')):
+            output = self.gate_command(subject, 1)
+        self.assertNotIn('private', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: AWS failed. Exit code 1.')
+
+    def test_gate_command_exception(self) -> None:
+        subject = self.deployment()
+        with mock.patch.object(subject, 'gate_up', side_effect=RuntimeError('unexpected failure')):
+            output = self.gate_command(subject, 1)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: unexpected failure. Exit code 1.')
+
+    def test_gate_command_interrupt(self) -> None:
+        subject = self.deployment()
+        with mock.patch.object(subject, 'gate_up', side_effect=KeyboardInterrupt):
+            output = self.gate_command(subject, 130)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: interrupted. Exit code 130.')
+
+    def test_gate_command_first_failed_check(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True, probe_faults={'describe-instances': 'AccessDenied',
+                                                                    'get-object': 'AccessDenied'})
+        output = self.gate_command(subject, 1)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: describe-instances: fail (AccessDenied). Exit code 1.')
 
     def test_gate_up_reads_prices_at_once_after_the_stack_update(self) -> None:
         subject, _commands = self.gate_fixture()
@@ -2255,11 +2638,48 @@ sys.exit(7)
         self.assertIn('the Spot price read did not run: OSError: fixture lock refusal', output.getvalue())
         self.assertIn('the Spot price read failed', output.getvalue())
 
+    def test_gate_up_selects_the_source_pack_only_after_setup_passes(self) -> None:
+        subject, _commands = self.gate_fixture(cpu_images=True)
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']})
+
+        def setup(*_args: object, **_options: object) -> bool:
+            saved = remote.read_record(path)
+            self.assertEqual(ledger.rows(saved, 'regions')[0]['cpu_image'], 'ami-fixture-cpu')
+            self.assertNotIn('source_tool_paths', saved)
+            return True
+
+        with mock.patch.object(subject, '_probe_gate_gpu', side_effect=setup), redirect_stdout(StringIO()):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertEqual(remote.read_record(path)['source_tool_paths'], ['/nix/store/' + 'a' * 32 + '-fixture'])
+
+    def test_gate_up_keeps_the_new_manifest_without_paths_when_setup_fails(self) -> None:
+        subject, _commands = self.gate_fixture(cpu_images=True, probe_faults={'list-objects-v2': '403'})
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'revision': 'old', 'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']})
+        with redirect_stdout(StringIO()):
+            self.assertFalse(subject.gate_up(approve_resources=True))
+        saved = remote.read_record(path)
+        self.assertEqual(saved['revision'], 'fixture-revision')
+        self.assertEqual(ledger.rows(saved, 'regions')[0]['cpu_image'], 'ami-fixture-cpu')
+        self.assertNotIn('source_tool_paths', saved)
+
+    def test_gate_up_keeps_the_previous_manifest_when_tool_preparation_refuses(self) -> None:
+        subject, commands = self.gate_fixture()
+        path = self.state / 'gate-deployment.json'
+        write_text_atomic(path, json.dumps({'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']}, indent=2))
+        before = path.read_bytes()
+        with (mock.patch.object(gate_source, 'prepare_tools', side_effect=gate_source.GateToolsUnavailable('fixture')),
+              self.assertRaises(gate_source.GateToolsUnavailable), redirect_stdout(StringIO())):
+            _ = subject.gate_up(approve_resources=True)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(commands, [])
+
     def test_gate_up_records_regional_stack_after_home_stack(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
-            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture'],
+            'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous'],
         }))
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
@@ -2284,6 +2704,8 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
+        cast(mock.Mock, gate_source.prepare_tools).assert_called_once_with(
+            'fixture-revision', list(cloud_gate.settings().words('packages')))
         self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
@@ -2325,7 +2747,7 @@ sys.exit(7)
         regions = ledger.rows(remote.read_record(self.state / 'gate-deployment.json'), 'regions')
         self.assertEqual([row['version'] for row in regions[1:]], ['2', '2'])
         for region in stacks:
-            self.assertEqual(output.getvalue().count(f'cloud-gate: {region}: gate stack unchanged; skipped'), 1)
+            self.assertEqual(output.getvalue().count(f'cloud-gate: {region}: gate stack is up to date'), 1)
             self.assertRegex(output.getvalue(), rf'cloud-gate: {region}: updating the gate stack done in \d+ s')
         timings = ledger.mapping(remote.read_record(self.state / 'gate-region-times.json')['seconds'])
         self.assertEqual(set(ledger.mapping(timings['stack'])), set(stacks))
@@ -2445,7 +2867,7 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 ' + ' '.join(regions))
         clock = [0.0]
         path = self.state / 'gate-region-times.json'
-        network_action = 'preparing the network and image'
+        network_action = 'checking the network and image'
         stack_action = 'updating the gate stack'
         network_seconds = (2, 4)
         stack_seconds = (160, 170)
@@ -2551,6 +2973,7 @@ sys.exit(7)
         def stack(_api: aws_target.AwsCli, _settings: aws_config.DeploymentSettings, _home: dict[str, str],
                   _parameters: dict[str, str], given: deploy.RegionalNetwork,
                   _digests: deploy.RegionalStackDigests) -> dict[str, object]:
+            self.assertNotIn('source_tool_paths', remote.read_record(self.state / 'gate-deployment.json'))
             if given.region == 'eu-north-1':
                 raise aws_target.AwsUnavailable('fixture regional failure')
             return {'region': given.region}
@@ -2562,6 +2985,7 @@ sys.exit(7)
         self.assertEqual(set(ledger.mapping(saved['network'])), {'us-west-2', 'eu-north-1'})
         self.assertEqual(set(ledger.mapping(saved['stack'])), {'us-west-2'})
         manifest = remote.read_record(self.state / 'gate-deployment.json')
+        self.assertNotIn('source_tool_paths', manifest)
         self.assertEqual([row['region'] for row in ledger.rows(manifest, 'regions')], ['us-east-2', 'us-west-2'])
 
     def test_prices_lists_all_region_type_zone_combinations_without_ids(self) -> None:
@@ -3999,7 +4423,7 @@ sys.exit(7)
         with (redirect_stdout(StringIO()) as output,
               self.assertRaisesRegex(deploy.DeploymentRefused, 'no registration.*gate-image.*--image-removal-list')):
             _ = subject.gate_up(approve_resources=True)
-        self.assertIn('kept: nixos-cpu-gate-old in us-east-2: not in the image removal list', output.getvalue())
+        self.assertNotIn('kept:', output.getvalue())
         self.assertEqual(output.getvalue().splitlines()[-2:], [
             'CPU gate image: us-east-2: none (no registration: run the image step)',
             'CPU gate images: 0 of 1 regions'])
@@ -4018,7 +4442,7 @@ sys.exit(7)
         with (redirect_stdout(StringIO()) as output,
               self.assertRaisesRegex(deploy.DeploymentRefused, west + ': no registration.*--image-removal-list')):
             _ = subject.gate_up(approve_resources=True)
-        self.assertIn(f'kept: nixos-cpu-gate-pending in {west}: not in the image removal list', output.getvalue())
+        self.assertNotIn('kept:', output.getvalue())
         self.assertEqual(images.read_bytes(), before)
         self.assertFalse((self.state / 'gate-deployment.json').exists())
         self.assertEqual(commands, [])
@@ -4040,7 +4464,7 @@ sys.exit(7)
                         'tools': {'revision': 'f' * 40, 'packages': ['old-packages']}}))
                 with self.assertRaisesRegex(deploy.DeploymentRefused, reason + '.*gate-image.*--image-removal-list'):
                     _ = subject.gate_up(approve_resources=True)
-                self.assertIn('kept: nixos-cpu-gate-old in us-east-2: not in the image removal list', output.getvalue())
+                self.assertNotIn('kept:', output.getvalue())
         self.assertEqual(len(commands), before)
         self.assertEqual(remote.read_record(manifest), manifest_data)
 
@@ -4059,13 +4483,16 @@ sys.exit(7)
               mock.patch.object(subject, '_probe_gate_gpu', return_value=True),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(deploy.main(), 1)
-        self.assertEqual(output.getvalue().splitlines()[-3:], [
+        self.assertEqual(output.getvalue().splitlines()[-1],
+                         'Deploy failed: us-west-2: no registration: run the image step. Exit code 1.')
+        self.assertEqual(output.getvalue().splitlines()[-5:-1], [
             f'CPU gate image: {east}: available',
             f'CPU gate image: {west}: none (no registration: run the image step)',
             'CPU gate images: 1 of 2 regions',
+            'Gates still clone the repository: the deploy failed.',
         ])
-        self.assertNotIn('cloud-gate: deployed', output.getvalue())
-        self.assertIn(f'kept: nixos-cpu-gate-fixture in {east}: not in the image removal list', output.getvalue())
+        self.assertNotIn('cloud-gate: the stacks and images are ready', output.getvalue())
+        self.assertNotIn('kept:', output.getvalue())
         self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
 
     def test_gate_up_keeps_the_cpu_image_that_a_region_uses(self) -> None:
@@ -4178,7 +4605,9 @@ sys.exit(7)
                 self.assertEqual(commands, ['describe-stacks', 'create-change-set', 'wait', 'describe-change-set',
                                             'execute-change-set', 'wait'])
                 self.assertEqual(parameters['GateInstanceTypes'], ','.join(installed))
-                self.assertEqual(remote.read_record(manifest), {**saved, 'instance_types': installed})
+                updated = remote.read_record(manifest)
+                self.assertNotIn('source_tool_paths', updated)
+                self.assertEqual(updated, {**saved, 'instance_types': installed})
         policy_change['LogicalResourceId'] = 'GateLaunchTemplate'
         commands.clear()
         with self.assertRaisesRegex(deploy.DeploymentRefused, 'must only modify GateScalerPolicy'):
@@ -4212,14 +4641,39 @@ sys.exit(7)
     def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\ntest_machines=g6.2xlarge gpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4')
-        self.assertFalse(subject.gate_up(approve_resources=True))
-        arguments = next(args for args in commands if 'create-change-set' in args)
-        parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
-        applied = next(row['ParameterValue'] for row in parameters if row['ParameterKey'] == 'GateGpuInstanceTypes')
-        expected = ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']
-        self.assertEqual(applied, ','.join(expected))
-        self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['gpu_instance_types'], expected)
+            'regions=us-east-2\n'
+            + 'machines=m7a.8xlarge cpu 32, g4dn.4xlarge gpu 16, c7a.2xlarge cpu 8 off, '
+            + 'c7a.4xlarge cpu 16, g6.xlarge gpu 4 off\n'
+            + 'test_machines=g6.2xlarge gpu 8, m7a.2xlarge cpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4, '
+            + 'm7a.xlarge cpu 4 off, g6.4xlarge gpu 16 off')
+        standard, gpu = machines.DeploymentGrant.STANDARD, machines.DeploymentGrant.GPU
+        changed = {
+            standard: machines.MachineSelection('cpu', frozenset(('test_machines',))),
+            gpu: machines.MachineSelection('gpu', frozenset(('machines',))),
+        }
+        for selectors, cpus, gpus in (
+            (machines.GRANT_SELECTIONS, ['m7a.8xlarge', 'c7a.2xlarge', 'c7a.4xlarge', 'm7a.2xlarge', 'm7a.xlarge'],
+             ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge', 'g6.4xlarge']),
+            (changed, ['m7a.2xlarge', 'm7a.xlarge'], ['g4dn.4xlarge', 'g6.xlarge']),
+        ):
+            with self.subTest(selectors=selectors), mock.patch.dict(machines.GRANT_SELECTIONS, selectors):
+                commands.clear()
+                self.assertFalse(subject.gate_up(approve_resources=True))
+                arguments = next(args for args in commands if 'create-change-set' in args)
+                raw = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
+                parameters = {ledger.text(row, 'ParameterKey'): row['ParameterValue']
+                              for row in ledger.rows({'rows': raw}, 'rows') if 'ParameterValue' in row}
+                manifest = remote.read_record(self.state / 'gate-deployment.json')
+                for field, parameter, expected in (
+                    (standard, 'GateInstanceTypes', cpus), (gpu, 'GateGpuInstanceTypes', gpus),
+                ):
+                    self.assertEqual(parameters[parameter], ','.join(expected))
+                    self.assertEqual(manifest[field], expected)
+                grants = machines_page.assigned_grants(self.state)
+                for key, rows in machines_page.read_machine_lists().items():
+                    for row in rows:
+                        with self.subTest(list_name=key, type=row.name):
+                            self.assertEqual(machines_page.has_grant(grants, key, row), row.name in (*cpus, *gpus))
 
     def test_interrupted_gate_setup_removes_the_previous_pass_before_regional_preparation(self) -> None:
         subject, _commands = self.gate_fixture()
@@ -4251,14 +4705,14 @@ sys.exit(7)
         self.assertEqual(reports, [
             'get-caller-identity: pass (OK)', 'describe-instances: pass (OK)', 'describe-instance-type-offerings: pass (OK)',
             'describe-spot-price-history: pass (OK)', 'get-service-quota: pass (OK)', 'get-cost-and-usage: pass (OK)',
-            'run-instances g4dn.2xlarge: pass (DryRunOperation)', 'run-instances g6.2xlarge: pass (DryRunOperation)',
-            'terminate-instances: pass (DryRunOperation)', 'termination us-east-2: pass (IAM simulation)',
+            'run-instances g4dn.2xlarge: pass (test request, no box started)', 'run-instances g6.2xlarge: pass (test request, no box started)',
+            'terminate-instances: pass (test request, no box ended)', 'termination us-east-2: pass (permission test, no box ended)',
             'export-credentials: pass (OK)', 'put-object: pass (OK)',
             'list-objects-v2: pass (OK)', 'get-object: pass (OK)', 'put-object inputs: pass (OK)',
             'get-object inputs: pass (OK)',
             'create/abort-multipart-upload: pass (OK)',
         ])
-        self.assertLess(output.getvalue().index('cloud-gate: deployed'), output.getvalue().index('gate-setup probe: '))
+        self.assertLess(output.getvalue().index('cloud-gate: the stacks and images are ready'), output.getvalue().index('gate-setup probe: '))
         saved = remote.read_record(self.state / 'gate-deployment.json')
         recorded = gate_probe.read_record(self.state)
         assert isinstance(recorded, gate_probe.GateProbeRecord)
@@ -4322,7 +4776,7 @@ sys.exit(7)
         _ = path.write_text('previous record')
         path.chmod(0o644)
         output = self.failed_gpu_probe_output('run-instances g4dn.2xlarge', 'UnauthorizedOperation')
-        self.assertIn('gate-setup probe: run-instances g6.2xlarge: pass (DryRunOperation)', output)
+        self.assertIn('gate-setup probe: run-instances g6.2xlarge: pass (test request, no box started)', output)
         self.assertIn('gate-setup probe: get-object: pass (OK)', output)
         recorded = gate_probe.read_record(self.state)
         assert isinstance(recorded, gate_probe.GateProbeRecord)
@@ -4503,7 +4957,8 @@ sys.exit(7)
         with mock.patch.object(time, 'monotonic', side_effect=lambda: clock), redirect_stdout(StringIO()) as output:
             self.assertEqual(subject.gate_up(approve_resources=True), success)
         self.assertEqual(waits, expected_waits)
-        self.assertEqual(output.getvalue().count(f'{operation}: UnauthorizedOperation. Retry in 2 s.'), len(waits))
+        retry = f'{operation}: AWS does not allow it yet. A new permission can need a minute. Next try in 2 s.'
+        self.assertEqual(output.getvalue().count(retry), len(waits))
         launches = self.gpu_probe_launches(commands)
         self.assertEqual(sum(launch['InstanceType'] == 'g4dn.2xlarge' for launch in launches), len(waits) + 1)
 
@@ -4592,7 +5047,7 @@ sys.exit(7)
             self.assertEqual(subject.gate_up(approve_resources=True), success)
         self.assertEqual(sum('simulate-principal-policy' in args for args in commands), 1)
         self.assertFalse(any('terminate-instances' in args for args in commands))
-        report = ('termination us-east-2: pass (IAM simulation)' if success
+        report = ('termination us-east-2: pass (permission test, no box ended)' if success
                   else 'termination us-east-2: fail (TerminationGrantDenied)')
         self.assertIn('gate-setup probe: ' + report, output.getvalue())
 
@@ -4619,8 +5074,8 @@ sys.exit(7)
                        for i, args in enumerate(commands) if 'simulate-principal-policy' in args]
         self.assertEqual([region for _, region in simulations], ['us-east-2', 'us-west-2'])
         self.assertTrue(all(i > identity for i, _ in simulations))
-        self.assertIn('terminate-instances: pass (DryRunOperation)', output.getvalue())
-        self.assertIn('termination us-east-2: pass (IAM simulation)', output.getvalue())
+        self.assertIn('terminate-instances: pass (test request, no box ended)', output.getvalue())
+        self.assertIn('termination us-east-2: pass (permission test, no box ended)', output.getvalue())
         self.assertIn('termination us-west-2: fail (TerminationGrantDenied)', output.getvalue())
 
     def test_gpu_trial_command_requires_approval_and_checks_credentials(self) -> None:
@@ -5201,7 +5656,7 @@ else: raise AssertionError(args)
         return devices
 
 
-    def down_output(self, image_removal: frozenset[str] = teardown.NO_IMAGE_REMOVAL) -> tuple[bool, str]:
+    def down_output(self, image_removal: frozenset[str] | None = None) -> tuple[bool, str]:
         output = StringIO()
         with redirect_stdout(output):
             subject = self.deployment()

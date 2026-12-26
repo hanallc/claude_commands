@@ -34,12 +34,6 @@ from scripts.statusline.rebuild_row import write_status_cache as write_cache
 # Match the format tag in assignment.py.
 REVIEW_CACHE_FORMAT = "review-cache=2"
 
-try:
-    from scripts.review_links import for_you
-except Exception:
-    for_you = None
-
-
 def cache_path(name: str) -> Path:
     return showrunner_footer.state_root() / "counts" / name
 
@@ -159,9 +153,6 @@ def write_unit(identity: str) -> Path:
 
 
 def main(argv: list[str]) -> int:
-    if argv in (["--for-you"], ["--for-you-console"]):
-        print(for_you.action_count(argv[0]) if for_you is not None else "unavailable")
-        return 0
     if len(argv) == 2 and argv[0] == "--unit":
         _ = write_unit(argv[1])
         return 0

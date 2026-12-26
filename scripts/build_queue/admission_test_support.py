@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from scripts.build_queue import admission_state
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
@@ -41,7 +42,7 @@ from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import (
     admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
-from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue import admission_protocol as wire, approved_moves
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
@@ -51,7 +52,7 @@ from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
@@ -59,6 +60,7 @@ GIB = records.GIB
 READING_ALERT_HOLDER = duty_alert.Recipient(staff.StaffId(str(uuid.UUID(int=303))))
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
+WORDS_APPROVAL = approved_moves.WordsApproval()
 FIXTURE_POLICY = admission_policy_fixture()
 # run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
 # wakes it for a test thread. This cap only bounds an idle turn.
@@ -155,6 +157,8 @@ class ObservedAdmissionServer(service.AdmissionServer):
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
+        # A test that reads the state files sees the last pass. A test of the write interval turns this off.
+        self.writes_files_each_pass: bool = True
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
                          member_row=member_row, member_producer=member_producer,
@@ -165,6 +169,10 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _snapshot_interval(self) -> float:
+        return 0.0 if self.writes_files_each_pass else super()._snapshot_interval()
 
     @staticmethod
     def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:
@@ -184,10 +192,11 @@ class ObservedAdmissionServer(service.AdmissionServer):
         return None
 
     @override
-    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+    def _machine_pin(self, request: wire.MachinePinRequest, connection: service.Connection | service.NoConnection
+                     ) -> wire.MachinePin:
         """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
         pin = self._fixture_pin(connection)
-        return pin if pin is not None else super()._machine_pin(connection)
+        return pin if pin is not None else super()._machine_pin(request, connection)
 
     @override
     def _machine_rule(self, request: wire.Request, connection: service.Connection | service.NoConnection
@@ -209,7 +218,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def wake_loop(self) -> None:
         with self.wake_lock:
             if not self.closed:
-                os.eventfd_write(self.priority_events, 1)
+                os.eventfd_write(self.alert_events, 1)
 
     @override
     def _source_paths(self) -> set[Path]:
@@ -222,9 +231,9 @@ class ObservedAdmissionServer(service.AdmissionServer):
         return paths
 
     @override
-    def persist(self) -> None:
+    def persist(self, *, before_reload: bool = False) -> None:
         self.check_access("persist")
-        super().persist()
+        super().persist(before_reload=before_reload)
 
     @override
     def run_pass(self) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
@@ -521,10 +530,14 @@ def _fixture_alert_recipient(duty: staff.Duty, record: staff.StaffSnapshot | Non
 def fixture_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
     """The test's own candidates; a pin to a machine outside them reads the configuration, as the queue does (L2602 part a).
 
-    No caller names a machine, so a step that a producer pinned to hana-gpu sends no hana-gpu candidate.
+    No caller names a machine, so a step that a producer pinned to hana-gpu sends no pinned hana-gpu candidate.
+    A routed Hana step sends its routed hana-gpu reading (List 132), so a pin to a pinned-only machine reads the configuration.
     """
+    from scripts.build_targets import target_config
+
     candidates = request.constraints.candidates
-    if not pin or any(candidate.destination.target == pin for candidate in candidates):
+    if not pin or (any(candidate.destination.target == pin for candidate in candidates)
+                   and pin not in target_config.pinned_target_names(target_config.read_registry())):
         return candidates
     return service._configured_candidates(request, pin)  # pyright: ignore[reportPrivateUsage]
 
@@ -540,6 +553,8 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            # The fixture state is temporary, so a sync to disk only costs time; a test that checks a sync patches over it.
+            _ = self.enter_context(fsync_skipped())
             _ = self.enter_context(mock.patch.object(duty_alert, "recipient", side_effect=_fixture_alert_recipient))
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
@@ -586,7 +601,7 @@ class AdmissionFixture(ExitStack):
             _ = os.environ.pop("BUILD_TARGETS_STATE_DIR", None)
             (self.root / ".local/state").mkdir(parents=True, exist_ok=True)
             # Use private settings for socket allocation. AF_UNIX limits the path length.
-            self.socket_dir: Path = Path(self.enter_context(short_socket_directory()))
+            self.socket_dir: Path = Path(self.enter_context(shared_socket_directory()))
             self.socket_path: Path = self.socket_dir / "admission.sock"
             os.environ["ADMISSION_SOCKET"] = str(self.socket_path)
             if not (self.root / "build_admission.conf").exists():
@@ -865,6 +880,19 @@ class AdmissionFixture(ExitStack):
                     self.server.run_once(float("inf"))
             with peer.makefile("rb") as stream:
                 return [wire.parse_reply(stream.readline())]
+
+    def approve_move(self, pid: int, *, words: str = "nate: move it first", actor: str = "user",
+                     agent: str = "", approval: approved_moves.WordsApproval | approved_moves.GrantApproval
+                     = WORDS_APPROVAL, unit: str = "", to_place: int = 1) -> approved_moves.MoveProgress:
+        """Record an approved move of the waiting run of this pid, then run one pass (List 408)."""
+        with self.loop_turn():
+            key = next(waiting.row.get("move_id", "") for waiting in self.server.waiters.values()
+                       if waiting.row["pid"] == pid)
+            approved_moves.save_action(self.state_dir, approved_moves.PersonAction(
+                f"move-{pid}-{uuid.uuid4().hex[:8]}", approved_moves.MoveRun(key, 0, approval, to_place),
+                unit, actor, agent, self.clock.now(), words))
+            _ = self.run_pass()
+            return self.server.moves
 
     def occupy_host(self) -> wire.Admitted:
         """Keep one measured run active without another memory keep-aside.
@@ -1328,7 +1356,7 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
             else:
                 holder = placement.ResourceHolderSession(blocking.key)
     else:
-        block = mac_test.blocking_claim_block(paths, key.session)
+        block = mac_test.blocking_claim_block(paths, key.session, fixture.server.owner_lineage(key.local_hold_owner))
         if not isinstance(block, mac_test.NoMacBlock):
             eligibility = placement.TemporaryExclusion("blocked")
         scope = claim_state.target_claim_scope(paths, key.repository) if claims else None

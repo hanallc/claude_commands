@@ -102,6 +102,14 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and schema.__name__ == "MachinePermission" and record.get("older") == []):
         # A permission with no run in line at its grant keeps the state format from before L2602 part b.
         del record["older"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("pinned") == {"kind": "NoRun"}):
+        # A permission that pinned no waiting run keeps the state format from before the pinned field.
+        del record["pinned"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("without_place") == []):
+        # A permission that applies to each run keeps the state format from before List 6427.
+        del record["without_place"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:
@@ -128,6 +136,9 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and "asked" in record):
         # No caller names a machine; an older record's asked field has no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key != "asked"}
+    if writing and schema.__name__ == "MergeTestRun" and record.get("first") == {"kind": "NotMergeFirst"}:
+        # A merge test with no Merge first order keeps the wire shape of the readers from before List 408.
+        del record["first"]
     # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
     if writing and record.get("facts") == []:
         del record["facts"]
@@ -139,6 +150,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if not writing and schema.__name__ == "ServiceState":
         # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
+        # An older state holds one off-switch reading, of the M2 (List 2782).
+        older = record.pop("mac_off_reading", None)
+        if isinstance(older, dict) and cast(dict[str, object], older).get("kind") == "MacOffReading":
+            _ = record.setdefault("mac_off_readings", {"mac": cast(dict[str, object], older)})
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}
@@ -160,10 +175,18 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             del record["permission"]
         if record.get("report") == {"kind": "NoTerminalReport"}:
             del record["report"]
+    if writing and schema.__name__ in ("QueueRead", "CloudQueueRead"):
+        ranked = cast(list[list[object]], record["ordered"])
+        record["ordered"] = [[path, legacy_ranked_waiter(cast(dict[str, object], row))] for path, row in ranked]
     if schema.__module__ == "scripts.build_queue.admission_records":
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
+        elif writing and schema.__name__ == "HeadExplanation":
+            # Pinned clients require this field after List 408 removes priority.
+            record["has_priority"] = False
+        elif writing and schema.__name__ == "QueueExplanation":
+            record["ordered"] = [legacy_ranked_waiter(row) for row in cast(list[dict[str, object]], record["ordered"])]
         elif writing and schema.__name__ == "MemoryRoom":
             # Pinned clients require the cap field with the value that they read before the display owned the cap.
             # Remove when no pinned client of the older form is left.
@@ -230,6 +253,11 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         elif "running_with_remote" in record:
             return {**record, "running": record["running_with_remote"]}
     return record
+
+
+def legacy_ranked_waiter(row: dict[str, object]) -> dict[str, object]:
+    """Supply the normal order tag that pinned readers require."""
+    return {**row, "order": {"kind": "NormalOrder"}}
 
 
 def pinned_client_cap(room: dict[str, object]) -> object:
@@ -430,8 +458,9 @@ CARGO_FOLDER_SUFFIX = "_cargo_folder"
 BUILD_SPACE_SUFFIX = "_build_space"
 RUN_LIMIT_SUFFIX = "_run_limit"
 MACHINE_CHOICE_SUFFIX = "_machine_choice"
+EXCLUDED_TARGETS_SUFFIX = "_excluded_targets"
 LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
-                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
+                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX, EXCLUDED_TARGETS_SUFFIX)
 # Records written before List 846 carry the old kind of a renamed record class.
 # A Mac queue run saved before List 2602 named the Mac; it now asks for any macOS target.
 OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld", "MacQueueRoute": "MacOnly"}
@@ -475,6 +504,8 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
             head, suffix = "the build space floor", BUILD_SPACE_SUFFIX
         elif wait.get("kind") == "MachineChoiceWait":
             head, suffix = "a machine choice", MACHINE_CHOICE_SUFFIX
+        elif wait.get("kind") == "AllTargetsExcluded":
+            head, suffix = "an available target", EXCLUDED_TARGETS_SUFFIX
         else:
             continue
         shaped[key] = {"kind": "BehindHead", "head_name": head, "joined_at": 0.0, "head_session_id": ""}

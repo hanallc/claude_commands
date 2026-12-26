@@ -293,7 +293,7 @@ class AssignLauncherFixture(unittest.TestCase):
             "UNIT_HISTORY_DIR": str(self.history), 
             "UNIT_RUN_ROOT": str(self.session_dir.parent), "ROSTER_RUN_ROOT": str(self.session_dir.parent),
             "UNIT_SYNC_WRITES": "0", "UNIT_RUN_DIR": str(self.session_dir),
-            "PYTHONPATH": str(ROOT / "scripts/lib/python_startup"), "ASTRA_ROLES_STATE": str(self.session_dir.parent / "roles"),
+            "PYTHONPATH": str(ROOT / "scripts/lib/python_startup"),
         })))
         for key in ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE"):
             _ = os.environ.pop(key, None)

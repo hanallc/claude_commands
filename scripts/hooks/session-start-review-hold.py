@@ -41,7 +41,10 @@ def main() -> None:
     if not isinstance(session, str) or not session:
         return
     try:
-        review_hold.arm_director_group_scan()
+        if staff.needs_courier_scan():
+            review_hold.arm_director_group_retry()
+        else:
+            review_hold.arm_director_group_scan()
     except OSError as error:
         print(f"director group: {error}", file=sys.stderr)
     try:
@@ -49,6 +52,8 @@ def main() -> None:
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
     row = record.by_current_session(session)
+    if payload.get("source") == "resume" and payload.get("native_family") != "codex" and row is not None:
+        staff.recover_after_restart(row)
     if payload.get("source") != "compact" and row is not None and base_kind(row.kind) in ("unit", "showrunner"):
         scan = review_hold.scan_director_batches()
         try:

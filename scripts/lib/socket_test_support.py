@@ -1,10 +1,12 @@
 """Private Unix socket paths whose length does not depend on TMPDIR."""
 from __future__ import annotations
 
+import atexit
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 import os
 import socket
+import tempfile
 from types import TracebackType
 
 from scripts.lib import build_folders, conf
@@ -21,10 +23,10 @@ STYLE_SOCKET_PREFIX = "style-socket-"
 STYLE_SOCKET_LEAF = "outside.sock"
 OUTAGE_DAEMON_SOCKET_LEAF = Path("home/.codex/app-server-control/control.sock")
 BROWSER_SINGLETON_LEAF = Path(".org.chromium.Chromium.XXXXXX/SingletonSocket")
-PROOF_CHROME_PREFIX = "memory-proof-chrome-"
-PROOF_CHROME_TEMP = "tmp"
 # Each process sweeps a parent once: parallel test runs hold many folders there.
 _swept: set[Path] = set()
+# The folder that each process holds below a parent for its shared_socket_directory calls.
+_held: dict[tuple[int, Path], ShortSocketDirectory] = {}
 
 
 def socket_address(parent: Path, leaf: str | Path) -> Path:
@@ -37,7 +39,7 @@ def socket_address(parent: Path, leaf: str | Path) -> Path:
 
 
 def short_socket_address_examples() -> tuple[Path, ...]:
-    """Model the longest addresses in the shared and browser proof folders."""
+    """Model the longest addresses in the shared folders."""
     settings = conf.read_or_repository("build_folders")
     root = Path(settings.text("roots.system")).expanduser()
     shared = root / PARENT
@@ -49,13 +51,7 @@ def short_socket_address_examples() -> tuple[Path, ...]:
         socket_address(shared / (longest_prefix + suffix), longest_leaf),
         socket_address(shared / (BROWSER_PREFIX + suffix), BROWSER_SINGLETON_LEAF),
         socket_address(shared / (SHORT_SOCKET_PREFIX + suffix), OUTAGE_DAEMON_SOCKET_LEAF),
-        proof_chrome_socket_address(root),
     )
-
-
-def proof_chrome_socket_address(root: Path) -> Path:
-    """Check the Chrome address with the suffix length from mkdtemp."""
-    return socket_address(root / (PROOF_CHROME_PREFIX + "XXXXXX") / PROOF_CHROME_TEMP, BROWSER_SINGLETON_LEAF)
 
 
 def socket_parent(system_root: Path | None = None) -> Path:
@@ -94,6 +90,45 @@ class ShortSocketDirectory:
 def short_socket_directory(prefix: str = SHORT_SOCKET_PREFIX) -> ShortSocketDirectory:
     """Own a private socket folder; use its context or register cleanup."""
     return ShortSocketDirectory(prefix)
+
+
+@contextmanager
+def checkout_socket_directory() -> Generator[str]:
+    """Give a private socket folder when the fixture configuration has no folder settings.
+
+    The settings of the checkout apply to the start and the removal of the folder, not to the body.
+    """
+    from unittest.mock import patch
+
+    settings = {"CONF_DIR": str(conf.repository_root() / "config")}
+    with patch.dict(os.environ, settings):
+        folder = short_socket_directory()
+    try:
+        yield folder.name
+    finally:
+        with patch.dict(os.environ, settings):
+            folder.cleanup()
+
+
+@contextmanager
+def shared_socket_directory() -> Generator[str]:
+    """Give a private subfolder of one protected folder that this process holds until it ends.
+
+    A protected folder needs a lock, a lease and a staged removal. A subfolder needs none of them.
+    """
+    key = (os.getpid(), socket_parent())
+    held = _held.get(key)
+    if held is None or not Path(held.name).is_dir():
+        held = _held[key] = short_socket_directory()
+        _ = atexit.register(_release_held, os.getpid(), held)
+    with tempfile.TemporaryDirectory(dir=held.name) as folder:
+        yield folder
+
+
+def _release_held(maker: int, held: ShortSocketDirectory) -> None:
+    """Remove the folder in the process that made it; a forked child leaves it."""
+    if maker == os.getpid():
+        held.cleanup()
 
 
 def descriptor_socket_path(directory: int, leaf: str) -> str:

@@ -1,7 +1,7 @@
 """The proof record that lets a new sweep rule remove (List 2828).
 
-A new rule lists its rows in report mode first. After its bubblewrap tests are on main and testcut passed three
-report runs in a row, run `sweep.py prove <rule> <list> <list> <list>`. The record of the rule names those
+A new rule lists its rows in report mode first. After its bubblewrap tests are on main and three report runs in a row
+passed, run `sweep.py prove <rule> <list> <list> <list>`. The record of the rule names those
 three removal lists. Without the record, the rule removes nothing in remove mode, as the Mac rows wait for the
 macOS sandbox proof.
 """
@@ -19,7 +19,15 @@ from scripts.lib import cargo_output, removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
 
 PROOF_RUNS = 3
-LIST_NAME = re.compile(r"[a-z]+-[0-9a-f]+\.jsonl")
+LIST_NAME = re.compile(r"(?:[a-z]+|tmp_sweep)-[0-9a-f]+\.jsonl")
+
+
+def list_path_fault(path: Path) -> str:
+    """Why the path does not name a removal list in the removal list folder."""
+    folder = Path.home() / removal_guard.LIST_DIRECTORY
+    if path.parent.resolve() != folder.resolve() or not LIST_NAME.fullmatch(path.name):
+        return f"{path}: not a removal list in {folder}"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -49,9 +57,8 @@ class RemovalProof:
 
     def list_fault(self, path: Path) -> str:
         """Why a removal list cannot stand for a clean report run with rows of this rule."""
-        folder = Path.home() / removal_guard.LIST_DIRECTORY
-        if path.parent.resolve() != folder.resolve() or not LIST_NAME.fullmatch(path.name):
-            return f"{path}: not a removal list in {folder}"
+        if fault := list_path_fault(path):
+            return fault
         try:
             rows = [removal_guard.ListedEntry.parse(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
         except (OSError, ValueError, KeyError, TypeError) as error:

@@ -33,7 +33,7 @@ Every partial B rule also has a C read in its own family.
 
 ## Style units
 
-Launch each style unit with `production/add_unit.py --unit-type style --plan <unit plan>`.
+Launch each style unit with `production/add_unit.py <unit> <unit plan> --unit-type style`.
 Staff selects `/unit:style` for launch, restart, and compaction.
 The director reads `commands/unit/style.md` and the contracts in `docs/direct/style_unit.md`.
 
@@ -253,8 +253,12 @@ and possible path-attribute owners; a conservative overlap also waits. It uses
 the same protected build inputs as refill.
 
 Standing plans carry `> **Standing:** style_plan.py` and live under
-`docs/style-production/units/`. Git-exclude them: the ledger is their record,
-and checkpoint and shrink never commit or shrink them. Keep production
+`docs/style-production/units/`. Git-exclude them.
+The ledger stores tickets, checkpoints and pinned rule texts.
+It omits the plan head (`Delegation Context`) and hand-written phases.
+Keep a copy of both with the production.
+The cargo-liner production keeps its copy in hanadocs at `showrunners/cargo-liner/style.md`.
+Checkpoint never commits these plans. Shrink skips them. Keep production
 instructions and plans out of `docs/style/` and `docs/<member>/style/`, which
 `rules.load_rules` reads as local rules.
 `add_unit.py` copies the standing plan from the integration checkout into the unit worktree.
@@ -310,8 +314,8 @@ Refill only the unit worktree's own plan copy:
 
 `next-phase` selects tickets through `cargo style next`.
 `queue` previews tickets through `cargo style queue`.
-Set `selection=rust` in `config/style_reader.conf`.
-Both commands refuse `selection=python` with exit 2.
+Python owns the SQLite transaction. The Rust extension applies every ledger change on the same connection.
+Python publishes the phase and starts its workers.
 
 Refill selects only from the unit's configured families.
 Refill alternates tier D structure tickets with ready build tickets for approved findings.
@@ -994,7 +998,10 @@ decision. `held list` shows `followed from <path>:<line> at <commit>` for a
 followed finding, and `--json` adds `followed_from`, `followed_at` and
 `declaration_gone_at`.
 
-One style decision covers one rule and crate under one rule blob. An answer
+The rule, crate and rule blob identify a decision on each route.
+On `moved`, the tool searches the List items by these three values, including Closed items.
+A repeat of a declined decision uses the saved words.
+A refresh updates the report and style fields under the List lock. An answer
 also covers later findings under that rule text: a declined decision waives
 them with its stored words and records the person actor `user`; `file` prints
 `waived <n> findings in <decision>: declined: <words>`. An approved decision
@@ -1011,10 +1018,12 @@ new answer. Each decision shows counts and up to three examples from different
 files. The ledger holds its full site list. Show decisions only when the user
 asks through `/showrunner:proposals` or `/adhoc_review`.
 
-Approve with `proposal_issue.py approve <issue> --by user --showrunner <parent>
---unit <unit> --plan <unit's own plan copy>`. Do not add phase numbers.
-Approval sets the decision's stage active (in progress), so it leaves the
-footer's proposal count.
+Run `proposal_issue.py approve <issue> --by user --unit <unit>` in the showrunner session.
+On `source`, approval sets the active stage.
+On `moved`, the original path and the List path select the same item.
+Use either path for `sites` or `decline`. The ledger keeps the original path for a decision that moved.
+Approval saves the unit, approver and production. The item keeps its state and queue position.
+
 A rule with `approval: always` creates approved decisions through `file` without asking the user.
 The `Style units` table names the family owner. Staff supplies its unit id, and `.unit.toml` supplies its plan.
 The decision's `unit` field names the unit that filed it; no reader routes work by that field.

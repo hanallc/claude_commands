@@ -78,6 +78,18 @@ class SavedAlert(TypedDict):
     mirror_busy: NotRequired[SavedMirrorBusy]
     since_first_failure: NotRequired[Literal[True]]
     words: NotRequired[hold_words.HoldWordsRecord]
+    # All steps that wait for the Mac. The field "waiting" counts only the steps past alert_seconds.
+    all_waiting: NotRequired[int]
+    # The last pass with the Mac off, with an install hold that has its own alert, or with a lost connection and no
+    # step that waits. Idle messages count from it.
+    silent_at: NotRequired[float]
+    # The idle outage that continues while the Mac does not answer or runs a GitHub job.
+    continuing_outage: NotRequired[SavedAlert]
+
+
+def message_wait_start(saved: SavedAlert) -> float:
+    """The time from which the outage message counts its wait."""
+    return max(saved["since"], saved.get("silent_at", 0.0)) if saved["state"] == "idle" else saved["since"]
 
 
 @dataclass(frozen=True)
@@ -98,6 +110,10 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
         return NoSavedAlert()
     except (OSError, ValueError, UnicodeError) as error:
         return UnreadableAlert(str(error))
+    return _saved_alert(raw)
+
+
+def _saved_alert(raw: object) -> SavedAlert | UnreadableAlert:
     if not isinstance(raw, dict):
         return UnreadableAlert("saved reading is not an object")
     row = cast(dict[str, object], raw)
@@ -113,9 +129,10 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
     waiting = row.get("waiting")
     if type(waiting) is not int or waiting < 0:
         return UnreadableAlert("invalid waiting")
-    kept_claims = row.get("kept_claims", 0)
-    if type(kept_claims) is not int or kept_claims < 0:
-        return UnreadableAlert("invalid kept_claims")
+    for field in ("all_waiting", "kept_claims"):
+        count = row.get(field, 0)
+        if type(count) is not int or count < 0:
+            return UnreadableAlert(f"invalid {field}")
     for field in ("holder", "detail"):
         if not isinstance(row.get(field), str):
             return UnreadableAlert(f"invalid {field}")
@@ -128,6 +145,10 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
         backoff = cast(dict[str, object], raw_backoff)
         if not isinstance(backoff.get("repository"), str) or not nonnegative_time(backoff.get("until")):
             return UnreadableAlert("invalid mirror_busy")
+    if "silent_at" in row and not nonnegative_time(row["silent_at"]):
+        return UnreadableAlert("invalid silent_at")
+    if "continuing_outage" in row and isinstance(outage := _saved_alert(row["continuing_outage"]), UnreadableAlert):
+        return UnreadableAlert(f"invalid continuing_outage: {outage.reason}")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
     try:
@@ -218,9 +239,9 @@ def _state_line(saved: SavedAlert, now: float, zone: ZoneInfo, block: BlockText,
     holder, detail = display_field(saved["holder"]), display_field(saved["detail"])
     suffix = f"; {query_reason}" if query_reason else ""
     if saved["cause"] == "blocked":
-        words = hold_words.words_line(hold_words.read_words(saved))
+        words = hold_words.saved_words(hold_words.read_words(saved), prefix=" | ")
         return (f"MAC BLOCKED by {holder} since {clock_text(saved['since'], zone)} ({detail}): {waiting_steps_text(waiting)} "
-                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}. | {words}")
+                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}.{words}")
     if saved["cause"] == "claim_idle":
         cause = f"Claim of {holder} ({detail}) runs no build or test on the Mac"
     elif saved["cause"] == "disk":

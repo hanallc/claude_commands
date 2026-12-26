@@ -8,8 +8,8 @@
   rca.py list
   rca.py remind
 
-A permission alert to the user opens a case: stall_watch.py opens one after its prompt push, and send.py
-after an auto_mode.refused push. A new case sends its owner one message with the steps. An open or started
+A permission alert to the user opens a case: stall_watch.py opens one after its prompt push. send.py opens
+one for an auto_mode.refused record, which sends no push. A new case sends its owner one message with the steps. An open or started
 case for the same session and the same commands counts one more alert instead. The production's showrunner
 gets the notice when its socket is available. Otherwise, the message-owner-notices duty sets the recipient.
 The notice stays pending if the duty has no holder.
@@ -69,7 +69,7 @@ from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, prompt_ob
 from scripts.production.development_roles import base_kind
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message" / "rca"
-SEND = Path(os.environ.get("RCA_SEND") or session_send.SEND_SCRIPT)
+SEND = session_send.sender_override("RCA_SEND")
 CALL = "~/.claude/scripts/lib/py ~/.claude/scripts/message/rca.py"
 PROJECTS = Path.home() / ".claude" / "projects"
 SENDER = "rca"
@@ -82,6 +82,9 @@ FILE_WORDS = frozenset({"write", "edit", "multiedit", "notebookedit"})
 # Any other Claude Code tool name stall_watch.py records: "WebFetch", "mcp__brp__brp_launch".
 TOOL_NAME = re.compile(r"[A-Z][A-Za-z]+|mcp__\S+")
 CLASSIFIER_REFUSAL = "Permission for this action was denied by the Claude Code auto mode classifier."
+# Auto mode puts the refusal words before these reasons too, but it has not refused the call.
+_CLASSIFIER_PAUSES = ("Auto mode paused this call because it needs ",
+                      "Auto mode did not run this call because it comes after a call ")
 
 Kind = Literal["prompt", "auto_mode"]
 Status = Literal["open", "started", "fixed"]
@@ -194,6 +197,11 @@ def save(case: Case) -> None:
 
 def one_line(text: str) -> str:
     return " ".join(text.split())
+
+
+def is_classifier_pause(reason: str) -> bool:
+    """Any reason that fails one of the two conditions is a denial."""
+    return reason.startswith(_CLASSIFIER_PAUSES) and "This is not a denial" in reason
 
 
 def new_id(at: datetime) -> str:

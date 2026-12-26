@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from typing import final
@@ -19,11 +20,16 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, checkpoint_gate, merge_checkpoint, staff
 from scripts.production.checkpoint_run_test_support import (
     GROUP_MAIN as GROUP_MAIN, GROUP_X as GROUP_X, GroupBatchFixture as GroupBatchFixture,
-    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB, setUpModule as setUpModule,
+    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB, use_forked_publisher,
 )
-from scripts.production.merge_checkpoint_test_support import STUB
+from scripts.production.merge_checkpoint_test_support import STUB, configure_test_environment
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
+
+
+def setUpModule() -> None:
+    configure_test_environment()
+    use_forked_publisher()
 
 
 @final
@@ -37,8 +43,14 @@ class MergeCheckpointBatchTests(MergeCheckpointBatchFixture):
             "promotion changes review code", "review code already moved", "stop during review publication",
             "publisher exits before writing", "stop before staff delivery",
         )
+        # In these cases the installed code of the publisher writes the lines of the units after the push, so the
+        # lines do not fill the entries before it (List 6034).
+        publisher_writes = ("second directory sync fails", "promotion changes review code", "review code already moved",
+                            "stop during review publication")
         for outcome in self.batch_cases(outcomes):
-            with self.subTest(outcome=outcome):
+            lines_wait = (patch.object(change_review, "_valid_unit_commits", return_value=[])
+                          if outcome in publisher_writes else nullcontext())
+            with self.subTest(outcome=outcome), lines_wait:
                 self.push = "git"
                 self.promotions = str(self.promote)
                 review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
@@ -184,8 +196,9 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     validation_push = merge_checkpoint.run_validation_push
 
                     def stop_after_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str],
-                                        *, pass_fds: tuple[int, ...] = ()) -> str:
-                        output = validation_push(command, checkout, log, environment, pass_fds=pass_fds)
+                                        *, pass_fds: tuple[int, ...] = (),
+                                        wait: merge_checkpoint.ValidationWait = merge_checkpoint.wait_complete) -> str:
+                        output = validation_push(command, checkout, log, environment, pass_fds=pass_fds, wait=wait)
                         if "--publish-only" in command:
                             published = command[-1]
                             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
@@ -214,11 +227,13 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         result = self.land_batch(batch)
                     self.assertTrue(stop_sent)
                 elif outcome == "second directory sync fails":
-                    with patch.object(code_pin, "CODE_ROOT", code_checkout):
+                    with (patch.object(code_pin, "CODE_ROOT", code_checkout),
+                          patch.object(merge_checkpoint, "subprocess", subprocess)):
                         result = self.land_batch(batch)
                 elif updated_reader or outcome in ("publisher exits before writing", "stop before staff delivery"):
                     try:
-                        with patch.object(code_pin, "CODE_ROOT", code_checkout):
+                        with (patch.object(code_pin, "CODE_ROOT", code_checkout),
+                              patch.object(merge_checkpoint, "subprocess", subprocess)):
                             if outcome in ("stop during review publication", "publisher exits before writing",
                                            "stop before staff delivery"):
                                 with self.at_publisher_start(stop_publisher):
@@ -312,12 +327,12 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
                     if outcome == "separate lists":
-                        lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
-                        self.assertEqual(len(lines), 2, result.stdout)
+                        self.assertIn("changes: ok — 2 change(s) added to their items before main moved", result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
-                            self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
-                                                for line in lines), lines)
+                            self.assertEqual([(row["#"], row["Change"]) for row in change_review.pending(path)],
+                                             [("C1", change)])
 
+    @patch.object(merge_checkpoint, "subprocess", subprocess)
     def test_checkout_moves_wait_for_review_publication(self) -> None:
         for use_installed_code in self.batch_cases((True, False)):
             self.stub_checkout_messages()
@@ -366,6 +381,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                 self.assertEqual(self.git("rev-parse", "HEAD"), tip)
                 self.assertEqual(self.events("send.py"), [])
 
+    @patch.object(merge_checkpoint, "subprocess", subprocess)
     def test_failed_review_publication_leaves_the_git_batch_pending(self) -> None:
         for outcome in self.batch_cases(("deadline", "git stop")):
             with self.subTest(outcome=outcome):

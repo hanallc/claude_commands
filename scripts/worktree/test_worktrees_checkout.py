@@ -11,20 +11,20 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Callable, cast
+from typing import Callable, cast, override
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.in_process_test_support import call_main
 from scripts.buildlog.store import host_name
 from scripts.lib import (
-    build_folder_lock, build_folders, build_copies, cargo_output, git_files, removal_guard, scratch,
+    build_folder_lock, build_folders, build_copies, copy_record, git_files, removal_guard,
 )
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lint import folder_audit, sweep, tmp_sweep
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.worktree_lifecycle_test_support import (
@@ -53,6 +53,14 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
 
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        tools = self.root / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+
     def test_make_checks_the_callers_current_staff_name(self) -> None:
         self.layout_fixture()
         source = self.migration_main()
@@ -73,6 +81,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     if typed == "fixture-unit":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(Path(result.stdout.strip()), destination)
+                        self.assertEqual(self.git(destination, "branch", "--show-current"), f"{typed}-{entry}")
                         self.hold_in_use(destination)
                     else:
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -108,8 +117,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 target = self.trees / "origin" / owner.name / entry
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), str(target))
+                self.assertEqual(self.git(target, "branch", "--show-current"), f"{owner.name}-{entry}")
                 self.hold_in_use(target)
                 record = self.record(target)
+                self.assertEqual(record["branch"], f"{owner.name}-{entry}")
                 self.assertEqual(record["owner"], owner.name)
                 self.assertEqual(record["merge_branch"], "integration")
 
@@ -295,6 +306,14 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertTrue(output.is_dir())
         self.assertEqual((checkout / "target").readlink(), output)
 
+    def test_make_refusal_uses_the_staff_snapshot_of_make(self) -> None:
+        self.layout_fixture()
+        _ = self.migration_main()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "authority_snapshot", side_effect=AssertionError("make read the staff record again"))):
+            self.assertEqual(
+                finished_worktrees.make_refusal("origin", "fixture-unit", "probe", staff.StaffSnapshot(())), "")
+
     def test_make_uses_the_checked_output_after_the_configuration_changes(self) -> None:
         self.layout_fixture()
         build = self.make_output_fixture()
@@ -332,6 +351,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             self.assertFalse(checkout.exists())
             self.assertFalse(layout.output.exists())
             self.assertFalse(worktrees.has_branch(self.repository, branch.name))
+
+    def test_allocator_refuses_the_name_of_a_task_clone(self) -> None:
+        self.layout_fixture(source=self.repository)
+        with patch.dict(os.environ, self.environment, clear=True):
+            checkout = build_folders.worktree_path("origin", "fixture-unit", "probe")
+            layout = worktrees.output_record("origin", "fixture-unit", "probe")
+            layout.output.mkdir(parents=True)
+            _ = (layout.output / copy_record.RECORD).write_text(json.dumps(
+                {"task": "gate:probe", "test_hana_clone": True, "clone_path": str(layout.output)}))
+            with self.assertRaisesRegex(FileExistsError, "a task clone has this name"):
+                _ = worktrees.create_checkout(checkout, self.repository,
+                                              build_folders.NewWorktreeBranch("fixture-unit-probe", "HEAD"), layout)
+            self.assertFalse(checkout.exists())
 
     def test_make_leaves_the_build_root_absent_when_the_move_lock_is_held(self) -> None:
         self.layout_fixture()
@@ -488,6 +520,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"kept for a manual removal list: {tree} (worktrees, the checkout is selected for removal)",
                       result.stderr)
         self.assertTrue(tree.is_dir())
+
+    def test_remove_keeps_the_checkout_when_release_fails(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        self.environment["PATH"] = busy_checkout_ledger(self.root, tree, self.environment)
+        head = self.git(tree, "rev-parse", "HEAD")
+        result = self.command(self.repository, [sys.executable, str(WORKTREES), "remove", str(tree)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture-claim: fixture ledger busy", result.stderr)
+        self.assertNotIn("kept for a manual removal list", result.stderr)
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), head)
 
     def test_remove_lists_no_output_folder_that_is_gone(self) -> None:
         self.layout_fixture()
@@ -893,32 +938,6 @@ raise SystemExit(2)
         self.assertTrue((self.repository / ".git").is_dir())
         self.assertTrue(all(path.is_dir() for path in retained))
 
-    def test_legacy_cargo_cleanup_keeps_a_mount_under_the_output_lock(self) -> None:
-        self.layout_fixture()
-        cache = self.root / "legacy" / "cache"
-        cache.mkdir(parents=True)
-        roots = cargo_output.CargoOutputRoots(self.repository, self.repository / "target", cache)
-        saved = scratch.SavedCargoOutput(roots, ())
-        index = sweep.CargoOutputIndex((roots,))
-        lock_path = cache.with_name(cache.name + ".lock")
-        lock_path.touch()
-
-        def has_no_mount(path: Path) -> bool:
-            self.assertEqual(path, cache)
-            with lock_path.open("rb") as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
-
-        with (patch.dict(os.environ, self.environment, clear=True),
-              patch.object(scratch, "save_cargo_outputs", return_value=(saved,)),
-              patch.object(sweep, "saved_cargo_output_roots", return_value=index),
-              patch.object(folder_audit, "process_uses", return_value=tmp_sweep.ProcessUsesKnown([])),
-              patch.object(build_folders, "may_remove_folder_tree", side_effect=has_no_mount)):
-            with self.assertRaisesRegex(OSError, "mounted or could not be verified"):
-                folder_audit.clean_checkout_cargo_output(self.repository)
-        self.assertTrue(cache.is_dir())
-
     def test_rename_lock_refuses_copy_allocation_before_the_scan(self) -> None:
         self.layout_fixture()
         request = [sys.executable, "-B", "-c", REQUEST_COPY_WITH_UNIT_LOCK, str(self.repository)]
@@ -967,6 +986,124 @@ raise SystemExit(2)
             with move.hold_outputs():
                 leftover.touch()
             self.assertTrue(leftover.is_file())
+
+    @contextmanager
+    def rename_environment(self) -> Generator[None]:
+        with patch.dict(os.environ, self.environment, clear=True):
+            yield
+
+    def rename_fixture(self) -> worktrees.UnitFolderRename:
+        self.layout_fixture()
+        _ = self.make_layout("demo", "probe")
+        # The build paths of the rename read the build root from the environment at each use.
+        self.enterContext(self.rename_environment())
+        source = self.trees / "origin/demo"
+        return worktrees.UnitFolderRename("origin", "demo", "renamed", source, source.with_name("renamed"))
+
+    def run_rename(self, move: worktrees.UnitFolderRename, *, journal: Path | None = None,
+                   before_end: Callable[[], None] = lambda: None) -> str:
+        printed = StringIO()
+        with (redirect_stderr(printed), move.hold_copy_allocations(),
+              move.hold_outputs(journal=journal)):
+            move.finish()
+            before_end()
+        return printed.getvalue()
+
+    def rename_journal(self, move: worktrees.UnitFolderRename) -> Path:
+        journal = self.root / "rename.json"
+        _ = journal.write_text(json.dumps({
+            "kind": "rename", "source": str(move.source / "probe"), "destination": str(move.destination / "probe")}))
+        return journal
+
+    def test_rename_removes_both_empty_old_folders(self) -> None:
+        move = self.rename_fixture()
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertTrue((move.destination / "probe/.git").is_file())
+        self.assertTrue((move.new_build / "probe").is_dir())
+
+    def test_rename_leaves_a_task_clone_at_its_recorded_path(self) -> None:
+        move = self.rename_fixture()
+        clone = move.old_build / "camera-abc123"
+        clone.mkdir()
+        _ = (clone / copy_record.RECORD).write_text(json.dumps(
+            {"task": "gate:camera", "test_hana_clone": True, "clone_path": str(clone)}))
+        side_files = [clone.with_name(clone.name + suffix) for suffix in (".lock", ".lease.json")]
+        for file in side_files:
+            file.touch()
+        # The record of this clone is gone. Its name is also a part of the output name "probe".
+        unrecorded = move.old_build / "prob"
+        (unrecorded / ".git").mkdir(parents=True)
+        printed = self.run_rename(move)
+        self.assertTrue(copy_record.is_build_clone(clone))
+        self.assertTrue((unrecorded / ".git").is_dir())
+        self.assertIn(f"kept for a manual removal list: {unrecorded} (worktrees, the unit name changed)", printed)
+        self.assertTrue(all(file.is_file() for file in side_files))
+        self.assertIn(f"kept for a manual removal list: {clone} (worktrees, the unit name changed)", printed)
+        self.assertEqual([entry.name for entry in move.new_build.iterdir() if entry.is_dir()], ["probe"])
+
+    def test_rename_keeps_old_folders_with_one_file(self) -> None:
+        move = self.rename_fixture()
+        leftovers = [folder / "leftover" for folder in (move.source, move.old_build)]
+
+        def add_files() -> None:
+            for leftover in leftovers:
+                leftover.touch()
+
+        printed = self.run_rename(move, before_end=add_files)
+        for leftover in leftovers:
+            self.assertTrue(leftover.is_file())
+            self.assertIn(f"kept for a manual removal list: {leftover.parent} (worktrees, the unit name changed)", printed)
+
+    def test_rename_keeps_empty_folders_that_it_did_not_move(self) -> None:
+        move = self.rename_fixture()
+
+        remove = worktrees.UnitFolderRename._remove_former_folder  # pyright: ignore[reportPrivateUsage]
+
+        def replace_first(folder: Path, moved: worktree_records.FolderIdentity | None) -> None:
+            _ = folder.rename(folder.with_name(folder.name + "-former"))
+            folder.mkdir()
+            remove(folder, moved)
+
+        with patch.object(worktrees.UnitFolderRename, "_remove_former_folder", side_effect=replace_first):
+            printed = self.run_rename(move)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertTrue(folder.with_name(folder.name + "-former").is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
+
+    def test_rename_retry_removes_the_folders_of_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+
+        def stop() -> None:
+            raise InterruptedError("stop after the move")
+
+        with self.assertRaisesRegex(InterruptedError, "stop after the move"):
+            _ = self.run_rename(move, journal=journal, before_end=stop)
+        self.assertTrue(move.source.is_dir())
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+
+    def test_rename_retry_keeps_a_folder_made_after_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+        _ = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            folder.mkdir()
+            # A new folder can get the inode of the removed folder, so record another one.
+            fields = cast(dict[str, dict[str, list[int]]], json.loads(journal.read_text()))
+            fields["folders"][str(folder)][1] = folder.stat().st_ino + 1
+            _ = journal.write_text(json.dumps(fields))
+        printed = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
 
     def test_row_124_unit_rename_refuses_a_former_fixed_folder(self) -> None:
         self.layout_fixture()

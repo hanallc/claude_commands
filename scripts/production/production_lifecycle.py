@@ -7,13 +7,10 @@ except FileNotFoundError:
     pass
 
 import argparse
-import fcntl
 import json
 import os
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import Enum
 from functools import partial
 import re
@@ -23,13 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 
+from scripts.list_stop.admission import admitted
 from scripts.production import session_staff, staff, unit_config
-from scripts.agents import pane_record
 from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
+from scripts.agents import unit_retirement
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
-from scripts.lib.showrunner_state import state_root
 
 from scripts.production.store_owner import showrunner_id
 from scripts.production import showrunners
@@ -39,30 +36,25 @@ from scripts.production import showrunner_tree
 from scripts.production import unit_lookup
 from scripts.production.production_doc import Production, Refusal, production_field, read_production, staged_notes_directory
 from scripts.production.production_admission import (
-    canonical_document_path, capture_rollout_inventory, complete_document_rebind, prepare_document_rebind,
-    record_verified_move, require_admission, require_document_receipt,
+    canonical_document_path, complete_document_rebind, prepare_document_rebind,
+    require_admission, require_document_receipt,
     require_new_document as require_new_document,
 )
 from scripts.production.checkpoint_gate import Stop, report
 from scripts.production import production_doc
 from scripts.production.production_names import (
-    CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, MOVE_RECORD,
-    MOVE_VERSION, NOTES_DIRECTORY,
+    CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, NOTES_DIRECTORY,
 )
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
-from scripts.lib import berth_board
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
 if TYPE_CHECKING:
-    from scripts.agents import shutdown
     from scripts.production.merge_checkpoint import MergedCheckpoint
     from scripts.production.update_registration import QuestionStaff
 
 PHASE_TABLE = Path(__file__).resolve().parent.parent / "direct" / "phase_table.py"
-OFFSET_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
-                         + r"(?:\.[0-9]+)?[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 class PlanLanded(NamedTuple):
@@ -155,159 +147,6 @@ class MovePlan:
     destinations: MoveDestinations
 
 
-@dataclass(frozen=True)
-class MoveOpen:
-    """The approved window can still grant a move."""
-
-
-@dataclass(frozen=True)
-class MoveClosed:
-    closed_at: datetime
-
-
-@dataclass(frozen=True)
-class MoveApproval:
-    production: str
-    target_staff_id: staff.StaffId
-    executor_staff_id: staff.StaffId
-    approved_at: datetime
-    window_start: datetime
-    window_end: datetime
-    destinations: MoveDestinations
-    status: MoveOpen | MoveClosed
-
-    def encode(self) -> str:
-        status = ({"kind": "open"} if isinstance(self.status, MoveOpen)
-                  else {"kind": "closed", "closed_at": self.status.closed_at.isoformat()})
-        return json.dumps({
-            "version": MOVE_VERSION, "production": self.production,
-            "target_staff_id": self.target_staff_id, "executor_staff_id": self.executor_staff_id,
-            "approved_at": self.approved_at.isoformat(),
-            "window_start": self.window_start.isoformat(), "window_end": self.window_end.isoformat(),
-            "destinations": {"live_doc": str(self.destinations.live_doc), "log": str(self.destinations.log)},
-            "status": status,
-        }, indent=2) + "\n"
-
-
-@dataclass(frozen=True)
-class NoMoveApproval:
-    """The record has never been written."""
-
-
-def offset_time(text: str) -> datetime:
-    if not OFFSET_TIME.fullmatch(text):
-        raise ValueError("use an RFC 3339 time with a numeric offset")
-    return datetime.fromisoformat(text).astimezone(UTC)
-
-
-def saved_move_time(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise ValueError("the saved time must be UTC")
-    normalized = value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value
-    if not normalized.endswith("+00:00"):
-        raise ValueError("the saved time must be UTC")
-    return offset_time(normalized)
-
-
-def move_fields(value: object, keys: set[str]) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError("the move record must contain an object")
-    fields = cast(dict[str, object], value)
-    if set(fields) != keys:
-        raise ValueError("the move record has incorrect fields")
-    return fields
-
-
-def move_text(value: object) -> str:
-    if not isinstance(value, str) or not value or "\0" in value:
-        raise ValueError("the move record has invalid text")
-    return value
-
-
-def move_destination(value: object) -> Path:
-    text = move_text(value)
-    destination = Path(text)
-    if not destination.is_absolute() or str(destination.resolve()) != text:
-        raise ValueError(f"{text}: the move destination must be canonical and absolute")
-    return destination
-
-
-def read_move_approval(path: Path) -> MoveApproval | NoMoveApproval:
-    try:
-        original = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return NoMoveApproval()
-    try:
-        fields = move_fields(cast(object, json.loads(original)),
-                             {"version", "production", "target_staff_id", "executor_staff_id",
-                              "approved_at", "window_start", "window_end", "destinations", "status"})
-        if type(fields["version"]) is not int or fields["version"] != MOVE_VERSION:
-            raise ValueError("the move record version is unsupported")
-        start = saved_move_time(fields["window_start"])
-        end = saved_move_time(fields["window_end"])
-        approved = saved_move_time(fields["approved_at"])
-        if start >= end or approved >= end:
-            raise ValueError("the move record has an invalid window")
-        targets = move_fields(fields["destinations"], {"live_doc", "log"})
-        destinations = MoveDestinations(move_destination(targets["live_doc"]), move_destination(targets["log"]))
-        if destinations.live_doc == destinations.log:
-            raise ValueError("the move destinations must be different")
-        status: MoveOpen | MoveClosed
-        if fields["status"] == {"kind": "open"}:
-            status = MoveOpen()
-        else:
-            closed = move_fields(fields["status"], {"kind", "closed_at"})
-            if closed["kind"] != "closed":
-                raise ValueError("the move record has an invalid status")
-            closed_at = saved_move_time(closed["closed_at"])
-            if not max(start, approved) <= closed_at < end:
-                raise ValueError("the move record has an invalid close time")
-            status = MoveClosed(closed_at)
-        return MoveApproval(move_text(fields["production"]), staff.native_id(move_text(fields["target_staff_id"])),
-                            staff.native_id(move_text(fields["executor_staff_id"])), approved, start, end,
-                            destinations, status)
-    except (OSError, ValueError, OverflowError, staff.StaffRefused) as error:
-        raise Refusal(f"{path}: {error}") from error
-
-
-def _move_record(owner: staff.StaffRow) -> Path:
-    return state_root() / staff.native_id(owner.id) / MOVE_RECORD
-
-
-@contextmanager
-def locked_move(owner: staff.StaffRow) -> Generator[Path]:
-    path = _move_record(owner)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield path
-
-
-def require_approval_terminal(action: str = "approve-move") -> None:
-    if (staff.caller_identity() or os.environ.get("CLAUDECODE")
-            or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))):
-        raise Refusal(f"{action} requires a regular interactive terminal outside an agent session")
-    pid = os.getpid()
-    try:
-        while pid > 1:
-            arguments = pane_record.process_arguments(pid)
-            if herdr.is_claude_process(arguments) or herdr.is_codex_process(arguments):
-                raise Refusal(f"{action} cannot run from an agent process")
-            parent = pane_record.process_parent(pid)
-            if parent < 0 or parent == pid:
-                raise ValueError("invalid process parent")
-            pid = parent
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        raise Refusal(f"{action} cannot verify process ancestry: {error}") from error
-
-
-def move_member(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow:
-    matches = [row for row in record.rows if reference in (row.id, row.name, record.qualified_name(row))]
-    if len(matches) != 1:
-        raise Refusal(f"{reference}: expected one staff row")
-    return matches[0]
-
-
 def move_caller(record: staff.StaffSnapshot) -> staff.StaffRow:
     identity = staff.caller_identity() or staff.runtime_id()
     row = record.by_current_session(identity)
@@ -354,44 +193,6 @@ def move_plan(production: Production, lines: list[str]) -> MovePlan:
     return MovePlan(main, integration, branch, MoveDestinations(live_doc, log))
 
 
-def approve_move(production: Production, executor: staff.StaffRow, start: datetime, end: datetime,
-                 lines: list[str]) -> None:
-    if start >= end:
-        raise Refusal("the move window start must be before its end")
-    plan = move_plan(production, lines)
-    with locked_move(production.owner) as path:
-        at = datetime.now(UTC)
-        if end <= at:
-            raise Refusal("the move window has already ended")
-        previous = read_move_approval(path)
-        if isinstance(previous, MoveApproval) and isinstance(previous.status, MoveOpen) and at < previous.window_end:
-            raise Refusal(f"{path}: an unexpired move approval is already open")
-        approval = MoveApproval(production.name, staff.native_id(production.owner.id), staff.native_id(executor.id),
-                                at, start, end, plan.destinations, MoveOpen())
-        write_text_atomic(path, approval.encode(), new_file_mode=0o600)
-        print(path.read_text(encoding="utf-8"), end="")
-
-
-def require_move_window(approval: MoveApproval) -> datetime:
-    at = datetime.now(UTC)
-    if not isinstance(approval.status, MoveOpen) or not approval.window_start <= at < approval.window_end:
-        raise Refusal("move-files requires an open approval within its window")
-    return at
-
-
-def migrated_document(production: Production, lines: list[str], plan: MovePlan) -> bytes:
-    result: list[str] = []
-    merge_tests = False
-    for line in production_doc.with_merge_checkout(lines, plan.integration):
-        if line.startswith(("- **", "## ")):
-            merge_tests = line.startswith("- **Merge tests:**")
-        if merge_tests:
-            line = line.replace(str(production.checkout), str(plan.integration))
-            line = re.sub(r"showrunner checkout", "integration checkout", line, flags=re.IGNORECASE)
-        result.append(line)
-    return ("\n".join(result) + "\n").encode("utf-8")
-
-
 def copy_already_present(path: Path, data: bytes) -> bool:
     if path != path.resolve():
         raise Refusal(f"{path}: cannot copy through a symlink")
@@ -416,68 +217,6 @@ def write_move_copy(path: Path, data: bytes, mode: int) -> None:
                 raise
         else:
             sync_folder(path.parent)
-
-
-def approved_move(production: Production, executor: str, plan: MovePlan, *, reverse: bool) -> MoveApproval:
-    """Read and check the approval before a client can use the move route."""
-    path = _move_record(production.owner)
-    approval = read_move_approval(path)
-    if isinstance(approval, NoMoveApproval):
-        raise Refusal(f"{path}: move approval is missing")
-    if (approval.production != production.name or approval.target_staff_id != production.owner.id
-            or approval.executor_staff_id != executor):
-        raise Refusal(f"{path}: approval must name this production and executor")
-    if approval.destinations != plan.destinations:
-        raise Refusal(f"{path}: approval must name both move destinations")
-    if reverse:
-        if production.name != CARGO_LINER_PRODUCTION:
-            raise Refusal("Only cargo-liner has worktree records to reverse.")
-    else:
-        _ = require_move_window(approval)
-    return approval
-
-
-def move_files(production: Production, lines: list[str], record: staff.StaffSnapshot, *,
-               reverse: bool = False) -> None:
-    caller = move_caller(record)
-    plan = move_plan(production, lines)
-    targets = plan.destinations
-    with locked_move(production.owner) as path:
-        approval = approved_move(production, caller.id, plan, reverse=reverse)
-        receipt = path.with_name(f"worktrees-{approval.approved_at:%Y%m%dT%H%M%S%fZ}.json")
-        if reverse:
-            count = worktrees.retarget_cargo_liner_records(plan.main, plan.merge_branch, receipt, reverse=True)
-            print(f"Restored {count} cargo-liner worktree records.")
-            return
-        require_admission(production)
-        for destination in (targets.live_doc, targets.log):
-            require_untracked_ignored(plan.main, destination.relative_to(plan.main).as_posix())
-        document = migrated_document(production, lines, plan)
-        log = production.log.read_bytes()
-        same_log = targets.log.exists() and production.log.samefile(targets.log)
-        _ = copy_already_present(targets.live_doc, document)
-        if not same_log:
-            _ = copy_already_present(targets.log, log)
-        _ = require_move_window(approval)
-        write_move_copy(targets.live_doc, document, production.doc.stat().st_mode & 0o777)
-        if not same_log:
-            _ = require_move_window(approval)
-            write_move_copy(targets.log, log, production.log.stat().st_mode & 0o777)
-        if (targets.live_doc.read_bytes() != document or doc_lines(production) != lines
-                or targets.log.read_bytes() != production.log.read_bytes()):
-            raise Refusal("the live document or LOG differs after the move")
-        verified = production_doc.resolve_production_paths(targets.live_doc)
-        if (not isinstance(verified, production_doc.EnrolledPaths) or verified.live_doc != targets.live_doc
-                or verified.log != targets.log or verified.integration != plan.integration):
-            raise Refusal("the moved document does not resolve to the approved destinations")
-        if production.name == CARGO_LINER_PRODUCTION:
-            _ = require_move_window(approval)
-            _ = worktrees.retarget_cargo_liner_records(plan.main, plan.merge_branch, receipt)
-        _ = require_move_window(approval)
-        record_verified_move(production, targets.live_doc)
-        closed = replace(approval, status=MoveClosed(require_move_window(approval)))
-        write_text_atomic(path, closed.encode())
-        print(f"Moved {targets.live_doc} and {targets.log}.")
 
 
 def stage_notes(production: Production, lines: list[str], record: staff.StaffSnapshot) -> None:
@@ -561,7 +300,7 @@ class BranchMergeState(Enum):
 
 
 class WrapBranchProof(NamedTuple):
-    """Check against the integration tip before promotion and origin main after it."""
+    """Before promotion, accept the integration tip or origin main. After promotion, require origin main."""
 
     integration_tip: str = ""
 
@@ -602,15 +341,19 @@ def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str
     return tip
 
 
-def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
-                             *, settings: conf.ConfigRead) -> set[str]:
-    from scripts.agents import shutdown
+class UnmergedRetirementTips(NamedTuple):
+    commits: set[str]
+    main_error: str = ""
+
+
+def unmerged_retirement_tips(unit: unit_retirement.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
+                             *, settings: conf.ConfigRead) -> UnmergedRetirementTips:
     from scripts.production.merge_checkpoint import good
 
     remaining = {tip for _, tip in tips.commits()}
     if not remaining:
-        return set()
-    run = partial(shutdown.retirement_git, unit, settings=settings)
+        return UnmergedRetirementTips(set())
+    run = partial(unit_retirement.retirement_git, unit, settings=settings)
     target_ref = f"refs/heads/{unit.production.merge_branch}"
     unmerged: set[str] = set()
     errors: list[str] = []
@@ -618,7 +361,7 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
     def compare(target: str) -> None:
         for tip in tuple(remaining):
             try:
-                landed = merged_branch.is_ancestor(run, tip, target)
+                landed = merged_branch.is_merged(run, tip, (target,))
                 if not landed:
                     patches = good(run("cherry", target, tip), "branch")
                     landed = all(line.startswith("- ") for line in patches.splitlines())
@@ -633,7 +376,7 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
 
     local_target: merged_branch.PresentTip | merged_branch.AbsentTip = merged_branch.AbsentTip()
     try:
-        local_target = shutdown.retirement_local_tip(unit, target_ref, settings=settings)
+        local_target = unit_retirement.retirement_local_tip(unit, target_ref, settings=settings)
         if isinstance(local_target, merged_branch.PresentTip):
             compare(local_target.commit)
     except RETIREMENT_BRANCH_ERRORS as error:
@@ -645,18 +388,30 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
                 compare(origin_target.commit)
         except RETIREMENT_BRANCH_ERRORS as error:
             errors.append(str(error))
+    if remaining and fetch_url:
+        proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run), fetch_url)
+        try:
+            # A reverted cherry-pick still has a matching patch in the history of main.
+            if main := proof.main:
+                for tip in tuple(remaining):
+                    if merged_branch.is_merged(proof.run, tip, (main,), allow_unchanged=True):
+                        remaining.remove(tip)
+                    else:
+                        unmerged.add(tip)
+        except RETIREMENT_BRANCH_ERRORS as error:
+            if remaining & unmerged:
+                return UnmergedRetirementTips(remaining & unmerged, str(error))
+            raise
     if remaining & unmerged:
-        return remaining & unmerged
+        return UnmergedRetirementTips(remaining & unmerged)
     if remaining:
         reason = errors[0] if errors else f"merge branch {unit.production.merge_branch} is absent from origin and this clone"
         raise ValueError(reason)
-    return set()
+    return UnmergedRetirementTips(set())
 
 
-def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRead, *,
+def retirement_branch_state(unit: unit_retirement.RetiringUnit, settings: conf.ConfigRead, *,
                             protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranch:
-    from scripts.agents import shutdown
-
     branch = unit.branch
     ref = f"refs/heads/{branch}"
     tips = merged_branch.BranchTips()
@@ -666,8 +421,9 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
     push_tip: merged_branch.TipState = merged_branch.AbsentTip()
     protection = origin_deletion.protected_ref(ref) if protect_origin else None
     try:
-        git_options = ("--no-replace-objects",) if wrap_proof is not None else ()
-        run = partial(shutdown.retirement_git, unit, *git_options, settings=settings)
+        run = partial(unit_retirement.retirement_git, unit, settings=settings)
+        if wrap_proof is not None:
+            run = merged_branch.main_proof_git(run)
         if run("check-ref-format", ref).returncode:
             raise ValueError(f"{branch!r}: invalid recorded branch")
         try:
@@ -676,26 +432,29 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
         except RETIREMENT_BRANCH_ERRORS as error:
             tips = replace(tips, local=merged_branch.UnreadableTip(str(error)))
         try:
-            url = shutdown.retirement_origin_url(unit.production.checkout, settings=settings)
+            url = unit_retirement.retirement_origin_url(unit.production.checkout, settings=settings)
             resolved = run("ls-remote", "--get-url", "--", url)
             if resolved.returncode or resolved.stdout.removesuffix("\n") != url:
                 raise ValueError("Git rewrites the checked origin fetch URL")
-            fetch_identity = shutdown.retirement_origin_identity(unit.production.checkout, url)
+            fetch_identity = unit_retirement.retirement_origin_identity(unit.production.checkout, url)
             fetch_url = url
             if not protection or wrap_proof is not None:
                 tips = replace(tips, origin=fetch_retirement_tip(run, fetch_url, ref, tips.local))
         except RETIREMENT_BRANCH_ERRORS as error:
             tips = replace(tips, origin=merged_branch.UnreadableTip(str(error)))
         if wrap_proof is None:
-            if unmerged := unmerged_retirement_tips(unit, tips, fetch_url, settings=settings):
+            unmerged = unmerged_retirement_tips(unit, tips, fetch_url, settings=settings)
+            if unmerged.commits:
                 reason = f"unmerged commits on {branch}"
-                if isinstance(tips.origin, merged_branch.PresentTip) and tips.origin.commit in unmerged:
+                if isinstance(tips.origin, merged_branch.PresentTip) and tips.origin.commit in unmerged.commits:
                     reason += f"; origin/{branch} has work absent from {unit.production.merge_branch}"
+                if unmerged.main_error:
+                    reason += f"; cannot check origin/main: {unmerged.main_error}"
                 return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, reason)
         if failures := tips.failures():
             raise ValueError(failures[0][1])
         if wrap_proof is not None:
-            origin = shutdown.retirement_origin(unit, settings=settings)
+            origin = unit_retirement.retirement_origin(unit, settings=settings)
             if not origin.push_url or origin.identity != fetch_identity:
                 raise ValueError("the push destination does not match the checked fetch origin")
             push_url = origin.push_url
@@ -706,11 +465,10 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
                 if wrap_proof.integration_tip:
                     merged_branch.require_ancestors(run, evidence, wrap_proof.integration_tip, unit.production.merge_branch)
                 else:
-                    main_run = partial(run, "-c", "fetch.bundleURI=", "-c", "fetch.pruneTags=false")
-                    merged_branch.require_on_main(main_run, evidence)
-            except ValueError as error:
+                    merged_branch.require_on_main(run, evidence)
+            except merged_branch.NotReached as error:
                 return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"{branch}: {error}")
-        if (rebasing := shutdown.retirement_rebase(unit, settings=settings)) is not None:
+        if (rebasing := unit_retirement.retirement_rebase(unit, settings=settings)) is not None:
             raise ValueError(f"branch {branch} is rebasing in {rebasing}")
     except RETIREMENT_BRANCH_ERRORS as error:
         return RetirementBranch(branch, BranchMergeState.UNKNOWN, tips, f"{branch}: {error}")
@@ -722,8 +480,6 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
 def retirement_branches(production: Production, row: staff.StaffRow, *, checkout_branch: str = "",
                         protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranches:
     """Read all branch names and check each branch in the production repository."""
-    from scripts.agents import shutdown
-
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
         return RetirementBranches((), ("worktree is unfilled",))
@@ -740,10 +496,10 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
         local = location.machine == local_machine()
         if not local:
             try:
-                local = shutdown.unit_machine_is_local(location.machine)
+                local = unit_retirement.unit_machine_is_local(location.machine)
             except conf.Unusable:
                 pass
-        saved = shutdown.saved_retirement(row) if local else {}
+        saved = unit_retirement.saved_retirement(row) if local else {}
         if saved:
             branch, checkout = str(saved["branch"]), Path(str(saved["checkout"]))
             if (not checkout.is_absolute()
@@ -764,7 +520,7 @@ def retirement_branches(production: Production, row: staff.StaffRow, *, checkout
                                           f"{name}: {error}") for name in unique)
         return RetirementBranches(branches, tuple(problems), wrap_branch)
     branches = tuple(retirement_branch_state(
-        shutdown.RetiringUnit(production, row.name, location.path, name, row), settings,
+        unit_retirement.RetiringUnit(production, row.name, location.path, name, row), settings,
         protect_origin=protect_origin, wrap_proof=wrap_proof) for name in unique)
     return RetirementBranches(branches, tuple(problems), wrap_branch)
 
@@ -923,6 +679,8 @@ def open_production(production: Production, lines: list[str]) -> None:
     for row in rows:
         name = row.name
         match resolver.unit_config(row):
+            case unit_config.UnitConfig(plan=unit_config.PlanFile(path=path)) if path.is_absolute():
+                report("plan", "ok", f"{name}: skipped the outside plan {path}")
             case unit_config.UnitConfig(plan=unit_config.PlanFile(path=relative)):
                 plan = production.checkout / relative
                 if plan.exists():
@@ -1142,14 +900,14 @@ def wrap_production(name: str) -> Production:
 
 
 def retire_reservations(worktree: Path) -> None:
-    board = berth_board.read_board(worktree)
-    if isinstance(board, berth_board.BoardUnavailable):
-        report("retire", "skipped", f"board unavailable ({board.reason})")
-        return
-    for reservation in board.reservations():
-        if reservation.holder_worktree_root.resolve() == worktree.resolve():
-            _ = command("retire", worktree, "cargo-berth", "release", reservation.reservation_id, "--json")
-            report("retire", "ok", f"released reservation {reservation.reservation_id} for {worktree}")
+    from scripts.direct import phase_reservation
+
+    try:
+        released = phase_reservation.release_before_removal(worktree, worktree, staff.snapshot())
+    except phase_reservation.StateRefused as error:
+        raise LifecycleStop("retire", "failed", str(error)) from error
+    for reservation in released:
+        report("retire", "ok", f"released reservation {reservation} for {worktree}")
 
 
 def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
@@ -1157,6 +915,8 @@ def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> boo
     if child["socket"]:
         return True
     address = child.get("address", "")
+    if address.startswith("codex:"):
+        return True
     if not address.startswith("staff:"):
         return False
     owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
@@ -1317,9 +1077,7 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, branch: st
 
 
 def checked_wrap_branch(production: Production, unit: UnitRow, proof: WrapBranchProof
-                        ) -> tuple[RetirementBranch, shutdown.RetirementOrigin]:
-    from scripts.agents import shutdown
-
+                        ) -> tuple[RetirementBranch, unit_retirement.RetirementOrigin]:
     evidence = require_wrap_branches(production, unit, proof, checkout_branch=unit.branch)
     branch = evidence.branches[0]
     if unit.branch and (not isinstance(branch.tips.local, merged_branch.PresentTip)
@@ -1327,7 +1085,7 @@ def checked_wrap_branch(production: Production, unit: UnitRow, proof: WrapBranch
         raise LifecycleStop("retire", "held", f"{unit.name}: the worktree branch conflicts with the recorded branch")
     require_unused_wrap_branch(production, unit, branch.name,
                                removing=unit.worktree.resolve() if unit.branch else None)
-    return branch, shutdown.RetirementOrigin(branch.fetch_identity, branch.push_url)
+    return branch, unit_retirement.RetirementOrigin(branch.fetch_identity, branch.push_url)
 
 
 def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tuple[PreparedWrapUnit, ...]:
@@ -1365,7 +1123,7 @@ def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tup
 
 
 def clean_wrap_unit(production: Production, item: PreparedWrapUnit, record: staff.StaffSnapshot,
-                    initial_branch: RetirementBranch, initial_origin: shutdown.RetirementOrigin) -> None:
+                    initial_branch: RetirementBranch, initial_origin: unit_retirement.RetirementOrigin) -> None:
     """Remove the unit's checkout and branches before the phase note archive."""
     from scripts.agents import stop_resume
     from scripts.herdr import worker_panes
@@ -1440,7 +1198,7 @@ def wrap_origin_pending(branch: str) -> str:
 
 
 def retire_wrap_branch(production: Production, unit: UnitRow, checked_branch: RetirementBranch,
-                       origin: shutdown.RetirementOrigin) -> None:
+                       origin: unit_retirement.RetirementOrigin) -> None:
     branch = checked_branch.name
     ref = f"refs/heads/{branch}"
     checkout = production.checkout
@@ -1501,7 +1259,7 @@ def require_wrap_duties_moved(record: staff.StaffSnapshot, members: tuple[staff.
         member = record.by_id(identity)
         if member is not None:
             try:
-                _ = staff.hand_over_retirement_duties(record, member, None)
+                _ = staff.hand_over_retirement_duties(record, member)
             except staff.StaffRefused as error:
                 raise LifecycleStop("retire", "held", str(error)) from error
 
@@ -1547,7 +1305,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if running:
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
     proof = WrapBranchProof(tip if running else "")
-    checked_branches: list[tuple[RetirementBranch, shutdown.RetirementOrigin]] = []
+    checked_branches: list[tuple[RetirementBranch, unit_retirement.RetirementOrigin]] = []
     for unit in rows:
         if unit.worktree.exists():
             worktree_status = checked(unit.worktree, "worktree", "status", "--short")
@@ -1682,18 +1440,11 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     return 1 if held else 0
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("action", choices=("load", "open", "promote-main", "wrap", "approve-move", "move-files",
-                                               "stage-notes", "capture-admission-inventory"))
-    _ = parser.add_argument("--production")
-    _ = parser.add_argument("--staff-id", action="append", default=[],
-                            help="capture-admission-inventory: repeat for each existing legacy production")
-    _ = parser.add_argument("--reverse", action="store_true",
-                            help="move-files: restore cargo-liner worktree records after restoring its legacy document")
-    _ = parser.add_argument("--executor")
-    _ = parser.add_argument("--window-start")
-    _ = parser.add_argument("--window-end")
+    _ = parser.add_argument("action", choices=("load", "open", "promote-main", "wrap", "stage-notes"))
+    _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--no-ci", action="store_true")
     _ = parser.add_argument("--resume", action="store_true")
     _ = parser.add_argument("--scratch", type=Path, help="load: the scratchpad whose state moves to the state directory")
@@ -1705,46 +1456,11 @@ def main() -> int:
     args = parser.parse_args()
     try:
         action = cast(str, args.action)
-        name = cast(str | None, args.production)
-        identities = cast(list[str], args.staff_id)
-        executor = cast(str | None, args.executor)
-        start = cast(str | None, args.window_start)
-        end = cast(str | None, args.window_end)
-        reverse = cast(bool, args.reverse)
-        if action == "capture-admission-inventory":
-            if name is not None or executor is not None or start is not None or end is not None or reverse:
-                raise Refusal("capture-admission-inventory accepts only --staff-id")
-            require_approval_terminal(action)
-            print(capture_rollout_inventory(identities))
-            return 0
-        if identities:
-            raise Refusal("only capture-admission-inventory accepts --staff-id")
-        if name is None:
-            parser.error("--production is required")
-        if reverse and action != "move-files":
-            raise Refusal("only move-files accepts --reverse")
-        if action == "approve-move":
-            require_approval_terminal()
-            if executor is None or start is None or end is None:
-                raise Refusal("approve-move requires --executor, --window-start and --window-end")
-            record = staff.snapshot()
-            owner = move_member(name, record)
-            if owner.kind not in ("showrunner", "test_showrunner"):
-                raise Refusal(f"{name}: the target must be a showrunner")
-            production = read_production(owner, record)
-            approve_move(production, move_member(executor, record), offset_time(start), offset_time(end),
-                         doc_lines(production))
-            return 0
-        if executor is not None or start is not None or end is not None:
-            raise Refusal("only approve-move accepts the executor and window options")
-        if action in ("move-files", "stage-notes"):
+        name = cast(str, args.production)
+        if action == "stage-notes":
             record = staff.snapshot()
             production = read_production(name, record)
-            lines = doc_lines(production)
-            if action == "move-files":
-                move_files(production, lines, record, reverse=reverse)
-            else:
-                stage_notes(production, lines, record)
+            stage_notes(production, doc_lines(production), record)
             return 0
         no_ci = cast(bool, args.no_ci)
         ci_sha = cast(str | None, args.ci_green)

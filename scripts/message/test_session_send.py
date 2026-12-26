@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import build_folders, conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -192,6 +192,15 @@ class SessionSendTests(unittest.TestCase):
         result = self.probe("caught")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_words_of_any_length_go_to_the_sender_on_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sender = Path(directory) / "sender.py"
+            _ = sender.write_text("import os, sys\nprint(len(sys.stdin.read()), os.environ.get('FIXTURE'), *sys.argv[1:])\n")
+            with mock.patch.object(session_send, "SEND_SCRIPT", sender):
+                result = session_send.send_words("w" * 200_000, "--to", "session:fixture", urgent=True, timeout=TEST_HANG_GUARD_SECS,
+                                                 environment={**os.environ, "FIXTURE": "kept"})
+        self.assertEqual((result.returncode, result.stdout), (0, "200000 kept --to session:fixture --urgent\n"), result.stderr)
+
     def test_general_command_keeps_arguments_and_accepts_a_sender_override(self) -> None:
         arguments = ("retire", "--to", "session:fixture", "--key", "fixture key")
         for sender in (session_send.SEND_SCRIPT, Path("/fixture/sender.py")):
@@ -217,7 +226,7 @@ class SessionSendTests(unittest.TestCase):
         arguments = ["--to", "uds:/fixture/socket", "--text", "Line one.\nLine two."]
         launcher = str(session_send.PYTHON_LAUNCHER)
         sender = [launcher, str(session_send.SEND_SCRIPT), *arguments]
-        with mock.patch.object(os, "execv") as exec_sender:
+        with mock.patch.object(os, "execvp") as exec_sender:
             with mock.patch.object(sys, "argv", ["session_send", *arguments]):
                 with self.assertRaisesRegex(SystemExit, "usage"):
                     session_send.main()
@@ -235,6 +244,40 @@ class SessionSendTests(unittest.TestCase):
         with mock.patch.object(session_send, "SEND_SCRIPT", sender):
             command = session_send.send_argv("x", urgent=False)
         self.assertEqual(command, [sys.executable, str(sender), "x"])
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"HOME": directory}):
+            installed = Path(directory) / ".claude/scripts/message/send.py"
+            installed.parent.mkdir(parents=True)
+            installed.touch()
+            local = Path(session_send.__file__).resolve().with_name("send.py")
+            override = Path(directory) / "override.py"
+            for case, marker, expected in (
+                ("copy", "", installed),
+                ("child", "", installed),
+                ("child test", build_folders.TEST_RUN_FOLDER_ENV, local),
+                ("current test", "", local),
+                ("direct test", build_folders.TEST_RUN_FOLDER_ENV, local),
+                ("gate module", build_folders.GATE_MODULE_FOLDER_ENV, local),
+                ("gate temporary folder", build_folders.GATE_MODULE_TEMP_DIR, local),
+                ("explicit", "", override),
+                ("no installation", "", local),
+            ):
+                with self.subTest(case=case), mock.patch.dict(os.environ, {"HOME": directory}, clear=case != "current test"):
+                    if marker:
+                        os.environ[marker] = directory
+                    if case == "no installation":
+                        installed.unlink()
+                    if case in ("child", "child test"):
+                        child = dict(os.environ)
+                        _ = os.environ.pop(marker, None)
+                        os.environ["HOME"] = str(Path(directory) / "parent")
+                        self.assertEqual(session_send.default_send_script(child), expected)
+                        continue
+                    if case == "explicit":
+                        command = session_send.send_argv("x", urgent=False, send_script=override)
+                    else:
+                        command = session_send.send_argv("x", urgent=False)
+                    self.assertEqual(command, [sys.executable, str(expected), "x"])
 
     def test_command_uses_the_selected_sender_and_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

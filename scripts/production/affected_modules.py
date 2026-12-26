@@ -10,9 +10,9 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import Enum, auto
 import fcntl
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from hashlib import sha256
 from heapq import heapreplace
 from importlib.metadata import packages_distributions
@@ -35,7 +35,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Final, cast
 
 from scripts.lib import cancellation, conf, conf_reads
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES, TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -108,6 +109,7 @@ class SelectionNotRun:
 
 class EvidenceKind(str, Enum):
     CHANGED_MODULE = "changed module"
+    TEST_RUNNER_FILE = "test runner file"
     IMPORT = "import"
     FIXTURE_IMPORT = "fixture import"
     NAMED_PATH = "named path"
@@ -180,7 +182,7 @@ class RecordsFresh:
 
 @dataclass(frozen=True)
 class RecordsTooOld:
-    """The newest full run is past the age limit; a tree with an unresolved folder scan runs the full suite."""
+    """The newest full run is past the age limit; the gate runs the full suite."""
 
     newest: datetime
     limit_hours: int
@@ -194,12 +196,12 @@ class RecordsTooOld:
 
 @dataclass(frozen=True)
 class NoFullRunRecord:
-    """No full run has read records; a tree with an unresolved folder scan runs the full suite."""
+    """No full run has read records; the gate runs the full suite."""
 
     limit_hours: int
 
     def reason(self) -> str:
-        return "no full run has read records"
+        return "no full run has read records for an ancestor of HEAD"
 
 
 @dataclass(frozen=True)
@@ -219,6 +221,38 @@ class AffectedSelection:
     run: SelectionRun | SelectionNotRun = field(default_factory=SelectionNotRun, compare=False)
     evidence: tuple[ModuleSelectionEvidence, ...] = field(default=(), compare=False)
     records: RecordAge = field(default=RECORD_AGE_NOT_READ, compare=False)
+    inputs: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True)
+class EarlySelection:
+    """The test modules that a gate selected before it asked for a place."""
+
+    inputs: str
+    modules: tuple[str, ...]
+
+
+class NoEarlySelection(Enum):
+    ABSENT = auto()
+
+
+NO_EARLY_SELECTION: Final = NoEarlySelection.ABSENT
+
+
+def write_early_selection(path: Path, repo: Path, selection: AffectedSelection) -> None:
+    names = [module.relative_to(repo).as_posix() for module in selection.modules]
+    write_text_atomic(path, json.dumps([selection.inputs, names]))
+
+
+def read_early_selection(path: Path) -> EarlySelection | NoEarlySelection:
+    """Read the saved modules. A missing or unusable file makes the gate select after the grant."""
+    try:
+        inputs, names = cast(tuple[object, object], json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(inputs, str):
+            return NO_EARLY_SELECTION
+        return EarlySelection(inputs, scan_strings(names))
+    except (OSError, ValueError, TypeError):
+        return NO_EARLY_SELECTION
 
 
 @dataclass(frozen=True)
@@ -1167,6 +1201,7 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
     return SourceGraph(graph, tokens, config_reads, scans)
 
 
+# Replay indexes can predate the commit and read fields. Keep their historical query.
 MODULE_HISTORY_SQL = (
     "WITH eligible AS NOT MATERIALIZED (SELECT id, started_at FROM gate_runs "
     + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ?), latest AS (SELECT "
@@ -1188,26 +1223,12 @@ MODULE_HISTORY_SQL = (
 )
 
 
-NEWEST_FULL_RUN_SQL = (
-    "SELECT MAX(epoch_microseconds(started_at)) FROM gate_runs AS eligible "
-    + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND EXISTS (SELECT 1 FROM gate_modules AS recorded "
-    + "WHERE recorded.run_id = eligible.id AND recorded.content_reads_set IS NOT NULL)"
-)
-
-
-def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
-               ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
-    """Judge the newest full gate with file reads against affected_tests.record_max_age_hours."""
-    from scripts.buildlog.index import epoch_microseconds
-
-    connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
-    row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
-    if row[0] is None:
-        return NoFullRunRecord(limit_hours)
-    newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
-    if now - newest > timedelta(hours=limit_hours):
-        return RecordsTooOld(newest, limit_hours)
-    return RecordsFresh(newest, limit_hours)
+NEWEST_FULL_RUN_SQL = """
+    SELECT id, epoch_microseconds(started_at) AS started FROM gate_runs AS eligible
+    WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND is_ancestor(sha)
+      AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = eligible.id AND content_reads_set IS NOT NULL)
+    ORDER BY started DESC, id DESC LIMIT 1
+"""
 
 
 @dataclass(frozen=True)
@@ -1218,12 +1239,23 @@ class LatestReads:
     records: RecordsFresh | RecordsTooOld | NoFullRunRecord
 
 
-def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
-    """Read the full gate and later records from the same index snapshot."""
+def latest_module_reads(repo: Path, limit_hours: int, now: datetime) -> LatestReads:
+    """Use one ancestor gate for all read fields, the age check and the start of later observations."""
     from scripts.buildlog import index
 
+    ancestors = set(git_output(repo, "rev-list", "HEAD").splitlines())
     with index.gate_history_reader() as connection:
-        return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
+        connection.create_function("is_ancestor", 1, ancestors.__contains__, deterministic=True)
+        connection.create_function("epoch_microseconds", 1, index.epoch_microseconds, deterministic=True)
+        _ = connection.execute("BEGIN")
+        row = cast(tuple[str, int | None] | None,
+                   connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+        if row is None or row[1] is None:
+            return LatestReads({}, NoFullRunRecord(limit_hours))
+        newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[1])
+        if now - newest > timedelta(hours=limit_hours):
+            return LatestReads({}, RecordsTooOld(newest, limit_hours))
+        return LatestReads(full_run_reads(connection, baseline=row[0]), RecordsFresh(newest, limit_hours))
 
 
 @dataclass(frozen=True)
@@ -1239,7 +1271,8 @@ class CompletedBefore:
 NO_COMPLETION_CUTOFF: Final = NoCompletionCutoff()
 
 
-def affected_read_rows(connection: sqlite3.Connection, cutoff: NoCompletionCutoff | CompletedBefore
+def affected_read_rows(connection: sqlite3.Connection, cutoff: NoCompletionCutoff | CompletedBefore,
+                       baseline: str | None
                        ) -> list[tuple[str, str, str, str, str]]:
     """Use complete, successful module runs after the last full gate with file reads."""
     # Older replay indexes cannot distinguish successful runs from incomplete ones.
@@ -1247,7 +1280,10 @@ def affected_read_rows(connection: sqlite3.Connection, cutoff: NoCompletionCutof
         return []
     before = ""
     parameters: tuple[str, ...] = (MAC_LINUX_TARGET,)
-    if isinstance(cutoff, CompletedBefore):
+    if baseline is not None:
+        before = "AND (r.id = ? OR (r.selection = 'affected' AND is_ancestor(r.sha)))"
+        parameters += (baseline,)
+    elif isinstance(cutoff, CompletedBefore):
         before = "AND epoch_microseconds(r.ended_at) < epoch_microseconds(?)"
         parameters += (cutoff.instant.isoformat(),)
     query = f"""
@@ -1270,12 +1306,20 @@ def affected_read_rows(connection: sqlite3.Connection, cutoff: NoCompletionCutof
     return cast(list[tuple[str, str, str, str, str]], connection.execute(query, parameters).fetchall())
 
 
-def full_run_reads(connection: sqlite3.Connection, *,
+def full_run_reads(connection: sqlite3.Connection, *, baseline: str | None = None,
                    completed_before: NoCompletionCutoff | CompletedBefore = NO_COMPLETION_CUTOFF
                    ) -> dict[str, ModuleReadRecord]:
     query = MODULE_HISTORY_SQL
     parameters = (MAC_LINUX_TARGET,)
-    if isinstance(completed_before, CompletedBefore):
+    if baseline is not None:
+        query = """
+            SELECT suite, module, config_reads, folders.value, contents.value FROM gate_modules
+            LEFT JOIN gate_read_sets AS folders ON folders.id = folder_scans_set
+            LEFT JOIN gate_read_sets AS contents ON contents.id = content_reads_set
+            WHERE run_id = ? ORDER BY suite, module, attempt
+        """
+        parameters = (baseline,)
+    elif isinstance(completed_before, CompletedBefore):
         from scripts.buildlog.index import epoch_microseconds
 
         connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
@@ -1317,7 +1361,7 @@ def full_run_reads(connection: sqlite3.Connection, *,
 
     # Preserve known full-gate fields. Combine later observations only for gaps.
     full = recorded.copy()
-    for suite, module, config_text, folder_text, content_text in affected_read_rows(connection, completed_before):
+    for suite, module, config_text, folder_text, content_text in affected_read_rows(connection, completed_before, baseline):
         path = f"scripts/{suite}/{module}"
         known = full.get(path, empty)
         if (isinstance(known.config_reads, NoConfigReadRecord) or isinstance(known.folder_scans, NoFolderScanRecord)
@@ -1362,7 +1406,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
 MODULE_INPUT_VERSION: Final = 4
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
-    *STARTUP_FILES,
+    *TEST_STARTUP_FILES,
     "scripts/production/gate.py",
     "scripts/test_times/module_run.py",
 )
@@ -1697,11 +1741,26 @@ class AffectedEvidence:
     has_folder_records: bool
     has_content_records: bool
 
+    @cached_property
+    def changed_runner_files(self) -> frozenset[str]:
+        """The changed files that every test process loads through its runner or its Python startup."""
+        return frozenset(TEST_RUNNER_FILES) & self.changed
+
+    @cached_property
+    def changed_module_names(self) -> dict[str, str]:
+        return {path: path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+                for path in self.changed if path.endswith(".py")}
+
     def matches(self, path: str, reads: ModuleReadRecord, evidence: SelectionEvidence) -> bool:
         if path in self.changed:
             if evidence is SKIP_EVIDENCE:
                 return True
             evidence.append(SelectionMatch(EvidenceKind.CHANGED_MODULE, path, path, ""))
+        if self.changed_runner_files:
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.extend(SelectionMatch(EvidenceKind.TEST_RUNNER_FILE, target, path, "")
+                            for target in self.changed_runner_files)
         if self.removed and (historical := self.old_imports.get(path, set()) & self.removed):
             if evidence is SKIP_EVIDENCE:
                 return True
@@ -1715,6 +1774,17 @@ class AffectedEvidence:
                 evidence.append(SelectionMatch(EvidenceKind.FIXTURE_IMPORT, source, source, "changed fixture"))
             imported = self.graph.imports.get(source, set())
             tokens = self.graph.tokens.get(source, frozenset())
+            if ("scripts/lib/module_budget.py" in imported
+                    and any(token.rpartition(".")[2] == "loaded_modules" for token in tokens)):
+                for script in imported:
+                    stated = self.graph.tokens.get(script, frozenset())
+                    for changed, name in self.changed_module_names.items():
+                        # A package file also runs when the script loads a module of the package.
+                        if name in stated or (changed.endswith("/__init__.py")
+                                              and any(token.startswith(name + ".") for token in stated)):
+                            if evidence is SKIP_EVIDENCE:
+                                return True
+                            evidence.append(SelectionMatch(EvidenceKind.NAMED_PATH, changed, script, name))
             if evidence is SKIP_EVIDENCE:
                 if not self.named.isdisjoint(imported) or names_path(tokens, source, self.named, self.folder_names):
                     return True
@@ -1831,9 +1901,29 @@ def sibling_matches(module: Path, patterns_by_path: Mapping[str, re.Pattern[str]
             yield path
 
 
+def selection_inputs(repo: Path, base: CertifiedBase, modules: Sequence[Path], changed: set[str],
+                     declarations: Mapping[str, frozenset[str]], recorded: Mapping[str, ModuleReadRecord]) -> str:
+    """Name everything that decides the selection of a clean checkout. Equal names give equal modules."""
+    def values(record: RecordedConfigReads | RecordedFolderScans | RecordedContentReads | NoConfigReadRecord
+               | NoFolderScanRecord | NoContentReadRecord) -> list[str]:
+        match record:
+            case RecordedConfigReads(entries) | RecordedFolderScans(entries) | RecordedContentReads(entries):
+                return ["recorded", *sorted(map(repr, entries))]
+            case _:
+                return []
+
+    reads = [(path, values(record.config_reads), values(record.folder_scans), values(record.content_reads))
+             for path, record in sorted(recorded.items())]
+    tree = git_output(repo, "rev-parse", "HEAD^{tree}").strip()
+    names = sorted(module.relative_to(repo).as_posix() for module in modules)
+    scans = [(path, sorted(roots)) for path, roots in sorted(declarations.items())]
+    return sha256(json.dumps([tree, base.commit, names, sorted(changed), scans, reads]).encode()).hexdigest()
+
+
 def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     modules: Sequence[Path], dirty: set[str], *,
                     state_dir: Path | None = None, explain: bool = False,
+                    early: EarlySelection | NoEarlySelection = NO_EARLY_SELECTION,
                     input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION) -> AffectedSelection | FullSuite:
     started = monotonic()
     run = SelectionRun()
@@ -1866,20 +1956,28 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             differences.append((candidate, set(changes.split("\0")) - {""}))
         base, committed_changes = min(differences, key=lambda item: len(item[1]))
         changed = committed_changes | dirty
+        recorded: Mapping[str, ModuleReadRecord] = {}
+        records: RecordAge = RECORD_AGE_NOT_READ
+        if changed and isinstance(input_mode, SelectionReplay):
+            recorded = input_mode.reads
+        elif changed:
+            limit = settings.value("affected_tests.record_max_age_hours", conf.positive_whole)
+            latest = latest_module_reads(repo, limit, datetime.now(UTC))
+            recorded, records = latest.reads, latest.records
+            if isinstance(records, (RecordsTooOld, NoFullRunRecord)):
+                return FullSuite(records.reason(), run)
+        inputs = ""
+        if isinstance(input_mode, LiveSelection) and not dirty:
+            inputs = selection_inputs(repo, base, modules, changed, declarations, recorded)
+        if isinstance(early, EarlySelection) and early.inputs == inputs and inputs and not explain:
+            return AffectedSelection(base, tuple(sorted(changed)), tuple(repo / name for name in early.modules),
+                                     run, records=records, inputs=inputs)
         paths, blobs = files(repo, dirty)
         processes = settings.value("affected_tests.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
-            recorded: Mapping[str, ModuleReadRecord] = {}
-            records: RecordAge = RECORD_AGE_NOT_READ
-            if changed and isinstance(input_mode, SelectionReplay):
-                recorded = input_mode.reads
-            elif changed:
-                latest = latest_module_reads(settings.value("affected_tests.record_max_age_hours", conf.positive_whole),
-                                             datetime.now(UTC))
-                recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}
@@ -1901,9 +1999,6 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     old_graph = build_graph(repo, base_paths, base_blobs, set(), cached.facts,
                                                 worktree=False, run=run, processes=processes).imports
             cached.retain(source_blobs(paths | dirty, blobs) | source_blobs(base_paths, base_blobs))
-        if isinstance(records, (RecordsTooOld, NoFullRunRecord)) and any(
-                isinstance(scan, UnresolvedRepositoryScan) for scans in graph.repository_scans.values() for scan in scans):
-            return FullSuite(records.reason(), run)
         siblings: dict[str, dict[str, re.Pattern[str]]] = defaultdict(dict)
         for source in python:
             if not is_test_module(source):
@@ -1943,7 +2038,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                 selected.append(module)
                 if matches is not SKIP_EVIDENCE:
                     explanations.append(ModuleSelectionEvidence(module, tuple(sorted(set(matches)))))
-        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records)
+        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records, inputs)
     except (GraphError, OSError, ValueError, SyntaxError, sqlite3.Error) as error:
         return FullSuite(f"graph error: {error}", run)
     finally:

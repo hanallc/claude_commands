@@ -123,8 +123,10 @@ The command prints one result line.
 - `member_launch.codex_command` builds the program, arguments and environment for a Codex start, resume or fork.
   Herdr sends the command to the pane. Accounts executes the command for a direct launch.
 - A Codex worker pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
-- A fresh Codex worker gets one short first turn, `worker_first_turn_text`, with the limit
-  `worker_first_turn_seconds` (`config/direct.conf`). `worker_panes.start_or_resume` then publishes
+- A fresh Codex worker waits for an empty input line before Herdr sends `worker_first_turn_text`.
+  The wait, the message and the first turn share the `worker_first_turn_seconds` limit in `config/direct.conf`.
+  If no empty input line appears, Herdr reports the last screen and sends nothing.
+  After the first turn ends, `worker_panes.start_or_resume` publishes
   the staff row from the pane's `agent_session`.
 - A known identity launches with `resume <id>` and gets no first turn.
 - A Codex launch entry holds `codex_policy`: the `--sandbox`, `--ask-for-approval` and `-c` option
@@ -133,7 +135,7 @@ The command prints one result line.
 - `pane_record.resume_arguments` passes the saved identity and policy to `member_launch.codex_command`.
   The command uses `resume <id>` and keeps the saved effort, service tier, rate-limit notice and `notify` settings.
   Configured producer resumes use the current model, effort and service tier.
-- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+- The record omits `-c projects=...` and `-c mcp_servers.local-statusline=...`, so a resume uses the current launch folder after a move.
   `member_launch.codex_command` passes one `projects` value when the launch needs folder trust.
   It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
@@ -161,8 +163,11 @@ Each upkeep run uses this order:
 1. Restore or adopt the shared herdr server.
 2. Save the shared layout.
 3. Refresh the detection rules.
-4. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
-5. Check unassigned nightly and main red results.
+4. Close each launched pane whose agent ended and that nothing keeps, through `pane_end.sweep`.
+5. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
+   A stopped producer waits while its start account has 0% of its weekly usage left and no paid credits.
+   One phone message names the account and the reset time. The first run after the reset starts the producer.
+6. Check unassigned nightly and main red results.
 
 If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 
@@ -174,8 +179,22 @@ Invalid producer settings exclude each producer and produce one warning per oper
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
 Resume uses its current conversation, the current producer profile, and family account.
+
+Upkeep first checks whether Claude copied the conversation in the same staffed pane.
+The foreground process must match the saved process ID and start time.
+Upkeep changes the staff row only if the Claude registry lists the previous ID in `formerNames[].sessionId`.
+Upkeep reads the launch records and the Herdr pane list once for the producer, showrunner and unit copy checks.
+It checks showrunner and unit processes only when the pane reports a different ID from the staff row.
+Upkeep records the new ID in staff if the row still names the former conversation.
+If staff, the registry and the foreground runtime agree on the new ID, upkeep can correct a different pane ID without that history.
+Upkeep sends the new session ID with `--seq` from `time.time_ns()` and `--session-start-source resume`.
+A current pane ID needs no write.
+Upkeep reads the pane again to verify the new ID before it restores the pane and tab labels from staff.
+If the report, verification or label change fails, upkeep prints one line with the member name.
+It leaves the same process running.
+
 Upkeep checks the current conversation and its account folder before it takes a row lock.
-It skips the lock and the pane scans when one live process matches the configured family and the recorded folder.
+It skips the lock and further pane scans when one live process matches the configured family and the recorded folder.
 Pending starts, admission records, and unconfirmed opening prompts still require the shared resume path.
 The same path checks missing or uncertain processes and repairs account records.
 A paused producer stays stopped.
@@ -199,7 +218,8 @@ After a reboot, the timer provides the same recovery when the user service start
 On natedev, the NixOS upkeep module starts with a graphical login.
 Recovery before login requires `users.users.${username}.linger = true` and `nate.jobs.herdr-upkeep.needsDesktop = false`.
 
-Claude launches write folder trust in the target account before the process starts.
+The Accounts launcher writes Claude trust after the final account selection, immediately before exec.
+It uses the current folder and the final account home.
 The write uses the repository trust key, or the folder itself outside a repository.
 A failed write prints one anomaly with the folder, account file, and error.
 The launch then returns its failure result without a process start.

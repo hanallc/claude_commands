@@ -21,9 +21,10 @@ from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_records as records, first_step, placement
-from scripts.build_queue.admission_wire import RunIdentity
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.run_number import RunNumber
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import build_folders, conf, copy_record, scratch, session_call, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
@@ -33,6 +34,7 @@ from textwrap import dedent
 from scripts.mac_test import floor_claims
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import finished_output, removal_guard
+from scripts.production.nightly_test_support import nightly_cgroup
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.worktree import worktrees
@@ -73,14 +75,14 @@ class DetachRunTests(unittest.TestCase):
     """List 1079: a run that a Claude session typed lives through a stop of the session."""
 
     def detach(self, environment: dict[str, str], *, typed: bool = True,
-               status: int = 0) -> tuple[int | None, mock.MagicMock, str]:
+               status: int = 0, options: tuple[str, ...] = ()) -> tuple[int | None, mock.MagicMock, str]:
         base = {"UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
         with (mock.patch.dict(os.environ, base | environment),
               mock.patch.object(session_call, "typed_by_session", return_value=typed),
               mock.patch.object(subprocess, "run",
                                 return_value=subprocess.CompletedProcess([], status)) as started,
               redirect_stderr(io.StringIO()) as errors):
-            result = copies.detach_run(["run", "--commit", "abc", "--", "gate.py"])
+            result = copies.detach_run(["run", "--commit", "abc", *options, "--", "gate.py"])
         return result, started, errors.getvalue()
 
     def test_a_typed_claude_run_starts_under_detached_runs_and_ends_the_call(self) -> None:
@@ -94,6 +96,14 @@ class DetachRunTests(unittest.TestCase):
         self.assertTrue(arguments[separator + 2].endswith("scripts/copies/copies.py"))
         self.assertEqual(arguments[separator + 3:], ["run", "--commit", "abc", "--", "gate.py"])
 
+    def test_detach_keeps_replacement_numbers_only_in_the_command(self) -> None:
+        options = ("--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd")
+        result, started, _ = self.detach({}, options=options)
+        self.assertEqual(result, 0)
+        arguments = cast(list[str], started.call_args.args[0])
+        self.assertEqual(arguments[4], "copies.py run --commit abc -- gate.py")
+        self.assertEqual(arguments[-6:], [*options, "--", "gate.py"])
+
     def test_a_run_stays_attached_when_it_is_detached_codex_or_not_typed(self) -> None:
         for name, environment, typed in (("already detached", {"UNIT_DETACHED_RUN": "1"}, True),
                                          ("codex", {"CODEX_THREAD_ID": "thread"}, True),
@@ -105,7 +115,8 @@ class DetachRunTests(unittest.TestCase):
                 started.assert_not_called()
 
     def test_the_detach_status_decides_the_call(self) -> None:
-        for status, expected, warned in ((4, 4, False), (125, 125, False), (3, None, False), (1, None, True)):
+        for status, expected, warned in ((4, None, True), (125, 125, False), (126, 126, False),
+                                         (3, None, False), (1, None, True)):
             with self.subTest(status=status):
                 result, _, errors = self.detach({}, status=status)
                 self.assertEqual(result, expected)
@@ -145,9 +156,10 @@ class CopyRemoverTests(unittest.TestCase):
             **configuration.environment, "HOME": str(home), "BUILDLOG_DIR": str(root / "buildlog"),
             "WORKTREES_STATE_DIR": str(root / "worktree-state"),
         })))
+        publish_queue_view(root / "buildlog")
         path = build / "proof/queue/topic"
         path.mkdir(parents=True)
-        _ = (path / "output").write_text("test output")
+        _ = (path / ".rustc_info.json").write_text("test output")
         worktree = copy_record.worktree_root() / "proof/queue/topic"
         worktree.parent.mkdir(parents=True)
         guard = removal_guard.read(build_top=build, names=removal_guard.KnownNames(
@@ -178,7 +190,22 @@ class CopyRemoverTests(unittest.TestCase):
         status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("the worktree still exists", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
+
+    def test_a_task_clone_in_a_unit_folder_is_no_finished_output(self) -> None:
+        path, worktree = self.finished_output()
+        form = build_folders.WorktreeOutput("proof", "queue", "topic")
+        self.assertTrue(build_folders.worktree_removed(form, worktree.parents[2]))
+        for record in ({"task": "gate:proof", "test_hana_clone": True, "clone_path": str(path)}, "unreadable"):
+            with self.subTest(record=record):
+                _ = (path / copy_record.RECORD).write_text(json.dumps(record))
+                self.assertFalse(build_folders.worktree_removed(form, worktree.parents[2]))
+                status, _, errors = self.remove_as(path, "queue")
+                self.assertNotEqual(status, 0, errors)
+                self.assertTrue((path / ".rustc_info.json").is_file())
+        _ = (path / copy_record.RECORD).write_text(json.dumps(
+            {"task": "gate:proof", "test_hana_clone": True, "clone_path": str(path)}))
+        self.assertEqual(finished_output.hand_removal_use(path), "a task clone uses this folder")
 
     def test_remove_copy_keeps_finished_output_with_a_held_lease(self) -> None:
         path, _ = self.finished_output()
@@ -187,7 +214,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("the folder or a child holds a lease", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_finished_output_with_process_use(self) -> None:
         path, _ = self.finished_output()
@@ -201,7 +228,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("pid 123 works in the output folder", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_output_when_the_worktree_returns_during_verification(self) -> None:
         path, worktree = self.finished_output()
@@ -221,7 +248,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("no longer a finished worktree output", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_output_while_worktree_make_holds_the_move_lock(self) -> None:
         path, _ = self.finished_output()
@@ -229,7 +256,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("another worktree move or make is in progress", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -972,7 +999,7 @@ class RunCopyTests(unittest.TestCase):
             for command in (["cargo", "test"], [*script, "--promote-only", "--merge-branch", "fixture"],
                             [*script, "nightly-check"], [*script, "--types-only", "--merge-branch", "fixture"],
                             [*script, "--tests-only", "--help"]):
-                with (self.subTest(action=action, command=command), redirect_stderr(io.StringIO()) as errors,
+                with (self.subTest(action=action, command=command), nightly_cgroup(), redirect_stderr(io.StringIO()) as errors,
                       mock.patch.object(copies, "detach_run", return_value=None),
                       mock.patch.object(copies, "caller_owner", side_effect=copies.CopyError("reached copy")),
                       mock.patch.object(first_step, "gate_targets", side_effect=copies.CopyError("reached placement"))):
@@ -1062,22 +1089,21 @@ class RunCopyTests(unittest.TestCase):
                 handoff.assert_called_once()
                 self.assertEqual(result, 0)
 
-    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
+    def test_replace_gives_each_run_number_to_the_first_step_and_refuses_another_form(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = ["python3", "scripts/production/gate.py", "--affected"]
-        replaced: list[tuple[RunIdentity, ...]] = []
+        replaced: list[tuple[RunNumber, ...]] = []
         run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
         admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
 
         @contextmanager
-        def command_copy(*_: object, replaces: tuple[RunIdentity, ...], **_options: object
+        def command_copy(*_: object, replaces: tuple[RunNumber, ...], **_options: object
                          ) -> Generator[copies.AdmittedCommandCopy]:
             replaced.append(replaces)
             yield copies.AdmittedCommandCopy(tree, admitted)
 
-        cases = ((("--replace", "11:22", "--replace", "33:44"), command, ""),
-                 (("--replace", "11",), command, "--replace 11 is not a run id"),
-                 (("--replace", "11:22"), ["verify.sh", "check"], "--replace takes a gate or program run"))
+        cases = ((("--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd"), command, ""),
+                 (("--replace", "11:22"), command, "--replace 11:22 is not a run number. Use the number in the start message"))
         for options, run_command, refusal in cases:
             with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
                  mock.patch.object(copies, "caller_owner", return_value="fixture"), \
@@ -1090,7 +1116,22 @@ class RunCopyTests(unittest.TestCase):
                 self.assertIn(refusal, errors.getvalue())
             else:
                 self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
-        self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
+        self.assertEqual(replaced, [(RunNumber("20261225T082204-11-96dd"), RunNumber("20261225T082204-33-96dd"))])
+
+    def test_replace_passes_both_numbers_to_verify(self) -> None:
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = ["--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd"]
+        command = ["verify.sh", "check"]
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(copies, "caller_owner", return_value="fixture"),
+              mock.patch.object(copies, "requested_source", return_value=nullcontext(tree)),
+              mock.patch.object(copies, "copy_source", return_value=tree),
+              mock.patch.object(build_folders, "build_folder_lock_fd", return_value=4),
+              mock.patch.object(copies, "launch_command", return_value=subprocess.CompletedProcess(command, 0)) as launch,
+              mock.patch.object(copies, "finish_copy_result", return_value=0)):
+            self.assertEqual(copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                          *options, "--", *command]), 0, errors.getvalue())
+        self.assertEqual(launch.call_args.args[0], command + options)
 
 
 @final
@@ -1120,8 +1161,38 @@ class TypeCheckVerbTests(unittest.TestCase):
         return cast(mock.MagicMock, nightly_run.tell_not_run)
 
     def type_check(self, *extra: str) -> int:
-        with redirect_stderr(io.StringIO()):
+        with nightly_cgroup(), redirect_stderr(io.StringIO()):
             return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
+
+    def assert_type_check_refused(self, arguments: list[str]) -> None:
+        from scripts.lib import process_stop
+
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(process_stop, "cgroup_path", return_value=Path("/fixture/worker.service")) as path,
+              mock.patch.object(copies, "detach_run") as detach, mock.patch.object(nightly_run, "git") as git,
+              mock.patch.object(copies, "run_copy") as run):
+            self.assertEqual(copies.main(arguments), 2)
+            self.assertEqual(errors.getvalue(), "copies: a full type check runs only in the nightly check "
+                             + "(claude-nightly.service). Run basedpyright on your changed files.\n")
+            path.assert_called_once_with(os.getpid())
+            detach.assert_not_called()
+            git.assert_not_called()
+            run.assert_not_called()
+
+    def test_basedpyright_refuses_before_fetch_or_placement(self) -> None:
+        self.assert_type_check_refused(["basedpyright", "--repo", str(self.source), "--production", "fixture"])
+
+    def test_run_refuses_the_type_gate_before_detach_or_placement(self) -> None:
+        self.assert_type_check_refused(["run", "--repo", str(self.source), "--commit", "HEAD", "--", "./scripts/lib/py",
+                                        "scripts/production/gate.py", "--types-only", "--nightly-report",
+                                        "--merge-branch", "main"])
+
+    def test_nightly_run_accepts_the_type_gate(self) -> None:
+        with (nightly_cgroup(), mock.patch.object(copies, "detach_run", return_value=None),
+              mock.patch.object(copies, "run_copy", return_value=0) as run):
+            self.assertEqual(copies.main(["run", "--repo", str(self.source), "--commit", "HEAD", "--",
+                                          "./scripts/lib/py", "scripts/production/gate.py", "--types-only"]), 0)
+            run.assert_called_once()
 
     def test_scheduled_type_check_fetches_the_branch_and_enables_nightly_reporting(self) -> None:
         git = nightly_run.git

@@ -14,7 +14,7 @@ from scripts.production.unrouted_alert import send_message
 
 # The Mac leftovers row on the Alerts page (scripts/alerts/registry.py).
 MAC_LEFTOVERS_ALERT = 71
-# bob chose the unrouted-alerts duty until nate names a Mac duty (List 546, finding 4).
+# The producer chose the unrouted-alerts duty until nate names a Mac duty (List 546, finding 4).
 DUTY = staff.Duty.UNROUTED_ALERTS
 STATE_NAME = "leftover-alert.json"
 

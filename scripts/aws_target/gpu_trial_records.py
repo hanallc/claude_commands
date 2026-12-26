@@ -7,7 +7,9 @@ import json
 import os
 import re
 import stat
-from collections.abc import Generator
+import subprocess
+import sys
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from inspect import currentframe
 from pathlib import Path
@@ -16,7 +18,7 @@ from typing import cast
 
 from scripts.aws_target import config as aws_config, ledger
 from scripts.build_targets import target_config
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stop
 from scripts.mac_test import claim_state
 
 
@@ -124,6 +126,23 @@ def gpu_claim_paths() -> claim_state.StatePaths:
     return claim_state.StatePaths(target_config.ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
 
 
+def retain_cargo_claim(claim: str, folder: Path) -> None:
+    """Keep the live claim until the worker releases its lock and the ledger confirms cleanup."""
+    from scripts.lib.atomic_file import write_text_atomic
+
+    if folder != aws_config.gpu_trial_root() / claim or not re.fullmatch(r'[0-9a-f]{32}', claim):
+        raise ValueError('The Cargo worker has a different claim folder')
+    paths = claim_state.state_paths('cargo-aws')
+    with claim_state.locked(paths.lock):
+        for held in claim_state.read_claims(paths):
+            record = held.record
+            if (record['claim_id'] == claim and 'remote_host' in record and not record.get('cleanup_pending')
+                    and process_start.process_start(record['pid']) == process_start.Started(record['proc_start'])):
+                write_text_atomic(held.path, json.dumps(dict(record, cleanup_pending=True)) + '\n')
+                return
+    raise ValueError('The Cargo worker has no live claim')
+
+
 def gpu_claim_owner_ended(record: claim_state.RunRecord) -> bool:
     running = process_start.process_start(record['pid'])
     return not isinstance(running, process_start.Unreadable) and running != process_start.Started(record['proc_start'])
@@ -135,28 +154,21 @@ def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
             and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
 
 
-def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
+def live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
     """Read claims that hold slots. Hold the claim lock during this check."""
     live: list[claim_state.HeldClaim] = []
     for held in claim_state.read_claims(paths):
         if _gpu_claim_needs_slot(held.record):
             live.append(held)
-        elif remove_ended:
+        else:
             held.path.unlink()
     return tuple(live)
 
 
-def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Read GPU claims without creating or changing provider state."""
-    try:
-        _ = paths.directory.stat()
-    except FileNotFoundError:
-        return ()
-    with claim_state.shared_lock(paths.lock):
-        return live_gpu_claims(paths, remove_ended=False)
-
-
 def assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:
+    cargo = aws_config.gpu_trial_root() / trial / 'controller.lock'
+    if cargo.is_file():
+        return cargo
     controller = directory / 'gpu-size-trial'
     path = gpu_execution_lock(controller, trial) / 'controller.lock'
     return path if path.is_file() else controller / 'controller.lock'
@@ -174,8 +186,37 @@ def idle_gpu_worker(lock_path: Path) -> Generator[None]:
         yield
 
 
+def stop_box_unit(unit: str, *, timeout: float = 5, on_absent: Callable[[], None] = lambda: None) -> int:
+    stopped = subprocess.run(['systemctl', '--user', '--no-block', 'stop', unit + '.service'],
+                             env=process_stop.user_systemd_environment(), check=False, timeout=timeout)
+    if stopped.returncode == 5:
+        on_absent()
+        return 0
+    return stopped.returncode
+
+
+def stop_active_controller(trial: str, unit: str) -> None:
+    """Ask the worker to stop before reconciliation needs its lock."""
+    directory = target_config.ssh_target_state_directory('aws')
+    try:
+        with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
+            return
+    except BlockingIOError:
+        try:
+            if stop_box_unit(unit):
+                print(f'Cannot stop {unit}', file=sys.stderr)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f'Cannot stop {unit}: {error}', file=sys.stderr)
+
+
 def read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
-    return ledger.CostLedger(directory).read_trial_bookings(trial)
+    book = ledger.CostLedger(directory)
+    if (aws_config.gpu_trial_root() / trial / 'controller.lock').is_file():
+        try:
+            return book.gate_claim_reservations(trial)
+        except FileNotFoundError:
+            return ()
+    return book.read_trial_bookings(trial)
 
 
 def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
@@ -201,9 +242,9 @@ def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
         return False
 
 
-def settled_gpu_attempt_never_booked(trial: str) -> bool:
+def settled_gpu_attempt_never_booked(trial: str, target: str = 'hana-gpu') -> bool:
     """Check the provider records after the queue confirms the exact attempt closed."""
-    paths = gpu_claim_paths()
+    paths = gpu_claim_paths() if target == 'hana-gpu' else claim_state.state_paths(target)
     directory = target_config.ssh_target_state_directory('aws')
     with claim_state.shared_lock(paths.lock):
         # The worker must mark the claim under this lock before it can book a box.

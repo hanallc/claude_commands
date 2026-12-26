@@ -37,7 +37,9 @@ Loop/verbose only:
    Order. Refuse the checkpoint if an earlier `done` phase still has a Work Order.
    Repair its shrink before the checkpoint.
 3. Formatting is covered by <PhaseChecks/>; do not rerun it here.
-4. Mark the phase `status: done`.
+4. For a sequenced plan, omit `status: done`. The List keeps the item state.
+   The checkpoint, `finish-phase` and the next start do not wait for delivery.
+   For a phased plan, mark the phase `status: done`.
 5. First record a first touch no hook recorded. When the state is still
    `EnrolledAwaitingFirstTouch`, this checks every path of this phase changed
    since `${PHASE_DIR}/phase_baseline` and writes `Active` from the clear
@@ -93,8 +95,11 @@ Loop/verbose only:
    says drift requires a live session mapping, active coordination-run marker,
    or `CARGO_BERTH_RUN`. Exit `6` has already spent the engine's single
    ten-second deadline: invoke no retry.
-6. Stage the phase, its plan doc, and `${NEXT_ITEMS_PATH}` when
-   approved and changed. Every code checkpoint uses this message:
+6. Stage the phase changes. For a plan inside the repository, stage the plan and any approved changes to `${NEXT_ITEMS_PATH}`.
+   For an outside plan, edit it in place.
+   Do not stage the outside plan or its `-next.md` file (`${NEXT_ITEMS_PATH}`).
+   Skip the shrink commit for an outside plan.
+   Every code checkpoint uses this message:
 
    ```
    checkpoint(<plan-slug>): phase N — <title>
@@ -203,6 +208,11 @@ Loop/verbose only:
 
    `--commit` takes any name that resolves to the checkpoint commit. The record keeps its full ID.
    An invalid commit name exits `2`. Read the new record back.
+   If Berth refuses the release and you make another commit that does not contain the saved checkpoint, use this order:
+   1. Check out the new commit.
+   2. Run `phase_reservation.py release` from step 7. Berth then holds the reservation at the new commit.
+   3. Run `committed` again with the new commit. It exits `2` until Berth holds the reservation at that commit.
+   If `committed` says that the record names a later checkpoint, do no step.
    Never write the record by hand.
    If `committed` did not finish, use the checkpoint event for this open phase instance to recover the full ID.
    The unbound `release` writes Pending before calling Berth when the event names `HEAD` and `Active` names the requested reservation.
@@ -223,7 +233,8 @@ Loop/verbose only:
    phase_reservation.py release-checkpoint --phase <phase id> --commit <read-back checkpoint_commit>
    ```
 
-   On success, continue to step 8. On failure, apply <RetainPhaseReservation/>.
+   Exit `0` means that the reservation is released, now or before. Continue to step 8.
+   Any other exit gives the reason. Apply <RetainPhaseReservation/>.
    For a session without the binding, use the release below.
 
    ```sh
@@ -232,7 +243,8 @@ Loop/verbose only:
 
    `release` takes its snapshot at the invoking checkout's `HEAD`.
    Read back the Pending record after the call if release wrote it.
-   Require exit `0`, envelope status `outstanding`, and release payload status `checkpointed` on the first attempt.
+   Require exit `8` when `output_contract_version` is 7 or higher. An older cargo-berth gives exit `0`.
+   Require envelope status `outstanding` and release payload status `checkpointed` on the first attempt.
    Require the requested reservation ID and a `payload.data.protected_tip` equal to the saved `checkpoint_commit`.
    Require `payload.data.session_mapping_publication`. Report its `unavailable` diagnostic and keep the journalled checkpoint.
 
@@ -244,7 +256,7 @@ Loop/verbose only:
    **Recovery.** A process kill, crash, or power loss can retain the durable
    record after the `Checkpoint` operation was appended but before this workflow
    observed the reply. On a later recovery from that retained record, invoke the
-   same release once. An exit-`0` reply naming the requested reservation with
+   same release once. A reply with exit `0`, `8` or `9` naming the requested reservation with
    payload status `resnapshotted`, `evidence_revalidated`, or `released` instead
    of `checkpointed` requires the lifecycle query below. Do not gate recovery on
    envelope status: `resnapshotted` has `outstanding`, while
@@ -270,7 +282,8 @@ Loop/verbose only:
    | --- | --- |
    | `outstanding`, `protected_tip` equal to the read-back `checkpoint_commit` | The same checkpoint release is already journalled; confirm it. |
    | `released_after_checkpoint` with that same protected tip | Confirm that release, then report it as recovered and subsequently released with the reported terminal disposition. |
-   | A different protected tip | Another release; retain the record. |
+   | A different protected tip that is this phase's newer checkpoint commit | Run `committed` with that commit. Read the record again and confirm the release. |
+   | Any other protected tip | Another release; retain the record. |
    | `active`, `released_without_checkpoint`, `unknown_reservation`, a mismatched echoed id, or a busy, unreadable, malformed, or otherwise invalid response | Retain the record with that distinct reason. |
 
    Do not consult the retention ref: it proves commit reachability but not
@@ -300,18 +313,27 @@ Loop/verbose only:
    phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
    ```
 
+   If Berth already released the reservation, the command ends the record and releases nothing.
+   The command does the same for an outstanding reservation whose protected tip is in HEAD.
+   That reservation stays open. Berth protects the work up to its tip until the merge.
+   If later commits of the branch change the ad hoc files, the command keeps the record and lists the commits.
+   Run the printed command and retry once.
+   If the command lists the commits again, keep the record and continue with step 9.
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
+   After a new commit, retry with the current HEAD hash.
 9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
 10. In a production unit, run
-   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id> --started <start time of this work, ISO with zone>`.
+   Use the same time that the checkpoint notice sends as `Started`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>
 
 <ShrinkCommit>
+Skip this commit for a plan outside the repository.
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
 Loop/verbose only, after <RunPhaseShrink/> passes its structural check. The

@@ -7,6 +7,15 @@ full.
 time — a work order composed from memory is the most common source of a phase
 that builds the wrong thing.
 
+If `plan_tool.py format` prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip step 5 and the pending add-on review.
+
+In a sequenced plan, the List selects the next item. Its number is the phase ID.
+Use `--phase <number>` in step 1.
+In step 3, start the item with `--item L<number>`. Omit `--plan-doc` because `--item` identifies the work.
+Skip step 5.
+After each edit, run `plan_tool.py save --plan <document>` as described in “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
 1. For a phased plan, validate the target Work Order before reading any of its
    fields:
 
@@ -33,10 +42,9 @@ that builds the wrong thing.
    else audits — `/plan:phase_review`'s `<StateAndConsequenceAudit/>` inspects
    only what a phase already shipped — so run that audit against the resolution
    here and state its destination and owner alongside it. An in-repository
-   destination is the Spec/Files/gate edit already being made. A destination in
-   another repository goes to `${NEXT_ITEMS_PENDING}`, never straight to the
-   next-items file. This stop is an interactive point: run
-   <ReviewPendingAddOns/> after the resolution.
+   destination is the Spec/Files/gate edit already being made. For another repository, follow “Found work” after the move.
+   Before the move, put the destination in `${NEXT_ITEMS_PENDING}`. Do not write directly to the next-items file.
+   This stop is an interactive point. Before the move, run <ReviewPendingAddOns/> after the resolution.
    After editing a resolution into Spec, Files, or the acceptance gate, rerun
    the shared validation above before continuing. A validation failure blocks
    dispatch.
@@ -53,10 +61,14 @@ that builds the wrong thing.
    for ad hoc work it reuses the latest plan-backed clock for the exact working
    directory and branch, or starts at this run when none exists. Never
    calculate, pass, edit, or correct a project timestamp in the agent.
+   Then set `PHASE_DIR` to the output of `progress_history.py work-folder
+   --session-dir "${SESSION_DIR}" --phase-id <id> --phase-title <title>`. Run it before
+   the first file of the phase. Add `--plan-doc <path>` or `--item L<n>` when
+   `start-phase` gets it: the folder takes its name from the item, else from the plan.
 4. A direct-ready plan has `## Delegation Context` and a target
    `#### Work Order` per `~/.claude/docs/direct_plan_format.md`. `verbose`
    requires one.
-5. For a phased plan, derive `${NEXT_ITEMS_PATH}` beside `${PLAN_DOC}`. Lowercase
+5. For a phased plan before the owner moves, derive `${NEXT_ITEMS_PATH}` beside `${PLAN_DOC}`. Lowercase
    its filename stem, replace each run of non-alphanumeric characters with one
    hyphen, trim leading/trailing hyphens, and append `-next.md`. Stop if the
    normalized stem is empty. The file need not exist.
@@ -80,8 +92,6 @@ that builds the wrong thing.
   Convert old raw Cargo/full-clippy entries to
   scoped `verify.sh`, and a folder-wide basedpyright line to one line per
   slot over its own files; the unit director retains live smoke ownership.
-  For a repository-wide type check, commit locally. Run
-  `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
 - Three Gods: <WritePromptContract/> item 9's section, verbatim.
 - Build rules: <WritePromptContract/> item 10's section, verbatim.
 
@@ -99,7 +109,7 @@ Use `build_folders.py run --owner O --name N -- CMD...` for a build experiment.
 
 Build the fallback prompt only from this unit's own Work Order, plan and
 conversation. Never read, copy or transform another unit's prompt files in its
-run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
+session folder (`/session/<name>/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
 Order does not say what a build needs, send the gap to the showrunner for a
 production unit, or the user otherwise; do not borrow another unit's prompt.
 

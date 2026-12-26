@@ -43,9 +43,8 @@ def names(node: ast.AST) -> set[str]:
     return {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
 
 
-def starts_claude(node: ast.AST) -> bool:
-    parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
-    for child in ast.walk(node):
+def starts_claude(nodes: list[ast.AST], parents: dict[ast.AST, ast.AST]) -> bool:
+    for child in nodes:
         if isinstance(child, ast.Call) and called(child) == "start_agent" and any(
                 key.arg == "kind" and isinstance(key.value, ast.Constant) and key.value.value == "claude"
                 for key in child.keywords):
@@ -75,25 +74,36 @@ def launch_account_violations(source: str, path: str) -> list[str]:
         node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     functions["<module>"] = ast.Module(body=[node for node in tree.body
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[])
-    calls = {name: [node for node in ast.walk(body) if isinstance(node, ast.Call)] for name, body in functions.items()}
-    launchers = {name for name, body in functions.items() if starts_claude(body)
-                 and (path, name) not in EXCEPTIONS}
+    calls: dict[str, list[ast.Call]] = {}
+    callees: dict[str, set[str]] = {}
+    launchers: set[str] = set()
+    for name, body in functions.items():
+        # Include nested functions in each enclosing scan. Only vectors need their parent.
+        children: list[ast.AST] = [body]
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in children:
+            for child in ast.iter_child_nodes(parent):
+                children.append(child)
+                if isinstance(child, (ast.List, ast.Tuple)):
+                    parents[child] = parent
+        calls[name] = [child for child in children if isinstance(child, ast.Call)]
+        callees[name] = {called(call) for call in calls[name]}
+        if starts_claude(children, parents) and (path, name) not in EXCEPTIONS:
+            launchers.add(name)
     # Account selection can live in a helper that returns to a launcher, or in
     # a caller that passes its selection down. Audit both sides of that edge.
     connected = set(launchers)
     while True:
-        expanded = connected | {name for name, nodes in calls.items()
-                                if any(called(node) in connected for node in nodes)}
-        expanded |= {called(node) for name in connected for node in calls.get(name, [])
-                     if called(node) in functions and (path, called(node)) not in EXCEPTIONS}
+        expanded = connected | {name for name, targets in callees.items() if targets & connected}
+        expanded |= {target for name in connected for target in callees[name]
+                     if target in functions and (path, target) not in EXCEPTIONS}
         if expanded == connected:
             break
         connected = expanded
-    resolver_helpers = {name for name, nodes in calls.items()
-                        if any(called(node) in {"account_for_group_launch", "account_for_unscoped_launch"} for node in nodes)}
+    resolvers = {"account_for_group_launch", "account_for_unscoped_launch"}
+    resolver_helpers = {name for name, targets in callees.items() if targets & resolvers}
     while True:
-        expanded = resolver_helpers | {name for name, nodes in calls.items()
-                                       if any(called(node) in resolver_helpers for node in nodes)}
+        expanded = resolver_helpers | {name for name, targets in callees.items() if targets & resolver_helpers}
         if expanded == resolver_helpers:
             break
         resolver_helpers = expanded
@@ -220,7 +230,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
     def launch_arguments(self, tool: str, arguments: list[str]) -> list[str]:
-        return ["--session-id", str(self.launch_id), *arguments] if tool == "claude" else arguments
+        if tool == "claude":
+            return ["--session-id", str(self.launch_id), *arguments]
+        return arguments if arguments[:1] == ["update"] else ["--no-daemon", *arguments]
 
     def run_exec(self, label: str) -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
@@ -337,9 +349,9 @@ class ExecLaunchShellTests(unittest.TestCase):
                     resolved_environment = environment.copy()
                     if tool == "claude":
                         temporary = Path(resolved_environment.pop("TMPDIR"))
-                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
-                        self.assertEqual(temporary, session_root / folder)
-                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                        folder = session_root / resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_folder.temp_folder(folder))
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), folder)
                     resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
@@ -413,6 +425,68 @@ class ExecLaunchShellTests(unittest.TestCase):
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
+    def test_configured_codex_start_disables_the_daemon(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        unit = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        with (patch.object(member_launch, "launch_member", return_value=unit),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_exec("codex2"), (0, "", ""))
+        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
+            "-c", 'model_reasoning_effort="high"', "argument with spaces"])
+
+    def test_a_resume_in_its_own_pane_gives_a_codex_director_its_staff_id(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        cases: tuple[tuple[member_launch.Family, str, staff.Kind, str | None], ...] = (
+            ("codex", "codex2", "producer", identity), ("codex", "codex2", "showrunner", identity),
+            ("codex", "codex2", "unit", identity), ("codex", "codex2", "test_unit", identity),
+            ("codex", "codex2", "worker", None), ("codex", "codex2", "test_worker", None),
+            ("claude", "claude2", "unit", None))
+        for tool, label, kind, expected in cases:
+            member = staff.StaffRow(identity, kind, "fixture-member", staff.STAFF_ROOT, current_session=identity)
+            configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(label, tool),
+                member_launch.ModelId("fixture-model"), member_launch.Effort("high"))
+            # The resume command removes the inherited id before it starts the agent in its own pane.
+            environment = staff.child_environment({**os.environ, "STAFF_ID": "inherited"})
+            self.assertNotIn("STAFF_ID", environment)
+            _ = environment.pop("HERDR_AGENT_PANE", None)
+            with (self.subTest(tool=tool, kind=kind), patch.object(member_launch, "launch_member", return_value=member),
+                  patch.object(member_launch, "configured_launch", return_value=configured),
+                  patch.object(accounts, "prepare_claude_launch", return_value=accounts.PreparedAccount({}, frozenset())),
+                  patch("scripts.herdr.herdr.trust_claude_launch"),
+                  redirect_stderr(io.StringIO()), patch.object(os, "execvpe") as launch):
+                arguments = ["resume", identity] if tool == "codex" else ["--resume", identity]
+                _ = accounts.exec_prepared_agent(tool, f"/fixture/{tool}", arguments, environment)
+                started = cast(dict[str, str], launch.call_args.args[2])
+                self.assertEqual((started.get("STAFF_ID"), started.get("HERDR_AGENT_PANE")),
+                                 (expected, "1" if expected else None))
+
+    def test_plain_and_prepared_codex_starts_disable_the_daemon_only_for_local_interactive_sessions(self) -> None:
+        interactive: tuple[list[str], ...] = ([], ["--model", "fixture"], ["resume", str(self.launch_id)],
+                                              ["resume", "--last"], ["write a test"])
+        unchanged = (["--no-daemon"], ["exec", "task"], ["login"], ["mcp", "list"], ["queue"],
+                     ["remote-control"], ["app-server"], ["--version"], ["--help"], ["--remote=ws://fixture"])
+        with (patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            for label in ("codex1", "codex2"):
+                for arguments in (*interactive, *unchanged):
+                    with self.subTest(label=label, arguments=arguments):
+                        launch.reset_mock()
+                        self.assertEqual(accounts.main(["exec", label, *arguments]), 0)
+                        launch.assert_called_once()
+                        expected = ["--no-daemon", *arguments] if arguments in interactive else arguments
+                        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", *expected])
+
+            for arguments, expected in (([], ["--no-daemon"]), (["--no-daemon"], ["--no-daemon"]),
+                                        (["resume", "--last"], ["--no-daemon", "resume", "--last"])):
+                with self.subTest(prepared=arguments):
+                    launch.reset_mock()
+                    _ = accounts.exec_prepared_agent("codex", "/fixture/codex", arguments, dict(os.environ))
+                    self.assertEqual(launch.call_args.args[1], ["/fixture/codex", *expected])
+
     def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
         default = fixtures.installed_program(self.home, "codex")
         override = fixtures.installed_program(self.root / "overrides", "custom-codex")
@@ -424,7 +498,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual((program, argv), (override, [override, "--no-daemon", "argument with spaces"]))
                 self.assertEqual(environment["CODEX_HOME"], str(self.home / ".codex2"))
                 self.assertEqual(environment["IN_NIX_SHELL"], "impure")
 

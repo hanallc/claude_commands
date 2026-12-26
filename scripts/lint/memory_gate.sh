@@ -50,17 +50,11 @@ build_hold_nothing_held() {
 # no call record.
 BUILDLOG_HOLD_CALL_ID="${BUILDLOG_HOLD_CALL_ID:-}" BUILDLOG_HOLD_CALLER=""
 
-# Linux target slots and their build budget provide admission on the target.
-buildlog_target_admitted() {
-    [[ "${BUILDLOG_CALLER:-}" == verify-linux ]]
-}
-
 # Status 0 when natedev's hold applies to this step's caller. The Mac leg of a
 # test (verify-mac) and every run on the Mac answer to the Mac's claims, not
 # to natedev's hold. Other callers ask the check when the fast path cannot
 # prove that the holder directory is empty.
 build_hold_applies() {
-    buildlog_target_admitted && return 1
     if [[ -n "${BUILDLOG_CALL_ID:-}" && "${BUILDLOG_CALLER:-}" == verify ]]; then return 0; fi
     [[ "${BUILDLOG_CALLER:-}" != verify-mac && "${OSTYPE:-}" != darwin* ]] || return 1
     return 0
@@ -116,7 +110,7 @@ build_hold_wait_local() {
     if [[ -z "${BUILDLOG_PLACEMENT_EPISODE:-}" && -n "${LINT_QUEUE_LEAVE_HOOK:-${BUILDLOG_MAC_IDLE_HOOK:-}}" ]]; then
         arguments+=(--leave-hook "${LINT_QUEUE_LEAVE_HOOK:-$BUILDLOG_MAC_IDLE_HOOK}")
     fi
-    diagnostics=$(mktemp "${TMPDIR:-/tmp}/hold-check.XXXXXX") || {
+    diagnostics=$(mktemp ${LINT_RUN_DIR:+"$LINT_RUN_DIR/hold-check.XXXXXX"}) || {
         build_check_stop 2 'cannot record build hold check output'
         return 2
     }
@@ -178,14 +172,14 @@ buildlog_wait_for_memory() {
         if [[ "${LINT_REPAIR_REUSED_GRANT:-0}" == 1 ]]; then BUILDLOG_STEP_UNIT=""; fi
         return 0
     fi
-    if buildlog_target_admitted || [[ "${OSTYPE:-}" == darwin* && -z "${BUILDLOG_MEMINFO+x}" ]]; then
+    if [[ "${OSTYPE:-}" == darwin* && -z "${BUILDLOG_MEMINFO+x}" ]]; then
         BUILDLOG_MEM_OUTCOME=Granted
         return 0
     fi
     local grant status=0 action=admit owner=$BASHPID
     local -x BUILDLOG_STEP_PLAN="${BUILDLOG_STEP_PLAN:-}"
     if [[ -z "${BUILDLOG_RUN:-}" && -z "$BUILDLOG_STEP_PLAN" ]]; then BUILDLOG_STEP_PLAN=1/1; fi
-    grant=$(mktemp) || {
+    grant=$(mktemp ${LINT_RUN_DIR:+"$LINT_RUN_DIR/grant.XXXXXX"}) || {
         buildlog_memory_refuse 'cannot record admission client output'
         return 2
     }

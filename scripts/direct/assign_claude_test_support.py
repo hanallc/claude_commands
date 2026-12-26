@@ -29,6 +29,7 @@ from types import ModuleType
 from typing import ClassVar, TextIO, TypedDict, cast, override
 from unittest.mock import patch
 
+from scripts.direct import work_record
 from scripts.direct.recorder_fixture import LauncherFixture, configure_launcher_fixture, launcher_environment, prepare_launcher_runtime
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
@@ -339,8 +340,8 @@ class AssignClaudeLauncherFixture(LauncherFixture):
         _ = (self.root / "scripts/__init__.py").write_text(
             "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
         # Keep each copied module in the fixture checkout.
-        for relative in ("agents/staff_record.py", "astra/astra_roles.py", "astra/astra_work.py",
-                     "astra/design_roles.py", "lib/nix_env.py", "lib/scratch.py",
+        for relative in ("agents/staff_record.py", "astra/astra_work.py",
+                     "lib/nix_env.py", "lib/scratch.py",
                      "message/relay_identity.py", "message/repeat_guard.py",
                      "production/showrunners.py", "production/staff.py", "whoami/account.py"):
             destination = self.root / "scripts" / relative
@@ -428,6 +429,11 @@ class AssignClaudeLauncherFixture(LauncherFixture):
             directory = session / "phases"
             directory.mkdir(exist_ok=True)
             phase = directory / "3"
+            # The recorder keeps the work record in the phase folder. The link moves it to the run folder.
+            record = phase / work_record.FILE
+            if not phase.is_symlink() and list(phase.glob("*")) == [record]:
+                _ = record.replace(session / work_record.FILE)
+                phase.rmdir()
             if not phase.exists():
                 phase.symlink_to("..", target_is_directory=True)
         command = ["bash", str(self.assign_script), "--role", "implement" if kind == "impl" else kind,

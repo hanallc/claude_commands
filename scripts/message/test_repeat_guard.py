@@ -249,6 +249,15 @@ print(json.dumps(held))
                 _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(child.returncode, -signal.SIGKILL)
 
+    def test_isolated_repeat_worker_cannot_write_protected_state(self) -> None:
+        from scripts.lib.python_startup.message_guard_test_support import protect_fixture
+
+        self.root.mkdir(parents=True)
+        before = list(self.root.iterdir())
+        with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.root)):
+            _ = guard.check(self.root, self.attempt())
+        self.assertEqual(list(self.root.iterdir()), before)
+
     def test_site_hooks_apply_to_callers_and_stay_out_of_guard_workers(self) -> None:
         site = self.home / "nix-site"
         site.mkdir()
@@ -613,6 +622,36 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
                       ("issue #1 in repo1", "issue #2 in repo2", "issue #3 in repo3")):
             for text in texts:
                 self.assertFalse(self.apply(text).held, text)
+
+    def test_busy_sender_applies_the_refund_before_the_next_reservation(self) -> None:
+        config = self.limits_file(self.limits)
+        with patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            self.assertEqual(self.persist(self.attempt()).copies, 1)
+            with guard.sender_record(self.root, "watchdog"):
+                guard.cancel(self.root, self.attempt())
+            self.assertEqual(self.persist(self.attempt(at=2)).copies, 1)
+            self.assertEqual(self.persist(self.attempt(at=3)).copies, 2)
+
+    def test_refund_survives_a_failed_write_and_applies_once_after_a_restart(self) -> None:
+        config = self.limits_file(self.limits)
+        with patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            self.assertEqual(self.persist(self.attempt()).copies, 1)
+            with guard.sender_record(self.root, "watchdog"):
+                guard.cancel(self.root, self.attempt())
+            with patch.object(guard, "write_locked_atomic", side_effect=OSError("full")), patch.object(guard, "warn"):
+                self.assertEqual(self.persist(self.attempt(at=2)).copies, 0)
+            refund, = self.root.glob("*.refunds/*.refund")
+            unlink = Path.unlink
+
+            def keep_refund(path: Path, missing_ok: bool = False) -> None:
+                if path == refund:
+                    raise OSError("busy")
+                unlink(path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", new=keep_refund), patch.object(guard, "warn"):
+                self.assertEqual(self.persist(self.attempt(at=3)).copies, 1)
+            self.assertTrue(refund.exists())
+            self.assertEqual(self.persist(self.attempt(at=4)).copies, 2)
 
     def test_held_lock_and_reloadable_capacity_never_delay_or_split_a_sender(self) -> None:
         start = time.monotonic()

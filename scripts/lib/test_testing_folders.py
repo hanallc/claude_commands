@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from typing import cast, override
 from unittest import mock
 
@@ -31,6 +32,16 @@ class Fixture(unittest.TestCase):
         path.mkdir()
         (path / 'output').write_text('test output')
         print(json.dumps([os.environ['TMPDIR'], str(path), os.getpid()]), flush=True)
+        sys.stdin.read(1)
+"""
+ACCOUNTS_FIXTURE = """import json, os, sys, unittest
+from pathlib import Path
+from scripts.production import staff_test_support
+class Fixture(unittest.TestCase):
+    def test_folder(self):
+        home = staff_test_support.fixture_account_home(staff_test_support._LOGIN_HOME / '.claude')
+        home.mkdir(parents=True)
+        print(json.dumps([os.environ['TMPDIR'], str(home), os.getpid()]), flush=True)
         sys.stdin.read(1)
 """
 GATE_FIXTURE = """import os, subprocess, tempfile, unittest
@@ -62,8 +73,16 @@ class TestRunFolderTests(unittest.TestCase):
     def environment(self) -> dict[str, str]:
         return self.fixture_environment.copy()
 
+    def session_environment(self) -> dict[str, str]:
+        """Model a unit session, where only an assigned output can hold a test run."""
+        temporary = self.root / "session/unit/tmp"
+        temporary.mkdir(parents=True)
+        return {session_folder.ROOT_ENV: str(self.root / "session"), "TMPDIR": str(temporary)}
+
     def start(self, *options: str, shim: Path = SHIM) -> tuple[subprocess.Popen[str], Path, Path, int]:
         environment = without_user_test_manager(self.root, self.environment())
+        # Each concurrent fixture represents a separate caller.
+        environment["CODEX_THREAD_ID"] = str(uuid.uuid4())
         process = subprocess.Popen([str(shim), *options, "-B", "-c", DISCOVER_STANDALONE, "discover", "-s", str(self.root),
                                     "-p", "test_fixture.py"],
                                    cwd=self.root, env=environment, text=True,
@@ -183,6 +202,45 @@ class TestRunFolderTests(unittest.TestCase):
         target.symlink_to(output, target_is_directory=True)
         self.assert_run_uses_output(shim, output)
 
+    def test_a_main_run_makes_its_removed_output_again(self) -> None:
+        checkout = self.root / "home/.claude"
+        output = self.root / "build/claude/main"
+        shim = self.checkout_shim(checkout)
+        (checkout / "target").symlink_to(output, target_is_directory=True)
+        with mock.patch.dict(self.fixture_environment, self.session_environment()):
+            self.assert_run_uses_output(shim, output)
+
+    def test_a_run_uses_the_output_of_the_checkout_that_holds_the_test(self) -> None:
+        checkout = self.root / "worktrees/hana/server/p1"
+        output = self.root / "build/hana/server/p1"
+        script = checkout / "scripts/case.py"
+        script.parent.mkdir(parents=True)
+        _ = script.write_text(STANDALONE_TEST_STARTUP + FIXTURE + "if __name__ == '__main__':\n    unittest.main()\n")
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        environment = without_user_test_manager(self.root, self.environment() | self.session_environment())
+
+        def run(*words: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+            # This test holds the direct test lock of its caller.
+            return subprocess.run([str(SHIM), "-B", *words], cwd=cwd, env=environment | {"CODEX_THREAD_ID": str(uuid.uuid4())},
+                                  input="x", capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+
+        refused = run(str(script), cwd=self.root)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertRegex(refused.stderr, f"{checkout}: test runs from .* require an assigned build output")
+        output.mkdir(parents=True)
+        (checkout / "target").symlink_to(output, target_is_directory=True)
+        module = ("-c", DISCOVER_STANDALONE, "discover", "-s", str(script.parent), "-p", script.name)
+        # A test program such as pytest is a script outside each checkout.
+        program = self.root / "program.py"
+        _ = program.write_text(script.read_text())
+        for words, cwd in (((str(script),), self.root), (module, checkout), ((str(program),), checkout)):
+            with self.subTest(words=words):
+                result = run(*words, cwd=cwd)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                folder, _, _ = cast(tuple[str, str, int], json.loads(result.stdout.splitlines()[0]))
+                self.assertEqual(Path(folder).parent, output / "test-runs")
+        self.assertEqual(list((output / "test-runs").iterdir()), [])
+
     def test_direct_run_disables_bytecode_for_the_test_and_its_child(self) -> None:
         case = self.root / "test_bytecode.py"
         _ = case.write_text(f"""import subprocess, sys, unittest
@@ -238,6 +296,38 @@ class Bytecode(unittest.TestCase):
         output, errors = live.communicate("x", timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(live.returncode, 0, output + errors)
         self.assertEqual(list(live_folder.parent.iterdir()), [])
+
+    def test_the_next_run_removes_the_staff_accounts_of_a_killed_run(self) -> None:
+        _ = (self.root / "test_fixture.py").write_text(ACCOUNTS_FIXTURE)
+        stopped, folder, accounts, _ = self.start()
+        self.assertTrue(accounts.is_relative_to(folder), accounts)
+        stopped.kill()
+        _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertTrue(accounts.is_dir())
+        following, following_folder, following_accounts, _ = self.start()
+        self.assertFalse(folder.exists())
+        output, errors = following.communicate("x", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(following.returncode, 0, output + errors)
+        self.assertFalse(following_accounts.exists())
+        self.assertEqual(list(following_folder.parent.iterdir()), [])
+
+    def test_the_next_run_starts_and_keeps_a_killed_run_with_a_read_only_backup(self) -> None:
+        stopped, folder, child, _ = self.start()
+        # A killed test of the List stop leaves a backup that is read only.
+        backup = child / "backup"
+        backup.mkdir()
+        lock = backup / ".list-allocation.lock"
+        lock.touch(0o400)
+        backup.chmod(0o500)
+        self.addCleanup(backup.chmod, 0o700)
+        stopped.kill()
+        _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
+        following, following_folder, _, _ = self.start()
+        output, errors = following.communicate("x", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(following.returncode, 0, output + errors)
+        self.assertFalse(following_folder.exists())
+        self.assertTrue(lock.is_file())
+        self.assertEqual(build_folders.build_folder_state(folder), "free")
 
     def test_a_gate_job_keeps_its_folder_when_a_test_imports_the_maker(self) -> None:
         # On Linux the child finds the gate module among its ancestors and keeps the folder that the
@@ -297,6 +387,20 @@ class Child(unittest.TestCase):
                 self.assertEqual(os.environ.get("BUILDLOG_DIR"), caller or None)
                 self.assertFalse(path.exists())
 
+    def test_a_run_outlives_its_cleared_exit_callback(self) -> None:
+        def discard(_finish: Callable[[], None]) -> None:
+            """A multiprocessing child clears the exit callbacks of its parent."""
+
+        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(atexit, "register", discard):
+            testing_folders.start_test_run()
+            path = Path(os.environ[testing_folders.RUN_FOLDER_ENV])
+            try:
+                self.assertEqual(os.environ["SHOWRUNNER_STATE_DIR"], str(path / "showrunner-state"))
+                self.assertTrue(path.exists())
+            finally:
+                _ = testing_folders.run_lifetimes.pop().__exit__(None, None, None)
+            self.assertFalse(path.exists())
+
     def test_a_run_has_an_absent_session_root_and_restores_the_callers(self) -> None:
         for caller in ("", str(self.root / "caller-session")):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, self.environment()):
@@ -322,6 +426,25 @@ class Child(unittest.TestCase):
     def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
         live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
         self.assertNotEqual(showrunner_state.state_root().absolute(), live)
+
+    def test_a_run_without_a_state_override_uses_only_private_records(self) -> None:
+        run = self.root / "run"
+        login = self.root / "login"
+        alias = self.root / "alias"
+        login.mkdir()
+        alias.symlink_to(login, target_is_directory=True)
+        separate = self.root / "separate"
+        with (testing_marker.mark_test_run_folder(run),
+              mock.patch.object(pwd, "getpwuid", return_value=mock.Mock(pw_dir=str(login))),
+              mock.patch.dict(os.environ, SHOWRUNNER_STATE_DIR="")):
+            for home, root, scope in (
+                (alias, run / "showrunner-state", run),
+                (run / "home", run / "home/.local/state/showrunner", run),
+                (separate, separate / ".local/state/showrunner", separate / ".local/state/showrunner"),
+            ):
+                with self.subTest(home=home), mock.patch.dict(os.environ, HOME=str(home)):
+                    self.assertEqual(showrunner_state.state_root(), root)
+                    self.assertEqual(showrunner_state.record_scope(), scope)
 
     def test_a_run_uses_a_private_stop_record_and_restores_the_callers_state(self) -> None:
         caller = str(self.root / "caller-state")

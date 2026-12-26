@@ -19,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from scripts.hooks import hook_dispatch
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -29,14 +30,16 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_folders import run_environment
 
 
+from scripts.copies import copy_guard
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 HOOKS = Path(__file__).resolve().parent
 DISPATCH = HOOKS / "hook_dispatch.py"
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
+WATCH_TIMEOUT = 60
 # The synchronous hooks: order, matcher, timeout.
 LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
     "pre_tool_use": (
@@ -47,6 +50,7 @@ LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("pre-tool-use-change-review-gate.py", "Bash", 600),
         ("pre-tool-use-checkpoint-doc-gate.py", "Bash", 600),
         ("pre-tool-use-git-guard.py", "Bash", 10),
+        ("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10),
         ("pre-tool-use-scratch-guard.py", "Bash|Write|NotebookEdit", 10),
     ),
     "post_tool_use": (
@@ -155,20 +159,23 @@ class IsolatedHookTests(unittest.TestCase):
         temp.mkdir()
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}\n', encoding="utf-8")
+        state = self.home / ".local/state"
         # Start afresh: never inherit a director's active run, state, pane or log paths.
         self.environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         # Hooks keep the run marker and private session roots of this test run.
         self.environment.update(run_environment())
         self.environment.update({
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home), "TMPDIR": str(temp), "USER_ZONE": "UTC",
-            "XDG_STATE_HOME": str(self.home / ".local/state"),
+            "XDG_STATE_HOME": str(state),
+            "FAST_TRACK_STATE_DIR": str(state / "fast-track"),
+            "NOTIFIER_STATE_DIR": str(state / "notifier"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
             "CLAUDE_CONTEXT_HOOK_DEBUG": "0", "CLAUDE_CONTEXT_HOOK_MODE": "dynamic",
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-length"),
             "STAFF_FILE": str(staff_file),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONPYCACHEPREFIX": BYTECODE.name,
+            **child_bytecode_environment(Path(BYTECODE.name)),
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
@@ -182,11 +189,11 @@ class IsolatedHookTests(unittest.TestCase):
                       payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
         """Run the dispatcher main in this process with `hooks` as the event table.
 
-        The result is the result of a child start. Hook bytecode goes to the module bytecode folder,
+        The result is the result of a child start. Hook bytecode comes from the same folder
         as in a child start.
         """
         with (mock.patch.dict(hook_dispatch.EVENTS, {event: tuple(hooks)}),
-              mock.patch.object(sys, "pycache_prefix", BYTECODE.name)):
+              mock.patch.object(sys, "pycache_prefix", self.environment.get("PYTHONPYCACHEPREFIX"))):
             return call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root,
                              input=json.dumps(payload))
 
@@ -711,8 +718,8 @@ class SettingsRegistrationTests(IsolatedHookTests):
         registrations = object_fields(settings["hooks"])
         # PostToolUse and Stop keep the budget of one retired hook.
         for event, settings_event, registered_timeout, retired_allowance in (
-            ("pre_tool_use", "PreToolUse", 3050, 0),
-            ("post_tool_use", "PostToolUse", 2430, 600),
+            ("pre_tool_use", "PreToolUse", 3060, 0),
+            ("post_tool_use", "PostToolUse", 2430, 600 - WATCH_TIMEOUT),
             ("stop", "Stop", 1850, 600),
         ):
             with self.subTest(event=event):
@@ -748,13 +755,14 @@ class SettingsRegistrationTests(IsolatedHookTests):
         expected["pre_tool_use"][-1][0] = "../copies/copy_guard.py"
         expected["post_tool_use"].append(["post-tool-use-push-delivered.py", "PushNotification", 600])
         expected["post_tool_use"].append(["post-tool-use-sendmessage-miss.py", "SendMessage", 600])
+        expected["post_tool_use"].append(["post-tool-use-self-edit-watch.py", "Edit|MultiEdit|Write", WATCH_TIMEOUT])
         self.assertEqual(parsed_output(result.stdout), expected)
 
     def test_each_event_registers_dispatch_once_and_removes_old_python_commands(self) -> None:
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
         for event, settings_event, matcher in (
-            ("pre_tool_use", "PreToolUse", "Bash|Write|NotebookEdit"),
+            ("pre_tool_use", "PreToolUse", "Bash|Write|Edit|MultiEdit|NotebookEdit"),
             ("post_tool_use", "PostToolUse", ""),
             ("stop", "Stop", ""),
         ):
@@ -1040,7 +1048,32 @@ class CopyGuardDispatchTests(IsolatedHookTests):
         result = self.run_python(["-c", driver], {})
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inherited entry point\n", ""))
 
-    def dispatch_cases(self, commands: Sequence[str | list[str]], cwd: str) -> list[subprocess.CompletedProcess[str]]:
+    def direct_policy(self, payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        path = hook_dispatch.COPY_POLICY_PATH
+        result = call_main(copy_guard.main, [path], env=self.environment, cwd=self.root, input=json.dumps(payload))
+        hook = hook_dispatch.HookResult(path.name, result.returncode, result.stdout, result.stderr)
+        merged = hook_dispatch.combine_results("pre_tool_use", [hook])
+        # emit_result prints each nonempty stream with a final newline.
+        return subprocess.CompletedProcess([str(DISPATCH), "pre_tool_use"], merged.exit_code,
+                                           merged.stdout + "\n" if merged.stdout else "",
+                                           merged.stderr + "\n" if merged.stderr else "")
+
+    def policy_cases(self, commands: Sequence[str | list[str]], cwd: str,
+                     dispatch: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
+        for command in dispatch:
+            self.assertIn(command, commands)
+        payloads: list[dict[str, object]] = [
+            {"session_id": "dispatcher-test", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+            for command in commands
+        ]
+        real = [payload for command, payload in zip(commands, payloads, strict=True) if command in dispatch]
+        results = self.dispatch_cases(real)
+        self.assertEqual(len(results), len(real))
+        dispatched = iter(results)
+        return [next(dispatched) if command in dispatch else self.direct_policy(payload)
+                for command, payload in zip(commands, payloads, strict=True)]
+
+    def dispatch_cases(self, payloads: list[dict[str, object]]) -> list[subprocess.CompletedProcess[str]]:
         """Run each real dispatcher entry in one isolated main-thread driver."""
         driver = (
             "import json, os, sys\n"
@@ -1060,8 +1093,6 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "    results.append((result.returncode, result.stdout, result.stderr))\n"
             + "print(json.dumps(results))\n"
         )
-        payloads = [{"session_id": "dispatcher-test", "tool_name": "Bash",
-                     "tool_input": {"command": command}, "cwd": cwd} for command in commands]
         result = self.run_python(["-c", driver], {"payloads": payloads})
         self.assertEqual(result.returncode, 0, result.stderr)
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
@@ -1120,7 +1151,7 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_registered_dispatch_distinguishes_literal_and_executable_substitutions(self) -> None:
         cases = shell_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], "/")
+        results = self.policy_cases([case.command for case in cases], "/", ["echo '$(git clone a b)'", 'echo "$(git clone a b)"'])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(command=case.command):
                 self.assertEqual(result.returncode, 2 if case.operation else 0, result.stderr)
@@ -1141,23 +1172,30 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_interpreter_vectors_and_unresolved_programs_reach_the_dispatcher_policy(self) -> None:
         vectors = argv_policy_cases()
-        results = self.dispatch_cases([case[0] for case in vectors], str(self.root))
+        results = self.policy_cases([case[0] for case in vectors], str(self.root),
+                                    [["bash", "-c", "git clone a b"], ["bash", "--", "script.sh"]])
         for (command, operation), result in zip(vectors, results, strict=True):
             with self.subTest(command=command):
                 self.assertEqual(result.returncode, 2 if operation else 0, result.stderr)
                 self.assertEqual(result.stderr.split(":", 1)[0] if result.stderr else "", operation)
         unresolved = unresolved_policy_cases()
-        results = [self.run_python([str(DISPATCH), "pre_tool_use"], {
-            "tool_name": "Bash", "tool_input": {"command": unresolved[0][0]}, "cwd": str(self.root)})]
-        results.extend(self.dispatch_cases([case[0] for case in unresolved[1:]], str(self.root)))
-        for (command, reason), result in zip(unresolved, results, strict=True):
+        self.assertIn("bash -s", [command for command, _ in unresolved])
+        for command, reason in unresolved:
             with self.subTest(command=command):
+                payload: dict[str, object] = {"session_id": "dispatcher-test", "tool_name": "Bash",
+                                              "tool_input": {"command": command}, "cwd": str(self.root)}
+                result = (self.run_python([str(DISPATCH), "pre_tool_use"], payload) if command == "bash -s"
+                          else self.direct_policy(payload))
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertTrue(result.stderr.startswith("unresolved relevant operation: " + reason + ":"), result.stderr)
 
     def test_recorded_commands_and_interpreter_descriptor_context_matrix(self) -> None:
         cases = repair_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], str(self.root))
+        dispatch = {"python-version-long", "typecheck-vector", "python-warning-operand", "expanded-executable",
+                    "completed-harmless-prefix", "recovery-before-budget-limit"}
+        self.assertCountEqual([case.name for case in cases if case.name in dispatch], dispatch)
+        results = self.policy_cases([case.command for case in cases], str(self.root),
+                                    [case.command for case in cases if case.name in dispatch])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(case=case.name, provenance=case.provenance):
                 self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)

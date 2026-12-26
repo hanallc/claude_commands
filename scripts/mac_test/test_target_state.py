@@ -19,7 +19,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import process_start as process_identity
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 
 import unittest
 from unittest import mock
@@ -96,15 +96,18 @@ class IsolatedTargetState(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "build_targets.conf"
         self.mac_state = self.root / "legacy-mac"
         lines = ["targets=mac,linux,linux-two,natedev"]
-        for name, hours in zip(TARGET_NAMES, (4, 1, 2), strict=True):
+        for name in TARGET_NAMES:
             settings = self.root / f"{name}.conf"
             _ = write_config_fixture(settings,
-                f"host=fake-{name}\nci_repo=\nblock_hours={hours}\n"
-                + "block_max_hours=48\nblock_warn_minutes=15\n"
+                f"host=fake-{name}\nci_repo=\n"
+                + "block_max_hours=2\nblock_warn_minutes=15\n"
                 + "gh_timeout_s=1\nclaim_idle_minutes=15\nclaim_poll_seconds=60\n"
                 + "connect_timeout_s=1\nprobe_timeout_s=1\nunreachable_backoff_s=30\n",
                 template="mac_test",
@@ -164,11 +167,8 @@ class IsolatedTargetState(unittest.TestCase):
         return next(target for target in targets.read_targets() if target.name == name)
 
     def invoke_mac(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        from scripts.build_hold.build_hold_test_support import fixture_words_patch, hold_cli_arguments
-
         output, errors = io.StringIO(), io.StringIO()
-        with fixture_words_patch(), \
-                mock.patch.object(sys, "argv", [str(SCRIPTS / "mac_test/mac_test.py"), *hold_cli_arguments(arguments)]), \
+        with mock.patch.object(sys, "argv", [str(SCRIPTS / "mac_test/mac_test.py"), *arguments]), \
                 redirect_stdout(output), redirect_stderr(errors):
             try:
                 status = mac_test.main()
@@ -188,7 +188,8 @@ class IsolatedTargetState(unittest.TestCase):
                                 "--episode", record["episode"], "--attempt", record["attempt"]])
 
     def block(self, target: str, holder: str = "alice") -> subprocess.CompletedProcess[str]:
-        return self.invoke_mac(["block", "--target", target, "--holder", holder, "--for", f"inspect {target}"])
+        return self.invoke_mac(["block", "--target", target, "--holder", holder, "--for", f"inspect {target}",
+                                "--hours", "2" if target == "linux-two" else "1"])
 
     def snapshot(self) -> dict[str, bytes]:
         return {str(path.relative_to(self.root)) + ("/" if path.is_dir() else ""):
@@ -214,11 +215,14 @@ class TargetStateTests(IsolatedTargetState):
             self.assertEqual(self.snapshot(), before)
 
     def test_explicit_mac_reads_registry_settings_and_preserves_legacy_settings(self) -> None:
+        _ = fixture_list_producer()
         legacy = self.root / "mac_test.conf"
-        _ = write_config_fixture(legacy, "block_hours=4\nci_repo=", template="mac_test")
+        _ = write_config_fixture(legacy, "block_max_hours=2\nci_repo=", template="mac_test")
         settings = self.root / "mac.conf"
-        _ = settings.write_text(settings.read_text().replace("block_hours=4", "block_hours=1"), encoding="utf-8")
+        _ = settings.write_text(settings.read_text().replace("block_max_hours=2", "block_max_hours=1"), encoding="utf-8")
         with mock.patch.dict(os.environ, {"MAC_TEST_CONFIG": str(legacy)}):
+            over = self.invoke_mac(["block", "--target", "mac", "--hours", "2", "--holder", "alice", "--for", "inspect"])
+            self.assertEqual(over.returncode, 2, over.stdout + over.stderr)
             result = self.block("mac")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             block = mac_test.read_claim_block(mac_test.state_paths("mac"))
@@ -227,12 +231,12 @@ class TargetStateTests(IsolatedTargetState):
                 self.assertEqual(block.expires - block.since, timedelta(hours=1))
             result = self.invoke_mac(["unblock", "--target", "mac", "--holder", "alice"])
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            result = self.invoke_mac(["block", "--holder", "alice", "--for", "legacy hold"])
+            result = self.invoke_mac(["block", "--hours", "2", "--holder", "alice", "--for", "legacy hold"])
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             block = mac_test.read_claim_block(mac_test.state_paths())
             self.assertNotIsInstance(block, mac_test.NoMacBlock)
             if not isinstance(block, mac_test.NoMacBlock):
-                self.assertEqual(block.expires - block.since, timedelta(hours=4))
+                self.assertEqual(block.expires - block.since, timedelta(hours=2))
         self.assertEqual(self.invoke_mac(["unblock", "--holder", "alice"]).returncode, 0)
         with isolated_staff_file(self.root / "staff.json", {}):
             member = fixture_member("producer", name="before-rename")
@@ -379,7 +383,7 @@ class TargetStateTests(IsolatedTargetState):
 
     def test_blocks_refuse_only_the_selected_target_and_use_its_settings(self) -> None:
         self.use_generic_linux_target()
-        for name, hours in zip(("mac", "linux-one", "linux-two"), (4, 1, 2), strict=True):
+        for name, hours in zip(("mac", "linux-one", "linux-two"), (1, 1, 2), strict=True):
             result = self.block(name)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             state = targets.target_state(self.selected_target(name))
@@ -428,7 +432,7 @@ class TargetStateTests(IsolatedTargetState):
     def test_unknown_target_commands_refuse_before_any_state_write(self) -> None:
         commands = (["claim", "--pid", "101", "--what", "test"],
                     ["release", "--pid", "101", "--claim-id", "claim-a", "--episode", "episode-a", "--attempt", "attempt-a"],
-                    ["block", "--holder", "alice", "--for", "inspect"], ["unblock", "--holder", "alice"],
+                    ["block", "--hours", "2", "--holder", "alice", "--for", "inspect"], ["unblock", "--holder", "alice"],
                     ["status"], ["free-now"])
         before = self.snapshot()
         for arguments in commands:

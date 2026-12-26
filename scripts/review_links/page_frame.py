@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,7 +20,8 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
-from scripts.review_links import send_hold, setting_controls
+from scripts.review_links import save_outbox, send_hold, setting_controls
+from scripts.review_links.console_paths import console_place_url
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
@@ -123,8 +125,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "machines", "placement_disk",
+                         "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -233,6 +235,9 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     content = content.replace(b'</head>', style + b'</head>', 1)
     if recipient is not OwnerNewItem.UNAVAILABLE:
         markup = dialog()
+        for asset in re.finditer(r'<(script|style|template) data-shared[^>]*>(.*?)</\1>', markup, re.S):
+            if asset[2].encode() in content:
+                markup = markup.replace(asset[0], '', 1)
         if CONSOLE_DIALOG_ASSETS.encode() in content:
             markup = markup.replace(CONSOLE_DIALOG_ASSETS, '', 1)
         content = content.replace(b'</body>', markup.encode() + b'</body>', 1)
@@ -455,7 +460,7 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 
 
 # Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
-ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"), "feature": ("zap", "#78b8fa"),
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
@@ -551,6 +556,11 @@ def typing_quiet_seconds() -> float:
         "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
 
 
+def recent_render_times() -> deque[float]:
+    """Keep the last ten successful build times for the status line."""
+    return deque(maxlen=10)
+
+
 def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:
     """Attach the measured server build time and the data read time."""
     facts = f'data-page-facts data-read-at="{read_at:.6f}" data-render-seconds="{time.perf_counter() - started:.6f}"'
@@ -572,6 +582,80 @@ ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
 '''
 
 
+# Commands outside the outbox still report faults.
+PAGE_SAVE_REPORT_PATH = "/console/page-save-report"
+PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PATH) + r''';
+const failedPages=new Set();
+const pageSaveFetch=window.fetch.bind(window);
+class PageSaveRefusal extends Error{}
+// The server marks a failed action that it does not repeat. The page sends one fault report for it.
+class PageActionFault extends Error{}
+async function pageSaveReply(response){
+ let reply;
+ try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
+ if(response.ok) return reply;
+ const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ if(reply?.fault) throw new PageActionFault(reason);
+ throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
+}
+async function reportPageSave(page,report,command=false){
+ if(!command && report.outcome==='failed') failedPages.add(page);
+ const response=await pageSaveFetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
+  body:new URLSearchParams({page,outcome:report.outcome,reason:report.reason,attempt:report.attempt})});
+ const reply=await response.json();
+ if(!response.ok) throw new Error(reply?.reason || 'HTTP '+response.status);
+ if(!command && report.outcome==='saved') failedPages.delete(page);
+ return typeof reply?.save_fault==='string' ? reply.save_fault : '';
+}
+// Only account commands outside the outbox need a persistent fault report.
+const accountFaultKey='console-account-command-fault';
+function accountFault(){
+ try{return JSON.parse(localStorage.getItem(accountFaultKey));}catch{return null;}
+}
+let commandFault=accountFault();
+async function reportCommand(page,report){
+ commandFault=report;
+ try{localStorage.setItem(accountFaultKey,JSON.stringify(report));}catch{}
+ const notice=await reportPageSave(page,report,true);
+ if(commandFault===report && accountFault()?.attempt===report.attempt){
+  try{
+   if(report.outcome==='saved') localStorage.removeItem(accountFaultKey);
+   else localStorage.setItem(accountFaultKey,JSON.stringify({...report,sent:true}));
+  }catch{}
+ }
+ if(commandFault===report && report.outcome==='saved') commandFault=null;
+ return notice;
+}
+function noteAccountSuccess(page){
+ if(commandFault || accountFault()) void reportCommand(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt()}).catch(()=>{});
+}
+function showAccountFailure(status,page,error,line){
+ return showSaveFailure(status,page,error,line,reportCommand);
+}
+if(commandFault && !commandFault.sent) void reportCommand('Accounts',commandFault).catch(()=>{});
+function newPageSaveAttempt(){
+ return Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+function pageSaveLine(error){
+ return error?.message || String(error);
+}
+// The promise gives the full line, with the fault report notice, for a page that shows the line again later.
+async function showSaveFailure(status,page,error,line=pageSaveLine(error),report=reportPageSave){
+ showActionFailure(status,line);
+ if(error instanceof PageSaveRefusal) return line;
+ let shown;
+ try{
+  const notice=await report(page,{outcome:'failed',reason:line,attempt:newPageSaveAttempt()});
+  shown=notice ? line+' '+notice : line;
+ }catch{shown=line;}
+ if(status.textContent===line) showActionFailure(status,shown);
+ return shown;
+}
+function noteSaveSuccess(page){
+ if(failedPages.has(page)) void reportPageSave(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt()}).catch(()=>{});
+}
+''')
+
 def template(source: str, text: str, page: str) -> str:
     """Fill the shared title, style and script in a static page template."""
     return (source.replace("__PAGE_FRAME_STYLE__", STYLE).replace("__PAGE_TITLE__", title(text, page))
@@ -587,11 +671,8 @@ CONSOLE_READY_SCRIPT = """(() => {
 })();"""
 
 
-# A save that ends by its timeout can still finish on the server, so its words do not say that it failed.
-# The card frame has no refresh script, so it passes its own seconds.
-SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSeconds()){
- return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
-}
+# Callers outside the outbox still use the timeout helper.
+SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(){return '';}
 '''
 # The HTML parser discards an incomplete marker start tag.
 STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
@@ -601,6 +682,14 @@ _DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
 DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
                      + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
 function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readReviewPage(url,options,newSignal){
+ for(;;){
+  const response=await fetch(url,options);
+  if(response.status!==503 || (await response.clone().json().catch(()=>null))?.code!=='starting') return response;
+  await new Promise(resolve=>setTimeout(resolve,2000));
+  options={...options,signal:newSignal()};
+ }
+}
 async function readCompleteDetail(response,unavailable){
  const text=await response.text();
  if(!hasDetailEnd(text)) throw new Error(unavailable);
@@ -632,15 +721,17 @@ TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
    textField(event.target)) lastLetter=performance.now();
  },true);
  const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
- async function waitUntilQuiet(delay,current){
-  do{
-   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
-   delay=typingDelay();
-  }while(delay>0 && current());
+ // The feedback pane of the image zoom writes to a card of the page, so the card stays while the pane is open.
+ async function waitUntilQuiet(current){
+  while(current()){
+   const delay=typingDelay();
+   if(document.feedbackPane) await document.feedbackPane.promise;
+   else if(delay>0) await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
+   else return;
+  }
  }
  return (current=()=>true)=>{
-  const remaining=typingDelay();
-  if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
+  if((document.feedbackPane || typingDelay()>0) && current()) return waitUntilQuiet(current);
  };
 }
 '''
@@ -743,7 +834,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
- const held=()=>pageHidden() ? 'This page is hidden.' : hold();
+ const held=()=>pageHidden() ? 'This page is hidden.' : document.feedbackPane ? 'You have text in a field.' : hold();
  function setStatusLimits(value){
   if(!line || !value || value===line.dataset.statusOptions) return;
   const {roundTripLimit,renderLimit,readingDelay,ageLimit}=JSON.parse(value);
@@ -844,7 +935,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits,pageHidden};
 }
 '''
 
@@ -937,10 +1028,11 @@ color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
 border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
 .page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
-[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
+[data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
-.page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
+.page-status>span:not(.page-status-announcement):has(~span:not([hidden],.page-status-announcement))::after{
+ content:'·';margin:0 12px 0 6px;color:var(--ink-3);font-weight:400}
 .page-status svg{display:block;width:16px;height:16px;flex:none}
 .page-status-state{font-weight:600;color:var(--room)}
 .page-status[data-state=Reading] .page-status-state{color:var(--accent)}
@@ -1320,6 +1412,9 @@ document.addEventListener('click',async event=>{
 # A button's hover tip names its key (the ◀ and ▶ keys on a Mac) and the image it shows.
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
+# From the press on Crop until the zoom closes, a page refresh waits (pageTypingPause).
+# Crop attaches a part of the image to the feedback box of the image, on the path of a pasted picture (pasted_image.py).
+# The pane beside the panel has a second box of the same draft. Its buttons are copies that press the buttons of the page.
 ZOOM_STYLE = '''
 :root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
@@ -1339,7 +1434,7 @@ font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-
 width:28px;height:28px;margin:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
 :is([data-image-zoom-tool],[data-image-zoom-step]):not([disabled]):is(:hover,:focus-visible){background:var(--hover,#242422)}
 :is([data-image-zoom-tool],[data-image-zoom-step])[disabled]{opacity:.3;cursor:default}
-[data-image-zoom-step][hidden]{display:none}
+:is([data-image-zoom-step],[data-image-zoom-tool])[hidden]{display:none}
 :is([data-image-zoom-tool],[data-image-zoom-step]) svg{width:18px;height:18px}
 [data-image-zoom-level]{min-width:40px;text-align:center;font:600 13px/20px system-ui,sans-serif;
 font-variant-numeric:tabular-nums}
@@ -1347,21 +1442,70 @@ font-variant-numeric:tabular-nums}
 background:#e8e8e8;color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;
 pointer-events:none;visibility:hidden}
 [data-image-zoom-step]:not([disabled]):focus-visible [data-image-zoom-tip]{visibility:visible}
+[data-image-zoom-tool]:focus-visible [data-image-zoom-tip]{visibility:visible}
 @media (hover:hover){[data-image-zoom-step]:not([disabled]):hover [data-image-zoom-tip]{visibility:visible}}
+@media (hover:hover){[data-image-zoom-tool]:hover [data-image-zoom-tip]{visibility:visible}}
+[data-image-zoom-tool] [data-image-zoom-tip]{left:50%;transform:translateX(-50%)}
 [data-image-zoom-tip] kbd{display:inline-block;min-width:18px;margin:0 2px;padding:0 4px;border:1px solid #999;
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
 [data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
-[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
+[data-image-zoom-stage]{position:relative;width:max-content;margin:0 auto;overflow:hidden}
+[data-image-zoom-frame] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
 border:0;border-radius:0;cursor:zoom-in;user-select:none}
-[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
-[data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
-[data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
+[data-image-zoom-dialog][data-image-zoom-most] [data-image-zoom-frame] img{cursor:zoom-out}
+[data-image-zoom-dialog][data-image-zoom-moves] [data-image-zoom-frame] img{cursor:grab}
+[data-image-zoom-dialog][data-image-zoom-moving] [data-image-zoom-frame] img{cursor:grabbing}
+[data-image-zoom-tool=crop][aria-pressed=true]{color:#398de6}
+[data-image-zoom-panel]:has([data-crop-box]:not([hidden])) [data-image-zoom-frame]{min-height:72px}
+[data-crop-box]{position:absolute;box-sizing:border-box;border:1px solid #fff;box-shadow:0 0 0 200vmax #0009;
+cursor:move;touch-action:none;user-select:none}
+[data-crop-box]:focus-visible{outline:2px solid #398de6;outline-offset:-3px}
+:is([data-crop-box],[data-crop-actions])[hidden]{display:none}
+[data-crop-edge]{position:absolute;display:grid;place-items:center}
+[data-crop-edge]::before{content:'';box-sizing:border-box;background:#fff;border:1px solid #202020;border-radius:1px}
+:is([data-crop-edge=n],[data-crop-edge=s]){height:20px;left:0;right:0;cursor:ns-resize}
+:is([data-crop-edge=e],[data-crop-edge=w]){width:20px;top:0;bottom:0;cursor:ew-resize}
+:is([data-crop-edge=n],[data-crop-edge=s])::before{width:28px;max-width:75%;height:8px}
+:is([data-crop-edge=e],[data-crop-edge=w])::before{width:8px;height:28px;max-height:75%}
+[data-crop-edge=n]{top:-10px}
+[data-crop-edge=s]{bottom:-10px}
+[data-crop-edge=e]{right:-10px}
+[data-crop-edge=w]{left:-10px}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se]){width:24px;height:24px}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se])::before{width:11px;height:11px}
+:is([data-crop-edge=nw],[data-crop-edge=ne]){top:-12px}
+:is([data-crop-edge=sw],[data-crop-edge=se]){bottom:-12px}
+:is([data-crop-edge=nw],[data-crop-edge=sw]){left:-12px}
+:is([data-crop-edge=ne],[data-crop-edge=se]){right:-12px}
+:is([data-crop-edge=nw],[data-crop-edge=se]){cursor:nwse-resize}
+:is([data-crop-edge=ne],[data-crop-edge=sw]){cursor:nesw-resize}
+[data-crop-actions]{position:absolute;display:flex;gap:4px;padding:4px;
+background:var(--card,#1a1a19);border:1px solid var(--line,#34332f);border-radius:8px;box-shadow:0 3px 12px #0006}
+[data-crop-actions] [data-image-zoom-tool]{min-height:28px}
+[data-image-zoom-tool=use-crop]:not([disabled]){background:#398de6;color:#0c1a2b}
+[data-image-zoom-tool=use-crop]:not([disabled]):is(:hover,:focus-visible){background:#6baaf0}
+[data-crop-status]{position:absolute;bottom:8px;left:8px;box-sizing:border-box;max-width:calc(100% - 16px);margin:0;
+padding:6px 12px;border-radius:6px;background:var(--card,#1a1a19);font:13px/20px system-ui,sans-serif}
+[data-crop-status]:empty{display:none}
+[data-feedback-pane]{position:absolute;box-sizing:border-box;overflow:auto;padding:16px;
+border:1px solid var(--line,#34332f);border-radius:8px;background:var(--card,#1a1a19);color:var(--ink,#f0efec);
+box-shadow:0 8px 32px #0008}
+[data-feedback-pane][hidden]{display:none}
+[data-image-zoom-dialog]:has([data-feedback-pane]:not([hidden])){background:#0009}
+[data-feedback-pane] label{display:block;margin:0 0 16px}
+[data-feedback-pane] textarea{box-sizing:border-box;width:100%;height:114px;margin:0;padding:4px;font:inherit;
+color:CanvasText;background:Canvas;resize:vertical}
+[data-feedback-pane] .paste-image-previews{margin:30px 0 15px}
+[data-feedback-pane] .review-actions{display:grid;gap:10px;margin-top:12px}
+[data-feedback-pane] .review-actions button{margin:0}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
 const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
 const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+const stage=make('div','data-image-zoom-stage'), cropBox=make('div','data-crop-box'), cropStatus=make('p','data-crop-status');
+const cropActions=make('div','data-crop-actions'), feedbackPane=make('div','data-feedback-pane');
 image.draggable=false;
 const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
 dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
@@ -1386,16 +1530,117 @@ const tool=(name,text,paths,tag='button')=>{
  return control;
 };
 const smaller=tool('smaller','Make smaller',['M5 12h14']), larger=tool('larger','Magnify',['M5 12h14','M12 5v14']);
+const cropper=tool('crop','Crop',['M6 2v14a2 2 0 0 0 2 2h14','M18 22V8a2 2 0 0 0-2-2H2']);
+const cancelCrop=tool('cancel-crop','Cancel crop',['M18 6 6 18','m6 6 12 12']);
+const useCrop=tool('use-crop','Use crop',['M20 6 9 17l-5-5']);
 const newTab=tool('open','Open in a new tab',['M14 4h6v6','M20 4l-9 9','M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],'a');
 const closer=tool('close','Close',['M6 6l12 12','M18 6 6 18']);
 newTab.target='_blank';newTab.rel='noopener';
-tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,newTab,closer);
-frame.append(image);panel.append(tools,frame);dialog.append(panel);document.body.append(dialog);
+const cropTip=make('span','data-image-zoom-tip');
+cropTip.textContent=cropper.title;cropTip.setAttribute('aria-hidden','true');cropper.append(cropTip);
+cropper.removeAttribute('title');cropper.setAttribute('aria-pressed','false');
+cropBox.tabIndex=0;cropBox.setAttribute('role','group');cropBox.setAttribute('aria-label','Crop selection');
+cropBox.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight ArrowUp ArrowDown');
+cropStatus.setAttribute('role','status');
+// The corners come last, so they are above the sides.
+for(const edge of ['n','e','s','w','nw','ne','sw','se']){
+ const handle=make('span');handle.dataset.cropEdge=edge;cropBox.append(handle);
+}
+cropper.hidden=cropBox.hidden=cropActions.hidden=feedbackPane.hidden=true;
+tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,cropper,newTab,closer);
+stage.append(image,cropBox);frame.append(stage);cropActions.append(cancelCrop,useCrop);
+panel.append(tools,frame,cropActions,cropStatus);dialog.append(panel,feedbackPane);document.body.append(dialog);
 const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
 // Fit, then each magnify step as a multiple of Fit.
 const LEVELS=[1,1.5,2,3,4];
 let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0;
-const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
+const live=href=>[...document.querySelectorAll('a[data-image-zoom]')]
+ .find(link=>!dialog.contains(link) && link.getAttribute('href')===href);
+// The feedback box of the shown image on the page, and its second box in the pane.
+let feedback=null, feedbackRoot=document, field=null, paneWanted=false;
+// The crop in natural pixels of the image, and the pointer that changes it.
+let selection=null, grip=null;
+const clamp=(value,low,high)=>Math.min(high,Math.max(low,value));
+// A card in a List item has its own box. A picture belongs to the nearest card, never to the box of a different card.
+const CARDS='article,.studio-change-card,[data-studio-question-card],.list-ask,section[data-type="changes"],'
+ +'.list-panel,[data-review-card]';
+function feedbackFor(link){
+ if(!document.pastedPictures || link.closest('.paste-image-previews,.saved-pictures')) return null;
+ const card=link.closest(CARDS);
+ // The words of a schedule have no name. They are not feedback.
+ return [...card?.querySelectorAll('textarea[data-paste-image][name]') || []]
+  .find(box=>box.closest(CARDS)===card && !box.matches(':disabled,[readonly]') && box.getClientRects().length) ?? null;
+}
+// A page refresh waits while document.feedbackPane is set. Its promise ends when the pane closes.
+function holdPane(wanted){
+ paneWanted=wanted;
+ if(wanted) document.feedbackPane??=Promise.withResolvers();
+ else{document.feedbackPane?.resolve();delete document.feedbackPane;}
+}
+// The page can replace a card. Its new box has the same draft key, and so has the box of the pane.
+// The dialog of a List item can show a copy of a card that is also on the page. The new box is in the root of the old box.
+// Without a new box there, the old box still writes to the draft.
+const rootOf=box=>box?.closest('dialog') ?? document;
+function liveBox(box,root=feedbackRoot){
+ return box.isConnected ? box : [...document.querySelectorAll(
+  'textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]')].find(found=>rootOf(found)===root) ?? box;
+}
+// The buttons that send the words of the box.
+const SENDS='.review-actions button:not(.later-menu *),[data-refusal-editor] button,.answer-actions [name=outcome],'
+ +'[data-feedback-form] :is([value=question],[value=tell],[value="not works"]),[data-bug-verdicts] [value=works]';
+function sendButtons(){
+ if(!feedback.isConnected) return [];
+ return [...feedback.form.querySelectorAll(SENDS)].filter(button=>!button.closest('[hidden]'));
+}
+// Copy the buttons with their parents and the name of their group, so the styles of the page apply.
+function copyActions(part,sends){
+ const send=sends.includes(part), whole=send || part.matches('.review-action-group>span');
+ if(!whole && !sends.some(button=>part.contains(button))) return [];
+ const copy=part.cloneNode(whole);
+ copy.removeAttribute('id');
+ if(send) copy.type='button';
+ if(!whole) copy.append(...[...part.children].flatMap(child=>copyActions(child,sends)));
+ return [copy];
+}
+let shownActions=null;
+const paneSync=new MutationObserver(syncPane);
+function syncPane(){
+ feedback=liveBox(feedback);
+ if(field.value!==feedback.value) field.value=feedback.value;
+ const sends=sendButtons(), [actions=null]=sends.length ? copyActions(feedback.form,sends) : [];
+ if(shownActions===actions || shownActions?.isEqualNode(actions)) return;
+ shownActions?.remove();shownActions=actions;
+ if(actions) feedbackPane.append(actions);
+}
+feedbackPane.addEventListener('click',event=>{
+ const button=event.target.closest('button'), index=[...shownActions?.querySelectorAll('button') || []].indexOf(button);
+ if(index<0) return;
+ const press=sendButtons()[index];
+ close();press?.click();
+});
+function openPane(){
+ const label=make('label');
+ let box=feedback;
+ const root=feedbackRoot;
+ field=box.cloneNode(false);
+ field.id=label.htmlFor='image-zoom-feedback';field.removeAttribute('name');
+ label.textContent=box.labels[0]?.textContent || box.getAttribute('aria-label');
+ feedbackPane.style.font=getComputedStyle(box.form).font;
+ feedbackPane.replaceChildren(label,field);feedbackPane.hidden=false;
+ field.value=box.value;
+ const own=field;
+ own.addEventListener('input',()=>{
+  box=liveBox(box,root);box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
+ });
+ document.pastedPictures.add(field,[]);
+ syncPane();
+ paneSync.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['disabled','hidden']});
+}
+// Pictures that are not saved return to the box of the page, because it has the same draft key.
+function closePane(){
+ paneSync.disconnect();
+ field=shownActions=null;feedbackPane.hidden=true;feedbackPane.replaceChildren();
+}
 // The panel spans the area of the image: the item with its log, a dialog, or the page column.
 function measure(link){
  const own=link.getBoundingClientRect(), area=link.closest('[data-image-zoom-area], .list-panel, dialog, main') || document.body;
@@ -1404,35 +1649,158 @@ function measure(link){
  const width=Math.min(view-32,Math.max(right-left,480));
  bounds={left:Math.max(16,Math.min(left,view-16-width)),width,top:own.top};
 }
+const PANE_WIDTH=350, PANE_GAP=20;
 function layout(){
  const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
  const most=innerHeight-top-16;
- panel.style.left=bounds.left+'px';panel.style.width=bounds.width+'px';panel.style.maxHeight=most+'px';
+ const beside=PANE_WIDTH+PANE_GAP, room=dialog.clientWidth-32-beside;
+ const side=paneWanted && room>=480;
+ if(side!==Boolean(field)){if(side) openPane();else closePane();}
+ const width=side ? Math.min(bounds.width,790,room) : bounds.width;
+ const left=side ? (dialog.clientWidth-width-beside)/2 : bounds.left;
+ panel.style.left=left+'px';panel.style.width=width+'px';panel.style.maxHeight=most+'px';
  const [wide,high]=[image.naturalWidth,image.naturalHeight];
  if(wide && high){
   // Fit shows the whole image in the panel and never makes it larger than its own size.
-  const fit=Math.min(wide,bounds.width-2,wide*(most-tools.offsetHeight-2)/high);
+  const fit=Math.min(wide,width-2,wide*(most-tools.offsetHeight-2)/high);
   image.style.width=fit*LEVELS[at]+'px';image.style.maxWidth='none';
  }
- panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
+ feedbackPane.style.maxHeight=most+'px';
+ const tallest=Math.max(panel.offsetHeight,feedbackPane.offsetHeight);
+ panel.style.top=feedbackPane.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-tallest))+'px';
+ feedbackPane.style.left=left+width+PANE_GAP+'px';feedbackPane.style.width=PANE_WIDTH+'px';
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
  dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
+ cropper.disabled=!image.complete || !wide;
+ placeCropActions();
 }
+// The part of the image at a place in the view stays at that place when the layout changes.
+function keepPlace(place,change){
+ const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect(), [inside,below]=place(view);
+ const across=box.width ? (view.left+inside-box.left)/box.width : .5;
+ const down=box.height ? (view.top+below-box.top)/box.height : .5;
+ change();
+ const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect(), [right,low]=place(moved);
+ frame.scrollLeft+=grown.left+across*grown.width-(moved.left+right);
+ frame.scrollTop+=grown.top+down*grown.height-(moved.top+low);
+}
+const middle=view=>[view.width/2,view.height/2];
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
  next=Math.max(0,Math.min(LEVELS.length-1,next));
  if(next===at) return;
- const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect();
- if(x===undefined){x=view.left+view.width/2;y=view.top+view.height/2;}
- const across=box.width ? (x-box.left)/box.width : .5, down=box.height ? (y-box.top)/box.height : .5;
- const [inside,below]=[x-view.left,y-view.top];
- at=next;layout();
- const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect();
- frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
- frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
+ const view=frame.getBoundingClientRect(), point=x===undefined ? middle(view) : [x-view.left,y-view.top];
+ keepPlace(()=>point,()=>{at=next;layout();});
 }
+// The two buttons stay below the crop and in the view, and leave its corner free.
+function placeCropActions(){
+ if(!selection) return;
+ const box=cropBox.getBoundingClientRect(), view=frame.getBoundingClientRect(), {left,top}=panel.getBoundingClientRect();
+ const x=clamp(box.right-cropActions.offsetWidth,view.left+16,view.left+frame.clientWidth-cropActions.offsetWidth-16);
+ const y=clamp(box.bottom+10,view.top+16,view.top+frame.clientHeight-cropActions.offsetHeight-16);
+ cropActions.style.left=x-left-panel.clientLeft+'px';cropActions.style.top=y-top-panel.clientTop+'px';
+}
+function select(next){
+ selection=next;
+ const across=value=>100*value/image.naturalWidth+'%', down=value=>100*value/image.naturalHeight+'%';
+ Object.assign(cropBox.style,{left:across(next.left),top:down(next.top),
+  width:across(next.right-next.left),height:down(next.bottom-next.top)});
+ // A handle on the edge of the image moves inside, so all of it shows.
+ for(const {dataset:{cropEdge:edge},style} of cropBox.children){
+  const right=edge.includes('w') && next.left<=0 ? 6 : edge.includes('e') && next.right>=image.naturalWidth ? -6 : 0;
+  const low=edge.includes('n') && next.top<=0 ? 6 : edge.includes('s') && next.bottom>=image.naturalHeight ? -6 : 0;
+  style.translate=right+'px '+low+'px';
+ }
+ placeCropActions();
+}
+// Natural pixels of the image in one pixel of the page.
+const pixelScale=()=>image.naturalWidth/image.getBoundingClientRect().width;
+let paneBefore=false;
+function enterCrop(){
+ feedback=liveBox(feedback);
+ if(!feedback.isConnected){cropper.hidden=true;dialog.focus({preventScroll:true});return;}
+ paneBefore=paneWanted;holdPane(true);
+ keepPlace(middle,layout);
+ const scale=pixelScale(), box=image.getBoundingClientRect(), view=frame.getBoundingClientRect();
+ const {naturalWidth:width,naturalHeight:height}=image;
+ const right=view.left+frame.clientWidth, bottom=view.top+frame.clientHeight;
+ cropBox.hidden=cropActions.hidden=false;cropper.setAttribute('aria-pressed','true');
+ select({left:clamp((view.left-box.left)*scale,0,width),top:clamp((view.top-box.top)*scale,0,height),
+  // The size of the view has no fraction, so less than one pixel out of view is in view.
+  right:box.right-right<1 ? width : (right-box.left)*scale,
+  bottom:box.bottom-bottom<1 ? height : (bottom-box.top)*scale});
+ cropBox.focus({preventScroll:true});
+}
+function leaveCrop(){
+ selection=grip=null;useCrop.disabled=false;
+ cropBox.hidden=cropActions.hidden=true;cropper.setAttribute('aria-pressed','false');cropStatus.textContent='';
+}
+function dropCrop(){
+ leaveCrop();holdPane(paneBefore);
+ keepPlace(middle,layout);cropper.focus({preventScroll:true});
+}
+function changeCrop(start,edge,across,down){
+ const {naturalWidth:width,naturalHeight:height}=image;
+ const wide=start.right-start.left, high=start.bottom-start.top;
+ if(!edge){
+  const left=clamp(start.left+across,0,width-wide), top=clamp(start.top+down,0,height-high);
+  select({left,top,right:left+wide,bottom:top+high});
+  return;
+ }
+ const least=24*pixelScale(), leastWide=Math.min(least,wide), leastHigh=Math.min(least,high);
+ select({
+  left:edge.includes('w') ? clamp(start.left+across,0,start.right-leastWide) : start.left,
+  top:edge.includes('n') ? clamp(start.top+down,0,start.bottom-leastHigh) : start.top,
+  right:edge.includes('e') ? clamp(start.right+across,start.left+leastWide,width) : start.right,
+  bottom:edge.includes('s') ? clamp(start.bottom+down,start.top+leastHigh,height) : start.bottom,
+ });
+}
+// Keep the full size when the server accepts it. Else make the picture smaller in proportion until it fits.
+// The server refuses an area at the limit, so the area stays below it.
+async function cropPng(crop,{bytes,side,pixels}){
+ const left=Math.round(crop.left), top=Math.round(crop.top), canvas=make('canvas'), pen=canvas.getContext('2d');
+ const wide=Math.max(1,Math.round(crop.right)-left), high=Math.max(1,Math.round(crop.bottom)-top);
+ let scale=Math.min(1,side/wide,side/high,Math.sqrt((pixels-1)/(wide*high)));
+ for(;;){
+  canvas.width=Math.max(1,Math.floor(wide*scale));canvas.height=Math.max(1,Math.floor(high*scale));
+  pen.imageSmoothingQuality='high';
+  pen.drawImage(image,left,top,wide,high,0,0,canvas.width,canvas.height);
+  const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(!png || png.size<=bytes) return png;
+  if(canvas.width*canvas.height===1) return null;
+  scale*=.9*Math.sqrt(bytes/png.size);
+ }
+}
+async function attachCrop(){
+ const crop=selection;
+ let png=null;
+ useCrop.disabled=true;keepKeys(useCrop);cropStatus.textContent='';
+ try{png=await cropPng(crop,document.pastedPictures);}catch{}
+ if(selection!==crop) return;
+ if(!png){
+  useCrop.disabled=false;useCrop.focus({preventScroll:true});
+  cropStatus.textContent='Your browser cannot make this picture.';
+  return;
+ }
+ leaveCrop();
+ document.pastedPictures.add(field ?? feedback,[new File([png],'Crop.png',{type:png.type})]);
+ layout();(field ?? cropper).focus({preventScroll:true});
+}
+cropBox.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary || event.button!==0 || useCrop.disabled) return;
+ event.preventDefault();cropBox.focus({preventScroll:true});
+ event.target.setPointerCapture(event.pointerId);
+ grip={edge:event.target.dataset.cropEdge,x:event.clientX,y:event.clientY,start:selection};
+});
+cropBox.addEventListener('pointermove',event=>{
+ if(!grip || !event.isPrimary) return;
+ const scale=pixelScale();
+ changeCrop(grip.start,grip.edge,(event.clientX-grip.x)*scale,(event.clientY-grip.y)*scale);
+});
+cropBox.addEventListener('lostpointercapture',()=>{grip=null;});
+frame.addEventListener('scroll',placeCropActions);
 function neighbor(step){
  const current=live(shown), group=current?.closest('[data-image-zoom-group]');
  const links=group ? [...group.querySelectorAll('a[data-image-zoom]')].filter(item=>item.querySelector('img')) : [];
@@ -1447,6 +1815,7 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
+ leaveCrop();holdPane(false);feedback=feedbackFor(link);feedbackRoot=rootOf(feedback);cropper.hidden=!feedback;
  shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
  image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;
@@ -1460,6 +1829,7 @@ function move(step){
 }
 function close(){
  if(!dialog.open) return;
+ leaveCrop();closePane();holdPane(false);
  dialog.close();image.removeAttribute('src');
  syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
@@ -1468,15 +1838,26 @@ function close(){
 image.addEventListener('load',()=>{if(dialog.open) layout();});
 addEventListener('resize',()=>{
  const link=live(opener);
- if(!dialog.open || !link) return;
- measure(link);layout();
+ if(!dialog.open) return;
+ if(link) measure(link);
+ layout();
 });
-dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+const escape=()=>{if(selection) dropCrop();else close();};
+dialog.addEventListener('cancel',event=>{event.preventDefault();escape();});
 dialog.addEventListener('keydown',event=>{
- if(event.key==='Escape'){event.preventDefault();close();return;}
+ if(event.isComposing) return;
+ if(event.key==='Escape'){event.preventDefault();escape();return;}
+ if(event.target===field) return;
  if(event.altKey || event.ctrlKey || event.metaKey) return;
  const change={'+':1,'=':1,'-':-1,'_':-1}[event.key];
  if(change){event.preventDefault();zoomTo(at+change);return;}
+ if(selection){
+  const offset={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+  if(event.target!==cropBox || !offset) return;
+  event.preventDefault();
+  if(!useCrop.disabled) changeCrop(selection,'',...offset.map(pixel=>event.shiftKey ? 10*pixel : pixel));
+  return;
+ }
  const step={ArrowLeft:-1,ArrowRight:1}[event.key];
  if(!step || event.shiftKey) return;
  if(move(step)) event.preventDefault();
@@ -1486,6 +1867,9 @@ const keepKeys=control=>{if(control.disabled) dialog.focus({preventScroll:true})
 for(const {step,button} of steps) button.addEventListener('click',()=>{move(step);keepKeys(button);});
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
+cropper.addEventListener('click',()=>{if(selection) dropCrop();else enterCrop();});
+cancelCrop.addEventListener('click',dropCrop);
+useCrop.addEventListener('click',attachCrop);
 closer.addEventListener('click',close);
 // A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
 let drag=null, dragged=false;
@@ -1512,6 +1896,7 @@ const stopDrag=event=>{
 for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
 image.addEventListener('click',event=>{
  if(dragged){dragged=false;return;}
+ if(selection) return;
  zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
 });
 document.addEventListener('click',event=>{
@@ -1520,9 +1905,14 @@ document.addEventListener('click',event=>{
  const link=event.target instanceof Element ? event.target.closest('a[data-image-zoom]') : null;
  const thumbnail=link?.querySelector('img');
  if(!thumbnail) return;
- event.preventDefault();position=[window.scrollX,window.scrollY];
- opener=link.getAttribute('href');measure(link);
- dialog.showModal();syncZoomOpen();show(link);
+ event.preventDefault();
+ // A picture in the pane opens in the panel that is already open.
+ if(!dialog.open){
+  position=[window.scrollX,window.scrollY];
+  opener=link.getAttribute('href');measure(link);
+  dialog.showModal();syncZoomOpen();
+ }
+ show(link);
  dialog.focus({preventScroll:true});
 });
 })();'''
@@ -1549,6 +1939,7 @@ border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#1
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
 [data-send-undo][hidden]{display:none}
 [data-send-undo] span{min-width:0;overflow-wrap:anywhere}
+[data-report-receipt] span{white-space:pre-line}
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
@@ -1681,10 +2072,28 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
-HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
+UNREADABLE_SAVE = "The server response is unreadable."
+UNCONFIRMED_SAVE = "The server did not confirm the save."
+
+# A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
+SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
+function followSentWords(sent,settle){
+ for(const entry of [...sent]) void (async()=>{
+  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const result=await response.json().catch(()=>null);
+  const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state==='UNDONE';
+  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
+  // A page read can confirm the words first.
+  if(!sent.includes(entry)) return;
+  sent.splice(sent.indexOf(entry),1);
+  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || 'UNREADABLE_SAVE',result);
+ })();
+}
+'''.replace("'UNDONE'", json.dumps(send_hold.HoldState.UNDONE.value)).replace("'UNREADABLE_SAVE'", json.dumps(UNREADABLE_SAVE))
+
+HELD_SEND_SCRIPT = save_outbox.SCRIPT + (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
-                    f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
@@ -1700,15 +2109,13 @@ const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
 const undoRequestSignal=()=>AbortSignal.timeout(30000);
 const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
 const COUNTDOWN_CLOCK_SLACK_MS=100;
-const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
+const KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function trackHeldRequest(key,id,releaseOnPageHide){
  const view=sendUndoHost().defaultView || window;
- const started=Date.now(),elapsed=performance.now();
- const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
- const request={id,hold:id,expired,closed:false,closeToast:null,finish};
+ const request={id,hold:id,closed:false,closeToast:null,finish};
  function finish(){
   view.removeEventListener('pagehide',close);
   if(view!==window) removeEventListener('pagehide',close);
@@ -1726,6 +2133,8 @@ function trackHeldRequest(key,id,releaseOnPageHide){
  heldRequests.set(key,request);
  return request;
 }
+// The console menu does not load again while a send of this page has no result.
+document.sendActive=()=>heldRequests.size>0;
 function createSendToast(){
  const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
@@ -1749,10 +2158,24 @@ function fadeSendToast(toast,duration){
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
+const SEND_MESSAGE_MS=3000;
+let undoSeconds=0;
+function showMovedItem(result){
+ if(!result?.studio_url) return;
+ const address=new URL(result.studio_url,location.href);
+ const key=new URLSearchParams(address.hash.slice(1)).get('item');
+ const {host,toast,text}=createSendToast();
+ const link=host.createElement('a');
+ link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
+ link.textContent=key.split('/').pop().slice(1);
+ text.append('Saved on List item ',link,'.');
+ toast.dataset.reportReceipt='';
+ fadeSendToast(toast,undoSeconds*1000 || SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+}
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
- fadeSendToast(toast,3000).finished.then(remove,remove);
+ fadeSendToast(toast,SEND_MESSAGE_MS*message.split('\n').length).finished.then(remove,remove);
 }
 async function showImmediateReceipt(response,filedReceipt,isCurrent){
  if(!filedReceipt || !response.ok || !isCurrent()) return;
@@ -1762,15 +2185,15 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel,undo}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
- const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
+ const sent=receiver===null ? (saved ? 'Saved.' : 'Sending.') : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
  if(undoLabel) button.setAttribute('aria-label',undoLabel);
- const canUndo=!saved || Boolean(hold);
+ const canUndo=!saved || Boolean(hold || undo);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
@@ -1809,11 +2232,11 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const summary=repair?.state==='accepted' && !result.send_failure
     ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
     : response?.ok && result && !result.send_failure
-     ? (result.no_message ? 'Saved.' : sent)
+     ? (result.no_message || receiver===null ? 'Saved.' : sent)
      : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
-   removalTimer=view.setTimeout(remove,3000);
+   removalTimer=view.setTimeout(remove,SEND_MESSAGE_MS);
   };
   const close=()=>{
    remove();
@@ -1827,12 +2250,17 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();toast.hidden=true;
    onExpiry?.();
-   resolve(reportResult);
+   // A pending result ends no send. The outbox reads it again.
+   resolve((response,pending)=>pending ? undefined : reportResult(response));
   },()=>{});
   if(!canUndo) return;
   const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
-   button.disabled=true;countdown.pause();shrink.pause();
+   if(done || !button.parentNode) return;
+   countdown.cancel();shrink.cancel();
+   button.remove();bar.remove();
+   if(undo){finish(true);undo();return;}
+   const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
@@ -1842,6 +2270,9 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
    if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   const failed=answer?.status===409 ? 'Too late to undo. Checking the result…' :
+    'Undo failed. The send can still leave.';
+   if(result?.outcome!=='undone') rollback?.(failed);
    if(saved){
     done=true;remove();
     reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
@@ -1856,7 +2287,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();countdown.cancel();
    if(answer?.status===409){
-    text.textContent='Too late to undo. Checking the result…';
+    text.textContent=failed;
     resolve((response,pending)=>{
      if(pending){
       if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
@@ -1866,132 +2297,115 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     });
     return;
    }
-   const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
-   const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
+   const warning=pause(SEND_MESSAGE_MS,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });
 }
+let clicked;
+document.addEventListener('click',event=>{
+ clicked=event.target.closest?.('button');
+ queueMicrotask(()=>{clicked=undefined;});
+},true);
+function includesTypedWords(body,control){
+ const scope=control?.closest('form,[data-item],[data-list-item],dialog') || document;
+ const boxes=scope.querySelectorAll('textarea[name],input[type=text][name],input[name]:not([type])');
+ if(!boxes.length) return false;
+ let submitted=body;
+ if(!(body instanceof URLSearchParams)){
+  try{submitted=new URLSearchParams(JSON.parse(body));}catch{return false;}
+ }
+ return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
+}
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,group,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
- const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
- const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
+ if(init.body instanceof URLSearchParams && !headers.has('Content-Type'))
+  headers.set('Content-Type','application/x-www-form-urlencoded;charset=UTF-8');
+ const path=new URL(url,location.href).href;
+ const key=holdId ?? holdRequestId ?? (slot ? newHoldId() : JSON.stringify([path,headers.get('Content-Type'),body]));
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
- const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
- const post=async keepalive=>{
-  if(request.expired()) throw new Error('The retry time ended. The send may have left.');
-  postSignal?.throwIfAborted();
-  return fetch(url,{...init,headers,keepalive,signal:postSignal});
- };
- const first=await post(keepalive).catch(error=>{
-  if(!keepalive) throw error;
-  return post(false);
- });
- const holdStatus=first.headers.get('X-Send-Hold');
- if(holdStatus!=='held'){
-  if(first.status<500 || holdStatus==='refused') request.finish();
-  if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
-  return first;
- }
- const {hold,seconds}=await first.json();
- const resumable=Boolean(holdId);
- if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
- request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
- let undoExpired=false;
- request.hold=hold;
- let undo=false;
- if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
- if(!request.closed && seconds>0){
-  // undoText names the action in the toast in place of the send words.
+ const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
+ const control=clicked || document.activeElement;
+ const row=control?.closest('[data-item],[data-list-item]');
+ const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
+ const pressed=control?.closest('button');
+ const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
+  undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control),group);
+ const closing=new AbortController();
+ const stop=()=>closing.abort();
+ addEventListener('pagehide',stop,{once:true});
+ let undo=false,heldSeconds=0;
+ async function held({hold,seconds}){
+  heldSeconds=seconds;
+  const resumable=Boolean(holdId);
+  if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
+  request.hold=hold;
+  if(request.closed || seconds<=0){
+   if(joinHold) onHold?.(hold);
+   return false;
+  }
+  // The server returns the time left when it accepts the save.
+  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
+  let expired=false;
   const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
-  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
-   undoExpired=true;
-   // The countdown runs on the animation clock, which can end a frame before the wall clock.
-   // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,onUndo,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+   expired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
   onHold?.(hold);
   if(joinHold){
-   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
-   try{
-    return await Promise.race([result,shown.then(undone=>{
-     if(undone===true) throw new SendUndone();
-     return result;
-    })]);
-   }finally{request.closeToast?.();request.finish();}
+   void shown.catch(()=>{});
+   return false;
   }
   undo=await shown;
- }
- if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
- if(filedReceipt && !undo) await showImmediateReceipt(result,filedReceipt,()=>!request.closed);
- return result;
-}
-async function readHeldResult(hold,request,undo,resumable,
-                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
- let signal=resumable ? undoRequestSignal() : undefined,nextRead;
- if(requestTimeoutSeconds!==undefined){
-  // A pending result does not give the remaining Undo time.
-  const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
-  const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
-  // Read at once if Undo was uncertain or the hold had no Undo time.
-  // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
-  if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
-  const releaseMs=undoExpired ? 0 : remainingReleaseMs;
-  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
-  // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
-  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
-  nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
+  if(expired && requestTimeoutSeconds!==undefined && !request.closed){
+   for(let left=request.releaseDueAt-performance.now();left>0;left=request.releaseDueAt-performance.now())
+    await pause(Math.ceil(left));
+  }
+  return undo===true;
  }
  try{
-  for(let failures=0;;){
-   signal?.throwIfAborted();
-   try{
-    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
-    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
-    if(response.headers.get('X-Send-Hold')==='pending'){
-     if(onPending && onPending(await response.json())){
-      onPending=undefined;
-      signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
-      nextRead=undefined;
-      if(typeof undo==='function') await undo(response,true);
-     }else if(nextRead) signal=nextRead();
-     continue;
-    }
-    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
-     request?.closeToast?.();
-     request?.finish();
-     throw new SendUndone();
-    }
-    if(resumable || response.status!==404 || !request?.expired()) request?.finish();
-    if(typeof undo==='function') await undo(response);
-    return response;
-   }catch(error){
-    if(error instanceof SendUndone || ++failures>=30) throw error;
-    await pause(1000,window,signal);
-   }
-  }
- }catch(error){
-  if(!(error instanceof SendUndone) && typeof undo==='function') await undo();
-  throw error;
+  onStored?.(entry.stored);
+  // A keepalive request must continue after the page closes.
+  const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
+  const signal=ends.length ? AbortSignal.any(ends) : undefined;
+  const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
+   if(!await onPending(await pending.json())) return false;
+   if(typeof undo==='function') await undo(pending,true);
+   return true;
+  }),window);
+  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
+  if(allowUndo) undoSeconds=heldSeconds;
+  if(typeof undo==='function') await undo(response);
+  if(filedReceipt && !undo) await showImmediateReceipt(response,filedReceipt,()=>!request.closed);
+  return response;
+ }finally{
+  removeEventListener('pagehide',stop);
+  if(joinHold) request.closeToast?.();
+  request.finish();
  }
 }
+heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
 heldFetch.showReceipt=showImmediateReceipt;
-heldFetch.resume=(id,limits)=>{
- const request=heldRequests.get(id);
- return readHeldResult(request?.hold ?? id,request,false,true,limits);
+heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
+ const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,
+  onPending && (async pending=>onPending(await pending.json())));
+ if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
+ return response;
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo,undo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo,undo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
@@ -2022,6 +2436,7 @@ function updateSendLabel(button){
  if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
  else button.removeAttribute('aria-label');
 }
+window.showMovedItem=showMovedItem;
 window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
 window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();
@@ -2034,9 +2449,11 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
- let held=false,motion;
- function setHeld(value,undoEnded=false){
+function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
+ let held=false,motion,preview;
+ function setHeld(value){
+  preview?.removeAttribute('data-send-pending');
+  preview=null;
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -2044,14 +2461,33 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
    const key=CSS.escape(card.dataset.key);
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
-  card.toggleAttribute('data-send-held',held);
-  motion?.toggleAttribute('data-send-held',held);
-  changed?.(held,undoEnded);
+  // Only the latest hold of a card shows it again.
+  if(held) card.latestHold=setHeld;
+  if(card.latestHold===setHeld){
+   card.toggleAttribute('data-send-held',held);
+   motion?.toggleAttribute('data-send-held',held);
+  }
+  changed?.(held);
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  get pending(){return held || Boolean(preview);},
+  preview:(node=card)=>{
+   preview=node;
+   node.setAttribute('data-send-pending','');
+  },
+  async post(url,init,receiver,id){
+   function onUndo(){
+    if(!hideDuringUndo) return undoPressed?.();
+    if(!setHeld(false)) return;
+    const rollback=undoPressed?.();
+    return ()=>{
+     rollback?.();
+     setHeld(true);
+    };
+   }
+   return heldFetch(url,{itemName:card.dataset.key,...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
+  },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };

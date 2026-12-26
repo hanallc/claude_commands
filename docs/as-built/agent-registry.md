@@ -9,7 +9,7 @@ Agent launchers resolve their family, model, effort, and service tier from `conf
 Python uses `scripts/lib/models_registry.py`. Bash uses `scripts/agents/models_config.sh`.
 Consumers include unit workers, production unit directors and CLI aliases.
 The registry gives each task one source for its launch settings.
-`/default_models` changes a function's family or a task's model and effort.
+`/default_models` uses the role names in `config/models.conf` to change families, models, efforts, and tiers.
 
 ## How it works
 
@@ -27,6 +27,10 @@ A switch with a new model keeps the old entry for the other family.
 
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
+`[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
+Code Mode is the default: a missing row gives Code Mode, and only `false` turns it off.
+`code_mode.role_setting()` reads it at each new start, restart, resume and account move of a unit or showrunner on Claude.
+A cast, a promote and a demote keep the mode of their conversation.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -63,6 +67,10 @@ producer=383000
 showrunner=283800
 unit=283800
 
+[code_mode]
+unit=true
+showrunner=true
+
 [service_tiers]
 worker.test=flex
 ```
@@ -76,15 +84,21 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-A function names a consumer. A task has the form `<function>.<subtask>`.
-A family change keeps each role that lacks a model entry for that family.
+The resolver uses internal task IDs. Saved launcher commands keep their original arguments.
+The command accepts the role names in the first column.
+New pass records and agent files use these settings names.
+The history report calls `recorded_role_name` to group old and current names for each role.
+The report leaves old records and unknown names unchanged.
 
-| Function | Sub-tasks |
+| Role or tool | Internal task ID |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review` |
-| `cli` | `merge_branch`, `interactive` |
-| `production` | `director` |
-| `design_roles` | `designer`, `reviewer` |
+| `producer` | `producer_defaults.model` |
+| `showrunner` | `production.showrunner` |
+| `unit` | `production.director` |
+| `worker.implement` | `direct.impl` |
+| `worker.test`, `worker.fix`, `worker.review` | `direct.test`, `direct.fix`, `direct.review` |
+| `designer`, `design_reviewer` | `design_roles.designer`, `design_roles.reviewer` |
+| `cli.merge_branch`, `cli.interactive`, `message_review.reviewer` | Same as the public name |
 
 `[codex.agents]` and `[codex.families]` come from catalog synchronization.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
@@ -136,6 +150,63 @@ A successful push with failed local reconciliation reports both facts.
 Catalog publication adds models and efforts and advances family targets.
 It never deletes catalog rows or moves family targets backwards.
 
+### Profile owners and conditional edits
+
+`registry_rows.encode_component` encodes one name for a role key.
+It keeps ASCII letters, digits, `-` and `_`. It writes each other UTF-8 byte as uppercase `%HH`.
+`decode_component` refuses a malformed or noncanonical name. `parse_role_key` refuses an unknown role or setting.
+
+A `ProfileOwner` names the target of a profile read or edit.
+
+| Owner | Target |
+| --- | --- |
+| `RoleDefaultOwner` | The default row of a role |
+| `AdHocProfileOwner` | A named designer or reviewer |
+| `EnrolledProfileOwner` | A staff member, with its staff ID and parent |
+| `ProspectiveUnitOwner` | A unit that has no staff row yet, with its parent and launch intent |
+
+`resolve_profile_owner(role, selector, record)` finds the owner in the staff record.
+`prospective_unit_owner` supplies the owner before a unit's first start.
+`resolve_owned_profile(owner, snapshot)` reads the settings of that owner.
+A live unit reads `unit.<parent>/<name>` first, then `unit.<name>` when the name is unique, then `unit`.
+
+`prepare_profile_edit` saves the expected rows and owner with the change.
+`apply_profile_edit` checks them again under the registry lock. A changed row or owner refuses the edit.
+`prepare_group_profile_edit` and `apply_group_profile_edit` check the expected rows in the same way for role defaults.
+
+### Pilot profile rows
+
+A test unit can start with its own profile: `add_unit.py --production <test parent> <unit> --profile <family:model:effort> --account <number>`.
+Only a prospective unit under a test parent can publish a pilot row. `models_registry.publish_pilot_profile` refuses a live parent.
+The first start requires an absent override. A unique unit name uses the key `unit.<name>`.
+A test unit that shares its name with a live unit gets a separate test key, so the live unit never reads the pilot row.
+The start saves a launch intent with the rows it expects. Publication replays the row only when those rows still match, then commits only `config/models.conf` to main.
+The start fills `profile_commit` in the launch intent from the publication receipt (`add_unit.read_pilot_approval`). While a merge holds main, publication is pending, and the same start command is run again.
+`add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
+Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
+
+The default editors refuse Codex for the `unit` and `showrunner` roles (`set_model._refuse_codex_production`, `models_config.sh`).
+
+### Codex start of a unit or showrunner
+
+A Codex conversation has no session ID until its first turn.
+`add_unit.launch_codex_director` starts a showrunner and `add_unit.launch_codex_unit` starts a unit.
+Both use the same steps for a new conversation:
+
+1. `codex_director_arguments` adds a short first turn (`worker_first_turn_text` in `config/direct.conf`) and a launch marker to the start command.
+2. `complete_codex_first_turn` waits for that process to report its conversation. The marker proves that the process belongs to this start.
+3. `verify_codex_director` checks the pane, account home, folder and model settings.
+4. The staff row gets the session ID.
+5. The opening prompt goes to the verified pane, and the native transcript confirms it.
+
+A resume has no first turn. The start refuses a pane that resumed another session.
+`claude_to_codex.sync.command_for_family` gives the opening command in the form of the family.
+
+The unit start saves its pane claim before Codex starts. A repeated start continues from that claim.
+A test showrunner start saves its claim in `pending-codex/<document hash>.json` under `SHOWRUNNER_STATE_DIR`.
+`add_showrunner.recover_pending_codex` continues that start when the caller, session, account home and profile match.
+It deletes the claim when the pane is gone or shows only a shell. It refuses a pane whose terminal changed.
+
 ### Configuration lifetimes
 
 `registry_rows.py` owns the path resolver and the registry parser. `models_registry.py` re-exports both.
@@ -144,9 +215,12 @@ The resolver checks `MODELS_CONFIG_FILE`, then `CONF_DIR/models.conf`, then `~/.
 Bash passes a set `MODELS_CONFIG_FILE` explicitly, even when the shell variable is not exported.
 An explicit caller argument wins over that shell variable.
 
-`LaunchModelConfiguration(path, text, rows)` lasts for one launch or assignment operation.
-`RegistryEditBase(path, text, rows)` lasts for one editor operation.
-Each type contains the selected path, exact source text, and parsed `RegistryRow` values from one read.
+`LaunchModelConfiguration` lasts for one launch or assignment operation.
+`RegistryEditBase` lasts for one editor operation.
+Both extend `ConfigurationSources(path, text, rows, cli, frozen_catalog)`.
+It contains the selected path, exact source text, and parsed `RegistryRow` values from one read.
+`cli` holds the path and text of `cli.conf`, or `UncapturedCliConfiguration`. `revision` identifies both texts.
+`preview_snapshot()` returns `ReadOnlyProfileSnapshot`, an edit base for previews. It uses the saved catalog and starts no synchronization.
 The parser retains empty sections and row order. The exact text retains comments and editor formatting.
 `configuration_shell` emits safely quoted section, key, and value arrays.
 Bash readers compare parsed keys. They do not parse registry rows again.
@@ -155,6 +229,9 @@ Editor transformations use their base text and parsed values from the same gener
 Each configuration's `environment(mapping)` shares that snapshot with the operation's helper processes.
 `MODELS_LAUNCH_CONFIGURATION` carries the launch snapshot.
 `MODELS_REGISTRY_EDIT_BASE` carries the editor snapshot.
+`operation_environment.decode_model_configuration` is the one Python decoder of the encoded snapshot.
+It accepts a snapshot with or without the CLI text, and the two-part form `[path, text]`.
+Another form fails with `invalid model configuration; start a new operation`.
 Neither variable is a persistent cache.
 Implementation, review, allocation, and thread creation share one configuration within an operation.
 Reusing an existing worker needs no allocation snapshot read.
@@ -203,7 +280,7 @@ Tests set a temporary `HOME` and `MODELS_CONFIG_PUBLISH=0`, and build a fixture 
 
 Operation snapshots reach helpers, but they never reach an agent or an app-server.
 `models_registry.OPERATION_ENVIRONMENT` names both variables once for Python callers.
-`models_registry.agent_environment` removes them from a supplied environment.
+`models_registry.agent_environment` removes them and `STAFF_OPERATION_FD` from a supplied environment.
 `staff.child_environment` applies this filter and removes staff lock proofs and copied staff identity.
 Python agent and app-server starts use this filtered environment.
 
@@ -231,8 +308,7 @@ The resolver applies these rules:
 
 An empty effort uses the native client default.
 
-Codex tiers are `fast`, `flex`, `default`, or `pace`.
-`pace` uses the recent `codex_pacer.py` value and defaults to `default` when unavailable or older than ten minutes.
+Codex tiers are `fast`, `flex`, or `default`.
 An absent tier inherits `service_tier` from the Codex config.
 Claude rows have no service tier.
 
@@ -250,9 +326,9 @@ Sourcing the file defines functions without reading or synchronizing the registr
 |---|---|
 | `models_config_trim <value>` | Removes surrounding whitespace. |
 | `agents_resolve <task>` | Sets the four resolved launch values. |
-| `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
-| `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
-| `agents_list_function <function>` | Lists both family sets and marks active rows. |
+| `agents_resolve_print <task>` | Prints the role or tool name in `task=`, then family, agent, effort, and tier. |
+| `agents_list_assignments [filter]` | Lists each active role or tool once and reports invalid rows. |
+| `agents_list_function <function>` | Lists the entries for an internal function or task ID and marks active rows. |
 | `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
 | `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
 | `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
@@ -307,16 +383,17 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
 Only test roles use the recorded owner for delivery to a fixed staff ID.
+A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session. The words of the user from a page do not wait for the fence. They use the ordinary route: the live session, or the staff mailbox when no session is live.
 The fixed staff ID resolves to the current native address and owner generation.
-Live roles keep their native session routes.
+At all other times, live roles use their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
-`design_roles.py` uses `worker.py add`, `assign`, and `end` for held Astra roles.
-These roles keep their staff row and current session in a pane.
-Held roles receive messages through `send.py`.
-An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
-An enrolled live showrunner uses this route for an unheld document, even without a recorded run.
+Producers, showrunners and unit directors start fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
+`/astra_review` starts a fresh read-only review for these callers.
+The caller can recover the result with `/astra_review --retry <run folder>`.
+An unregistered caller can use a standalone consultation.
+A standalone Astra review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
@@ -328,29 +405,33 @@ If the row wait times out, the launcher names the row and its holder when availa
 Both locks release before dispatch.
 Each reviewer uses its own worker lock through submission.
 Reviews can run in parallel after submission.
-The reviewer's role hold stays active until completion. After a failed close, the staff row remains the record of the reviewer.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
-Synchronization adds Codex models and efforts and advances family aliases.
-It preserves existing catalog entries and unrelated rows.
-It requires `jq` and reads the selected model from the Codex config.
-It reads visible models and supported reasoning efforts from the Codex model cache.
-A selected model absent from the visible list is included with its available cache efforts.
+The shell entry starts one Python process through `scripts/lib/py`.
+The process reads the selected model from the top level of the Codex config.
+It reads one complete cache snapshot for visible models, reasoning efforts and family targets.
+It also includes the selected model with its available efforts when the visible list omits it.
 
-The synchronizer skips slugs that do not match `^[[:alnum:]][[:alnum:]./_-]*$` and prints a warning.
-Parsed task assignments identify models that a refresh would remove.
-The synchronizer preserves each assigned model's previous catalog row and warns with an editor command.
-An assigned missing model without a previous row produces an error.
-Missing Claude aliases produce warnings without automatic edits.
-Unavailable Claude help produces no alias warning.
+The sync warns about slugs outside `^[[:alnum:]][[:alnum:]./_-]*$` and skips them.
+A visible model without efforts keeps its previous efforts if available.
+Otherwise the sync omits that model.
+Each family uses the latest visible release with known efforts.
+The sync compares numeric version components and resolves ties by slug order.
 
-Synchronization takes `sync.lock` before its registry snapshot and parses that snapshot once.
-Transformations use `MODELS_REGISTRY_BASE`.
-Both generated sections use one parse of the temporary result.
-Publication uses `store_registry` with additive replay.
-A complete successful synchronization updates `CODEX_CATALOG_SYNC_STATE_FILE`. An incomplete catalog leaves the freshness gate open for the next synchronization.
-`--check` reports stale data with exit 1 and publishes nothing.
+The sync warns about missing assigned models and gives a correction command for each assignment.
+It preserves the previous row or reports an error if that row does not exist.
+It checks Claude aliases in `claude --help` and warns about missing aliases without changing them.
+Unavailable help produces no warning.
+
+The writer takes `sync.lock` before it reads the registry and CLI settings.
+A second writer skips the sync. The writer removes an empty lock after five minutes.
+The sync uses the same registry snapshot for assignments and the catalog merge.
+It compares catalog rows in memory and calls `store_registry` even for a current catalog to recover unpublished changes.
+Additive replay preserves peer models, efforts, newer family targets and unrelated rows.
+Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
+`--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
+`--registry PATH` selects the registry for a write.
 
 The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.
@@ -374,28 +455,44 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | Arguments | Operation |
 |---|---|
 | None | Lists active assignments and usage. |
-| `skills` | Lists function names. |
-| `<function>` | Lists both family sets. |
+| `skills` | Lists role names, `worker`, `cli`, and `message_review`. |
+| `<role>` | Lists the entries for that role and marks the active entry. |
+| `worker` | Lists all four worker roles. |
 | `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
-| `<function> <family or agent>` | Changes one function. |
-| `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
-| A tier, alone or after a function or task | Changes the matching service-tier override. |
+| `<role> <family>` | Selects a family for one role. |
+| `<role> <agent>[:<effort>]` | Changes one role. An omitted effort selects the client default. |
+| `worker <agent>` | Changes all four worker models and keeps each effort. |
+| A tier alone or after a role or tool | Sets the Codex tier. Use `inherit` to clear it. |
 
-The output lists roles that keep their family and marks inactive entries.
-Invalid argument counts print usage and return 1.
-`commands/default_models.md` relays the script output and renders resolved rows as a table.
+Use `/default_models unit opus:high` for the unit director.
+Use `/default_models worker.review sol:high` for the review worker.
+Use `/default_models worker.test flex` for the test worker tier.
+A change for all roles excludes the producer.
+A family change reports each role that lacks an entry for the new family or must stay on Claude.
+The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
 `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
-With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
-The command reports each session that it cannot update.
+The next designer or reviewer job uses the selected profile.
+An active job keeps its launch profile.
+
+`agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
+A live producer, showrunner, unit director or worker can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
+A worker keeps its open task. A worker with no open task changes at its next task.
+Only a role or a test member can schedule a move.
+Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
+`--member NAME --remove-override` gives the member the role default. If the default has the other program, the member moves to it.
 
 `--dry-run` prints a preview without changes.
-Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+With `--remove-override`, it also says when a new conversation starts.
+Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
+Until the Codex pilot ends, this form refuses a Codex model for units and showrunners.
+Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
-Use `agents move` for an account change.
+Use `agents move` to change only the account.
 
 The command checks the role's live sessions on both hosts when it applies a live update.
 It sends model and effort commands during a turn or while idle.
@@ -428,6 +525,9 @@ It waits for the requested model after `/model`.
 It waits for the requested model and effort after `/effort`.
 Both checks use the same pane deadline.
 The command reports an unconfirmed change if the footer does not match by the deadline.
+A failed update fails only its own session. The command then checks that session again.
+A session that is proved stopped is not a failure. It uses the new default at its next start.
+A live or unknown session keeps its failure.
 The command prints `100 percent` only after the default save and all required pane updates succeed.
 
 ### Consumers
@@ -439,7 +539,8 @@ The command prints `100 percent` only after the default save and all required pa
 | `agent_exec.sh`, `cli_agent.sh` | Resolve task values before removing the operation snapshot. |
 | `unit_effort.py` | Shares one editor base through its command. |
 | `progress_history.py` | Reads the [configuration digest](unit-progress-history.md#configuration-digest) without publication. |
-| `add_unit.py` | Resolves `production.director` and requires Claude. |
+| `add_unit.py` | Resolves the own profile of the unit, then the role default. The role selects the program only for a new unit. An enrolled unit and a pending start keep their program. If the role has no model for that program, an enrolled unit keeps the settings of its pending start or its saved launch. |
+| `add_showrunner.py` | Resolves the own profile of the showrunner, then the role default. The role selects the program for a new conversation. A resumed conversation and a pending Codex start keep their program. If the role has no model for that program, the saved launch supplies the settings of a resumed conversation. |
 | `worker_panes.launch_policy`, `assign.pane_policy` | Call `launch_settings`. Each catches `OSError` and `ValueError` and refuses the invalid role configuration. |
 
 [Long-lived workers](long-lived-workers.md) owns worker launch, handoff, and recovery behavior.

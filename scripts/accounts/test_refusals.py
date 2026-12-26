@@ -15,6 +15,7 @@ from typing import cast, override
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, refusals
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import usage_store
 
 
@@ -30,6 +31,7 @@ class AccountRefusalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {}, clear=True)))
+        _ = write_config_fixture(conf.path("showrunners"), "threshold_percent=2\n")
 
     def refusal(self, *, window: refusals.KnownWindow | refusals.UnknownWindow = WEEKLY_REFUSAL_WINDOW,
                 reset: refusals.KnownReset | refusals.NoResetKnown = UNKNOWN_REFUSAL_RESET,
@@ -38,12 +40,14 @@ class AccountRefusalTests(unittest.TestCase):
         return refusals.AccountRefusal("codex" if tool == "codex" else "claude", login, window, reset, self.now)
 
     def reading(self, *, at: datetime, weekly: float = 80, five: float = 80,
-                reset: datetime, tool: str = "claude", include_five: bool = True
+                reset: datetime, tool: str = "claude", include_five: bool = True, fable: float | None = None
                 ) -> accounts.FreshReading | accounts.StaleReading | accounts.NoReading:
         usage = usage_store.StoredUsage(weekly=usage_store.StoredWindow(left=weekly,
             resets=reset.isoformat(), at=at.isoformat()))
         if include_five:
             usage["five_hour"] = usage_store.StoredWindow(left=five, resets=reset.isoformat(), at=at.isoformat())
+        if fable is not None:
+            usage["weekly_fable"] = usage_store.StoredWindow(left=fable, resets=reset.isoformat(), at=at.isoformat())
         file = usage_store.store_file()
         file.parent.mkdir(parents=True, exist_ok=True)
         _ = file.write_text(json.dumps({usage_store.key(tool.capitalize(), "owner@example.invalid"): usage}))
@@ -81,17 +85,53 @@ class AccountRefusalTests(unittest.TestCase):
         self.assertFalse(refusals.resolved(refused, accounts.NoReading(), reset - timedelta(microseconds=1)))
         self.assertTrue(refusals.resolved(refused, accounts.NoReading(), reset))
 
-    def test_weekly_refusal_resolves_when_a_later_reading_moves_weekly_reset_later(self) -> None:
+    def test_known_window_resolves_only_above_the_low_quota_percent_for_every_reading_reset(self) -> None:
         reset = self.now + timedelta(hours=3)
-        refused = self.refusal(reset=refusals.KnownReset(reset))
-        reading = self.reading(at=self.now + timedelta(seconds=1), reset=reset + timedelta(days=7))
-        self.assertTrue(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
+        for tool in ("claude", "codex"):
+            for name in ("weekly", "five_hour"):
+                refused = self.refusal(tool=tool, window=refusals.KnownWindow(name), reset=refusals.KnownReset(reset))
+                for reading_reset in (reset, reset + timedelta(days=7), self.now + timedelta(hours=1)):
+                    for left, expected in ((100, True), (3, True), (2, False), (1, False), (0, False)):
+                        with self.subTest(tool=tool, window=name, reset=reading_reset, left=left):
+                            reading = self.reading(at=self.now + timedelta(seconds=1), reset=reading_reset, tool=tool,
+                                                   weekly=left if name == "weekly" else 0,
+                                                   five=left if name == "five_hour" else 0)
+                            self.assertEqual(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)), expected)
 
-    def test_five_hour_refusal_resolves_when_a_later_reading_moves_five_hour_reset_later(self) -> None:
-        reset = self.now + timedelta(hours=3)
-        refused = self.refusal(window=refusals.KnownWindow("five_hour"), reset=refusals.KnownReset(reset))
-        reading = self.reading(at=self.now + timedelta(seconds=1), reset=reset + timedelta(hours=5))
-        self.assertTrue(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
+    def test_unknown_window_resolves_only_when_each_window_is_above_the_low_quota_percent(self) -> None:
+        refused = self.refusal(window=refusals.UnknownWindow())
+        for weekly, five, expected in ((80, 0, False), (80, 2, False), (2, 80, False), (3, 3, True),
+                                       (2, None, False), (3, None, True)):
+            with self.subTest(weekly=weekly, five=five):
+                reading = self.reading(at=self.now + timedelta(seconds=1), reset=self.now + timedelta(hours=3),
+                                       weekly=weekly, five=five or 0, include_five=five is not None)
+                self.assertEqual(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)), expected)
+
+    def test_fable_refusal_resolves_only_with_a_later_fable_reading_above_the_low_quota_percent(self) -> None:
+        reset = self.now + timedelta(days=1)
+        for window in (WEEKLY_REFUSAL_WINDOW, refusals.FableWeeklyWindow()):
+            fable = refusals.AccountRefusal("claude", "owner@example.invalid", window, refusals.KnownReset(reset),
+                                            self.now, refusals.FABLE_FAMILY)
+            for weekly, left, seconds, expected in ((39, 100, 1, True), (0, 3, 1, True), (100, 2, 1, False),
+                                                    (100, 0, 1, False), (100, None, 1, False), (100, 100, 0, False)):
+                with self.subTest(window=window, weekly=weekly, left=left, seconds=seconds):
+                    reading = self.reading(at=self.now + timedelta(seconds=seconds), weekly=weekly, fable=left, reset=reset)
+                    self.assertEqual(refusals.resolved(fable, reading, self.now + timedelta(minutes=2)), expected)
+
+    def test_family_refusal_without_its_own_good_reading_resolves_at_its_reset(self) -> None:
+        reset = self.now + timedelta(days=1)
+        reading = self.reading(at=self.now + timedelta(seconds=1), weekly=100, reset=self.now + timedelta(days=4))
+        opus_reading = self.reading(at=self.now + timedelta(seconds=1), weekly=100, fable=100, reset=self.now + timedelta(days=4))
+        for family, value in ((refusals.FABLE_FAMILY, reading), (refusals.ModelFamily("opus"), opus_reading)):
+            with self.subTest(family=family):
+                refused = refusals.AccountRefusal("claude", "owner@example.invalid", WEEKLY_REFUSAL_WINDOW,
+                                                  refusals.KnownReset(reset), self.now, family)
+                self.assertFalse(refusals.resolved(refused, value, reset - timedelta(microseconds=1)))
+                self.assertTrue(refusals.resolved(refused, value, reset))
+                unknown_reset = replace(refused, reset=refusals.NoResetKnown())
+                week_end = self.now + timedelta(days=7)
+                self.assertFalse(refusals.resolved(unknown_reset, value, week_end - timedelta(microseconds=1)))
+                self.assertTrue(refusals.resolved(unknown_reset, value, week_end))
 
     def test_positive_reading_before_refusal_never_resolves_it(self) -> None:
         reset = self.now + timedelta(hours=3)
@@ -104,26 +144,6 @@ class AccountRefusalTests(unittest.TestCase):
         reading = self.reading(at=self.now, reset=self.now + timedelta(days=7))
         self.assertFalse(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
 
-    def test_same_reset_with_usage_left_keeps_the_refusal_for_both_tools(self) -> None:
-        reset = self.now + timedelta(hours=3)
-        for tool in ("claude", "codex"):
-            for name in ("weekly", "five_hour"):
-                for left in (1, 100):
-                    with self.subTest(tool=tool, window=name, left=left):
-                        refused = self.refusal(tool=tool, window=refusals.KnownWindow(name),
-                                               reset=refusals.KnownReset(reset))
-                        reading = self.reading(at=self.now + timedelta(seconds=1), reset=reset,
-                                               weekly=left, five=left, tool=tool)
-                        self.assertFalse(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
-
-    def test_unknown_window_resolves_only_after_both_windows_have_positive_later_readings(self) -> None:
-        refused = self.refusal(window=refusals.UnknownWindow())
-        for weekly, five, expected in ((80, 0, False), (0, 80, False), (1, 1, True)):
-            with self.subTest(weekly=weekly, five=five):
-                reading = self.reading(at=self.now + timedelta(seconds=1), reset=self.now + timedelta(hours=3),
-                                       weekly=weekly, five=five)
-                self.assertEqual(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)), expected)
-
     def test_known_weekly_refusal_needs_only_its_own_window_to_recover(self) -> None:
         refused = self.refusal(window=refusals.KnownWindow("weekly"))
         reading = self.reading(at=self.now + timedelta(seconds=1), reset=self.now + timedelta(hours=3), five=0)
@@ -131,19 +151,10 @@ class AccountRefusalTests(unittest.TestCase):
         reading = self.reading(at=self.now + timedelta(seconds=1), reset=self.now + timedelta(hours=3), five=1)
         self.assertTrue(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
 
-    def test_unknown_refusal_without_five_hour_window_resolves_only_on_positive_later_weekly_reading(self) -> None:
-        refused = self.refusal(window=refusals.UnknownWindow())
-        for at, weekly, expected in ((self.now, 80, False),
-                                     (self.now + timedelta(seconds=1), 0, False),
-                                     (self.now + timedelta(seconds=1), 1, True)):
-            with self.subTest(at=at, weekly=weekly):
-                reading = self.reading(at=at, weekly=weekly,
-                    reset=self.now + timedelta(hours=3), include_five=False)
-                self.assertEqual(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)), expected)
-
     def test_stale_or_missing_reading_does_not_resolve_an_unexpired_refusal(self) -> None:
         refused = self.refusal(reset=refusals.KnownReset(self.now + timedelta(hours=3)))
-        for reading in (accounts.NoReading(), accounts.StaleReading()):
+        full = accounts.ReadingWindow(100, refusals.NoResetKnown(), self.now + timedelta(seconds=1))
+        for reading in (accounts.NoReading(), accounts.StaleReading(), accounts.StaleReading(full, full)):
             with self.subTest(reading=reading):
                 self.assertFalse(refusals.resolved(refused, reading, self.now))
 
@@ -167,20 +178,6 @@ class AccountRefusalTests(unittest.TestCase):
             accounts.ReadingWindow(80, reset, self.now - timedelta(seconds=1)), "0")
         self.assertFalse(refusals.resolved(refused, reading, self.now + timedelta(minutes=2)))
 
-    def test_later_positive_refused_window_resolves_without_a_later_reset(self) -> None:
-        at = self.now + timedelta(seconds=1)
-        for name in ("weekly", "five_hour"):
-            refused = self.refusal(window=refusals.KnownWindow(name),
-                reset=refusals.KnownReset(self.now + timedelta(days=3)))
-            for reset in (refusals.NoResetKnown(), refusals.KnownReset(self.now + timedelta(hours=1))):
-                for left in (0, 100):
-                    with self.subTest(window=name, reset=reset, left=left):
-                        window = accounts.ReadingWindow(left, reset, at)
-                        other = accounts.ReadingWindow(0, refusals.NoResetKnown(), at)
-                        reading = accounts.FreshReading(window if name == "weekly" else other,
-                            window if name == "five_hour" else other, "0")
-                        self.assertEqual(refusals.resolved(refused, reading, at), left > 0)
-
     def test_family_and_all_model_refusals_on_one_account_both_survive_and_old_records_load(self) -> None:
         reset = refusals.KnownReset(self.now + timedelta(days=1))
         everything = self.refusal(reset=reset)
@@ -199,17 +196,6 @@ class AccountRefusalTests(unittest.TestCase):
         _ = refusals.store_file().write_text(json.dumps({"claude:owner@example.invalid": old}))
         self.assertEqual(refusals.load(), {refusals.key("claude", "owner@example.invalid"): refusals.AccountRefusal(
             "claude", "owner@example.invalid", refusals.UnknownWindow(), refusals.NoResetKnown(), self.now, refusals.ALL_MODELS)})
-
-    def test_fresh_reading_with_room_never_resolves_a_family_refusal_before_its_reset(self) -> None:
-        reset = self.now + timedelta(days=1)
-        fable = refusals.AccountRefusal("claude", "owner@example.invalid", WEEKLY_REFUSAL_WINDOW,
-                                        refusals.KnownReset(reset), self.now, refusals.ModelFamily("fable"))
-        reading = self.reading(at=self.now + timedelta(seconds=1), weekly=39, reset=self.now + timedelta(days=4))
-        self.assertFalse(refusals.resolved(fable, reading, reset - timedelta(microseconds=1)))
-        self.assertTrue(refusals.resolved(fable, reading, reset))
-        unknown_reset = replace(fable, reset=refusals.NoResetKnown())
-        self.assertFalse(refusals.resolved(unknown_reset, reading, self.now + timedelta(days=7) - timedelta(microseconds=1)))
-        self.assertTrue(refusals.resolved(unknown_reset, reading, self.now + timedelta(days=7)))
 
     def test_blocking_honors_a_family_refusal_only_for_its_family_or_an_unknown_family(self) -> None:
         fable = refusals.AccountRefusal("claude", "owner@example.invalid", WEEKLY_REFUSAL_WINDOW,

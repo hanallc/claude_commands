@@ -28,7 +28,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import session_send
 
 Runner = Callable[[Sequence[str]], int]
-SCRIPTS = {"send": session_send.SEND_SCRIPT, "silence": Path.home() / ".claude/scripts/notify/silence.py"}
+SCRIPTS = {"silence": Path.home() / ".claude/scripts/notify/silence.py"}
 PY = Path.home() / ".claude/scripts/lib/py"
 
 
@@ -36,7 +36,7 @@ def timer_argv(span: str | None, at: str | None, send_args: Sequence[str], stamp
     """The systemd-run command that runs the script once, at `at` (in the user's zone) or `span` from now."""
     when = f"--on-active={span}" if span else f"--on-calendar={calendar(at or '')}"
     # Keep the original CLI arguments, including any urgency flag.
-    command = (session_send.send_argv(*send_args, urgent=False, send_script=SCRIPTS[script], python_interpreter=PY)
+    command = (session_send.send_argv(*send_args, urgent=False, python_interpreter=PY)
                if script == "send" else [str(PY), str(SCRIPTS[script]), *send_args])
     return ["systemd-run", "--user", "--collect", f"--unit={script}-later-{stamp}", when,
             "--timer-property=AccuracySec=1s", *command]
@@ -57,7 +57,7 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run, system: str | 
     when = parser.add_mutually_exclusive_group(required=True)
     _ = when.add_argument("--in", dest="span", help="a systemd time span: 10min, 1h30min")
     _ = when.add_argument("--at", help='a time in the user\'s zone: "YYYY-MM-DD HH:MM"')
-    _ = parser.add_argument("--run", choices=sorted(SCRIPTS), default="send", help="the script to run")
+    _ = parser.add_argument("--run", choices=["send", *SCRIPTS], default="send", help="the script to run")
     _ = parser.add_argument("send_args", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
     span, at = cast(str | None, options.span), cast(str | None, options.at)

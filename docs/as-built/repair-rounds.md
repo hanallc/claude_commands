@@ -134,7 +134,7 @@ Each writes its lens result before the next lens starts.
 These commands do not start separate one-shot reviewers.
 The phase review workflow retains its own worker path.
 
-`review-trial --phase-id <id>` reads the selected instance's findings ledger and completed review work.
+`review-trial --phase-id <id>` reads the selected instance's findings ledger, completed review work and the results of subagent and UX reviews.
 Checkpoint notices name the checkpointed phase explicitly.
 Without the option, the command reports the current phase.
 The [review regime record](review-regime-trial.md) defines the counts and time fields.
@@ -151,12 +151,29 @@ All main-path tests remain.
 `push_git` pushes without another merge.
 
 The checkpoint gate runs one Verify command from each Cargo workspace with changed packages.
-Packages in the same workspace share a step list, such as `verify.sh test alpha + test beta`, and one place in the build queue.
+The command `verify.sh test alpha,beta` uses one queue step and one nextest call for both packages.
+A land group keeps packages with different known List items separate.
 A package outside a workspace gets its own command from its package folder.
 A package that reads `.cargo/config.toml` or `.cargo/config` below the workspace root runs separately from its package folder.
-Verify reports the exit status for each package it runs in a list.
-A red ends the list at the failed package. The gate uses that package for red attribution and retries.
-When the gate permits retries, it runs any packages that the list did not reach.
+Verify runs nextest with `--no-fail-fast`. The gate reads the package name from each failed binary ID.
+Only exit status zero proves that all packages in a call passed.
+The gate tests packages separately for exit status 77, negative statuses, and statuses of 125 or more.
+The gate ignores unfinished rows, including `SLOW`.
+After a failure, the gate records packages with failure rows that it can read, including signals.
+It ignores rows for other packages and tests that passed on retry.
+It runs the remaining packages together again. If no failure row identifies a package, it tests each package separately.
+A batch notice names the selected packages with readable failure rows in the first failed call.
+The checkpoint requires one nextest run and one summary for a filtered retry.
+A partial count such as `3/10` prevents a filtered retry.
+The gate reads the final failure rows after the summary. It counts distinct test names without the binary names.
+The count must match all failures in the summary, including timeouts and execution failures.
+For a joined call, the gate checks the count before it separates the packages.
+If these checks pass, the gate retries individual tests only when all failures in that package name known flaky tests.
+Otherwise, it retries the whole failed package.
+A land group joins only consecutive packages in the authorized order that share a folder.
+It finishes the failed group before it stops. For separate calls, it stops at the first failure.
+The planner accepts a shorter result only for a failure on the authorized commit and tree.
+It keeps the authorized command order. Commands that did not run have no verdict or attempt in the ledger.
 Example checks and configured merge tests each keep their own step.
 
 `tested_main_push(production, tested_tip, retest, before_merge_tip, *, follow_main=True)` protects the final publication:
@@ -175,7 +192,7 @@ It handles `checkpoint_gate.Stop`, `OSError`, and `ValueError`.
 The loop's yield lies outside its preparation rollback scope.
 Each caller therefore retains its own push rollback policy.
 A rejected resumed handoff keeps its existing unpublished merge.
-The bump path pushes first and starts its background gate afterward.
+A bypass pushes first and starts its background gate afterward.
 
 A main conflict aborts the merge and reports the conflicting paths.
 A conflict with main ends a batch and returns each row with the conflicting paths.

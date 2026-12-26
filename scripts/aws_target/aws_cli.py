@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -12,6 +13,14 @@ from scripts.aws_target import paid_calls
 
 
 COST_EXPLORER_READ = ('ce', 'get-cost-and-usage')
+
+
+@dataclass(frozen=True)
+class GateAwsCliCall:
+    service: str
+    operation: str
+    started_at: float
+    ended_at: float
 
 
 class AwsExecutor(Protocol):
@@ -61,6 +70,8 @@ def execute_command(arguments: Sequence[str], *, capture_output: bool, text: boo
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
     argv = command_arguments(arguments)
+    if command == ('ec2', 'run-instances'):
+        env = dict(os.environ if env is None else env, AWS_MAX_ATTEMPTS='1')
     if command == COST_EXPLORER_READ:
         env = dict(os.environ if env is None else env, AWS_MAX_ATTEMPTS='1')
         if '--no-paginate' not in argv:

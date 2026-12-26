@@ -6,6 +6,13 @@ Redistribute one band of open issues in the Hanadocs Obsidian vault by re-rating
 
 This command replaced the retired full-backlog multi-agent audit (2026-07-21). There are no reviewer or calibrator agent waves, no session manifests, and no hash-validated apply scripts: the primary agent reads the band, proposes ratings, the user corrects, and the frontmatter is edited directly. The background watcher owns all score and rank mechanics.
 
+After the proposal move, exclude stored proposals from the vault ranking.
+Do not edit their files. Each List item holds its proposal ranking values in `record_details`.
+Use `scripts/production/proposal_issue.py` to change those values.
+A link to a stored proposal uses the state of its List item.
+The ranking tool ignores closed items. An open item stays a dependency outside the vault order.
+The dependent issue keeps its rank and score.
+
 ## Fixed scope
 
 - Vault: `~/rust/hanadocs`
@@ -25,7 +32,7 @@ Bands are rated internally against each other; different bands are only comparab
 
 ## Workflow
 
-1. **Preflight.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/prioritize/renumber.py` (dry-run). Require canonical state and a healthy watcher last-status in `/tmp/hanadocs-prioritize/`. List any issues reported as needing prioritization; they lack rubric values and can only be rated by the user (offer to survey them as in `/issue`), never invented.
+1. **Preflight.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/prioritize/renumber.py` (dry-run). Require canonical state and a healthy watcher last-status in `~/.local/state/hanadocs-prioritize/`. List any issues reported as needing prioritization; they lack rubric values and can only be rated by the user (offer to survey them as in `/issue`), never invented.
 2. **Enumerate the band** from `backlog-rankings.jsonl` plus each member's current `backlog_goal`, `backlog_alignment`, `backlog_impact`, `backlog_urgency`, `backlog_effort` frontmatter.
 3. **Read every band issue in full.** No sampling. Note duplicate or overlapping scope between issues while reading.
 4. **Propose comparative ratings.** Re-rate `backlog_alignment` and `backlog_impact` relative to the band, using the full one-to-five-star range — the strongest few issues in the band take five stars. Adjust `backlog_urgency` or `backlog_effort` only on explicit evidence in the note; their anchors stay absolute. Change `backlog_goal` only when the note clearly serves a different goal.
@@ -71,8 +78,8 @@ Bands are rated internally against each other; different bands are only comparab
 
 - Source, setup/status helper, and runner live under `~/.claude/scripts/prioritize/`; the installed plist is `~/Library/LaunchAgents/com.natemccoy.hanadocs-prioritize.plist`.
 - The daemon polls stable path/inode/size/mtime/ctime signatures of every issue file plus the goals note at a sub-second interval; it runs the semantic snapshot/scorer only after a signature changes. New, modified, renamed, and deleted issues all trigger ranking.
-- The semantic snapshot covers `status`, `depends_on`, `backlog_goal`, and the four rubric fields — never the generated fields, so the watcher's own writes cannot loop. Snapshots live in `~/Library/Caches/hanadocs-prioritize/`; event logs and last-status in `/tmp/hanadocs-prioritize/`.
-- Every write entry point (watcher, direct `renumber.py --apply`) holds the shared OS-released writer lock at `/tmp/hanadocs-prioritize/writer.lock`; a separate runner lock coalesces overlapping save bursts. No stale-PID cleanup.
+- The semantic snapshot covers `status`, `depends_on`, `backlog_goal`, and the four rubric fields — never the generated fields, so the watcher's own writes cannot loop. Snapshots live in `~/Library/Caches/hanadocs-prioritize/`; event logs and last-status in `~/.local/state/hanadocs-prioritize/`.
+- Every write entry point (watcher, direct `renumber.py --apply`) holds the shared OS-released writer lock at `~/.local/state/hanadocs-prioritize/writer.lock`; a separate runner lock coalesces overlapping save bursts. No stale-PID cleanup.
 - Body-only edits with unchanged ranking inputs are a no-op. Judgment reassessment is always an explicit `/prioritize` or `/issue` action.
 
 ### Eligibility

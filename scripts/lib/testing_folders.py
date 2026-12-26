@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 import contextvars
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import TracebackType
 from typing import NewType
 
-from scripts.lib import build_folders
+from scripts.lib import build_folders, git_files
 from scripts.lib.session_folder import FORMER_ROOT_ENV as SESSION_FORMER_ROOT_ENV
 from scripts.lib.session_folder import ROOT_ENV as SESSION_ROOT_ENV
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
@@ -30,13 +31,19 @@ class SelectParentFromCheckout:
 SELECT_PARENT_FROM_CHECKOUT = SelectParentFromCheckout()
 # Create this value after the caller prepares its parent.
 PreparedTestRunsParent = NewType("PreparedTestRunsParent", Path)
+# A multiprocessing child clears its exit callbacks. This reference keeps the run folder and its environment there.
+run_lifetimes: list[AbstractContextManager[Path]] = []
 _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT
 
 
-def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
-    """Prepare the selected checkout's parent for private test folders."""
-    placement = (build_folders.TestRunPlacement.GATE if _copy_command_holds(checkout)
-                 else build_folders.TestRunPlacement.DIRECT)
+def prepare_test_runs_parent(checkout: Path, *, inside_copy: bool = True) -> PreparedTestRunsParent:
+    """Prepare the selected checkout's parent for private test folders.
+
+    A caller that cannot see if a copy run holds its copy sets `inside_copy` to False.
+    """
+    outside = _copy_command_holds(checkout) or (
+        not inside_copy and isinstance(build_folders.parse_form(checkout), build_folders.BuildCopy))
+    placement = build_folders.TestRunPlacement.GATE if outside else build_folders.TestRunPlacement.DIRECT
     parent = build_folders.test_runs_parent(checkout, placement=placement)
     build_folders.make_test_runs_parent(parent)
     with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):
@@ -100,13 +107,32 @@ def run_environment() -> dict[str, str]:
     return kept
 
 
+def checkout_of_test() -> Path:
+    """Return the checkout that holds the test script, or else the one that holds the working folder.
+
+    A test of another repository can run with this module. A test outside a Git checkout uses this module's checkout.
+    """
+    selected = Path(__file__).resolve().parents[2]
+    script = Path(sys.argv[0]) if sys.argv else Path()
+    # A test program such as pytest is a script outside each checkout.
+    for place in (script.resolve().parent if script.is_file() else Path(), Path()):
+        with suppress(OSError, git_files.GitFilesError):
+            folder = place.resolve()
+            checkout = git_files.locate(folder).toplevel
+            # A fixture can be in the build output of a checkout, or be a tree without Git inside one.
+            fixture = (folder.is_relative_to(checkout / "target")
+                       or folder.is_relative_to(selected) and selected.is_relative_to(checkout))
+            return selected if fixture else checkout
+    return selected
+
+
 @contextmanager
 def test_run_folder(
     parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT,
 ) -> Generator[Path]:
     """Give a test command a private folder under its selected parent."""
     if isinstance(parent, SelectParentFromCheckout):
-        parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2])
+        parent = prepare_test_runs_parent(checkout_of_test())
     with _test_run_folder(parent) as folder:
         yield folder
 
@@ -166,6 +192,7 @@ def start_test_run() -> None:
     parent = _prepared_parent
     lifetime = test_run_folder() if isinstance(parent, SelectParentFromCheckout) else _test_run_folder(parent)
     path = lifetime.__enter__()
+    run_lifetimes.append(lifetime)
     if not caller_log:
         os.environ[BUILDLOG_ENV] = str(path / "buildlog")
 

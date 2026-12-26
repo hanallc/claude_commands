@@ -20,19 +20,20 @@ from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, session_state
 from scripts.agents import member_launch, remote, restart, shutdown, shutdown_record, stop_resume
-from scripts.astra import astra_work, design_roles
-from scripts.astra.design_role_test_support import write_empty_binding_record
+from scripts.astra import astra_work
 from scripts.direct import assign
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.agents.test_catch_up import claude_record, codex_item, codex_message
-from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, turn_end, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
-from scripts.production import staff
+from scripts.production import document_job, staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import accounts_page, console
@@ -57,6 +58,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        # Fixture files live in a temporary folder. On a loaded disk each sync can wait for seconds.
+        _ = self.enterContext(fsync_skipped())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = self.root / "config"
         config.mkdir()
@@ -70,7 +73,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
                     (("blocks", 2), ("message_chars", 4000), ("tool_chars", 500), ("window_bytes", 4096))),
             encoding="utf-8")
         _ = (config / "direct.conf").write_text(
-            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n", encoding="utf-8")
+            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n"
+            + "# range: 0.01..600\nworker_publish_lock_seconds=15\n", encoding="utf-8")
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
@@ -103,18 +107,21 @@ accounts_quota_urgent_percent=2
 # whole: 1..
 accounts_quota_same_window_seconds=3600
 """, encoding="utf-8")
-        _ = (config / "accounts.conf").write_text("""# whole: 1..60
+        _ = (config / "accounts.conf").write_text(f"""notes_directory={self.root / 'notes'}
+# whole: 1..60
 group_stop_drain_seconds=10
 # whole: 1..
 rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_usage_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # whole: 1..
 github_unlock_notice_days=3
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """, encoding="utf-8")
         _ = (config / "shutdown.conf").write_text("# range: 1..60\nstart_seconds=3\n", encoding="utf-8")
         _ = (config / "console.conf").write_text("""# range: 0..120
@@ -141,7 +148,6 @@ status.accounts.age_limit_seconds=45
         ]}), encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "PATH": os.environ.get("PATH", os.defpath),
-            "DESIGN_ROLES_STATE": str(self.root / "held-designs"),
             "CONF_DIR": str(config), "STAFF_FILE": str(self.staff_file),
             "MODELS_CONFIG_FILE": str(self.registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
             "XDG_STATE_HOME": str(self.root / "state"), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
@@ -154,7 +160,6 @@ status.accounts.age_limit_seconds=45
             "SESSION_FORMER_ROOT": str(self.root / "former-sessions"),
         }, clear=True)))
         _ = self.enterContext(patch.object(tempfile, "tempdir", str(self.root / "tmp")))
-        _ = self.enterContext(patch.object(design_roles, "designer_instructions", return_value="Read the pilot brief."))
         _ = self.enterContext(patch.object(conf, "_read_repository", side_effect=AssertionError("Repository config read.")))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "read_role_map", return_value=routes))
@@ -172,7 +177,7 @@ status.accounts.age_limit_seconds=45
     def accounts_page(self, *members: tuple[staff.StaffRow, str, accounts.ObservedSessionModel],
                       move_form: bool = False) -> str:
         counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-        models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
+        models: dict[tuple[Path, str], accounts.CountedSessionModel] = {}
         names: dict[tuple[Path, str], str] = {}
         for member, role, model in members:
             assert isinstance(member.home, staff.SessionHome)
@@ -249,7 +254,7 @@ status.accounts.age_limit_seconds=45
             self.assertTrue(label)
             details = "</tr>".join(rest.split("</tr>", 3)[1:3])
             for account, busy in (("codex2", codex_busy), ("claude1", 1)):
-                self.assertRegex(details, rf'>{account}</span></td><td[^>]*>[^\n]*?</td><td class="right">{busy}</td>')
+                self.assertRegex(details, rf'>{account}</span></td><td class="right">{busy}</td>')
             self.assertNotIn('data-model-sort="designer"', markup)
             self.assertNotIn('data-model-sort="reviewer"', markup)
             for model in ("gpt-6.2-astra-xhigh", "claude-sonnet-fixture-medium", "gpt-6.2-sol-high"):
@@ -266,8 +271,6 @@ status.accounts.age_limit_seconds=45
         self.install_document_hooks()
         previous: list[str] = []
         sessions: set[str] = set()
-        binding = write_empty_binding_record(checkout)
-        original_binding = binding.read_bytes()
         roles: tuple[tuple[staff.DocumentJobRole, staff.WorkerRole], ...] = (
             ("designer", "astra-designer"), ("reviewer", "astra-reviewer"))
         profiles = tuple(replace(self.document_worker(role, worker_role, "claude", self.root / ".claude1"),
@@ -295,7 +298,6 @@ status.accounts.age_limit_seconds=45
             with self.subTest(role=role, family="codex"):
                 self.assert_document_job(checkout, role, name, "codex", previous, sessions)
         self.assertEqual(len(sessions), 4)
-        self.assertEqual(binding.read_bytes(), original_binding)
 
     def install_document_hooks(self) -> None:
         binary = self.root / "bin/codex"
@@ -311,14 +313,8 @@ status.accounts.age_limit_seconds=45
                 + "print(json.dumps([native, args, dict(os.environ), os.getcwd()]))\n", encoding="utf-8")
             executable.chmod(0o700)
         herdr_fixture = self.root / "bin/herdr"
-        pane = dict(pane_id="w1:p1", terminal_id="fixture-terminal", workspace_id="w1")
-        panes = json.dumps({"result": {"panes": [pane]}})
-        closed = shlex.quote(str(self.root / "document-pane-closed"))
-        _ = herdr_fixture.write_text("#!/bin/sh\n" + 'case "$*" in\n'
-            + f"  '--session pilot pane list') if test -f {closed}; then printf '%s\\n' '{{\"result\":{{\"panes\":[]}}}}'; "
-            + f"else printf '%s\\n' {shlex.quote(panes)}; fi ;;\n"
-            + f"  '--session pilot pane close w1:p1') : > {closed} ;;\n"
-            + "  *) exit 1 ;;\nesac\n", encoding="utf-8")
+        # The test answers each Herdr request. No process can reach the real program.
+        _ = herdr_fixture.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         herdr_fixture.chmod(0o700)
         managed = self.root / "config/managed-settings.json"
         _ = managed.write_text("{}\n", encoding="utf-8")
@@ -353,12 +349,20 @@ status.accounts.age_limit_seconds=45
 
     def run_job_hook(self, command: str, payload: dict[str, object], launch: herdr.ForegroundLaunch, *,
                      stop: bool = False) -> subprocess.CompletedProcess[str]:
-        if stop:
-            # Use the Stop handler's synchronous entry point.
-            command += " --handle-hook"
-        result = subprocess.run(["sh", "-c", command], cwd=launch.cwd,
-            env={**os.environ, **launch.process.environment}, input=json.dumps(payload),
-            capture_output=True, text=True, timeout=15, check=False)
+        environment = {**os.environ, **launch.process.environment}
+        words = [word.replace("$HOME", environment["HOME"]) for word in shlex.split(command)]
+        hook = turn_end if stop else codex_hooks
+        if stop or "job-tool" in words:
+            # A new process for each of these hooks can be slow on a busy host. Check the command, then run its entry point here.
+            self.assertEqual([Path(word).resolve() for word in words[:2]],
+                             [SCRIPTS / "lib/py", Path(hook.__file__).resolve()])
+            # The Stop handler's synchronous entry point needs an option that the installed command does not have.
+            self.assertEqual(words[2:], [] if stop else ["job-tool", "claude"])
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                result = invoke_cli(hook, hook.main, ["--handle-hook"] if stop else words[2:], environment, Path(launch.cwd))
+        else:
+            result = subprocess.run(["sh", "-c", command], cwd=launch.cwd, env=environment, input=json.dumps(payload),
+                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
@@ -401,7 +405,10 @@ status.accounts.age_limit_seconds=45
 
         shell: dict[str, str] = {}
 
-        def pane_result(*options: str) -> dict[str, object]:
+        def pane_result(reader: pane_reader.HerdrReader, *options: str, **_limits: float) -> dict[str, object]:
+            if options == ("pane", "list"):
+                self.assertEqual(reader.session, "pilot")
+                return {"panes": [] if closed.exists() else [pane]}
             if options[:2] == ("pane", "split"):
                 self.assertEqual(options[options.index("--cwd") + 1], str(checkout))
                 for flag, value in zip(options, options[1:]):
@@ -414,15 +421,36 @@ status.accounts.age_limit_seconds=45
                 raise HerdrFailure("no agent", "agent_not_found")
             return {"agent": {"agent": family, "terminal_id": pane["terminal_id"], "agent_status": "idle"}}
 
+        def pane_run(reader: pane_reader.HerdrReader, *options: str, **_limits: float) -> str:
+            name = astra_work.read_document_job(folder).name
+            # The launcher names the pane and the client, and reads the screen for the exit marker. An empty screen has no marker.
+            self.assertEqual(reader.session, "pilot")
+            self.assertIn(options, (("pane", "rename", pane["pane_id"], name), ("agent", "rename", pane["pane_id"], name),
+                                    ("pane", "read", pane["pane_id"], "--source", "recent", "--lines", "100"),
+                                    ("pane", "close", pane["pane_id"])))
+            if options[1] == "close":
+                closed.touch()
+            return ""
+
+        def configured_servers(_checkout: Path, arguments: list[str], _environment: dict[str, str]) -> list[str]:
+            settings = [value for flag, value in zip(arguments, arguments[1:]) if flag == "-c"]
+            return [value.split(".")[1].split("=")[0] for value in settings
+                    if value.startswith("mcp_servers.") and "={" in value]
+
+        def transcript(native: str) -> Path:
+            return (home / "sessions" / f"rollout-{native}.jsonl" if family == "codex"
+                    else home / "projects" / "documents" / f"{native}.jsonl")
+
         def run_native(command: list[str]) -> subprocess.CompletedProcess[str]:
-            started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True, timeout=15, check=False)
+            started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True,
+                                     timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(started.returncode, 0, started.stderr)
             identity, options, environment, cwd = cast(tuple[str, list[str], dict[str, str], str], json.loads(started.stdout))
             native = staff.native_id(identity)
             self.assert_fresh_launch(family, options)
             self.assertNotEqual(native, self.unit.current_session)
             self.assertNotIn(native, sessions)
-            self.assertFalse((home / f"{native}.jsonl").exists())
+            self.assertFalse(transcript(native).exists())
             self.assertEqual(cwd, str(checkout))
             self.assertEqual(environment["CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"], str(home))
             self.assertEqual(environment[member_launch.DOCUMENT_JOB_ENV], str(folder))
@@ -521,7 +549,9 @@ status.accounts.age_limit_seconds=45
                 {"type": "event_msg", "payload": {"type": "agent_message", "message": reply}},
                 {"type": "event_msg", "payload": {"type": "task_complete"}},
             ] if family == "codex" else [claude_record(0, "user", text), claude_record(1, "assistant", reply)])
-            _ = (home / f"{native}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
+            path = transcript(native)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
 
         def hook_settings(launch: herdr.ForegroundLaunch) -> Path:
             if family == "codex":
@@ -553,8 +583,9 @@ status.accounts.age_limit_seconds=45
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="pilot"),
               patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(pane_reader.HerdrReader, "result", side_effect=pane_result),
-              patch.object(pane_reader.HerdrReader, "run", return_value=""),
+              patch.object(pane_reader.HerdrReader, "result", new=pane_result),
+              patch.object(document_job, "_enabled_servers", side_effect=configured_servers),
+              patch.object(pane_reader.HerdrReader, "run", new=pane_run),
               patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_pane),
               patch.object(herdr.Herdr, "command_terminal", return_value=pane["terminal_id"]),
               patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
@@ -580,11 +611,14 @@ status.accounts.age_limit_seconds=45
             _ = staff.import_assignment_delivery(self.unit.id, f"document-job:{job_id}",
                                                 staff.DeliveryReceiptEvidence(datetime.now(timezone.utc)))
             launch = foreground[-1]
-            (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
+            # The first Stop handler records the completion. A Codex home also has the role hook of a director.
+            stop_command, *_ = self.job_hooks(hook_settings(launch), "Stop")
+            self.assertFalse(closed.exists())
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
-                "transcript_path": str(home / f"{native}.jsonl"),
+                "transcript_path": str(transcript(native)),
             }, launch, stop=True)
+            self.assertTrue(closed.is_file())
             outcome = astra_work.read_document_job(folder).outcome
             assert isinstance(outcome, astra_work.DocumentJobOutcome), outcome
             self.assertEqual((outcome.status, outcome.reply.strip()), ("completed", reply))
@@ -652,10 +686,10 @@ status.accounts.age_limit_seconds=45
         shell_environment: dict[str, str] = {}
         _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
         if family == "codex":
-            expected_permissions = ["-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
+            expected_permissions = ["--no-daemon", "-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
                                     + '={trust_level="trusted"}}']
             if role == "workers":
-                expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
+                expected_permissions = [*expected_permissions, "--sandbox", "read-only",
                                         "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
         elif role == "workers":
             stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])
@@ -682,7 +716,7 @@ status.accounts.age_limit_seconds=45
             self.assertEqual(record["session_id"], destination)
             with output.open("w", encoding="utf-8") as history:
                 command_result = subprocess.run(args, cwd=directory, env=shell_environment,
-                    stdout=history, stderr=subprocess.PIPE, text=True, timeout=15, check=False)
+                    stdout=history, stderr=subprocess.PIPE, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(command_result.returncode, 0, command_result.stderr)
             received = output.read_text(encoding="utf-8")
             self.assertIn(summary, received)
@@ -712,7 +746,9 @@ status.accounts.age_limit_seconds=45
             self.assert_fresh_launch(kind, options)
             if kind == "claude":
                 destination = staff.native_id(options[options.index("--session-id") + 1])
-                self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
+                folder = session_folder.folder_for(self.root / "sessions", destination)
+                assert folder is not None
+                self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(folder))
             self.assertEqual(permission_arguments(options), expected_permissions)
             native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(destination), "fixture-start", environment.copy())
             foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))
@@ -726,7 +762,7 @@ status.accounts.age_limit_seconds=45
                 self.assertEqual(command[:3], [str(SCRIPTS / "lib/nix_env.py"), "exec-claude", "--prepared"])
                 self.assertIn(command[command.index("--") + 1], ("claude", str(self.root / "bin/claude")))
                 result = subprocess.run(command, cwd=directory, env=shell_environment,
-                    capture_output=True, text=True, timeout=15, check=False)
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 options, environment = cast(tuple[list[str], dict[str, str]], json.loads(result.stdout))
                 observe_command("claude", options, environment)
@@ -778,6 +814,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(restart, "profile_switch_pane", return_value="pilot-pane"))
             verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
             _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+            _ = patches.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
             preview = accounts.preview_move(scope, target, request)
             self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)
@@ -816,7 +853,7 @@ status.accounts.age_limit_seconds=45
 
 def source_launch_script(path: str, directory: Path, environment: dict[str, str]) -> dict[str, str]:
     result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1"; env -0', "pilot", path],
-        cwd=directory, env=environment, capture_output=True, text=True, timeout=15, check=True)
+        cwd=directory, env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=True)
     fields = (item.partition("=") for item in result.stdout.split("\0"))
     return {key: value for key, separator, value in fields if separator}
 

@@ -56,6 +56,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'arm', 'fence')
 
     def test_unknown_guest_main_uses_full_bundle_with_cause(self) -> None:
+        self.use_fixture_checkout()
         with patch.dict(os.environ, {'FIXTURE_PROBED_MAIN': 'f' * 40}):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
@@ -63,6 +64,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_copy_rescues_edits_after_main_moves(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route('leave-edit'), GateRun)
         main = self.guest_home / '.claude'
         checkout = self.guest_home / 'build/claude/mac-linux'
@@ -76,6 +78,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual((checkout / 'history.txt').read_text(encoding='utf-8'), 'old source\n')
 
     def test_selected_modules_keep_subset_coverage(self) -> None:
+        self.use_fixture_checkout()
         tree = self.git('rev-parse', 'HEAD^{tree}')
         with (patch.dict(os.environ, {'FIXTURE_MODULE_SECONDS': '7'}),
               patch.object(mac_linux, 'read_settings', wraps=mac_linux.read_settings) as settings):
@@ -89,6 +92,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_runs_type_checks_with_the_selected_tests(self) -> None:
+        self.use_fixture_checkout()
         tree = self.git('rev-parse', 'HEAD^{tree}')
         result = self.route(selected=TreeSelection(('scripts/fixture/test_second.py',), tree),
                             type_dirs=('scripts/fixture', str(self.repo / 'scripts/lib')))
@@ -102,6 +106,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_enables_failure_reruns_and_reports_the_pass_on_natedev(self) -> None:
+        self.use_fixture_checkout()
         self.use_real_gate_report()
         with (patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'rerun-alone',
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
@@ -119,6 +124,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_selected_guest_uses_the_candidate_rerun_limit(self) -> None:
+        self.use_fixture_checkout()
         _ = write_config_fixture(conf.path('gate'), 'rerun.max_failed_modules=1\n')
         _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
         _ = write_config_fixture(self.repo / 'config/build_targets.conf')
@@ -196,6 +202,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                 self.assertNotIn('fixture second failure', output.getvalue())
 
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:
+        self.use_fixture_checkout()
         missing = self.root / 'missing-basedpyright'
         with patch.dict(os.environ, {'GATE_BASEDPYRIGHT': str(missing)}):
             reason = self.unconfirmed(self.route(type_dirs=('scripts',)))
@@ -205,6 +212,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_installs_the_natedev_type_checker_version(self) -> None:
+        self.use_fixture_checkout()
         environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(gate, 'type_checker_requirement', return_value='basedpyright==9.9.9')):
@@ -344,6 +352,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(self.trace.read_text().splitlines(), ['probe', 'arm', 'run'])
 
     def test_dirty_modules_are_included_in_the_snapshot(self) -> None:
+        self.use_fixture_checkout()
         (self.repo / 'scripts/fixture/test_added.py').touch()
         result = self.route()
         assert isinstance(result, GateRun), result

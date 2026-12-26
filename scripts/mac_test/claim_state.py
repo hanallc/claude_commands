@@ -29,8 +29,9 @@ from scripts.direct.runner_result import (
     MAC_HISTORY_KEY_UNAVAILABLE as MAC_HISTORY_KEY_UNAVAILABLE,
     MAC_HISTORY_KEY_UNAVAILABLE_STATUS as MAC_HISTORY_KEY_UNAVAILABLE_STATUS,
 )
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib import process_start as process_identity
-from scripts.lib import conf
+from scripts.lib import conf, process_lineage
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
@@ -132,6 +133,16 @@ class FreeMessageSent:
 FreeMessage = FreeMessageNotNeeded | FreeMessageOwed | FreeMessageSent
 
 
+def kept_caller(keep: tuple[process_lineage.ProcessIdentity, ...], lineage: process_lineage.CallerLineage) -> bool:
+    """Only a verified caller or ancestor can use a saved run."""
+    return isinstance(lineage, process_lineage.ConfirmedCallerLineage) and not lineage.processes.isdisjoint(keep)
+
+
+def local_lineage(pid: int) -> process_lineage.CallerLineage:
+    root = PROC_ROOT
+    return process_lineage.read_caller_lineage(root, pid, process_lineage.process_start_time(pid, root))
+
+
 @dataclass(frozen=True)
 class PendingMacBlock:
     """A block that is waiting for existing Mac work to finish."""
@@ -145,6 +156,7 @@ class PendingMacBlock:
     ci: CiSwitch
     waiting_on: WaitingOn
     words: HoldWords | WordsNotRecorded = WordsNotRecorded()
+    keep: tuple[process_lineage.ProcessIdentity, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,6 +172,7 @@ class ActiveMacBlock:
     ci: CiSwitch
     free_message: FreeMessage
     words: HoldWords | WordsNotRecorded = WordsNotRecorded()
+    keep: tuple[process_lineage.ProcessIdentity, ...] = ()
 
 
 MacBlockState = NoMacBlock | PendingMacBlock | ActiveMacBlock
@@ -388,7 +401,6 @@ class RemoteJobClaim(ClaimOwnerRecord):
     cleanup_previous_pid: NotRequired[int]
     cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
-    slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
     gpu_region: NotRequired[str]  # An empty string reserves a GPU claim before region selection.
     gpu_region_pin: NotRequired[str]  # An empty string marks a run without a region pin.
     replaced_reservation: NotRequired[ReplacedMacReservation]
@@ -397,23 +409,8 @@ class RemoteJobClaim(ClaimOwnerRecord):
 RunRecord = ProcessBoundClaim | RemoteJobClaim
 
 
-@dataclass(frozen=True)
-class RepositoryScope:
-    """A claim that excludes only other claims for the same repository."""
-
-    name: str
-    key: str = ""
-
-
-@dataclass(frozen=True)
-class WholeMacScope:
-    """This claim names no repository and excludes every other claim."""
-
-
-ClaimScope = RepositoryScope | WholeMacScope
-
-
-WHOLE_MAC = WholeMacScope()
+from scripts.mac_test.claim_scope import WHOLE_MAC as WHOLE_MAC, ClaimScope as ClaimScope
+from scripts.mac_test.claim_scope import RepositoryScope as RepositoryScope, WholeMacScope as WholeMacScope
 
 
 class MacRepositoryRecord(TypedDict):
@@ -988,9 +985,6 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         if not generation:
             raise StateReadError(f'{path} has an invalid instance_generation')
         remote['instance_generation'] = generation
-        slot = values.get('slot')
-        if type(slot) is int and slot == 1:
-            remote['slot'] = 1
     if "gpu_region" in values:
         remote["gpu_region"] = required_string(values, "gpu_region", path)
     if "gpu_region_pin" in values:
@@ -1261,10 +1255,10 @@ def _read_wait_location(paths: StatePaths, location: Path) -> WaitReservationLoc
                                    owner.proc_start, required_string(values, "submitting_session", location))
 
 
-def _wait_slot_has_claim(paths: StatePaths, location: Path, live_paths: set[Path]) -> bool:
+def _wait_location_has_claim(paths: StatePaths, location: Path, live_paths: set[Path]) -> bool:
     if not live_paths:
         return False
-    # Keep the removal record while an unknown slot can still hold a claim.
+    # Keep the removal record while an unknown saved path can still hold a claim.
     try:
         saved = _read_wait_location(paths, location)
     except StateReadError:
@@ -1287,7 +1281,7 @@ def sweep_wait_locations(paths: StatePaths, live_paths: set[Path]) -> None:
                 owner = read_wait_removal(path)
             except StateReadError as error:
                 location = path.with_suffix("")
-                if _wait_slot_has_claim(paths, location, live_paths):
+                if _wait_location_has_claim(paths, location, live_paths):
                     retained_locations.add(location)
                 else:
                     path.unlink(missing_ok=True)
@@ -1295,7 +1289,7 @@ def sweep_wait_locations(paths: StatePaths, live_paths: set[Path]) -> None:
                 continue
             if isinstance(owner, StateFileReadFailed):
                 failed_reads.add(path)
-                # Keep the saved slot path until the sweep can read the removal record.
+                # Keep the saved path until the sweep can read the removal record.
                 retained_locations.add(path.with_suffix(""))
                 if path not in reported_reads:
                     print(owner.diagnostic, file=sys.stderr)
@@ -1370,12 +1364,6 @@ def mark_wait_released(path: Path, values: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps({**values, "wait_released": True}) + "\n")
 
 
-def legacy_linux_claim_name(path: Path) -> tuple[str, int]:
-    """Use the saved file name to find the old Linux mirror."""
-    match = re.fullmatch(r"(.+)\.slot-([1-9][0-9]*)", path.stem)
-    return (match[1], int(match[2])) if match else (path.stem, 1)
-
-
 def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
     """Read saved claim scopes from oldest to newest."""
     held: list[HeldClaim] = []
@@ -1393,7 +1381,7 @@ def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
         elif "repo_name" in record:
             scope = RepositoryScope(record["repo_name"], key)
         else:
-            scope = WHOLE_MAC if path == paths.run else RepositoryScope(unquote(legacy_linux_claim_name(path)[0]))
+            scope = WHOLE_MAC if path == paths.run else RepositoryScope(unquote(path.stem))
         held.append(HeldClaim(scope, path, record))
     return tuple(sorted(held, key=lambda claim: datetime.fromisoformat(claim.record["since"])))
 

@@ -64,9 +64,22 @@ Removal rescues work under the removal lease and retains the rescue in the sourc
 The rescue includes clean local branches, tags, and every stash reflog entry.
 When no local source remains, removal exports the rescue into a sibling bare repository named `<workspace-root>-rescues.git`.
 Removal verifies the exported rescue before it deletes the workspace.
-`clone()` keeps its task-owned return-a-path API and uses the maker outside the numbered copy root.
+`copies.py clone` creates a task folder at `<roots.build>/<repo>/<unit>/<name>-<suffix>` and returns its path (see the forms in `build-folders.md`).
+The clone record and registration use the source repository name from `copies.repository_name`, as `remove --repo` does.
+The command follows local origins to the upstream repository. It uses the main checkout name if the repository has no origin.
+An explicit `--repository` sets the name directly.
+If the command cannot identify the repository, it stops before it creates the folder.
+The `--name` option controls only the first part of the folder name. Its default is `hana`.
+The command refuses a folder name that a worktree of the same repo and unit has.
+The clone and its `target/` stay together, even when the caller has a session folder.
+The maker uses the `scratch` pattern. Each clone has one task hold.
+`scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
+`scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
-Before `copies.py clone` creates a checkout, it selects clone folders by the owner's prefix.
+A Git child that only reads the source checkout takes no exclusive hold on it.
+A Git child that changes a checkout waits up to `locks.probe_wait_seconds` for a short hold of another run.
+Before `copies.py clone` creates a checkout, it selects the owner's clones in the unit folders by the owner in the task record.
+It selects older clones by the owner's prefix in the folder name.
 The task record ties each clone path to its owner, repository, and session.
 The guard checks that identity against the local mirror record and any readable registry record for that path.
 A clone without `--owner` uses the caller's owner when available and needs no remote registry write.
@@ -75,7 +88,12 @@ The clone record stays for later leases.
 The guard probes the folder lock without delay.
 It refuses only when the folder lease proves that the holder ended or the PID was reused.
 The refusal lists each path and gives one `copies.py mirror-remove` command for it.
-Removal uses the scratch coordinator for clones in both the scratch root and session folders.
+The scratch coordinator handles removal of build clones and older clones in the scratch root or session folders.
+A Mac test claim keeps a local task clone when its work folder is the clone or a folder inside it.
+Cleanup checks all claims and lost Mac fences across all repositories.
+It keeps the clone if it cannot determine the work folders or if a claim covers all repositories.
+A repository claim keeps every Mac mirror of that repository. The same rule applies to remote hosts and other mirrors.
+The lease, process, busy lock and Git publication checks still apply.
 The saved-work check trusts cached remote-tracking refs when they cover all local commits.
 Otherwise, removal runs `git ls-remote` in the clone once per named remote.
 Git uses the named remote's configured transport.
@@ -129,14 +147,25 @@ A first removal records source evidence after these helpers.
 Linked checkout creation refuses a source with a removal mark.
 Recursive removal checks the busy locks and recorded borrowers of existing descendant clones.
 Busy marks and copy records must be regular files.
-Task cleanup removes the clone and clears the removal marks before it tries to remove the lease file and lock file.
+Explicit removal clears the clone and the removal marks first. It then tries to remove the lease file and lock file.
 Cleanup holds the lock and checks the identities of those two files before it removes either file.
 Recovery leaves the files if the clone is already absent when recovery starts.
 
 The borrow check keeps sources with recorded borrowers or unreadable copy records.
 It checks the copy folders in the registry and the adopted copies in the holds file.
 It also checks numbered copy source records before it removes a Git source.
-It skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
+A clone can have no copy record, and an old record can omit the source. So the check also searches the temporary roots:
+the session root, the former session root and the scratch root. `scratch.temporary_repositories` finds each repository
+there at any depth that can use objects of another folder. The search runs only if the source can hold Git objects and
+no record names a borrower.
+One command uses one search for all its folders. The search repeats when it is older than `repository_git_timeout`,
+which is also its time limit. The check reads the recorded copies again for each folder. It does not see a clone without
+a record that somebody makes after the search. A search that passes the limit or cannot read a folder keeps the source.
+An unreadable folder does not count if its link count proves that it has no child folder.
+A `.git` entry that Git cannot open does not count. The search does not read `/build` or the worktrees.
+If a repository or unit folder disappears, the scan skips it only if a second check confirms its absence.
+If a numbered folder is missing, its pending removal or its held lock still protects its Git source.
+The borrow check skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
 This exception applies only if the folder contains none of `.git`, `HEAD`, `objects`, or `commondir`.
 The check inspects these entries without following symbolic links.
 An object store anywhere inside the source keeps the source, even if the store is absent.
@@ -239,7 +268,7 @@ The output must pass the process use and removal guard checks.
 The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
 The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
-In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim. It needs the approval and the proof record of the kind `idle-copy`.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.

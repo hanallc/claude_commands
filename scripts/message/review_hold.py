@@ -7,36 +7,42 @@ except FileNotFoundError:
 
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import time as system_time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from itertools import chain
+from itertools import batched, chain
 from pathlib import Path
-from threading import get_ident
+from threading import Lock, get_ident
 from time import monotonic, sleep, time
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
+from scripts.message import repeat_guard
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX as DIRECTOR_BATCH_PREFIX
 
 if TYPE_CHECKING:
-    from scripts.production.staff import Kind, StaffId, StaffRow
+    from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
 
 
 BATCH_READ_ERRORS = (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError)
@@ -80,7 +86,6 @@ def read_and_format_review(path: Path) -> Generator[None]:
 
 
 URGENT_PREFIX = "URGENT:"
-DIRECTOR_BATCH_PREFIX = "director:"
 MIGRATED_BATCH_PREFIX = "migrated-batch:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
@@ -93,6 +98,7 @@ PAUSE_FOLLOWUP_NOTICE = "Read the messages that arrived while resume was pending
 class SessionMessageKind(Enum):
     ORDINARY = "ordinary message"
     USER_ANNOUNCEMENT = "user announcement"
+    ARRIVAL_WARNING = "arrival warning"
 
 
 @dataclass(frozen=True)
@@ -105,6 +111,7 @@ class ReviewMessage:
     key_recipient: str = ""
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
+    arrival_warning: bool = field(default=False, kw_only=True)
     release_by: float = field(default=0, kw_only=True, compare=False)
     notice_at: float = field(default=0, kw_only=True, compare=False)
 
@@ -115,7 +122,8 @@ class DirectorReviewMessage(ReviewMessage):
 
 
 def message_state_directory() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
+    state = os.environ.get("XDG_STATE_HOME", "")
+    return Path(MessagePaths("" if state else str(Path.home()), state).state)
 
 
 @contextmanager
@@ -129,17 +137,25 @@ def lock_message_state(directory: Path, *, timeout: float | None = None) -> Gene
         wait = remaining if wait is None else min(wait, remaining)
     if timeout is not None:
         wait = timeout if wait is None else min(timeout, wait)
-    if (wait is not None or _producer_release.get()) and _pause_locks.get():
+    producer_wait = _producer_release_wait.get()
+    due_release = _director_message_lock_wait.get() is not None or producer_wait is not None
+    if (wait is not None or due_release) and _pause_locks.get():
         operation_deadline.check()
-        with file_lock.exclusive(path, wait=False) as acquired:
+        # Only a due release waits under a conversation lock. Other callers try one time.
+        limits = [limit for limit in (wait, producer_wait) if limit is not None]
+        seconds = min(limits) if due_release else 0.0
+        if seconds > 0:
+            seconds = operation_deadline.remaining(min(seconds, release_state_wait_seconds()))
+        with (file_lock.exclusive_within(path, seconds) if seconds > 0
+              else file_lock.exclusive(path, wait=False)) as acquired:
             if acquired is file_lock.LockResult.BUSY:
-                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+                raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
         return
     if wait is not None:
         with file_lock.exclusive_within(path, operation_deadline.remaining(wait)) as acquired:
             if acquired is file_lock.LockResult.BUSY:
-                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+                raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
         return
     with path.open("w", encoding="utf-8") as lock:
@@ -185,6 +201,8 @@ def _logged_review_asks(log: Path) -> Generator[str]:
                 except ValueError:
                     continue
                 match entry:
+                    case {"kept_event": str()}:
+                        continue
                     case {"text": str(text)} if is_review_ask(text):
                         yield line if line.endswith("\n") else line + "\n"
                     case _:
@@ -197,31 +215,148 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
+DAMAGED_KEYS = "keys.damaged"
+KEY_RETENTION = timedelta(days=7)
+EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
+FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
+# Match a JSON key at the start of a line, including escaped quotes.
+KEY_PREFIX = re.compile(rb'\n"[^"\\]*(?:\\.[^"\\]*)*":')
+
+
+def _key_prefix(key: str) -> bytes:
+    return b"\n" + json.dumps(key).encode("ascii") + b":"
 
 
 def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-class MessageKeyRecords(MutableMapping[str, object]):
-    """Decode requested records. Copy the other lines intact on publication."""
+@dataclass(frozen=True)
+class KeyBaseVersion:
+    """Identify one version of a base file."""
 
-    def __init__(self, text: bytes) -> None:
+    path: Path
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def of(cls, path: Path, source: os.stat_result) -> KeyBaseVersion:
+        return cls(path, source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class ParsedChanges:
+    """The complete lines of a changes file and their values. Do not edit the values."""
+
+    lines: bytes
+    values: dict[str, object]
+
+
+class SharedKeyFiles:
+    """Hold the last large base and its parsed changes for all threads."""
+
+    def __init__(self) -> None:
+        self.load_lock: Lock = Lock()
+        self.bases: dict[KeyBaseVersion, bytes] = {}
+        self.changes: ParsedChanges = ParsedChanges(b"", {})
+
+
+_shared_keys = SharedKeyFiles()
+
+
+def _read_base(path: Path, stream: io.BufferedReader, source: os.stat_result) -> bytes:
+    """Read each version of a large base one time in this process."""
+    if source.st_size < LARGE_KEY_FILE:
+        return stream.read()
+    version = KeyBaseVersion.of(path, source)
+    # Only a local file read occurs under this lock. The caller can hold the message state lock.
+    with _shared_keys.load_lock:
+        saved = _shared_keys.bases.get(version)
+        if saved is not None:
+            return saved
+        data = stream.read()
+        if len(data) == source.st_size and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+            _shared_keys.bases = {version: data}
+        return data
+
+
+def _read_changes(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
+    """Return the readable changes and the damaged lines. One bad line must not stop every send.
+
+    With `share`, all threads use the same values. The caller must not edit them.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return {}, b""
+    parsed = _shared_keys.changes if share else ParsedChanges(b"", {})
+    if not data.startswith(parsed.lines):
+        # A join removed the file that contained the parsed lines.
+        parsed = ParsedChanges(b"", {})
+    added: dict[str, object] = {}
+    damaged = b""
+    start = end = len(parsed.lines)
+    stream = io.BytesIO(data)
+    _ = stream.seek(start)
+    for line in stream:
+        if not line.endswith(b"\n"):
+            break
+        end += len(line)
+        try:
+            row = cast(object, json.loads(line))
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict):
+            added.update(cast(dict[str, object], row))
+        else:
+            damaged += line
+    if end == start:
+        return parsed.values, b""
+    values = {**parsed.values, **added}
+    if share and not damaged:
+        _shared_keys.changes = ParsedChanges(data[:end], values)
+    return values, damaged
+
+
+def _save_damaged(directory: Path, lines: bytes) -> None:
+    """Keep the lines before a full write removes them. The next send reports this file."""
+    if not lines:
+        return
+    path = directory / DAMAGED_KEYS
+    try:
+        saved = path.read_bytes()
+    except FileNotFoundError:
+        saved = b""
+    if lines not in saved:
+        write_bytes_atomic(path, saved + lines, mode=0o600)
+
+
+class MessageKeyRecords(MutableMapping[str, object]):
+    """Read a changed key first. Decode a base record only when a caller needs it."""
+
+    def __init__(self, text: bytes, changes: dict[str, object], *, damaged: bool = False) -> None:
         self.text: bytes = text
+        self.changes: dict[str, object] = changes
+        self.damaged: bool = damaged
+        self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
-        self.spans: dict[str, tuple[int, int]] = {}
 
     def _locate(self, key: str) -> None:
-        if not self.text or key in self.spans:
+        if key in self.before:
             return
-        prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
-        start = self.text.find(prefix)
-        if start < 0:
-            self.spans[key] = (0, 0)
-            return
-        end = self.text.index(b"\n", start + 1)
-        self.spans[key] = (start + 1, end + 1)
-        self.loaded[key] = json.loads(self.text[start + len(prefix):end].removesuffix(b","))
+        value = self.changes.get(key)
+        if key not in self.changes:
+            prefix = _key_prefix(key)
+            start = self.text.find(prefix)
+            if start >= 0:
+                end = self.text.index(b"\n", start + 1)
+                value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
+        self.before[key] = value
+        if value is not None:
+            self.loaded[key] = deepcopy(value)
 
     @override
     def __getitem__(self, key: str) -> object:
@@ -242,73 +377,237 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __iter__(self) -> Iterator[str]:
         if self.text:
             records = cast(dict[str, object], json.loads(self.text))
-            for key in self.spans:
-                _ = records.pop(key, None)
-            self.loaded.update(records)
+            records.update(self.changes)
+            self.changes = records
             self.text = b""
-            self.spans.clear()
-        return iter(self.loaded)
+        keys = dict.fromkeys(self.loaded)
+        keys.update(dict.fromkeys(key for key, value in self.changes.items() if value is not None and key not in self.before))
+        return iter(keys)
 
     @override
     def __len__(self) -> int:
-        return len(self.loaded) if not self.text else sum(1 for _ in self)
+        return sum(1 for _ in self)
 
-    def render(self) -> bytes:
-        # Each span includes the line separator. Remove the last separator only once.
-        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
-        for key, value in self.loaded.items():
+    def save(self, directory: Path) -> None:
+        updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
+        if not updates:
+            return
+        base = directory / "keys.json"
+        path = directory / "keys.changes"
+        size = _append_changes(path, updates)
+        self.before.update(deepcopy(updates))
+        try:
+            if self.damaged or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+                # Another write under this lock can replace the base after our read.
+                changes, damaged = _read_changes(path)
+                _save_damaged(directory, damaged)
+                write_bytes_atomic(base, _joined_keys(base.read_bytes(), changes))
+                _remove_changes(path)
+                self.damaged = False
+        except (OSError, ValueError) as error:
+            print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
+
+
+def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
+    """Replace the changed lines. Copy each range of unchanged lines once."""
+    if not (text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER)):
+        records = cast(dict[str, object], json.loads(text))
+        _apply_changes(records, changes)
+        return KEY_HEADER + b",\n".join(_key_line(key, value) for key, value in records.items()) + KEY_FOOTER
+    parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+    for key, value in changes.items():
+        if value is not None:
             parts.extend((_key_line(key, value), b",\n"))
-        view = memoryview(self.text)
-        cursor = len(KEY_HEADER)
-        for start, end in sorted(self.spans.values()):
-            if start:
-                if cursor < start:
-                    parts.append(view[cursor:start])
-                cursor = end
-        if cursor < len(view) - len(KEY_FOOTER):
-            parts.append(view[cursor:-len(KEY_FOOTER)])
-        elif len(parts) > 1:
-            parts[-1] = parts[-1][:-2]
-        parts.append(KEY_FOOTER)
-        return b"".join(parts)
+    prefixes = {_key_prefix(key) for key in changes}
+    view = memoryview(text)
+    cursor = len(KEY_HEADER)
+    for match in KEY_PREFIX.finditer(text):
+        if match[0] in prefixes:
+            start = match.start() + 1
+            if cursor < start:
+                parts.append(view[cursor:start])
+            cursor = text.index(b"\n", start) + 1
+    if cursor < len(view) - len(KEY_FOOTER):
+        parts.append(view[cursor:-len(KEY_FOOTER)])
+    elif len(parts) > 1:
+        # Each earlier part ends with a comma and a new line.
+        parts[-1] = parts[-1][:-2]
+    parts.append(KEY_FOOTER)
+    return b"".join(parts)
 
 
-def prepare_message_keys(directory: Path) -> None:
-    """Format a large legacy file outside the lock. Publish only over the same snapshot."""
+def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
+    for key, value in changes.items():
+        if value is None:
+            _ = records.pop(key, None)
+        else:
+            records[key] = value
+
+
+def _remove_changes(path: Path) -> None:
+    path.unlink()
+    sync_folder(path.parent)
+
+
+def _append_changes(path: Path, updates: dict[str, object]) -> int:
+    line = json.dumps(updates, separators=(",", ":")).encode("ascii") + b"\n"
+    try:
+        stream = path.open("r+b")
+    except FileNotFoundError:
+        write_bytes_atomic(path, line, mode=0o600)
+        return len(line)
+    with stream:
+        end = stream.seek(0, os.SEEK_END)
+        if end:
+            _ = stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                _ = stream.seek(0)
+                end = stream.read().rfind(b"\n") + 1
+                _ = stream.truncate(end)
+                _ = stream.seek(end)
+        _ = stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
+        return end + len(line)
+
+
+def _expired_event(value: object, cutoff: datetime) -> bool:
+    if not isinstance(value, dict):
+        return False
+    record = cast(dict[str, object], value)
+    if not FINISHED_FIELDS.issuperset(record) or ("pending" in record and record["pending"] != {}):
+        return False
+    if record.get("once_accepted", True) is not True or record.get("once_confirmed", True) is not True:
+        return False
+    last = record.get("last")
+    if not isinstance(last, dict) or not last:
+        return False
+    try:
+        for stamp in cast(dict[str, object], last).values():
+            if not isinstance(stamp, str) or datetime.fromisoformat(stamp) >= cutoff:
+                return False
+        return True
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _prune_lines(data: bytes, cutoff: datetime) -> bytes:
+    """Check every line in small groups. Keep the original bytes of retained records."""
+    if not data.endswith(KEY_FOOTER):
+        return data
+    rows = data[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n")
+    removed = False
+    for group in batched(range(len(rows)), 256):
+        block = b"{" + b",".join(rows[index] for index in group) + b"}"
+        records = cast(dict[str, object], json.loads(block))
+        for index, (key, value) in zip(group, records.items(), strict=True):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(value, cutoff):
+                rows[index] = b""
+                removed = True
+    if not removed:
+        return data
+    return KEY_HEADER + b",\n".join(filter(None, rows)) + KEY_FOOTER
+
+
+def _prepare_legacy_keys(data: bytes, cutoff: datetime, *, due: bool) -> bytes:
+    decoded = cast(object, json.loads(data))
+    if not isinstance(decoded, dict):
+        return data
+    records = cast(dict[str, object], decoded)
+    count = len(records)
+    if due:
+        for key in tuple(records):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(records[key], cutoff):
+                del records[key]
+    if len(records) == count and len(data) < LARGE_KEY_FILE:
+        return data
+    rows = (_key_line(key, value) for key, value in records.items())
+    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+
+
+def prepare_message_keys(directory: Path, at: datetime) -> None:
+    """Prepare the replacement outside the lock. Replace only the snapshot we read."""
     path = directory / "keys.json"
+    checked = directory / "keys.pruned"
+    stamp = at.timestamp()
     try:
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            if source.st_size < LARGE_KEY_FILE or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+            header = stream.read(len(KEY_HEADER))
+            try:
+                age = stamp - checked.stat().st_mtime
+                due = age < 0 or age >= 86400
+            except FileNotFoundError:
+                due = True
+            if not due and (header == KEY_HEADER or source.st_size < LARGE_KEY_FILE):
                 return
             _ = stream.seek(0)
-            records = cast(object, json.load(stream))
-        if not isinstance(records, dict):
-            return
-        rows = (_key_line(key, value) for key, value in cast(dict[str, object], records).items())
-        text = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
-        with prepared_replacement(path, text, mode=source.st_mode & 0o777) as staging:
-            with lock_message_state(directory, timeout=0):
-                current = path.stat()
-                if os.path.samestat(current, source) and current.st_ctime_ns == source.st_ctime_ns:
-                    os.replace(staging, path)
-                    sync_folder(directory)
-    except (OSError, ValueError, RecursionError):
-        # A busy or unreadable file still uses the normal reader and its error policy.
+            data = stream.read()
+        cutoff = at.astimezone(timezone.utc) - KEY_RETENTION
+        try:
+            if header == KEY_HEADER:
+                text = _prune_lines(data, cutoff)
+            else:
+                text = _prepare_legacy_keys(data, cutoff, due=due)
+        except (ValueError, RecursionError):
+            # Leave damaged data for the normal reader to report.
+            text = data
+        replacement = (nullcontext(path) if text is data else
+                       prepared_replacement(path, text, mode=source.st_mode & 0o777))
+        with replacement as staging, lock_message_state(directory, timeout=0):
+            current = path.stat()
+            if not os.path.samestat(current, source) or current.st_ctime_ns != source.st_ctime_ns:
+                return
+            if text is not data:
+                os.replace(staging, path)
+                sync_folder(directory)
+            if due:
+                with checked.open("ab"):
+                    os.utime(checked, (stamp, stamp))
+    except OSError:
+        # A busy lock or a failed check must not prevent delivery.
         return
 
 
-def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
+def read_message_keys(directory: Path, *, require_readable: bool = False, state: Path | None = None) -> object:
+    """Name the state folder when its lock also protects the keys of another folder."""
+    path = directory / "keys.json"
     try:
-        path = directory / "keys.json"
-        if path.stat().st_size >= LARGE_KEY_FILE:
-            data = path.read_bytes()
-            if data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                return MessageKeyRecords(data)
-            return cast(object, json.loads(data))
-        return cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}
+        for attempt in range(4):
+            # The lock stops other writers, so the last read can finish.
+            with nullcontext() if attempt < 3 else lock_message_state(state or directory):
+                try:
+                    stream = path.open("rb")
+                except FileNotFoundError:
+                    records: dict[str, object] = {}
+                    changes, _ = _read_changes(directory / "keys.changes")
+                    _apply_changes(records, changes)
+                    if not path.exists():
+                        return records
+                    continue
+                with stream:
+                    source = os.fstat(stream.fileno())
+                    data = _read_base(path, stream, source)
+                    large = source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER)
+                    changes, damaged = _read_changes(directory / "keys.changes", share=large)
+                    if damaged and attempt < 2:
+                        # A writer can replace an incomplete line during this read. The caller can hold the lock.
+                        continue
+                    try:
+                        current = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
+                        continue
+                    if large:
+                        return MessageKeyRecords(data, changes, damaged=bool(damaged))
+                    decoded = cast(object, json.loads(data))
+                    if changes:
+                        if not isinstance(decoded, dict):
+                            raise ValueError(f"Invalid message keys in {path}")
+                        _apply_changes(cast(dict[str, object], decoded), changes)
+                    return cast(object, decoded)
+        raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
             raise
@@ -317,9 +616,21 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
 
 def write_message_keys(directory: Path, keys: object) -> None:
     if isinstance(keys, MessageKeyRecords):
-        write_bytes_atomic(directory / "keys.json", keys.render())
-    else:
-        write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
+        keys.save(directory)
+        return
+    path = directory / "keys.changes"
+    pending = path.exists()
+    if pending:
+        # A full snapshot includes the changes from its read. Keep replay safe until removal.
+        changes, damaged = _read_changes(path)
+        _save_damaged(directory, damaged)
+        records = cast(dict[str, object], keys)
+        edits = {key: records.get(key) for key, old in changes.items() if records.get(key) != old}
+        if edits:
+            _ = _append_changes(path, edits)
+    write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
+    if pending:
+        _remove_changes(path)
 
 
 class KeyChanges[T](MutableMapping[str, T]):
@@ -360,7 +671,18 @@ class KeyChanges[T](MutableMapping[str, T]):
         return len(self.records)
 
 
+def scan_records[T](records: MutableMapping[str, T]) -> Generator[tuple[str, T]]:
+    """Read every record without a copy. Get a record by its key before you edit it."""
+    if not isinstance(records, MessageKeyRecords):
+        yield from records.items()
+        return
+    for key in records:
+        yield key, cast(T, records.loaded[key] if key in records.loaded else records.changes[key])
+
+
 class _ReleaseKeyState(TypedDict):
+    paused_batches: NotRequired[list[str]]
+    paused_receipts: NotRequired[dict[str, str]]
     last: dict[str, str]
     once_accepted: NotRequired[bool]
 
@@ -483,13 +805,19 @@ def remember_legacy_hold_owner(identity: StaffId, session: str) -> bool:
     return True
 
 
-def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
+def staff_legacy_review_keys(identity: str, *sessions: str, require_readable: bool = False) -> tuple[LegacyReviewHoldKey, ...]:
+    """Find the old review holds of a member. An unreadable folder gives one line, or the error with `require_readable`."""
     directory = _legacy_hold_owner_directory(identity)
     try:
+        if require_readable and _legacy_hold_directory().exists():
+            # The search for the migrated groups does not report an unreadable folder.
+            _ = os.listdir(_legacy_hold_directory())
         retained = sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
     except FileNotFoundError:
         retained = []
     except OSError as error:
+        if require_readable:
+            raise
         print(f"saved review messages: {directory}: {error}", file=sys.stderr)
         retained = []
     pattern = f"{MIGRATED_BATCH_PREFIX}{quote(identity, safe='')}:*.json"
@@ -522,6 +850,10 @@ class ReservedMessageBatch:
     id: str
     messages: tuple[ReviewMessage, ...]
     urgent_id: str = ""
+    stalls: int = field(default=0, compare=False)
+    archived: bool = False
+    refused: bool = field(default=False, compare=False)
+    scan_started: float | None = field(default=None, compare=False)
 
     @property
     def receipt(self) -> str:
@@ -599,6 +931,7 @@ class RecipientBatchState:
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
     merged_sources: tuple[str, ...] = ()
     open_timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
+    missing_producer_reports: tuple[str, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -626,6 +959,10 @@ class DirectorReleaseLockBusy(TimeoutError):
     """A lock prevented the director group release."""
 
 
+class MessageStateBusy(DirectorReleaseLockBusy):
+    """The release must drop the conversation lock before it waits for message state."""
+
+
 def producer_batch_minutes() -> float:
     return conf.read("send").number("producer_batch_minutes")
 
@@ -635,7 +972,7 @@ def director_batch_bytes() -> int:
 
 
 def _review_root() -> Path:
-    return Path.home() / ".local/state/adhoc_review"
+    return Path(MessagePaths(str(Path.home()), "").review)
 
 
 def _legacy_hold_directory() -> Path:
@@ -662,17 +999,21 @@ def limit_message_wait(deadline: float) -> Generator[None]:
         _message_deadline.reset(token)
 
 
-_producer_release: ContextVar[bool] = ContextVar("producer_release", default=False)
+_producer_release_wait: ContextVar[float | None] = ContextVar("producer_release_wait", default=None)
 
 
 @contextmanager
-def producer_release() -> Generator[None]:
-    """Try shared state without a wait. Keep the normal producer file locks."""
-    token = _producer_release.set(True)
+def producer_release(*, wait_for_message_state: bool = False) -> Generator[None]:
+    """Limit the wait for shared state under a conversation lock. Keep the normal producer file locks."""
+    wait = batch_retry_seconds() if wait_for_message_state else 0.0
+    outer = _producer_release_wait.get()
+    if outer is not None:
+        wait = min(outer, wait)
+    token = _producer_release_wait.set(wait)
     try:
         yield
     finally:
-        _producer_release.reset(token)
+        _producer_release_wait.reset(token)
 
 
 _director_message_lock_wait: ContextVar[float | None] = ContextVar("director_message_lock_wait", default=None)
@@ -697,6 +1038,13 @@ def _file_lock(path: Path, mode: int) -> Generator[None]:
     if mode == fcntl.LOCK_EX and _director_message_lock_wait.get() is not None:
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
+            if acquired is file_lock.LockResult.BUSY:
+                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+            yield
+        return
+    deadline = _message_deadline.get()
+    if mode == fcntl.LOCK_EX and deadline is not None:
+        with file_lock.exclusive_within(path, max(0.0, deadline - monotonic())) as acquired:
             if acquired is file_lock.LockResult.BUSY:
                 raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
             yield
@@ -749,7 +1097,9 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
             pass
     messages = read_review_messages(value.get("messages", []))
     reservations = tuple(ReservedMessageBatch(str(release["id"]), read_review_messages(release["messages"]),
-                                             str(release.get("urgent_id", "")))
+                                             str(release.get("urgent_id", "")), int(cast(int, release.get("stalls", 0))),
+                                             release.get("archived") is True, release.get("refused") is True,
+                                             cast(float | None, release.get("scan_started")))
                          for release in _reservation_records(value))
     legacy = read_review_messages(value.get("reserved", []))
     def read_timer(name: str) -> ScheduledProducerTimer | NoScheduledProducerTimer:
@@ -775,7 +1125,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               if isinstance(pid, int) and isinstance(started, str)
                               else NoDirectorBatchGeneration.UNPROVED,
                               StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED,
-                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"))
+                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"),
+                              tuple(cast(list[str], value.get("missing_producer_reports", []))))
 
 
 def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
@@ -793,11 +1144,12 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
         sender = item.get("sender_staff_id")
         release_by = float(item.get("release_by", 0))
         notice_at = float(item.get("notice_at", 0))
+        arrival_warning = item.get("arrival_warning") is True
         if isinstance(sender, str) and sender:
             messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender),
-                                                  release_by=release_by, notice_at=notice_at))
+                                                  release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
         else:
-            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at))
+            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
     return tuple(messages)
 
 
@@ -821,6 +1173,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
         record["director_owner"] = state.director_owner
+    if state.missing_producer_reports:
+        record["missing_producer_reports"] = state.missing_producer_reports
     if state.merged_sources:
         record["merged_sources"] = list(state.merged_sources)
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
@@ -833,7 +1187,7 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
 def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
     """Keep the original fields for saved receipt hashes."""
     fields: dict[str, object] = asdict(message)
-    del fields["release_by"], fields["notice_at"]
+    del fields["release_by"], fields["notice_at"], fields["arrival_warning"]
     return fields
 
 
@@ -933,7 +1287,7 @@ def kept_once(key: str) -> bool:
 
 
 def _pause_root() -> Path:
-    return _review_root() / ".pause-holds"
+    return Path(pause_directory(str(_review_root())))
 
 
 def _pause_lock_path(identity: StaffId) -> Path:
@@ -1035,13 +1389,68 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
+_result_wakes: ContextVar[dict[StaffId, Callable[[], object]]] = ContextVar("result_wakes", default={})
+
+
+def defer_result_wake(identity: StaffId, wake: Callable[[], object]) -> bool:
+    """The pause lock owns this wake until the sender releases the lock."""
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        return False
+    mark_kept(identity)
+    _ = _result_wakes.set({**_result_wakes.get(), identity: wake})
+    return True
+
+
+def request_kept_delivery(identity: StaffId) -> bool:
+    """The sender starts delivery when it releases its own pause lock."""
+    mark_kept(identity)
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        return start_kept_delivery(identity)
+    return False
+
+
 def clear_kept_mark(identity: StaffId) -> None:
     kept_marker(identity).unlink(missing_ok=True)
 
 
-def start_kept_delivery(identity: StaffId) -> None:
-    send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "deliver-kept", identity])
+def kept_command(identity: StaffId) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
+
+
+def unread_command(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> list[str]:
+    return [*kept_command(identity), "--unread", previous, *([host] if host else []),
+            *(["--restarted", restarted] if restarted else [])]
+
+
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> None:
+    _ = _start_release(unread_command(identity, previous, host, restarted))
+
+
+def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
+    command = kept_command(identity)
+    if timer:
+        command.append("timer")
+    return _start_release(command)
+
+
+def wake_kept_at_turn_end(address: str) -> None:
+    """Wake the native mailbox and the staff mailbox without delaying the hook for delivery."""
+    from scripts.production import staff
+
+    native = staff.StaffId(address)
+    if kept_marker(native).exists():
+        _ = start_kept_delivery(native)
+    with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
+        row = staff.local_by_current_session(address.partition(":")[2])
+        if row is not None and kept_marker(row.id).exists():
+            _ = start_kept_delivery(row.id)
+
+
+def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
+    """A native mailbox can wait for the lock of its staff member."""
+    folder = _director_release_marks(lock_id)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / ("kept-" + quote(identity, safe=""))).touch()
 
 
 def _director_release_marks(identity: StaffId) -> Path:
@@ -1100,9 +1509,19 @@ def _after_pause_lock_release(identity: StaffId) -> None:
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
-            _start_release(_release_command(key))
-    if kept_marker(identity).exists():
-        start_kept_delivery(identity)
+            _ = _start_release(_release_command(key))
+    wakes = _result_wakes.get().copy()
+    if wake := wakes.pop(identity, None):
+        _ = _result_wakes.set(wakes)
+        _ = wake()
+    elif kept_marker(identity).exists():
+        _ = start_kept_delivery(identity)
+    for mark in _director_release_marks(identity).glob("kept-*"):
+        with suppress(OSError):
+            mark.unlink()
+            native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
+            if kept_marker(native).exists():
+                _ = start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1203,6 +1622,12 @@ class PauseFiles:
     def discard_accepted(self, *, directory: Path | None = None) -> None:
         if self.sealed_path.exists():
             finish_director_pause_transfers(self, time(), message_state_directory() if directory is None else directory)
+            remaining = self.uncovered_messages()
+            # Director groups have their own retry after finish_director_pause_transfers.
+            if remaining:
+                sections = 1 + remaining.count("\n" + RELEASED_AT)
+                if not remaining.startswith(RELEASED_AT) or sections != remaining.count("\n<!-- review group "):
+                    return
             self.path.unlink(missing_ok=True)
 
     def late_messages(self) -> str:
@@ -1215,6 +1640,17 @@ class PauseFiles:
             raise ValueError(f"{self.path}: the open file differs from the sealed batch")
         return contents[len(sealed):].lstrip("\n")
 
+    def uncovered_messages(self) -> str:
+        """Keep words that arrived after the recipient read the follow-up."""
+        late = self.late_messages()
+        if not late:
+            return ""
+        try:
+            delivered = self.followup_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return late
+        return late.removeprefix(delivered).lstrip("\n")
+
     def followup_pending(self, directory: Path) -> bool:
         return not continuation_accepted(self.followup_key, directory) and bool(self.late_messages())
 
@@ -1223,16 +1659,54 @@ class PauseFiles:
 
     def followup(self) -> PauseFollowup | NoPauseFollowup:
         path = self.followup_path
-        if path.exists():
-            return PauseFollowup(path, self.followup_key)
         late = self.late_messages()
         if not late:
+            if not self.path.exists() and path.exists():
+                return PauseFollowup(path, self.followup_key)
             return NoPauseFollowup()
         write_text_atomic(path, late, new_file_mode=0o600)
         return PauseFollowup(path, self.followup_key)
 
     def reopen(self) -> None:
         self.sealed_path.unlink(missing_ok=True)
+
+
+# This line ends a pause file that had no reader when its notice was saved. A later message makes a new notice.
+PAUSE_FILE_REPORTED = "\n<!-- reported without a reader -->\n"
+
+
+def open_pause_files() -> list[Path]:
+    return sorted(_pause_root().glob("*.held.md"))
+
+
+def pause_files_without_reader(members: StaffSnapshot) -> list[Path]:
+    """List each open pause file that belongs to no staff member."""
+    from scripts.production import staff
+
+    owners: set[str] = set()
+    for row in members.all_rows:
+        owners.add(row.id)
+        # An older pause file has the name of its resume key.
+        if isinstance(row.paused, staff.Paused):
+            owners.add(row.paused.resume_key(row.id))
+        if isinstance(row.resume_pending, staff.ResumePending):
+            owners.add(row.resume_pending.key)
+    names = {hashlib.sha256(owner.encode()).hexdigest() + ".held.md" for owner in owners}
+    return [path for path in open_pause_files() if path.name not in names]
+
+
+def unreported_pause_messages(path: Path) -> tuple[str, str]:
+    """Return the full contents and the part that no notice has reported."""
+    contents = path.read_text(encoding="utf-8")
+    return contents, contents.rpartition(PAUSE_FILE_REPORTED)[2]
+
+
+def mark_pause_file_reported(path: Path, contents: str) -> None:
+    lock = path.with_name(path.name.removesuffix(".held.md") + ".lock")
+    with file_lock.exclusive_within(lock, 1) as result:
+        # A busy or changed file keeps its state. The notice key prevents a second notice for the same contents.
+        if result is file_lock.LockResult.ACQUIRED and path.read_text(encoding="utf-8") == contents:
+            write_text_atomic(path, contents + PAUSE_FILE_REPORTED, new_file_mode=0o600)
 
 
 @dataclass(frozen=True)
@@ -1498,8 +1972,10 @@ def _timer_active(unit: str) -> bool:
     return _run_timer(["systemctl", "--user", "is-active", "--quiet", f"{unit}.timer"], report_failure=False)
 
 
-def _stop_timer(unit: str) -> bool:
-    return not _timer_active(unit) or _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
+def _stop_timer(unit: str, *, known_active: bool = False) -> bool:
+    if not known_active and not _timer_active(unit):
+        return True
+    return _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
 
 
 def _timer_prefix(key: BatchRecipientKey) -> str:
@@ -1509,6 +1985,10 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
 
 def batch_retry_seconds() -> int:
     return conf.read("send").whole("director_batch_retry_seconds")
+
+
+def release_state_wait_seconds() -> float:
+    return conf.read("send").number("release_state_wait_seconds")
 
 
 def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
@@ -1546,6 +2026,7 @@ if (sysopen my $wake, "$root/wake", O_WRONLY | O_NONBLOCK) {
 }
 open STDIN, '>>', "$root/owner" or die $!;
 flock STDIN, LOCK_EX | LOCK_NB or exit 0;
+delete $ENV{CLAUDE_CONFIG_DIR};
 exec @ARGV or die $!;
 """
 
@@ -1554,6 +2035,29 @@ def timer_gate(command: list[str]) -> list[str]:
     path, payload = release_request(command)
     perl = shutil.which("perl") or "/usr/bin/perl"
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
+
+
+def _kept_timer_unit(identity: StaffId, deadline: float) -> str:
+    return "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+
+
+def kept_timer_active(identity: StaffId, deadline: float) -> bool:
+    return _timer_active(_kept_timer_unit(identity, deadline))
+
+
+def start_reply_timer_check() -> None:
+    _ = _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
+
+
+def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
+    """Wake the release inbox once. The next result determines the next deadline."""
+    command = [*kept_command(identity), "timer"]
+    invocation, environment = _timer_invocation(timer_gate(command))
+    unit = _kept_timer_unit(identity, deadline)
+    return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                       f"--on-active={max(0.001, deadline - time()):.6f}s",
+                       "--timer-property=AccuracySec=1ms", *environment, *invocation],
+                      report_failure=False) or _timer_active(unit)
 
 
 def wait_for_release_turn(key: BatchRecipientKey) -> bool:
@@ -1565,18 +2069,36 @@ def wait_for_release_turn(key: BatchRecipientKey) -> bool:
             identity = owner
     path = _pause_lock_path(cast("StaffId", identity))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive_within(path, batch_retry_seconds()) as result:
+    with file_lock.exclusive_within(path, operation_deadline.remaining(batch_retry_seconds())) as result:
         return result is file_lock.LockResult.ACQUIRED
 
 
+def _has_release_timer(state: RecipientBatchState) -> bool:
+    # The open batch timer can fire much later than the reservation retry.
+    timers = (state.timer,) if state.reservations else (state.timer, state.open_timer)
+    return any(isinstance(timer, ScheduledProducerTimer) and _timer_active(timer.unit) for timer in timers)
+
+
 def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
-    """Replace the service that owns the worker or restore a missing timer."""
-    with _locked(key.state_path):
+    """Replace the service that owns the worker or restore a missing timer.
+
+    A mailbox that send.py does not own gets no new timer.
+    """
+    from scripts.message import mailbox_guard
+
+    with try_director_release_locks(), _locked(key.state_path):
         state = _read_state(key.state_path)
         if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
             return
+        owner = state.director_owner
+        try:
+            mailbox_guard.require_old_mailbox(key.value, "" if isinstance(owner, NoDirectorBatchOwner) else owner)
+        except mailbox_guard.MailboxNotOwned:
+            return
         if not unit:
-            _ = _schedule_pending(key, state, time())
+            scheduled = _schedule_pending(key, state, time())
+            if not _has_release_timer(scheduled):
+                raise TimeoutError(f"No timer can retry the release for {key.value}.")
             return
         for is_open, timer in ((False, state.timer), (True, state.open_timer)):
             if isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
@@ -1587,7 +2109,67 @@ def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
 
 def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
     """A timer from an older checkout has no launch gate."""
-    _start_release([*_release_command(key), unit])
+    _ = _start_release([*_release_command(key), unit])
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def machine() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+release_clock: Callable[[], datetime] = now
+release_log_directory: Callable[[], Path] = message_state_directory
+_lost_release_rows = 0
+
+
+ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
+    "time": str, "machine": str, "from": str, "to": str, "key": None, "summary": str,
+    "text": str, "outcome": Literal["pending", "measured"], "batch_receipt": str | None,
+    "detail": str, "worker_pid": int, "next_retry": str | None, "wait_seconds": NotRequired[float],
+    "try_seconds": NotRequired[float], "kept_ids": NotRequired[list[str]],
+})
+
+
+def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
+                     inbox_ns: int | None = None, summary: str = "",
+                     failed_try: tuple[float, list[str]] | None = None) -> None:
+    global _lost_release_rows
+    # A busy message state lock can cause the wait. Append without taking that lock.
+    at = release_clock()
+    if deadline is not None and deadline <= at.timestamp():
+        deadline = None
+    entry: ReleaseWaitEntry = {
+        "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": recipient,
+        "key": None, "summary": summary or ("Deferred batch" if receipt else "Release worker past lifetime"),
+        "text": "", "outcome": "pending", "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
+        "next_retry": None if deadline is None else datetime.fromtimestamp(deadline, at.tzinfo).isoformat(),
+    }
+    if inbox_ns is not None:
+        entry["summary"] = "Release inbox wait"
+        entry["wait_seconds"] = max(0, system_time.time_ns() - inbox_ns) / 1_000_000_000
+    if failed_try is not None:
+        entry["try_seconds"], entry["kept_ids"] = round(failed_try[0], 3), failed_try[1]
+    if failed_try is not None or entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
+        entry["outcome"] = "measured"
+    directory = release_log_directory()
+    try:
+        repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+    except OSError as error:
+        _lost_release_rows += 1
+        repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
+
+
+def log_failed_try(recipient: str, reason: str, seconds: float, kept_ids: list[str]) -> None:
+    """A failed try can delay the message. The later delivery row cannot show the cause."""
+    log_release_wait(recipient, None, reason, None, summary="Delivery try without an arrival", failed_try=(seconds, kept_ids))
+
+
+def report_release_error(recipient: str, detail: str) -> None:
+    log_release_wait(recipient, None, detail, None, summary="Release worker error")
+    print(detail, file=sys.stderr)
 
 
 def batches_without_timers() -> list[BatchRecipientKey]:
@@ -1602,12 +2184,14 @@ def batches_without_timers() -> list[BatchRecipientKey]:
             for timer in (state.timer, state.open_timer):
                 if (isinstance(timer, ScheduledProducerTimer) and matches_producer_timer(key, timer.unit)
                         and not timer.unit.startswith(_timer_prefix(key) + "worker-") and _timer_active(timer.unit)):
-                    renew_release_timer(key, timer.unit)
-            if not any(isinstance(timer, ScheduledProducerTimer) and _timer_active(timer.unit)
-                       for timer in (state.timer, state.open_timer)):
+                    try:
+                        renew_release_timer(key, timer.unit)
+                    except DirectorReleaseLockBusy:
+                        enqueue_old_timer(key, timer.unit)
+            if not _has_release_timer(state):
                 waiting.append(key)
         except BATCH_READ_ERRORS as error:
-            print(f"release scan: {path}: {error}", file=sys.stderr)
+            report_release_error(path.stem, f"release scan: {path}: {error}")
     return waiting
 
 
@@ -1627,6 +2211,30 @@ def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str]
                        "--timer-property=AccuracySec=1ms", *environment, *command], report_failure=report_failure)
 
 
+_timer_retry: ContextVar[Callable[[Path, str], None] | None] = ContextVar("timer_retry", default=None)
+
+
+@contextmanager
+def defer_timer_retries(save: Callable[[Path, str], None]) -> Generator[None]:
+    """The worker delays its own retries so a failed timer cannot wake it repeatedly."""
+    token = _timer_retry.set(save)
+    try:
+        yield
+    finally:
+        _timer_retry.reset(token)
+
+
+def _timer_failure(key: BatchRecipientKey, detail: str, require_timer: bool) -> None:
+    log_release_wait(key.value, None, detail, None, summary="Batch timer failure")
+    if require_timer:
+        raise DirectorTimerUnavailable()
+    save = _timer_retry.get()
+    if save is None:
+        enqueue_old_timer(key, "")
+    else:
+        save(*release_request([*_release_command(key), ""]))
+
+
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
               replace_active: bool = False, require_timer: bool = False,
               for_open_batch: bool = False) -> RecipientBatchState:
@@ -1639,8 +2247,7 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
         return state
     unit = _timer_prefix(key) + "worker-" + uuid4().hex
     if not _launch_timer(unit, release, [*_release_command(key), unit], calendar=for_open_batch):
-        if require_timer:
-            raise DirectorTimerUnavailable()
+        _timer_failure(key, f"Cannot start timer {unit}.", require_timer)
         return state
     new_timer = ScheduledProducerTimer(unit, release)
     scheduled = replace(state, open_timer=new_timer) if for_open_batch else replace(state, timer=new_timer)
@@ -1648,8 +2255,8 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
         _write_state(key.state_path, scheduled)
     except OSError as error:
         print(f"producer batch timer: {error}", file=sys.stderr)
-        if require_timer:
-            raise DirectorTimerUnavailable() from error
+        _ = _stop_timer(unit)
+        _timer_failure(key, f"Cannot save timer {unit}. {error}", require_timer)
         return state
     if isinstance(timer, ScheduledProducerTimer):
         _ = _stop_timer(timer.unit)
@@ -1727,10 +2334,15 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
         return state
     if state.reservations:
         retry = at + batch_retry_seconds()
-        release = _release_time(state) if state.wait is BatchWait.DIRECTOR else NoReservedMessageBatch.EMPTY
+        release = _release_time(state)
         if isinstance(release, ProducerReleaseTime) and release.epoch > at:
-            state = _schedule(key, state, release, for_open_batch=True)
-        return _schedule(key, state, ProducerReleaseTime(retry))
+            if state.wait is BatchWait.DIRECTOR:
+                state = _schedule(key, state, release, for_open_batch=True)
+            else:
+                retry = min(retry, release.epoch)
+        elapsed = (state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer)
+                   and state.timer.release.epoch <= at)
+        return _schedule(key, state, ProducerReleaseTime(retry), replace_active=elapsed)
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
@@ -1742,121 +2354,167 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
-def _start_release(command: list[str]) -> None:
+def wake_release_owner(folder: Path) -> bool:
+    """Only a running release worker reads the pipe."""
+    try:
+        with os.fdopen(os.open(folder / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
+            _ = wake.write(b"x")
+        return True
+    except OSError:
+        return False
+
+
+def request_notice_delivery(identity: StaffId) -> None:
+    """Return only after the inbox owns the delivery request."""
+    mark_kept(identity)
+    _ = _start_release(kept_command(identity), require_request=True)
+
+
+def _start_release(command: list[str], *, require_request: bool = False) -> bool:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
 
+    saved = False
     try:
         with ExitStack() as resources:
             descriptor = subprocess.DEVNULL
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"]):
                 path, payload = release_request(command)
                 write_text_atomic(path, payload)
-                with suppress(OSError):
-                    with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
-                        _ = wake.write(b"x")
-                owner = resources.enter_context((path.parent / "owner").open("a"))
+                saved = True
+                # The directory lock covers launch only. The child inherits the owner lock.
+                launching = os.open(path.parent, os.O_RDONLY)
+                _ = resources.callback(os.close, launching)
+                try:
+                    fcntl.flock(launching, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return wake_release_owner(path.parent)
+                _ = wake_release_owner(path.parent)
+            if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
+                lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
+                owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return
+                    return saved
                 descriptor = owner.fileno()
-            _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command], stdin=descriptor, close_fds=True,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            environment = os.environ.copy()
+            if descriptor != subprocess.DEVNULL:
+                _ = environment.pop("CLAUDE_CONFIG_DIR", None)
+            prefix = process_stop.own_scope_prefix()
+            if prefix and command[2:3] in (["deliver-kept"], ["release-producer-batch"]):
+                # Other requests can already depend on this lock. Confirm startup before the launcher exits.
+                launch = [*command[:2], "release-worker", "start", *command[2:]]
+            else:
+                launch = [*prefix, *command]
+            for attempt in range(2):
+                try:
+                    _ = subprocess.Popen(launch, stdin=descriptor, close_fds=True, env=environment,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    break
+                except OSError as error:
+                    if attempt or descriptor == subprocess.DEVNULL:
+                        raise
+                    report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
-        print(f"producer batch release: {error}", file=sys.stderr)
+        if require_request or command[4:5] == ["--unread"]:
+            raise
+        report_release_error("release worker", f"producer batch release: {error}")
+        return False
+    return saved
 
 
-def director_retry_unit(identity: StaffId) -> str:
+def director_retry_unit(identity: str = "") -> str:
+    """Return the legacy unit that called the handoff."""
+    if not identity:
+        return f"director-group-scan-{sys.platform}"
     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
     return f"director-group-recovery-{sys.platform}-{digest}"
-
-
-def _director_recovery_command(*arguments: str) -> list[str]:
-    shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-    return [sys.executable, str(shutdown), *arguments]
 
 
 def retirement_journal_folder() -> Path:
     return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
 
 
-def _retirement_journal_waits() -> bool:
+def recovery_files(folder: Path, pattern: str) -> list[Path]:
     try:
-        return any(retirement_journal_folder().glob("*.json"))
-    except OSError:
-        return True
-
-
-def _director_group_scan_unit() -> str:
-    return f"director-group-scan-{sys.platform}"
-
-
-def _arm_director_scan_timer() -> bool:
-    return _arm_director_timer(_director_group_scan_unit(), _director_timer_command("--scan"))
+        return [path for path in folder.iterdir() if path.match(pattern)]
+    except FileNotFoundError:
+        return []
 
 
 def arm_director_group_scan() -> None:
-    """Arm the backstop scan only while a director group or a retirement journal is saved.
-
-    File reads decide, so a session start with nothing saved makes no timer call.
-    """
     scan = scan_director_batches()
-    if not scan.groups and not scan.unreadable and scan.directory_error is None and not _retirement_journal_waits():
-        return
-    if not _arm_director_scan_timer():
-        raise OSError("cannot start the director group scan timer")
+    try:
+        if not (scan.groups or scan.unreadable or scan.directory_error or recovery_files(retirement_journal_folder(), "*.json")):
+            return
+    except OSError as error:
+        print(f"director group scan: {error}", file=sys.stderr)
+    arm_director_group_retry()
 
 
-def stop_director_group_scan() -> None:
-    _ = _stop_timer(_director_group_scan_unit())
-
-
-def _director_timer_command(argument: str) -> list[str]:
-    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    return [str(shell), argument]
-
-
-def _director_timer_service(unit: str) -> dict[str, str]:
-    output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart", f"{unit}.service"],
+def _active_scan_timers(prefix: str) -> set[str]:
+    output = _timer_output(["systemctl", "--user", "show", "--property=Id,ActiveState", f"{prefix}*.timer"],
                            report_failure=False)
-    return dict(line.split("=", 1) for line in (output or "").splitlines() if "=" in line)
+    if output is None:
+        raise OSError("cannot read the director group retry timers")
+    units = (dict(line.split("=", 1) for line in unit.splitlines() if "=" in line) for unit in output.split("\n\n"))
+    return {unit["Id"].removesuffix(".timer") for unit in units if "Id" in unit and unit.get("ActiveState") == "active"}
 
 
-def _arm_director_timer(unit: str, invocation: list[str], *, scan_can_retry: bool = False) -> bool:
-    command, _ = _timer_invocation(invocation)
-    expected = f" ; argv[]={' '.join(command)} ; "
-    replacing = _timer_active(unit)
-    if replacing:
-        service = _director_timer_service(unit)
-        if expected in service.get("ExecStart", ""):
-            return True
-        # The scan retries migration after an active callback exits.
-        if service.get("ActiveState") not in ("inactive", "failed"):
-            return scan_can_retry and _arm_director_scan_timer()
-        if not _stop_timer(unit):
-            return False
-    if _launch_timer(unit, ProducerReleaseTime(time() + 30), invocation, report_failure=False):
-        return True
-    if _timer_active(unit) and expected in _director_timer_service(unit).get("ExecStart", ""):
-        return True
-    # A tick can start before the stop takes effect. Let the scan retry recovery migration.
-    return replacing and scan_can_retry and _arm_director_scan_timer()
+def arm_director_group_retry() -> None:
+    """Keep one scan timer. Its name changes with its command, so a new timer starts before the old one stops."""
+    def start() -> None:
+        if (not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", *timer], report_failure=False)
+                and unit not in _active_scan_timers(prefix)):
+            raise OSError("cannot start the group retry timer for the director scan")
+
+    prefix = f"director-group-retry-{sys.platform}"
+    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+    command, environment = _timer_invocation([str(shell), "--retry"])
+    interval = batch_retry_seconds()
+    timer = ["--on-active=30.000000s", f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
+             f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms", *environment, *command]
+    unit = f"{prefix}-{hashlib.sha256(json.dumps(timer).encode()).hexdigest()[:24]}"
+    try:
+        active = _active_scan_timers(prefix)
+    except OSError:
+        # Start the timer without the read. The unit name protects a timer that runs.
+        active = set[str]()
+    if unit not in active:
+        start()
+    others = active - {unit}
+    for old in others:
+        # An old timer that stays only repeats the scan. The next request tries the stop again.
+        _ = _stop_timer(old, known_active=True)
+    if others and unit not in _active_scan_timers(prefix):
+        # A caller with another command stopped this timer at the same time. The last stop leaves one timer.
+        start()
 
 
-def arm_director_group_retry(identity: StaffId) -> None:
-    if not _arm_director_timer(director_retry_unit(identity), _director_timer_command(identity), scan_can_retry=True):
-        raise OSError(f"cannot start the group retry timer for staff ID {identity}")
-
-
-def stop_director_group_retry(identity: StaffId) -> None:
-    _ = _stop_timer(director_retry_unit(identity))
+def migrate_director_group_retry(unit: str, identity: str = "") -> int:
+    try:
+        arm_director_group_retry()
+        timer = f"{unit}.timer"
+        state = (_timer_output(["systemctl", "--user", "show", "--property=ActiveState", timer],
+                               report_failure=False) or "").strip()
+        if state not in ("ActiveState=active", "ActiveState=inactive", "ActiveState=failed"):
+            raise OSError("cannot check the old group retry timer")
+        if state != "ActiveState=inactive" and not _run_timer(["systemctl", "--user", "stop", timer]):
+            raise OSError("cannot stop the old group retry timer")
+        return 0
+    except OSError as error:
+        print(f"director group for {identity or unit}: {error}", file=sys.stderr)
+        return 1
 
 
 def start_director_batch_release(identity: StaffId) -> None:
-    arm_director_group_retry(identity)
-    _start_release(_director_recovery_command("_recover-director-groups", identity))
+    try:
+        arm_director_group_retry()
+    finally:
+        shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+        _ = _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -1864,14 +2522,14 @@ def start_legacy_review_release(session: str, *, previous_session: str = "") -> 
     command = [sys.executable, str(send), "release-legacy-review", session]
     if previous_session:
         command.extend(("--previous-session", previous_session))
-    _start_release(command)
+    _ = _start_release(command)
 
 
 def release_after_unrecorded_clear(row: StaffRow, previous_session: str) -> None:
     """Release the hold with the session ID that the clear proved."""
     if isinstance(batch_wait(row.kind), BatchWait):
         command = _release_command(BatchRecipientKey(row.id))
-        _start_release([*command, "--previous-session", previous_session])
+        _ = _start_release([*command, "--previous-session", previous_session])
     else:
         start_legacy_review_release(row.current_session, previous_session=previous_session)
 
@@ -1893,7 +2551,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
                 for item in state.messages))
         _write_state(path, state)
         if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
         else:
             _ = _schedule_pending(key, state, at)
 
@@ -1916,7 +2574,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
         command = _release_command(key)
         if previous_session:
             command.extend(("--previous-session", previous_session))
-        _start_release(command)
+        _ = _start_release(command)
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
@@ -1944,6 +2602,8 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
                 and not _pause_transfer_needs_recovery(key, state)):
             release = _release_time(state)
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
+                if state.reservations:
+                    release = ProducerReleaseTime(min(release.epoch, at + batch_retry_seconds()))
                 _ = _schedule(key, state, release, replace_active=True)
                 return not director
         if not is_retry_timer:
@@ -1959,12 +2619,12 @@ def stop_producer_timer(unit: str) -> None:
     _ = _stop_timer(unit)
 
 
-def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
+def producer_key_is_saved(key: BatchRecipientKey, message_key: str, text: str | None = None) -> bool:
     path = key.state_path
     if not path.exists():
         return False
     with _locked(path):
-        return any(item.key == message_key for item in _read_state(path).saved)
+        return any(item.key == message_key and (text is None or item.text == text) for item in _read_state(path).saved)
 
 
 def typing_recent(key: BatchRecipientKey, at: float) -> bool:
@@ -1985,6 +2645,25 @@ def has_producer_batch(key: BatchRecipientKey) -> bool:
         return bool(_read_state(path).saved)
 
 
+def claim_missing_producer_reports(key: BatchRecipientKey) -> tuple[str, ...]:
+    """The first message identifies the group before and after reservation."""
+    path = key.state_path
+    if not path.exists():
+        return ()
+    with _locked(path):
+        record = _read_batch_record(path)
+        state = _decode_state(path, record)
+        groups = (state.messages, *(batch.messages for batch in state.reservations),
+                  *(transfer.messages for transfer in state.paused))
+        current = tuple(_identify_review_messages(path, group[:1])[0].message_id for group in groups if group)
+        new = tuple(identity for identity in current if identity not in state.missing_producer_reports)
+        if new:
+            # Preserve the file format for legacy groups.
+            record["missing_producer_reports"] = current
+            write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
+        return new
+
+
 def has_saved_review(key: BatchRecipientKey) -> bool:
     try:
         with read_and_format_review(key.state_path):
@@ -2000,11 +2679,11 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 
 
 def overdue_messages(key: BatchRecipientKey, at: float
-                     ) -> tuple[StaffId | NoDirectorBatchOwner, tuple[ReviewMessage, ...]]:
+                     ) -> tuple[RecipientBatchState, tuple[ReviewMessage, ...]]:
     """Read the atomic snapshot without waiting for the conversation lock."""
     state = _read_state(key.state_path)
     groups = (state.messages, *(batch.messages for batch in state.reservations))
-    return state.director_owner, tuple(item for group in groups for item in group if 0 < item.notice_at <= at)
+    return state, tuple(item for group in groups for item in group if 0 < item.notice_at <= at)
 
 
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
@@ -2013,6 +2692,8 @@ def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime |
 
 
 def _scheduled_release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReservedMessageBatch:
+    if state.ready and state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer):
+        return state.timer.release
     release = _release_time(state)
     timer = state.open_timer if isinstance(state.open_timer, ScheduledProducerTimer) else state.timer
     if (state.wait is BatchWait.DIRECTOR and isinstance(release, ProducerReleaseTime)
@@ -2027,8 +2708,12 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
                           director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
                           ) -> AlreadyKeptForReview | ProducerReleaseTime:
+    # The guard imports this module.
+    from scripts.message import mailbox_guard
+
     path = key.state_path
     with _locked(path):
+        mailbox_guard.require_old_mailbox(key.value, "" if isinstance(director_owner, NoDirectorBatchOwner) else director_owner)
         state = _read_state(path)
         if (wait is BatchWait.DIRECTOR and state.saved
                 and (state.generation != generation or (
@@ -2059,6 +2744,8 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         else:
             if urgent or state.reservations:
                 retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+                if urgent and isinstance(state.timer, ScheduledProducerTimer) and message.sent < state.timer.release.epoch < retry.epoch:
+                    retry = state.timer.release
             elif updated.ready:
                 retry = ProducerReleaseTime(message.sent)
             else:
@@ -2073,6 +2760,11 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         promised = replace(message, release_by=release_by, notice_at=release_by + minutes * 60)
         _write_state(path, replace(updated, messages=(*pending, promised)))
         return reported
+
+
+def reservation_snapshot(key: BatchRecipientKey) -> RecipientBatchState:
+    """Read the atomic snapshot without waiting for the busy owner."""
+    return _read_state(key.state_path)
 
 
 def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedMessageBatch:
@@ -2185,6 +2877,72 @@ def director_batch_needs_retry(session: str) -> bool:
         return True
 
 
+def first_batch_relays(directory: Path) -> dict[str, dict[str, str]]:
+    """Count the earliest relay confirmation for each batch across all timing files."""
+    first: dict[str, dict[str, str]] = {}
+    for path in (directory / "batch-events.jsonl", *(directory / "batch-events").glob("*.json*")):
+        with suppress(FileNotFoundError), path.open("rb") as rows:
+            for line in rows:
+                try:
+                    value = cast(object, json.loads(line))
+                except ValueError:
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                row = cast(dict[str, object], value)
+                if row.get("event") != "relay":
+                    continue
+                key = row.get("key")
+                timestamp = row.get("time")
+                if not isinstance(key, str) or not key or not isinstance(timestamp, str):
+                    continue
+                if key not in first or timestamp < first[key]["time"]:
+                    first[key] = cast(dict[str, str], row)
+    return first
+
+
+def batch_event(directory: Path, key: str, event: str, recipient: str, *,
+                entry_id: str = "", replaces: str = "") -> None:
+    """Save timing evidence independently of the message log and delivery decisions."""
+    from scripts.message import postmaster, repeat_guard
+
+    row = {"key": key, "event": event, "time": datetime.fromtimestamp(time(), timezone.utc).isoformat(), "to": recipient}
+    if replaces:
+        row["replaces"] = replaces
+    if entry_id:
+        row["entry_id"] = entry_id
+    journal = directory / "batch-events.jsonl"
+    archive = directory / "batch-events"
+    try:
+        today = datetime.now(timezone.utc).date()
+        with suppress(FileNotFoundError):
+            if datetime.fromtimestamp(journal.stat().st_mtime, timezone.utc).date() < today:
+                with journal.open("rb") as previous:
+                    fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    info = os.fstat(previous.fileno())
+                    if os.path.samestat(info, journal.stat()) and datetime.fromtimestamp(info.st_mtime, timezone.utc).date() < today:
+                        archive.mkdir(parents=True, exist_ok=True)
+                        _ = journal.rename(archive / (uuid4().hex + ".jsonl"))
+                postmaster.prune_batch_events(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with journal.open("a+b", buffering=0) as current:
+            # A rotation can move the open file before this writer takes the shared lock.
+            fcntl.flock(current, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(current.fileno()), journal.stat()):
+                raise OSError("The batch journal changed during rotation")
+            repeat_guard.write_jsonl_row(current.fileno(), row)
+    except OSError as error:
+        path = archive / (uuid4().hex + ".json")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, json.dumps(row), new_file_mode=0o600)
+        except OSError as failure:
+            repeat_guard.warn(f"batch accounting lost {row!r}: {error}, {failure}")
+        else:
+            postmaster.prune_batch_events(directory)
+            repeat_guard.warn(f"batch accounting saved {key} {event} in {path}: {error}")
+
+
 def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
                            urgent_id: str = "", force: bool = False, schedule: bool = True,
                            attempted: Collection[str] = (),
@@ -2201,7 +2959,8 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
                 _ = _schedule_pending(key, state, at)
             return reserved
         if not state.messages or not (force or _ready(state, at)):
-            _ = _schedule_pending(key, state, at, schedule=schedule)
+            if not attempted:
+                _ = _schedule_pending(key, state, at, schedule=schedule)
             return NoReservedMessageBatch.EMPTY
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
@@ -2211,6 +2970,7 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         open_timer = state.open_timer
         _write_state(path, replace(state, messages=(), reservations=(*state.reservations, batch), ready=False,
                                    open_timer=NoScheduledProducerTimer.UNSCHEDULED))
+        batch_event(message_state_directory(), batch.receipt, "release", key.value)
         if isinstance(open_timer, ScheduledProducerTimer):
             _ = _stop_timer(open_timer.unit)
         return batch
@@ -2234,12 +2994,17 @@ def merge_pending_urgent(key: BatchRecipientKey, batch: ReservedMessageBatch) ->
         remaining = tuple(item for item in batch.messages if item.key not in replaced_keys)
         replacement = ReservedMessageBatch(uuid4().hex, (*remaining, *state.messages), urgent_id)
         _write_state(path, replace(state, messages=(), reservations=(replacement,), ready=False))
+        batch_event(message_state_directory(), replacement.receipt, "release", key.value, replaces=batch.receipt)
         return replacement
 
 
 class BatchSettlement(Enum):
     ACCEPTED = "the batch has an acceptance receipt"
     RETRY = "the batch remains reserved"
+    INCOMPLETE = "the receipt check could not finish"
+    STALLED = "the relay could not start a receipt check"
+    REFUSED = "the group waits for the recipient to accept a delivery"
+    PROGRESS = "the relay submitted another copy"
     UNCERTAIN = "the batch may have reached the recipient"
     UNDELIVERABLE = "the batch is saved without a recipient"
 
@@ -2255,7 +3020,8 @@ def _record_uncertain_batch(path: Path, batch: ReservedMessageBatch, at: float) 
 
 
 def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
-                          settlement: BatchSettlement, *, schedule: bool = True) -> None:
+                          settlement: BatchSettlement, *, schedule: bool = True,
+                          after_archive: Callable[[], None] | None = None) -> None:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
@@ -2265,8 +3031,26 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
         if batch not in state.reservations:
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
-            _record_uncertain_batch(path, batch, at)
-        if settlement is not BatchSettlement.RETRY:
+            if not batch.archived:
+                _record_uncertain_batch(path, batch, at)
+                if after_archive is not None:
+                    # A retry must resume notification without another release or archive entry.
+                    pending = replace(state, reservations=tuple(
+                        replace(item, archived=True) if item == batch else item for item in state.reservations))
+                    _write_state(path, pending)
+            if after_archive is not None:
+                after_archive()
+        if settlement in (BatchSettlement.STALLED, BatchSettlement.REFUSED, BatchSettlement.PROGRESS, BatchSettlement.INCOMPLETE):
+            stalls = batch.stalls + 1 if settlement is BatchSettlement.STALLED else 0
+            started = None
+            if settlement is BatchSettlement.INCOMPLETE:
+                started = batch.scan_started if batch.scan_started is not None else at
+                stalls = batch.stalls
+            updated = replace(batch, stalls=stalls, refused=settlement is BatchSettlement.REFUSED, scan_started=started)
+            if stalls != batch.stalls or updated.refused != batch.refused or started != batch.scan_started:
+                state = replace(state, reservations=tuple(updated if item == batch else item for item in state.reservations))
+                _write_state(path, state)
+        elif settlement is not BatchSettlement.RETRY:
             state = replace(state, reservations=tuple(item for item in state.reservations if item != batch))
             _write_state(path, state)
         _ = _schedule_pending(key, state, at, schedule=schedule)
@@ -2385,8 +3169,34 @@ def producer_batch_waits_for_resume(key: BatchRecipientKey, batch: ReservedMessa
         return any(transfer.receipt == batch.receipt for transfer in _read_state(key.state_path).paused)
 
 
+def _record_resumed_queue(files: PauseFiles, directory: Path) -> None:
+    """Count only queue entries present in an accepted snapshot."""
+    with lock_message_state(directory):
+        keys = cast(MutableMapping[str, _ReleaseKeyState], read_message_keys(directory, require_readable=True))
+        state = keys.get(files.continuation_key)
+        if not state or not (batches := state.get("paused_batches")):
+            return
+        remaining = set(batches)
+        receipts = state.get("paused_receipts", {})
+        for key, path in ((files.continuation_key, files.sealed_path), (files.followup_key, files.followup_path)):
+            if remaining and _continuation_accepted(keys, key):
+                contents = path.read_text(encoding="utf-8")
+                for batch in sorted(remaining):
+                    if _key_marker(receipts.get(batch, _pause_once_key(batch))) in contents:
+                        batch_event(directory, batch, "resume", f"staff:{files.identity}")
+                        remaining.remove(batch)
+                        _ = receipts.pop(batch, None)
+        if len(remaining) != len(batches):
+            state["paused_batches"] = sorted(remaining)
+            write_message_keys(directory, keys)
+
+
 def finish_director_pause_transfers(files: PauseFiles, at: float, directory: Path) -> None:
     """Account for director groups before the caller under the pause lock removes the open file."""
+    try:
+        _record_resumed_queue(files, directory)
+    except (OSError, ValueError) as error:
+        print(f"batch accounting for {files.continuation_key}: {error}", file=sys.stderr)
     for key in pause_director_batch_keys(files.identity):
         record_resumed_producer_batches(key, at, directory, schedule=False, completed_pause=files)
 
@@ -2412,12 +3222,13 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
             if _pause_transfer_was_accepted(transfer, keys):
                 record_released_acceptances(transfer.messages, f"staff:{recipient}", at, directory=directory,
                                             require_readable=True)
+                batch_event(directory, transfer.receipt, "resume", f"staff:{recipient}")
             else:
                 pending.append(transfer)
         if completed_pause is not None and any(completed_pause.owns_transfer(item.resume_key) for item in pending):
             if not _continuation_accepted(keys, completed_pause.continuation_key):
                 raise ValueError("the director continuation has no receipt")
-            arm_director_group_retry(completed_pause.identity)
+            arm_director_group_retry()
             if not reservations and completed_pause.owns_transfer(pending[0].resume_key):
                 transfer = pending.pop(0)
                 reservations = (ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Check that install.sh runs the real installed-hook check as its last step."""
+
+from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from typing import override
+
+from scripts.lib import session_folder
+from scripts.lib.checkout_test_support import (copy_test_runner, direct_test_fixture_environment,
+                                               without_user_test_manager)
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+SOURCE = Path(__file__).resolve().parents[3]
+INSTALL_SCRIPT = SOURCE / "scripts/berth/install/install.sh"
+CHECK_FILES = ("scripts/berth/install/install.sh", "scripts/berth/tests/check_installed_hooks.py",
+               "scripts/berth/tests/installed_front_end.py", "scripts/lib/berth_release.py")
+CHECK_CLASS = "scripts.berth.tests.check_installed_hooks.HookWrapperTests"
+FAKE_CARGO = """#!/usr/bin/env bash
+mkdir -p "$CARGO_TARGET_DIR/release"
+printf '#!/bin/sh\\n' > "$CARGO_TARGET_DIR/release/cargo-berth"
+"""
+
+
+class InstallCheckTests(unittest.TestCase):
+    """Run install.sh with a fake build, then the real check in an empty home."""
+
+    @override
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temporary_directory: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
+            prefix="cargo-berth-install-test.")
+        self.root: Path = Path(self.temporary_directory.name)
+        self.home: Path = self.root / "home"
+        self.repository: Path = self.root / "cargo-liner"
+        self.cargo_home: Path = self.root / "cargo"
+
+    @override
+    def setUp(self) -> None:
+        cargo = self.root / "bin/cargo"
+        cargo.parent.mkdir(parents=True)
+        _ = cargo.write_text(FAKE_CARGO, encoding="utf-8")
+        cargo.chmod(0o755)
+        self.home.mkdir()
+        self.repository.mkdir()
+        _ = (self.repository / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+
+    @override
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def test_the_real_check_loads_runs_last_and_fails_the_install_without_an_engine(self) -> None:
+        self.assert_the_check_runs_last(INSTALL_SCRIPT, {**os.environ, "TMPDIR": str(self.root)})
+
+    def test_the_check_runs_from_the_temporary_folder_of_a_detached_run(self) -> None:
+        # The installed checkout has no build output, so its tests use the temporary folder of the caller.
+        checkout = self.root / "checkout"
+        copy_test_runner(checkout)
+        for relative in CHECK_FILES:
+            destination = checkout / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(SOURCE / relative, destination)
+        session = self.root / "session"
+        detached = session / "unit/t/0123456789ab/tmp"
+        detached.mkdir(parents=True)
+        environment = without_user_test_manager(self.root, direct_test_fixture_environment(self.root))
+        # The check is a separate direct test, so it needs a different caller from this test.
+        self.assert_the_check_runs_last(checkout / "scripts/berth/install/install.sh", {
+            **environment, "TMPDIR": str(detached), session_folder.ROOT_ENV: str(session),
+            "CODEX_THREAD_ID": str(uuid.uuid4())})
+        self.assertEqual(list(detached.iterdir()), [])
+
+    def assert_the_check_runs_last(self, install_script: Path, environment: dict[str, str]) -> None:
+        """Install with an empty home: the real check loads its module, finds no engine there and stops."""
+        environment = {
+            **environment,
+            "HOME": str(self.home),
+            "CARGO_HOME": str(self.cargo_home),
+            "PATH": os.pathsep.join([str(self.root / "bin"), str(self.cargo_home / "bin"), os.environ["PATH"]]),
+        }
+        result = subprocess.run(["bash", str(install_script), str(self.repository)], env=environment,
+                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(result.stdout.endswith("Checking the installed hooks\n"))
+        self.assertNotIn("Failed to import", result.stderr)
+        self.assertIn(f"setUpClass ({CHECK_CLASS})", result.stderr)
+        self.assertIn("this suite never installs anything", result.stderr)
+        self.assertTrue(result.stderr.endswith(
+            "cargo-berth install failed during installed hook check: the new engine stays installed\n"))
+        self.assertTrue((self.cargo_home / "bin/cargo-berth").is_file())
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

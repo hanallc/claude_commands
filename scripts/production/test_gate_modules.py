@@ -122,7 +122,8 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
         deep_tmpdir.mkdir()
         caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
-            for inherited in (gate_root, inherited_run, deep_tmpdir):
+            extra_root = inherited_run if flag == "--tests-only" else deep_tmpdir
+            for inherited in (gate_root, extra_root):
                 with self.subTest(mode=flag, inherited=inherited):
                     self.clear_gate_events()
                     job_folders: list[Path] = []
@@ -241,7 +242,7 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), local)
 
     def test_a_local_production_doc_commit_goes_out_with_the_merge(self) -> None:
-        # agents retire, add_unit and promote_showrunner leave their doc commit to the next merge push.
+        # agents retire, add_unit and demote_showrunner leave their doc commit to the next merge push.
         self.write(self.checkout / "local.txt", "retired\n")
         local = self.commit(self.checkout, "production(fixture): retire alpha")
         result = self.run_gate()

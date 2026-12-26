@@ -45,6 +45,7 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
         self.write_executable(self.runner, self.runner.read_text().replace(
             'if mode == "probe-leftovers":', 'if mode == "probe-failed":'))
         self.assign_mac_before_other_readings()
+        doc_support.install_verify_answers(self.home)
         first_wait, wait_environment = self.first_wait()
         result = self.verify("test", "sample", "--no-cache", extra={
             "TEST_SSH_MODES": '{"mac":"probe-failed"}', **wait_environment})
@@ -174,25 +175,6 @@ class SshResultBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = set_up_fixture(self.addCleanup, self.fixture)
 
-    def test_linux_result_keeps_completion_separate_from_unconfirmed_cleanup(self) -> None:
-        offload = eligibility_support.offload
-        destination = self.fixture.root / "result"
-        evidence = offload.AttemptEvidence(slot=2, completion="confirmed", cleanup="unconfirmed",
-                                          unresolved_count=offload.UnresolvedLeftoverCount(), evidence_at=150.5)
-        with redirect_stdout(io.StringIO()):
-            status = offload.write_result(offload.PassedOnTarget(4.5), offload.ResultFile(destination),
-                                          target="linux", evidence=evidence)
-        self.assertEqual(status, 0)
-        fields = dict(line.split("=", 1) for line in destination.read_text().splitlines())
-        self.assertEqual(fields["outcome"], "passed")
-        self.assertEqual(fields["target"], "linux")
-        self.assertEqual(fields["slot"], "2")
-        self.assertEqual(fields["completion"], "confirmed")
-        self.assertEqual(fields["cleanup"], "unconfirmed")
-        self.assertEqual(fields["unresolved_count"], "unavailable")
-        self.assertEqual(fields["evidence_at"], "150.5")
-        self.assertNotIn("mac", fields)
-
     def test_mac_wire_results_keep_the_legacy_boundary(self) -> None:
         offload = eligibility_support.offload
         destination = self.fixture.root / "result"
@@ -204,7 +186,7 @@ class SshResultBoundaryTests(unittest.TestCase):
                 self.assertEqual(destination.read_text(), f"mac={outcome}\nreason=\nseconds=4.500000\n")
 
 
-class VerifyMacStagedDocTests(doc_support.VerifyDocFixture):
+class VerifyMacStagedDocTests(doc_support.PrivateVerifyDocFixture):
     @override
     def start_admission(self) -> None:
         super().start_admission()

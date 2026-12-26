@@ -115,7 +115,7 @@ class ProposalsTableTests(StaffTestCase):
         _ = self.issue("late idea", "date_created: 2026-10-13", "stage: backlog", "status: open",
                        "tags: [issue, proposal]", "proposed_by: organon", "plan: docs/plans/late.md")
         self.assertEqual(proposals_table.issue_rows(issues.open_issues(self.root / "issues", "proposal")), [
-            Row("organon", "P3 selection widgets toggle", "2026-10-09", REVIEW_STATE),
+            Row("organon", "selection widgets toggle", "2026-10-09", REVIEW_STATE),
             Row("organon", "late idea", "2026-10-13", REVIEW_STATE),
             Row("demo", "camera jack panel", "2026-10-10", "in progress by demo"),
             Row("—", "rich text", "2026-10-11", "in progress by widget"),
@@ -124,7 +124,7 @@ class ProposalsTableTests(StaffTestCase):
 
     def test_waiting_proposals_go_by_urgency_then_score_and_next_keeps_the_shown_one(self) -> None:
         common = ("stage: backlog", "status: open", "tags: [issue, proposal]", "proposed_by: organon")
-        _ = self.issue("unscored", "date_created: 2026-10-01", *common)
+        _ = self.issue("unscored", "date_created: 2026-10-01", "proposal_id: P8", *common)
         low = self.issue("low score", "date_created: 2026-10-02", *common)
         _ = low.write_text(low.read_text() + "\nProposed ranking: goal 1 - Ship Hana · alignment ⭐ · impact ⭐ · urgency ⭐ · effort ⭐\n")
         _ = self.issue("high score", "date_created: 2026-10-03", *common, 'backlog_goal: "1 - Ship Hana"',
@@ -325,6 +325,13 @@ class ProposalsTableTests(StaffTestCase):
         _ = recorded_showrunner("footers", doc)
         with mock.patch.object(phase_table, "show_production", return_value="{}"):
             self.assertEqual(self.run_main(["--production", "footers"]), (0, "no open proposals\n", ""))
+
+    def test_main_uses_the_production_of_a_codex_showrunner(self) -> None:
+        doc = self.write("trunk/docs/plans/report-settings.md", "# Production\n")
+        owner = recorded_showrunner("footers", doc)
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session, "CLAUDE_CODE_SESSION_ID": ""}), \
+                mock.patch.object(phase_table, "show_production", return_value="{}"):
+            self.assertEqual(self.run_main([]), (0, "no open proposals\n", ""))
 
     def test_main_refuses_a_session_that_runs_no_production(self) -> None:
         with mock.patch.object(showrunners, "production_of", return_value=None):

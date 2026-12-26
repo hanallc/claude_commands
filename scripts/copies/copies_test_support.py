@@ -11,7 +11,7 @@ import unittest
 from scripts.copies import remote_copy_records
 from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, conf, folder_publication
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
@@ -36,12 +36,20 @@ def copy_fixture_snapshot(source: Path, destination: Path, *, symlinks: bool = T
     _ = shutil.copytree(source, destination, symlinks=symlinks, ignore=ignore)
 
 
+def snapshot_folder(copy_root: Path) -> Path:
+    """Name the first admission snapshot folder below a private build root."""
+    return copy_root / "claude/main/copies-source"
+
+
 def copy_folders(copy_root: Path) -> list[Path]:
-    """List build root entries other than the admission snapshot and its claim locks."""
+    """List build root entries other than the admission snapshot, its parents and its claim locks."""
     if not copy_root.exists():
         return []
-    return sorted(path for path in copy_root.iterdir()
-                  if path.name != ".build-claim-locks" and not path.name.startswith("copies-source"))
+    snapshot = snapshot_folder(copy_root)
+    parents = snapshot.parents[:2]
+    entries = [path for folder in (copy_root, *reversed(parents)) if folder.is_dir() for path in folder.iterdir()]
+    return sorted(path for path in entries if path not in parents and path.name != ".build-claim-locks"
+                  and not (path.parent == snapshot.parent and path.name.startswith(snapshot.name)))
 
 
 class AdmissionWaitReached(RuntimeError):
@@ -81,6 +89,8 @@ def copies_environment(root: Path, *, repository: str = "",
         "HOME": str(root),
         "SCRATCH_ROOT": str(root / "scratch"), "SCRATCH_COPIES_ROOT": str(root / "copies"),
         "SCRATCH_HOLDS": str(root / "holds.json"),
+        # The borrower scan reads both session roots, so neither can be the live one.
+        "SESSION_TEMP_ROOT": str(root / "session"), "SESSION_FORMER_ROOT": str(root / "former-session"),
     }
 
 
@@ -96,6 +106,14 @@ def fake_remote_removal(mirrors: Sequence[remote_copy_records.RemoteMirror]) -> 
 
     with mock.patch.object(copies, "remove_remote_mirror", side_effect=remove_record) as remove:
         yield remove
+
+
+def activate_fixture_receive(root: Path) -> None:
+    """Prepare the private publication directory for a fixture."""
+    state = folder_publication.publication_state((root,))
+    if folder_publication.FIXTURE_PUBLICATION_DIR not in state.parts or not state.is_relative_to(root):
+        raise ValueError(f"{state}: expected private fixture state under {root}")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def mirror_arguments(mirror: remote_copy_records.RemoteMirror, action: str) -> copies.CopyArguments:

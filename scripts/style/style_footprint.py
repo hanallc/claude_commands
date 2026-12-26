@@ -28,6 +28,7 @@ from typing import Literal, TypedDict, cast
 from unicodedata import normalize
 
 from scripts.style.candidate_generators import boilerplate_allows, mask_source
+from scripts.style.git_process import GitReadFailed
 
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 QUOTED_LITERAL = re.compile(r'''(?:b|c)?"(?:\\.|[^"\\])*"|b?'(?:\\u\{[0-9A-Fa-f_]+\}|\\x[0-9A-Fa-f]{2}|\\.|[^'\\\n])' ''',
@@ -154,11 +155,16 @@ class Review:
     reasons: tuple[str, ...]
 
 
+def _require_git_success(repo: Path, arguments: tuple[str, ...], status: int, stderr: str) -> None:
+    if status:
+        cause = GitReadFailed(("git", "-C", str(repo), *arguments), status, stderr)
+        raise CheckCouldNotRun(stderr.strip() or f"git {' '.join(arguments)} failed") from cause
+
+
 def git(repo: Path, *arguments: str, input_text: str = "") -> str:
     result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
                             capture_output=True, text=True, errors="surrogateescape", check=False)
-    if result.returncode:
-        raise CheckCouldNotRun(result.stderr.strip() or f"git {' '.join(arguments)} failed")
+    _require_git_success(repo, arguments, result.returncode, result.stderr)
     return result.stdout
 
 
@@ -2811,6 +2817,9 @@ def macro_refusal(words: tuple[str, ...], names: frozenset[str],
         if word == "include":
             if following == ("!",):
                 return "an include! brings code the proof cannot read"
+            # A single dot selects a member. The tokenizer splits a range into separate dots.
+            if index >= 2 and words[index - 1] == "." and words[index - 2] != ".":
+                continue
             return "a use or path of include! brings code the proof cannot read"
         if word in {"macro", "macro_rules"}:
             return "a crate macro the proof cannot read"
@@ -3982,29 +3991,6 @@ def judge(finding: Finding, before: RevisionTree,
     return judge_changes(finding.changes, before, prove_item_moves(finding.changes, before), approved_documentation)
 
 
-def moved_files(changes: tuple[FileChange, ...], before: RevisionTree) -> frozenset[str]:
-    """The files of the change that a proven item move explains, when `judge` finds the change mechanical: each file
-    with a span of the move. A file with no span is not the move's, and any edit that judge refuses keeps them all out.
-    """
-    moves = prove_item_moves(changes, before)
-    if isinstance(moves, NoItemMoves) or isinstance(judge_changes(changes, before, moves), Review):
-        return frozenset()
-    return frozenset(change.path for change in changes
-                     if moves.spans(change.path, False) or moves.spans(change.path, True))
-
-
-def lint_removal_files(changes: tuple[FileChange, ...], before: RevisionTree) -> frozenset[str]:
-    """The files of the change whose whole edit is a proven lint name removal (`prove_lint_removals`), when `judge`
-    finds the whole change mechanical. A file that adds an allow or changes code is not one, and neither is a file
-    of a crate that `crate_emits_unread_code` finds."""
-    if isinstance(judge_changes(changes, before, prove_item_moves(changes, before)), Review):
-        return frozenset()
-    crates = {before.crate(change.path) for change in changes}
-    unread = {crate for crate in crates if crate_emits_unread_code(before, crate, changes)}
-    return frozenset(change.path for change in changes
-                     if before.crate(change.path) not in unread and stale_lint_removal(change, before))
-
-
 # The words that can put code the generator does not read into an allow's scope, and a text prefilter for them.
 UNREAD_CODE_WORDS = frozenset({"include", "macro", "macro_rules"})
 UNREAD_CODE_PATTERN = re.compile(r"\b(?:include|macro(?:_rules)?)\b")
@@ -4305,8 +4291,7 @@ def worktree_commit(repo: Path, source: WholeWorktree | TicketSourcePaths = _WHO
         def snapshot_git(*arguments: str) -> str:
             result = subprocess.run(["git", "-C", str(repo), *arguments], env=environment,
                                     capture_output=True, text=True, check=False)
-            if result.returncode:
-                raise CheckCouldNotRun(result.stderr.strip() or f"git {' '.join(arguments)} failed")
+            _require_git_success(repo, arguments, result.returncode, result.stderr)
             return result.stdout
 
         if isinstance(source, TicketSourcePaths):

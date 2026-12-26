@@ -62,9 +62,11 @@ rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_usage_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """,
         "review_links": """# range: 1..60
 page_refresh_seconds=15
@@ -88,6 +90,10 @@ accounts_quota_same_window_seconds=3600
 change_image_unclaimed_days=10
 # range: 0..
 accounts_page_seconds=30
+# range: 1..1440
+page_reader_minutes=5
+# range: 1..1440
+page_idle_build_minutes=15
 # range: 0..
 code_check_seconds=5
 # range: 0..
@@ -101,8 +107,6 @@ tailscale_timeout_seconds=10
 # whole: 0..65535
 server_port=0
 review_attachments_root=review-attachments
-# whole: 1..40000
-new_item.max_words_chars=40000
 # whole: 1..4
 new_item.max_images=4
 # whole: 1..5242880
@@ -125,6 +129,10 @@ new_item.max_page_url_chars=8192
 new_item.max_capture_bytes=1048576
 # whole: 1..1048576
 new_item.max_capture_document_bytes=1048576
+# whole: 240..4096
+new_item.max_capture_width=4096
+# whole: 200..2160
+new_item.max_capture_height=2160
 # whole: 1..8
 page_capture.max_active=8
 """,
@@ -146,7 +154,7 @@ status.accounts.age_limit_seconds=45
                           + f"roots.workspace={folder / 'worktrees'}\n"
                           + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
                           + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"),
-        "showrunners": "mac_token.account=\n",
+        "showrunners": "",
         "statusline": "",
         "user_zone": "zone=America/New_York\n",
     }

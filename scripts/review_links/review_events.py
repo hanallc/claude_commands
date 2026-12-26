@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import NotRequired, TypedDict, cast
+
+from scripts.lib.user_zone import user_zone
 
 
 @dataclass(frozen=True)
@@ -14,6 +16,7 @@ class ReviewLog:
     who: str
     words: str
     feedback_request_id: str = ''
+    explicit_fault: bool = field(default=False, compare=False, kw_only=True)
 
     def matches_feedback(self, request_id: str, text: str) -> bool:
         """Match by ID when the log has one."""
@@ -75,6 +78,7 @@ class StoredReviewLog(TypedDict):
     who: str
     words: str
     feedback_request_id: NotRequired[str]
+    explicit_fault: NotRequired[bool]
 
 
 def decode(text: str) -> tuple[ReviewLog, ...]:
@@ -90,7 +94,7 @@ def encode(events: tuple[ReviewLog, ...]) -> str:
 
 def from_rows(stored: list[StoredReviewLog]) -> tuple[ReviewLog, ...]:
     return tuple(ReviewLog(datetime.fromisoformat(row['time']), row['who'], row['words'],
-                           row.get('feedback_request_id', '')) for row in stored)
+                           row.get('feedback_request_id', ''), explicit_fault=row.get('explicit_fault', False)) for row in stored)
 
 
 def rows(events: tuple[ReviewLog, ...]) -> list[StoredReviewLog]:
@@ -99,8 +103,19 @@ def rows(events: tuple[ReviewLog, ...]) -> list[StoredReviewLog]:
         row: StoredReviewLog = {'time': event.time.isoformat(), 'who': event.who, 'words': event.words}
         if event.feedback_request_id:
             row['feedback_request_id'] = event.feedback_request_id
+        if event.explicit_fault:
+            row['explicit_fault'] = True
         stored.append(row)
     return stored
+
+
+def _reads_later(event: ReviewLog, last: ReviewLog) -> bool:
+    """Tell if a receipt reads a later answer. A receipt has the time of the newest answer that nate saw."""
+    if event.words != 'Marked read':
+        return False
+    # Older records have times with no zone.
+    time, before = (value if value.tzinfo is not None else value.replace(tzinfo=user_zone()) for value in (event.time, last.time))
+    return time > before
 
 
 def append(events: tuple[ReviewLog, ...], event: ReviewLog) -> tuple[ReviewLog, ...]:
@@ -109,6 +124,7 @@ def append(events: tuple[ReviewLog, ...], event: ReviewLog) -> tuple[ReviewLog, 
             return events
     elif events:
         last = events[-1]
-        if not last.feedback_request_id and (last.who, last.words) == (event.who, event.words):
+        if (not last.feedback_request_id and (last.who, last.words) == (event.who, event.words)
+                and not _reads_later(event, last)):
             return events
     return (*events, event)

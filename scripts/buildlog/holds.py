@@ -25,6 +25,7 @@ class CurrentHold:
     reason: str
     since: datetime
     words: hold_words.HoldWords | hold_words.WordsNotRecorded
+    waiting: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,8 @@ def read_current_holds() -> CurrentHolds:
     try:
         block = mac_test.read_claim_block(mac_test.state_paths())
         mac = MacHoldsNow(()) if isinstance(block, mac_test.NoMacBlock) else MacHoldsNow((
-            CurrentHold(block.since.isoformat(), mac_test.holder_name(block.holder), block.reason, block.since, block.words),
+            CurrentHold(block.since.isoformat(), mac_test.holder_name(block.holder), block.reason, block.since, block.words,
+                        mac_test.kept_run_wait(block) if isinstance(block, mac_test.PendingMacBlock) else ""),
         ))
     except (OSError, UnicodeError, mac_test.StateReadError) as error:
         mac = HoldStateUnreadable(str(error))
@@ -83,14 +85,17 @@ def now_lines(current: CurrentHolds) -> list[str]:
         lines.append(f"Now: Mac state unreadable: {current.mac.detail}")
     else:
         for hold in current.mac.in_force:
-            lines.append(f"Now: Mac blocked by {hold.holder} for {hold.reason} since {shown_time(hold.since)}")
-            lines.append(hold_words.words_line(hold.words))
+            waiting = f", {hold.waiting}" if hold.waiting else ""
+            lines.append(f"Now: Mac blocked by {hold.holder} for {hold.reason} since {shown_time(hold.since)}{waiting}")
+            if line := hold_words.saved_words(hold.words):
+                lines.append(line)
     if isinstance(current.natedev, HoldStateUnreadable):
         lines.append(f"Now: natedev state unreadable: {current.natedev.detail}")
     else:
         for hold in current.natedev.in_force:
             lines.append(f"Now: natedev held by {hold.holder} for {hold.reason} since {shown_time(hold.since)}")
-            lines.append(hold_words.words_line(hold.words))
+            if line := hold_words.saved_words(hold.words):
+                lines.append(line)
     return lines
 
 

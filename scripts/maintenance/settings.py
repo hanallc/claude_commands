@@ -11,7 +11,6 @@ from scripts.lib import conf
 class Part(str, Enum):
     NOTES = "notes"
     QUOTA = "quota"
-    PACER = "pacer"
     REFUSALS = "refusals"
     WATCHDOG = "watchdog"
     LOGINS = "logins"
@@ -30,12 +29,6 @@ class Schedule:
 @dataclass(frozen=True)
 class InvalidPartSchedule:
     reason: str
-
-
-@dataclass(frozen=True)
-class UsageIntervals:
-    claude_seconds: float
-    codex_seconds: float
 
 
 @dataclass(frozen=True)
@@ -72,18 +65,6 @@ def part_schedule(config: conf.ConfigRead, part: Part) -> Schedule | InvalidPart
 def part_cadence(part: Part) -> Schedule | InvalidPartSchedule:
     """Read one part's schedule and do not check the other settings."""
     return part_schedule(conf.read("agent_notes"), part)
-
-
-def usage_only_intervals() -> UsageIntervals:
-    """Read both Mac usage intervals from one configuration."""
-    config = conf.read("agent_notes")
-    key = "mac_usage.interval_seconds"
-    try:
-        claude_seconds = config.number(key)
-        key = "mac_usage.codex_interval_seconds"
-        return UsageIntervals(claude_seconds, config.number(key))
-    except conf.Unusable as error:
-        raise ValueError(f"{config.source}: {key} must be a finite positive number") from error
 
 
 def settings() -> Settings:

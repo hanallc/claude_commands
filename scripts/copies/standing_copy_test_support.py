@@ -165,10 +165,7 @@ command_timeout_seconds=600
 trusted_home_folders=rust worktrees
 trusted_home_prefix=.claude
 """)
-        _ = write_config_fixture(configuration / "lint.conf", f"""\
-folder_state_dir={home / '.local/state/folder-sweep'}
-sweep_max_tree_depth=3
-""")
+        _ = write_config_fixture(configuration / "lint.conf", "sweep_max_tree_depth=3\n")
         _ = write_config_fixture(configuration / "build_steps.conf", "names.integrate=integrate\n")
         _ = write_config_fixture(configuration / "build_targets.conf",
             "lanes.claude-aws.claude_commands=16\nlanes.natedev.hana.gpu_tests=2\n")
@@ -368,7 +365,7 @@ source_check_seconds=1
 
     def _detached_item_run(self, run: Path, *command: str) -> Path:
         path = Path(self.copy_environment["CONF_DIR"]) / "detached_runs.conf"
-        _ = write_config_fixture(path, "live_run_limit=4\n")
+        _ = write_config_fixture(path)
         with (mock.patch.dict(os.environ, {admission_client.ITEM_ENV: ""}),
               mock.patch.object(detached_runs, "caller_from_environment",
                                 return_value=detached_runs.DirectorCaller("fixture", staff.StaffId(self.owner_id))),

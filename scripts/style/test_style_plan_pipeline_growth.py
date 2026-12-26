@@ -9,11 +9,12 @@ import sqlite3
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from typing import cast, final
 from unittest import mock
 
 
-from scripts.style import rules, style_ledger
+from scripts.style import rules, style_ledger, style_next_adapter
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -234,15 +235,25 @@ class StylePlanTests(StylePlanFixture):
 
     def test_pipeline_growth_during_refill_rechecks_before_assignment(self) -> None:
         ledger, _, _ = self.waiting_proposal_pair()
-        assign = style_ledger.Ledger.ticket_assign
+        select = style_next_adapter.run_cargo_style
 
-        def widen_then_assign(current: style_ledger.Ledger, ticket: str, branch: str) -> None:
+        def widen_after_read(command: str, repo: Path, database: Path, unit: str,
+                             state: style_next_adapter.SelectionState) -> dict[str, object]:
+            reply = select(command, repo, database, unit, state)
+            self.assertEqual(reply["status"], "selected")
             add_saved_reservation_path(ledger, "1", self.sources[1], style_ledger.ReservationRole.WIDENED)
-            assign(current, ticket, branch)
+            return reply
 
         before = self.plan.read_bytes()
-        with mock.patch.object(style_ledger.Ledger, "ticket_assign", new=widen_then_assign):
+        with mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=widen_after_read):
             code, output, error = self.run_next()
+        self.assertEqual(code, 2, output)
+        self.assertIn("stale selection: the ledger revision changed after cargo style read it", error)
+        self.assertEqual(self.plan.read_bytes(), before)
+        self.assertEqual([ticket["id"] for ticket in ledger.ticket_open(ticket_owner_id("names"))], ["1"])
+        self.assertEqual([ticket["id"] for ticket in ledger.queued_tickets(ticket_owner_id("names"))], ["2"])
+
+        code, output, error = self.run_next()
         self.assertEqual((code, error), (5, ""), output)
         self.assertIn("overlap: " + self.sources[1], output)
         self.assertEqual(self.plan.read_bytes(), before)
@@ -268,10 +279,12 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((code, error), (5, ""))
         self.assertIn("overlap: " + self.sources[1], output)
         self.assertEqual(self.plan.read_bytes(), before)
-        with mock.patch.object(style_ledger.Ledger, "open_ticket_reservation", side_effect=style_ledger.LedgerError("unreadable")):
-            code, output, error = self.run_next()
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("DELETE FROM ticket_reservations WHERE ticket='1'")
+        code, output, error = self.run_next()
         self.assertEqual((code, error), (5, ""))
-        self.assertIn("unreadable", output)
+        self.assertIn("footprint unknown: ", output)
+        self.assertIn("1: missing saved reservation", output)
         self.assertEqual(self.plan.read_bytes(), before)
 
     def test_pipeline_growth_checkpoint_rechecks_actual_changes(self) -> None:
@@ -321,7 +334,8 @@ class StylePlanTests(StylePlanFixture):
         reading = style_ledger.DeclarationReading(tip, (
             style_ledger.FindingSite(finding, style_ledger.UnchangedSite(self.sources[1], 1,
                 style_ledger.FindingAnchor(tip, finding.path, finding.line))),))
-        with (mock.patch.object(style_ledger.Ledger, "_declaration_reading", return_value=reading),
+        # The reader keeps a finding of an open ticket in its file. Supply the move to test the ledger write.
+        with (mock.patch.object(style_ledger.Ledger, "_proposal_declarations", return_value=reading),
               self.assertRaisesRegex(style_ledger.LedgerError, "overlap: " + self.sources[1])):
             _ = ledger.follow_declarations(origin.finding_ids, tip, lambda _: True)
         self.assertEqual(ledger.named_held(origin.finding_ids)[0], finding)

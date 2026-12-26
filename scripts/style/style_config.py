@@ -2,56 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
 from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
-from scripts.style import rules
+from scripts.style._rule_family import Family
 
 
 class StyleConfigError(ValueError):
     """The style configuration cannot supply the requested assignment or route."""
-
-
-class ReaderSource(StrEnum):
-    """The source of a style input."""
-
-    PYTHON = "python"
-    RUST = "rust"
-
-
-def _configured_source(key: str, override: str, *,
-                       default: ReaderSource | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> ReaderSource:
-    if source := os.environ.get(override):
-        return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").value(key, str, default=default))
-
-
-def refill_reader() -> ReaderSource:
-    """Read the source of tree inventories and name searches."""
-    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
-
-
-def require_rust_selection() -> None:
-    """Require the Rust selector for refill and queue."""
-    if _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE") is ReaderSource.PYTHON:
-        raise StyleConfigError("selection=python is no longer supported. Set selection=rust in style_reader.conf.")
-
-
-def refill_membership() -> ReaderSource:
-    """Read the source of the listed sites that the refill stores for each candidate rule."""
-    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
-
-
-def finding_source() -> ReaderSource:
-    """Read the source of the held and proposal finding proofs."""
-    return _configured_source("finding", "STYLE_TEST_FINDING_SOURCE", default=ReaderSource.PYTHON)
 
 
 def reader_protocol() -> int:
@@ -67,7 +30,7 @@ def reader_minimum_version() -> str:
 @dataclass(frozen=True)
 class StyleUnitAssignment:
     unit: str
-    families: tuple[rules.Family, ...]
+    families: tuple[Family, ...]
     open_tickets: int = 1
 
 
@@ -92,7 +55,7 @@ class StyleRepositoryConfig:
     assignments: tuple[StyleUnitAssignment, ...]
     route: StyleShowrunnerRoute | ParentUnitRoute
 
-    def owner(self, family: rules.Family) -> StyleUnitAssignment:
+    def owner(self, family: Family) -> StyleUnitAssignment:
         """Return the assignment that owns the family."""
         return next(assignment for assignment in self.assignments if family in assignment.families)
 
@@ -128,8 +91,8 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
     assignments: list[StyleUnitAssignment] = []
     has_retired_rows = False
     units: set[str] = set()
-    owners: dict[rules.Family, str] = {}
-    families = cast(tuple[rules.Family, ...], get_args(rules.Family))
+    owners: dict[Family, str] = {}
+    families = cast(tuple[Family, ...], get_args(Family))
     for row in rows:
         if row == ["Unit", "Families", "Open tickets"] or all(re.fullmatch(r":?-+:?", cell) for cell in row):
             continue
@@ -146,7 +109,7 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer") from error
         if open_tickets < 1:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer")
-        owned: list[rules.Family] = []
+        owned: list[Family] = []
         for value in family_text.split(","):
             value = value.strip().strip("`")
             if value not in families:

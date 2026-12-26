@@ -72,14 +72,7 @@ _ = record_path.write_text(json.dumps(dict(
 # Simulate a supervisor that inherited the root from an older launcher.
 os.environ['PYTHONPATH'] = str(Path(__file__).parent)
 
-def deliver_result(path):
-    record = json.loads(path.read_text())
-    record['delivery'] = 'sent: private fixture'
-    path.write_text(json.dumps(record))
-    return 0
-
-with (mock.patch.object(detached_runs, '_finish_record'),
-      mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
+with mock.patch.object(detached_runs, '_send_result'):
     status = waiter_fixture.run_and_finish(record_path)
 record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
@@ -339,7 +332,7 @@ class PythonRootTests(unittest.TestCase):
             environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(shim.parents[2]), str(hook))),
                            "STARTUP_RECORDS": str(records), "XDG_CACHE_HOME": str(base / "cache")}
             output = self.run_shim(shim, [str(entry), "payload"], shim.parents[2], environment)
-            self.assertEqual(output, str(hook))
+            self.assertEqual(output.split(os.pathsep), [str(shim.with_name("python_startup")), str(hook)])
             self.assertEqual([json.loads(line) for line in records.read_text().splitlines()],
                              [[str(entry), "payload"], ["-c"]])
 
@@ -395,6 +388,29 @@ class PythonRootTests(unittest.TestCase):
                     self.assertEqual(result.stderr, "")
                     self.assertEqual(json.loads(result.stdout), [str(child / "scripts")])
 
+    def test_marked_startup_stops_before_writing_if_the_proof_import_fails(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shim = self.checkout(base / "selected", "selected")
+        proof = shim.parent / "python_startup/runtime_test_proof.py"
+        source = proof.read_text()
+        _ = proof.write_text("raise RuntimeError('proof import failed')\n")
+        target = base / "message"
+        _ = target.write_text("original")
+        result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
+                                env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
+                                capture_output=True, text=True)
+        self.assertIn("proof import failed", result.stderr)
+        self.assertEqual(target.read_text(), "original")
+        self.assertNotEqual(result.returncode, 0)
+
+        _ = proof.write_text(source + "\ndel GATE_PARENT_SOURCE_FD\n")
+        result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
+                                env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
+                                capture_output=True, text=True)
+        self.assertIn("GATE_PARENT_SOURCE_FD", result.stderr)
+        self.assertEqual(target.read_text(), "original")
+        self.assertNotEqual(result.returncode, 0)
+
     def test_failed_startup_hook_is_not_retained(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -402,15 +418,29 @@ class PythonRootTests(unittest.TestCase):
             hook = base / "hook"
             hook.mkdir()
             _ = (hook / "sitecustomize.py").write_text("raise RuntimeError('failed startup hook')\n")
-            environment = {**os.environ, "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
-            result = subprocess.run(
-                [str(shim), "-c", "import sys; print(len(sys.modules['_devtools_checkout'].__dict__.get('startup_hooks', [])))"],
-                cwd=base, env=environment, capture_output=True, text=True,
-                timeout=TEST_HANG_GUARD_SECS,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("RuntimeError: failed startup hook", result.stderr)
-            self.assertEqual(result.stdout.strip(), "0")
+            environment = {"PATH": os.environ["PATH"], "HOME": str(base), "CLAUDE_PYTHON": sys.executable,
+                           "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
+            inherited = {**os.environ, "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
+            for child in (environment, inherited):
+                with self.subTest(marked=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")):
+                    result = subprocess.run(
+                        [str(shim), "-c", "import sys; print(len(sys.modules['_devtools_checkout'].__dict__.get('startup_hooks', [])))"],
+                        cwd=base, env=child, capture_output=True, text=True,
+                        timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RuntimeError: failed startup hook", result.stderr)
+                    self.assertEqual(result.stdout.strip(), "0")
+
+            startup = shim.parent / "python_startup/sitecustomize.py"
+            with startup.open("a") as source:
+                _ = source.write("\ndef start_process(arguments):\n    raise RuntimeError('checkout failed')\n")
+            result = subprocess.run([str(shim), "--isolated", "-c", "open('executed', 'w').close()"],
+                                    cwd=base, env=environment, capture_output=True, text=True,
+                                    timeout=TEST_HANG_GUARD_SECS)
+            self.assertIn("checkout failed", result.stderr)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((base / "executed").exists())
 
     def test_copy_imports_stay_in_the_copy(self) -> None:
         repository = Path(__file__).resolve().parents[2]

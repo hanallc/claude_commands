@@ -17,19 +17,19 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
-from typing import Literal, Self, cast, override
-from unittest.mock import MagicMock, Mock, patch
+from typing import Self, cast, override
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_map, worker_names
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusal_watch, role_map, worker_names
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, limit_stops, peer_reach
+from scripts.lib import atomic_file, conf, limit_stops
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -50,7 +50,6 @@ def set_fixture_test_route(home: Path, *, claude: str, codex: str = "codex2") ->
 
 def setUpModule() -> None:
     install_signal_pid_guard()
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
 
 
 class RoleMapReadTime(datetime):
@@ -121,7 +120,6 @@ class RoleMapTests(unittest.TestCase):
         saved = path.read_bytes()
         cases = (
             ("claude2", "codex3", "the live units group uses this account"),
-            ("claude3", "codex1", "the live workers group uses this account"),
             ("claude4", "codex3", "a live member pin uses this account"),
         )
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
@@ -136,6 +134,13 @@ class RoleMapTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(reason, error)
                 self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(role_map.read_role_map().workers, "codex1")
+            for codex in ("codex1", "codex3"):  # The Codex test account can be the live workers account.
+                for action in ("preview", "submit"):
+                    code, _, error = self.cli("test-accounts", action, "claude3", codex)
+                    self.assertEqual((code, error), (0, ""))
+                routes = role_map.read_role_map()
+                self.assertEqual((routes.workers, routes.test), ("codex1", role_map.TestAccounts("claude3", codex)))
             selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
             now = datetime.now(timezone.utc)
             for group, label in selections:
@@ -275,40 +280,6 @@ class RoleMapTests(unittest.TestCase):
                 _ = send_role_map_command(("next", "remove", "units", "3"))
         stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 19.0,
                                      "accounts next on natedev")
-
-    def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
-        communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
-        descriptors: list[int] = []
-        cleanup: list[str] = []
-
-        def kill() -> None:
-            cleanup.append("kill")
-
-        def reap() -> int:
-            with self.assertRaises(BlockingIOError):
-                _ = os.read(descriptors[0], 1)
-            cleanup.append("reap")
-            return -9
-
-        process = MagicMock(communicate=communicate, kill=kill, wait=reap)
-        cast(Mock, process.__enter__).return_value = process
-
-        def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
-            self.assertEqual(list(command[:9]), ["ssh", *peer_reach.ssh_options(), "-T", "-S", "none", "mac"])
-            descriptors.append(stdin)
-            os.set_blocking(stdin, False)
-            return process
-
-        with patch.object(subprocess, "Popen", side_effect=launch), patch.object(limit_stops, "record") as stop:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
-                    lease=role_map.RequestChannelLease(3))
-        stop.assert_not_called()  # The caller's lease ended the command, not the role map limit.
-        communicate.assert_called_once_with(None, timeout=3)
-        self.assertEqual(cleanup, ["kill", "reap"])
-        with self.assertRaises(OSError):
-            _ = os.fstat(descriptors[0])
 
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})
@@ -700,7 +671,9 @@ class RoleMapTests(unittest.TestCase):
               patch.object(refusal_watch, "datetime", RoleMapReadTime),
               patch.object(accounts, "account_identity", side_effect=identity),
               patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")),
-              patch.object(refusal_watch, "_notify_blocked_head", return_value=False),
+              patch.object(refusal_watch, "notify_blocked_next_move", return_value=False),
+              patch.object(move_faults, "receiver", return_value=""),
+              patch.object(move_faults, "send", return_value=False),
               patch.object(accounts, "prepared_account", side_effect=AssertionError("blocked target was prepared"))):
             with patch.object(Path, "mkdir", new=stop_after_selection):
                 with self.assertRaises(Killed):
@@ -845,7 +818,7 @@ class RoleMapTests(unittest.TestCase):
                 unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin},
             })
 
-            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_member=True)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
             self.assertEqual(member_account.resume_account("claude", unit), claude)
 
@@ -853,9 +826,9 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(member_account.resume_account("claude", unit), claude)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
 
-            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_pin=True)
+            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_member=True)
             with self.assertRaisesRegex(ValueError, "the codex test account is codex9"):
-                _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
+                _ = moves.pin_member(worker_id, "workers", "codex1", test_member=True)
             self.assertEqual(member_account.resume_account("codex", worker), codex)
             self.assertEqual(member_account.resume_account("claude", worker), claude)
             document = cast(dict[str, object], json.loads(groups.read_text()))
@@ -909,29 +882,6 @@ class RoleMapTests(unittest.TestCase):
             selected = member_account.resume_account("claude", row)
         self.assertEqual(selected, accounts.NamedAccount("claude2", self.home / ".claude2"))
         self.assertEqual([call.args[0] for call in send.call_args_list], [("role-map-read",)])
-
-    def test_document_job_resume_uses_the_test_route(self) -> None:
-        prefix = f"i1716-{uuid4().hex}-1"
-        unit = staff.StaffId(f"{prefix}-unit")
-        design_id = str(uuid4())
-        self.seed(self.home, groups={"units": "claude3"}, workers="codex3")
-        groups = checked_groups_file(self.home / ".local/state/accounts/groups.json")
-        _ = groups.write_text('{"test":{"claude":"claude9","codex":"codex9"}}')
-        for label in ("claude9", "codex9"):
-            _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
-        cases: tuple[tuple[Literal["designer", "reviewer"], Literal["claude", "codex"], accounts.AccountSelection], ...] = (
-            ("designer", "claude", accounts.NamedAccount("claude9", self.home / ".claude9")),
-            ("reviewer", "codex", accounts.CodexWorkersAccount("codex9", self.home / ".codex9")),
-        )
-        for document_role, family, expected in cases:
-            with (self.subTest(document_role=document_role, family=family),
-                  patch.object(role_map, "is_role_map_host", return_value=True)):
-                name = f"{prefix}-{document_role}"
-                row = staff.StaffRow(staff.StaffId(name), "test_worker", name, staff.ReportsTo(unit),
-                                     current_session=staff.StaffId(f"{name}-native"),
-                                     home=staff.SessionHome(self.home / f".{family}3"),
-                                     design_claim=staff.DesignWorkerClaim(design_id, document_role))
-                self.assertEqual(member_account.resume_account(family, row), expected)
 
     def test_unreadable_login_home_keeps_reads_and_writes_in_the_process_home(self) -> None:
         self.seed(self.home, groups={"units": "claude3"}, workers="codex3")

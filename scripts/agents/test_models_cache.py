@@ -5,7 +5,6 @@ from scripts.lib.test_hang_guard import LauncherHangGuard
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +13,7 @@ from typing import final, override
 from unittest.mock import Mock, patch
 
 from scripts.lib.codex_models_cache import ModelsCacheUnreadable, read_models_cache
+from scripts.lib.registry_rows import parse_registry
 from scripts.lib.test_models_registry import write_registry
 
 
@@ -83,23 +83,39 @@ class ModelsCacheTests(unittest.TestCase):
         _ = self.cache.write_text(COMPLETE)
         configuration = self.root / "config.toml"
         _ = configuration.write_text('model = "gpt-6.1-sol"\n')
-        real_jq = shutil.which("jq")
-        self.assertIsNotNone(real_jq)
-        bin_directory = self.root / "bin"
-        bin_directory.mkdir()
-        jq = bin_directory / "jq"
-        _ = jq.write_text(
-            "#!/usr/bin/env python3\nimport os, sys\nfrom pathlib import Path\n" +
-            f"_ = Path({str(self.cache)!r}).write_text('{{broken')\n" +
-            f"os.execv({real_jq!r}, [{real_jq!r}, *sys.argv[1:]])\n")
-        jq.chmod(0o755)
-        environment = {**self.environment(), "PATH": str(bin_directory) + os.pathsep + os.environ["PATH"],
+        hook = self.root / "hook"
+        hook.mkdir()
+        _ = (hook / "sitecustomize.py").write_text("""import os
+import sys
+from pathlib import Path
+
+cache = os.environ["CODEX_MODELS_CACHE_FILE"]
+opened = False
+changed = False
+
+def break_cache(event, args):
+    global opened, changed
+    if changed or event != "open" or not isinstance(args[0], (str, bytes)):
+        return
+    if os.fsdecode(args[0]) == cache:
+        opened = True
+    elif opened:
+        changed = True
+        Path(cache).write_text("{broken")
+
+sys.addaudithook(break_cache)
+""")
+        pythonpath = os.environ.get("PYTHONPATH", "")
+        environment = {**self.environment(), "PYTHONPATH": str(hook) + (os.pathsep + pythonpath if pythonpath else ""),
                        "CODEX_CONFIG_FILE": str(configuration),
                        "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "last-success")}
         result = subprocess.run(["bash", str(ROOT / "scripts/agents/sync_codex_catalog.sh")],
                                 env=environment, text=True, capture_output=True, check=False, timeout=LauncherHangGuard(self.id()).remaining())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.cache.read_text(), "{broken")
+        # COMPLETE omits efforts, so the sync must retain the last known effort.
+        registry = parse_registry((self.root / "models.conf").read_text())
+        self.assertEqual(registry["codex.agents"]["gpt-6.1-sol"], "high")
 
     def environment(self) -> dict[str, str]:
         registry = write_registry(self.root / "models.conf", {

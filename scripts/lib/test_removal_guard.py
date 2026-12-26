@@ -6,24 +6,32 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
-from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
-from typing import cast, override
+from typing import override
 from unittest import mock
 
-from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, removal_guard, scratch, session_move
+from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, finished_output, removal_guard, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import eligibility, offload
 from scripts.production import staff
+
+
+class SurveyTests(unittest.TestCase):
+    def test_a_hard_linked_file_counts_one_time(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="survey-") as name:
+            folder = Path(name).resolve() / "output"
+            folder.mkdir()
+            _ = (folder / "built").write_bytes(b"x" * 100_000)
+            size = removal_guard.survey(folder).size
+            os.link(folder / "built", folder / "linked")
+            self.assertEqual(removal_guard.survey(folder).size, size)
 
 
 class RemovalGuardTests(unittest.TestCase):
@@ -287,6 +295,108 @@ class RemovalGuardTests(unittest.TestCase):
                 removal_guard.remove(checked)
         self.assertEqual(git.read_text(), "keep Git metadata")
 
+    def configure_archive(self, name: str) -> Path:
+        archive = self.root / name
+        with self.config.open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={archive}\n")
+        (archive / "x/1").mkdir(parents=True)
+        return archive
+
+    def test_archive_refuses_even_an_approved_repository_and_unit(self) -> None:
+        archive = self.configure_archive("archive")
+        self.names = removal_guard.KnownNames(frozenset({"archive"}), frozenset({"x"}))
+        for path in (archive, archive / "x", archive / "x/1", self.root / "Archive/x/1"):
+            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assertFalse(build_folders.may_remove_build_path(archive / "x"))
+        with self.assertRaises(build_folders.RemovalTreeChanged):
+            with build_folders.authorized_removal_parent(archive / "x"):
+                self.fail("the archive has a removal parent")
+
+    def test_copy_inventories_skip_the_configured_archive(self) -> None:
+        archive = self.configure_archive("saved")
+        self.assertTrue(build_folders.excluded_build_root_child(archive.name))
+        self.assertFalse(build_folders.excluded_build_root_child("sample"))
+        self.assertEqual(list(build_folders.copy_unit_folders(self.root)), [self.target.parent])
+        self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                         {self.target})
+        names = frozenset({"sample", "saved"})
+        self.assertEqual(names - build_folders.BUILD_ROOT_EXCEPTIONS, {"sample"})
+        self.assertEqual(names - removal_guard.PROTECTED_TOP, {"sample"})
+
+    def test_a_folder_that_goes_away_during_the_scan_counts_as_absent(self) -> None:
+        """List 2901: a test run removed its folder after the root was listed, and the error ended the sweep."""
+        gone = self.root / "test-run"
+        gone.mkdir()
+        found: set[Path] = set()
+        for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP):
+            found.add(path)
+            gone.rmdir()
+        self.assertEqual(found, {self.target})
+
+    def test_named_copy_release_skips_the_archive(self) -> None:
+        from scripts.copies import copies
+
+        archive = self.configure_archive("saved")
+        source = self.checkout_with_origin(self.home / archive.name, archive.name)
+        self.assertEqual(build_folders.repo_word(source), archive.name)
+        with mock.patch.object(build_folders, "unit_folder", side_effect=AssertionError("entered the archive")):
+            self.assertEqual(copies.unit_copy_folders("x", source), [])
+
+    def test_copy_release_skips_links_to_the_archive(self) -> None:
+        from scripts.copies import copies
+
+        archive = self.configure_archive("saved")
+        source = self.checkout_with_origin(self.home / "alias", "alias")
+        (self.root / "alias").symlink_to(archive, target_is_directory=True)
+        (self.root / "sample/x").symlink_to(archive / "x", target_is_directory=True)
+        self.assertEqual(copies.unit_copy_folders("x", source), [])
+        self.assertEqual(copies.unit_copy_folders("x", None), [])
+        self.assertEqual(copies.unit_copy_folders("unit", None), [self.target.parent])
+
+    def test_many_repositories_need_one_archive_read_per_scan(self) -> None:
+        from scripts.lib import folder_publication
+        from scripts.lint import sweep
+        from scripts.worktree import worktrees
+
+        build = self.home / "build"
+        names = {f"repo{i}" for i in range(32)}
+        for name in names | {"saved"}:
+            (build / name / "main").mkdir(parents=True)
+            (build / name / "x").mkdir()
+        with self.config.open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={build / 'saved'}\n")
+        with mock.patch.object(folder_publication, "archive_root", wraps=folder_publication.archive_root) as read:
+            outputs = sweep.mac_build_outputs(self.home / "mirror")
+            self.assertEqual({output.repository for output in outputs}, names)
+            read.assert_called_once_with()
+            read.reset_mock()
+            with (mock.patch.object(build_folders, "build_root", return_value=build),
+                  mock.patch.object(worktrees, "report_retained_folder") as report):
+                worktrees.retire("x")
+                self.assertEqual(report.call_count, len(names))
+            read.assert_called_once_with()
+
+    def test_form_scan_reads_the_archive_once_and_refreshes_it_next_time(self) -> None:
+        from scripts.lib import folder_publication
+
+        archive = self.configure_archive("saved")
+        with mock.patch.object(folder_publication, "archive_root", wraps=folder_publication.archive_root) as read:
+            self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                             {self.target})
+            read.assert_called_once_with()
+        _ = self.config.write_text(self.config.read_text().replace(str(archive), str(self.root / "sample")))
+        self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                         {archive / "x/1"})
+
+    def test_finished_output_skips_the_archive_in_a_repository_sweep(self) -> None:
+        archive = self.configure_archive("archive")
+        source = self.checkout_with_origin(self.home / archive.name, archive.name)
+        with self.config.open("a") as settings:
+            _ = settings.write(f"main_checkout.{archive.name}={source}\n")
+        scope = finished_output.RepositorySweep(source)
+        self.assertEqual(scope.word, archive.name)
+        self.assertEqual(list(finished_output.scoped_build_units(self.root, scope)), [])
+
     def test_session_root_stays(self) -> None:
         path = self.root / "session"
         path.mkdir()
@@ -431,38 +541,39 @@ class RemovalGuardTests(unittest.TestCase):
                 _ = guard.match_planned_path(root)
             self.assertIs(refused.exception.reason, removal_guard.RefusalReason.PROTECTED_PATH)
 
-    def test_planned_linux_mirror_checks_the_repository_key_and_slot(self) -> None:
-        with self.config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("# whole: 1..64\nnames.repository_key_length=12\n")
-            _ = settings.write("repo_word.claude_commands=claude\n")
+    def assert_planned_refused(self, guard: removal_guard.RemovalGuard, *paths: Path) -> None:
+        for path in paths:
+            with self.subTest(path=path):
+                with self.assertRaises(removal_guard.Refused) as refused:
+                    _ = guard.match_planned_path(path)
+                self.assertIs(refused.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_planned_path_below_the_linux_mirror_root_is_refused(self) -> None:
         guard = self.guard()
-        repo = eligibility.KnownRepository(".claude", "https://example.invalid/tools/claude_commands")
-        target = SshTarget("mac-linux", "linux", self.fixture / "mac-linux.conf")
-        with mock.patch.object(eligibility, "configured_ssh_target", return_value=target):
-            mirror = self.home / offload.remote_mirror(repo, target="mac-linux", slot=2)
-        root = self.home / offload.linux_mirror_root()
-        self.assertEqual(mirror.parent.parent, root)
-        self.assertRegex(mirror.parent.name, r"^claude_commands-[a-f0-9]{12}$")
+        root = self.home / ".local/state/build-target/mirror"
+        mirror = root / "claude_commands-0123456789ab" / "mac-linux-s2"
+        paths = (mirror, mirror.parent, root / "unknown-0123456789ab" / mirror.name,
+                 root / "claude_commands-01234567" / mirror.name, mirror.with_name("mac-linux-s0"), root)
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assert_planned_refused(guard, *paths)
+            self.assertFalse(root.exists())
+            mirror.mkdir(parents=True)
+            self.assert_planned_refused(guard, *paths)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_planned_path_below_the_linux_mirror_root_inside_build_is_refused(self) -> None:
+        build = self.home / ".local/state"
+        build.mkdir(parents=True)
+        _ = self.config.write_text("removal.path_templates=" + " ".join(
+            str(build.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
+        names = removal_guard.KnownNames(frozenset(("build-target",)), frozenset(("mirror", "unit")))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), build), build_top=build, names=names)
+        root = build / "build-target/mirror"
         with (mock.patch.object(sys, "platform", "linux"),
               mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            self.assertFalse(root.exists())
-            root.mkdir(parents=True)
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            self.assertFalse(mirror.parent.exists())
-            mirror.mkdir(parents=True)
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            for path, reason in (
-                (root / "unknown-0123456789ab" / mirror.name, removal_guard.RefusalReason.UNAPPROVED_REPO),
-                (root / "claude_commands-01234567" / mirror.name, removal_guard.RefusalReason.UNMATCHED_FORM),
-                (mirror.with_name("mac-linux-s0"), removal_guard.RefusalReason.UNMATCHED_FORM),
-                (root, removal_guard.RefusalReason.PROTECTED_PATH),
-            ):
-                with self.subTest(path=path):
-                    with self.assertRaises(removal_guard.Refused) as refused:
-                        _ = guard.match_planned_path(path)
-                    self.assertIs(refused.exception.reason, reason)
-        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            self.assertIs(guard.matching_form(("build-target", "mirror", "short")), removal_guard.Form.SHORT)
+            self.assert_planned_refused(guard, root, root / "short", root / "sample-0123456789ab/mac-linux-s2")
+            self.assertIs(guard.match_planned_path(build / "build-target/unit/short"), removal_guard.Form.SHORT)
 
     def test_outside_path_below_a_file_is_outside_root(self) -> None:
         outside = self.fixture / "file"
@@ -519,7 +630,8 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertTrue(self.target.is_dir())
 
     def test_cleanup_removal_refuses_new_or_replaced_entries(self) -> None:
-        for change, name in (("new file", "new"), ("replacement", "approved"), ("bare Git", "HEAD")):
+        for change, name in (("new file", "new"), ("replacement", "approved"), ("bare Git", "HEAD"),
+                             ("same size and mtime", "approved")):
             with self.subTest(change=change):
                 candidate = self.home / change
                 folder = candidate / "nested"
@@ -539,6 +651,10 @@ class RemovalGuardTests(unittest.TestCase):
                             replacement = self.home / "replacement-payload"
                             _ = replacement.write_text("keep the new entry")
                             _ = replacement.replace(original)
+                        elif change == "same size and mtime":
+                            info = original.stat()
+                            _ = original.write_text("new output")
+                            os.utime(original, ns=(info.st_atime_ns, info.st_mtime_ns))
                         else:
                             _ = changed.write_text("keep the new entry")
                             if change == "bare Git":
@@ -554,6 +670,9 @@ class RemovalGuardTests(unittest.TestCase):
                     with (mock.patch.object(os, "listdir", side_effect=change_before_listing),
                           self.assertRaisesRegex(removal_guard.ChangedEntry, reason)):
                         removal_guard.remove_cleanup(checked, approval)
+                if change == "same size and mtime":
+                    self.assertEqual(original.read_text(), "new output")
+                    continue
                 self.assertEqual(changed.read_text(), "keep the new entry")
                 if change != "replacement":
                     self.assertEqual(original.read_text(), "old output")
@@ -614,222 +733,23 @@ class RemovalGuardTests(unittest.TestCase):
                 removal_guard.remove_cleanup(checked, approval)
         self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
 
-    def test_source_stamps_without_a_copy_cannot_authorize_nested_git_removal(self) -> None:
-        candidate = self.home / "old"
-        nested = candidate / "nested/.git"
-        nested.mkdir(parents=True)
-        head = nested / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-        with guard.check(candidate) as checked:
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            source_only = cast(Callable[[Path, dict[Path, cleanup_old_folders.CleanupEntry]],
-                                        removal_guard.ProvedCopyCleanup], removal_guard.ProvedCopyCleanup)
-            with self.assertRaises((TypeError, removal_guard.ChangedEntry)):
-                removal_guard.remove_proved_copy(checked, source_only(candidate, entries), checked.published_copy_path,
-                                                 before_delete=lambda: None, after_copy_check=lambda: None)
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_proved_copy_removes_only_git_files_with_the_checked_identity(self) -> None:
-        candidate = self.home / "old"
-        candidate.mkdir()
-        marker = candidate / ".git"
-        text = "gitdir: missing\n"
-        _ = marker.write_text(text)
-        stale = removal_guard.CheckedGitFile.from_stat(marker, marker.stat())
-        os.utime(marker, ns=(stale.modified_ns, stale.modified_ns - 1_000_000_000))
-        current = removal_guard.CheckedGitFile.from_stat(marker, marker.stat())
-        self.assertNotEqual(stale, current)
-        destination = self.root / "claude/resources/shm-moved" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            plain = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN)
-            copy = removal_guard.CopyDestination(destination, copied)
-            unnamed = removal_guard.ProvedCopyCleanup(checked, source, copy, entries)
-            outdated = removal_guard.ProvedCopyCleanup(checked, source, copy, entries,
-                                                      checked_git_files=frozenset((stale,)))
-            named = removal_guard.ProvedCopyCleanup(checked, source, copy, entries,
-                                                   checked_git_files=frozenset((current,)))
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "holds Git work"):
-                removal_guard.remove_cleanup(checked, plain)
-            self.assertEqual(marker.read_text(), text)
-            for proof in (unnamed, outdated):
-                with self.assertRaisesRegex(removal_guard.ChangedEntry, "holds Git work"):
-                    removal_guard.remove_proved_copy(checked, proof, destination,
-                                                     before_delete=lambda: None, after_copy_check=lambda: None)
-                self.assertEqual(marker.read_text(), text)
-            removal_guard.remove_proved_copy(checked, named, destination,
-                                             before_delete=lambda: None, after_copy_check=lambda: None)
-        self.assertFalse(candidate.exists())
-        self.assertEqual((destination / marker.name).read_text(), text)
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_a_proved_staging_copy_cannot_authorize_removal(self) -> None:
-        candidate = self.home / "old"
-        nested = candidate / "nested/.git"
-        nested.mkdir(parents=True)
-        head = nested / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        destination = self.root / "claude/resources/shm-moved/.gate-move-fixture" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            with mock.patch.object(type(checked), "published_copy_path", new_callable=mock.PropertyMock,
-                                   return_value=destination):
-                proof = removal_guard.ProvedCopyCleanup(
-                    checked, source, removal_guard.CopyDestination(destination, copied), entries)
-            approved_target = destination.parent.parent / candidate.name
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "final target path"):
-                removal_guard.remove_proved_copy(checked, proof, approved_target,
-                                                 before_delete=lambda: None, after_copy_check=lambda: None)
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_copied_cleanup_refuses_an_extra_target(self) -> None:
-        candidate = self.home / "old"
-        nested = candidate / "nested/.git"
-        nested.mkdir(parents=True)
-        head = nested / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        destination = self.root / "claude/resources/shm-moved" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        extra = self.home / "extra"
-        extra.mkdir()
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate, extra)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied, guard.check(extra) as checked_extra):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            extra_entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked_extra, extra_entries)
-            proof = removal_guard.ProvedCopyCleanup(
-                checked, source, removal_guard.CopyDestination(destination, copied), entries)
-            extra_approval = removal_guard.ApprovedCleanup(extra_entries, removal_guard.CleanupRemoval.PLAIN)
-            target = removal_guard.CleanupTarget(checked_extra, extra_approval)
-            remove_with_extra = cast(Callable[..., None], removal_guard.remove_proved_copy)
-            with self.assertRaises(TypeError):
-                remove_with_extra(checked, proof, destination, target,
-                                  before_delete=lambda: None, after_copy_check=lambda: None)
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "approved move target"):
-                removal_guard.remove_cleanup(checked, cast(removal_guard.ApprovedCleanup, cast(object, proof)), target)
-            proof_target = removal_guard.CleanupTarget(checked, cast(removal_guard.ApprovedCleanup, cast(object, proof)))
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "approved move target"):
-                removal_guard.remove_cleanup(checked_extra, extra_approval, proof_target)
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-        self.assertTrue(extra.is_dir())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_proved_copy_requires_a_final_check_of_the_published_destination(self) -> None:
-        candidate = self.home / "old"
-        nested = candidate / "nested/.git"
-        nested.mkdir(parents=True)
-        head = nested / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        destination = self.root / "claude/resources/shm-moved" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            proof = removal_guard.ProvedCopyCleanup(
-                checked, source, removal_guard.CopyDestination(destination, copied), entries)
-            saved = destination.rename(destination.with_name("saved"))
-            _ = shutil.copytree(saved, destination)
-            with self.assertRaisesRegex(ValueError, "parent changed during the move"):
-                removal_guard.remove_proved_copy(checked, proof, destination,
-                                                 before_delete=lambda: None, after_copy_check=lambda: None)
-            self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-            with session_move.open_directory(destination) as replacement:
-                current = removal_guard.ProvedCopyCleanup(
-                    checked, source, removal_guard.CopyDestination(destination, replacement), entries)
-                removal_guard.remove_proved_copy(checked, current, destination,
-                                                 before_delete=lambda: None, after_copy_check=lambda: None)
-        self.assertFalse(candidate.exists())
-        self.assertEqual((destination / head.relative_to(candidate)).read_text(), "ref: refs/heads/main\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_proved_copy_keeps_the_source_when_the_destination_changes_during_the_final_scan(self) -> None:
-        candidate = self.home / "old"
-        head = candidate / "nested/.git/HEAD"
-        head.parent.mkdir(parents=True)
-        _ = head.write_text("ref: refs/heads/main\n")
-        destination = self.root / "claude/resources/shm-moved" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        copied_head = destination / head.relative_to(candidate)
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            proof = removal_guard.ProvedCopyCleanup(
-                checked, source, removal_guard.CopyDestination(destination, copied), entries)
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "the published copy changed during verification"):
-                removal_guard.remove_proved_copy(checked, proof, destination,
-                                                 before_delete=copied_head.unlink, after_copy_check=lambda: None)
-
-        self.assertFalse(copied_head.exists())
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy verifier")
-    def test_proved_copy_runs_after_copy_check_before_source_deletion(self) -> None:
-        candidate = self.home / "old"
-        candidate.mkdir()
-        payload = candidate / "payload"
-        _ = payload.write_text("original content\n")
-        destination = self.root / "claude/resources/shm-moved" / candidate.name
-        _ = shutil.copytree(candidate, destination)
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-        events: list[str] = []
-        check_destination = removal_guard.ProvedCopyCleanup.require_unchanged_destination
-
-        def record_copy_check(proof: removal_guard.ProvedCopyCleanup, approved_target: Path) -> None:
-            check_destination(proof, approved_target)
-            events.append("copy check")
-
-        def after_copy_check() -> None:
-            self.assertEqual(payload.read_text(), "original content\n")
-            events.append("after_copy_check")
-
-        with (guard.check(candidate) as checked, session_move.open_directory(candidate) as source,
-              session_move.open_directory(destination) as copied):
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            proof = removal_guard.ProvedCopyCleanup(
-                checked, source, removal_guard.CopyDestination(destination, copied), entries)
-            with mock.patch.object(removal_guard.ProvedCopyCleanup, "require_unchanged_destination", record_copy_check):
-                removal_guard.remove_proved_copy(checked, proof, destination,
-                                                 before_delete=lambda: events.append("before_delete"),
-                                                 after_copy_check=after_copy_check)
-
-        self.assertEqual(events, ["copy check", "before_delete", "copy check", "after_copy_check"])
-        self.assertFalse(candidate.exists())
+    def test_plain_cleanup_keeps_top_level_and_nested_git_data(self) -> None:
+        for marker, content in ((".git", "gitdir: ../repo\n"), ("nested/.git/HEAD", "ref: refs/heads/main\n")):
+            with self.subTest(marker=marker):
+                candidate = self.home / ("top" if marker == ".git" else "nested")
+                file = candidate / marker
+                file.parent.mkdir(parents=True)
+                _ = file.write_text(content)
+                bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
+                guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
+                                                               mount_reader=lambda: (Path("/"),))
+                with guard.check(candidate) as checked:
+                    entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
+                    _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
+                    approval = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN)
+                    with self.assertRaisesRegex(removal_guard.ChangedEntry, "holds Git work"):
+                        removal_guard.remove_cleanup(checked, approval)
+                self.assertEqual(file.read_text(), content)
 
     def test_each_form_checks_depth_and_number(self) -> None:
         cases = (
@@ -859,6 +779,80 @@ class RemovalGuardTests(unittest.TestCase):
         with guard.check(empty_repo) as checked:
             self.assertEqual(checked.form, removal_guard.Form.EMPTY_REPO)
 
+    def test_only_the_exact_verify_form_matches(self) -> None:
+        digits = "0123456789abcdef" * 4
+        name = f"w-{digits}"
+        guard = self.guard()
+        for repo in ("sample", "verify"):
+            path = self.root / repo / ".verify" / name
+            path.mkdir(parents=True)
+            with self.subTest(path=path), guard.check(path) as checked:
+                self.assertIs(checked.form, removal_guard.Form.VERIFY)
+        unmatched = removal_guard.RefusalReason.UNMATCHED_FORM
+        unapproved = removal_guard.RefusalReason.UNAPPROVED_REPO
+        cases = [
+            (("sample", ".verify"), unmatched), (("verify", ".verify"), unmatched),
+            *((("sample", ".verify", near), unmatched) for near in (
+                "x", "w-", f"w-{digits[1:]}", f"w-{digits}0", f"w-{digits.upper()}", f"W-{digits}", f"{name}.lock",
+                f"{name}.lease.json", f"{name}\n", digits)),
+            (("sample", ".verify", name, "debug"), unmatched), (("sample", ".Verify", name), unmatched),
+            (("sample", "verify", name), removal_guard.RefusalReason.UNAPPROVED_UNIT),
+            (("unknown", ".verify", name), unapproved), (("Verify", ".verify", name), unapproved),
+            (("session", ".verify", name), removal_guard.RefusalReason.OUTSIDE_ROOT),
+            *((("verify", *parts), unapproved) for parts in (
+                ("unit", "short"), ("unit", "42"), ("ci", "42"), ("unit",), (), ("main",), ("unit", name))),
+        ]
+        for parts, reason in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+        self.assertIs(guard.matching_form(("sample", "unit", name)), removal_guard.Form.SHORT)
+
+    def refused_forms(self, guard: removal_guard.RemovalGuard, cases: tuple[tuple[str, ...], ...],
+                      reason: removal_guard.RefusalReason) -> None:
+        for parts in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+
+    def test_the_dot_name_alone_is_refused_in_each_other_form(self) -> None:
+        names = removal_guard.KnownNames(frozenset(("sample", ".verify")), frozenset(("unit", ".verify")))
+        guard = replace(self.guard(), names=names)
+        self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            (".verify", "unit", "short"), (".verify", "unit"), (".verify", "main"), (".verify",),
+        ), removal_guard.RefusalReason.UNMATCHED_FORM)
+
+    def test_the_repository_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        self.assertIs(guard.matching_form(("verify", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("verify", "unit", "short"), ("verify", "unit", "42"), ("verify", "unit"), ("verify", "main"), ("verify",),
+        ), removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_the_unit_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        # Without the dot rule, only the list of unit names refuses the name.
+        with mock.patch.object(removal_guard, "NAME", removal_guard.PART_NAME):
+            self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+            self.refused_forms(guard, (
+                ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            ), removal_guard.RefusalReason.UNAPPROVED_UNIT)
+
+    def test_a_verify_output_needs_its_config_entry_and_has_no_parts(self) -> None:
+        path = self.root / "sample" / ".verify" / f"w-{'0' * 64}"
+        part = path / "debug" / "deps"
+        part.mkdir(parents=True)
+        with self.assertRaises(removal_guard.Refused) as result, self.guard().check_part(path, part):
+            self.fail("the guard approved the part")
+        self.assertIs(result.exception.reason, removal_guard.RefusalReason.UNMATCHED_FORM)
+        template = f" {self.root.joinpath(*removal_guard.Form.VERIFY.value)}"
+        text = self.config.read_text()
+        self.assertEqual(text.count(template), 1)
+        _ = self.config.write_text(text.replace(template, ""))
+        self.assert_refused(path, removal_guard.RefusalReason.UNMATCHED_FORM)
+
     def test_bad_mount_reader_refuses(self) -> None:
         def unreadable() -> tuple[Path, ...]:
             raise OSError("unreadable")
@@ -884,6 +878,8 @@ class RemovalGuardTests(unittest.TestCase):
         with (mock.patch.object(removal_guard, "read", return_value=self.guard()),
               redirect_stdout(console), redirect_stderr(errors)):
             self.assertEqual(removal_guard.remove_list(path, hashlib.sha256(data).hexdigest()), 0)
+            self.assertEqual(removal_guard.remove_list(
+                path, hashlib.sha256(data).hexdigest(), select=lambda entry: entry.path != self.target), 0)
         self.assertEqual(console.getvalue().splitlines(), [f"kept {str(self.target)!r}: the row is for review only"])
         self.assertEqual(errors.getvalue(), "")
         self.assertTrue(self.target.is_dir())

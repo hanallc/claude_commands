@@ -141,6 +141,21 @@ class CandidatesTests(unittest.TestCase):
             reader.assert_called_once()
         self.assertIn("Check the display sooner", ledger.read_text())
 
+    def test_record_gives_the_fixed_rules_and_the_review_in_one_refusal(self) -> None:
+        report = self.root / "2026-10-12" / "report.md"
+        report.parent.mkdir()
+        _ = report.write_text("# Check /tmp/proof.txt sooner\n**Target:** Display\n")
+        with mock.patch.object(review, "review_question",
+                               return_value=review.QuestionReviewFailed("", ("Name the check.",))) as reader:
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("Name the check.", errors)
+            _ = report.write_text("# Check the display sooner\n**Target:** Display\n")
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
+
     def test_record_repairs_an_interrupted_last_heading_before_queueing_it(self) -> None:
         report = self.root / "2026-10-12/report.md"
         report.parent.mkdir()
@@ -266,9 +281,9 @@ class CandidatesTests(unittest.TestCase):
                     code, out, err = self.run_main(["outcome", "sdlc/E2", state, *options])
                     self.assertEqual((code, err), (0, ""))
                     self.assertEqual(ledger.read_text(), f"{other}\n{head} — {words}\n")
-                    self.assertEqual(out, f"E2: {head} — {words}\n")
+                    self.assertEqual(out, f"{head} — {words}\n")
                     self.assertEqual(self.run_main(["outcome", "E2", state, *options]),
-                                     (0, f"E2 unchanged: {head} — {words}\n", ""))
+                                     (0, f"unchanged: {head} — {words}\n", ""))
             self.assertIn("Other", self.note.read_text())
             self.note.unlink()
             elsewhere = self.root / "elsewhere.md"
@@ -277,7 +292,7 @@ class CandidatesTests(unittest.TestCase):
             self.assertEqual((elsewhere.read_text(), self.note.exists()), (f"{head} — declined\n", False))
             _ = ledger.write_text(f"{other}\n{head} — declined\n")
             code, _, err = self.run_main(["outcome", "E2", "done"])
-            self.assertEqual((code, err.split(":")[0]), (1, "candidates"))
+            self.assertEqual((code, err), (1, f"candidates: This candidate is no longer open: {head} — declined\n"))
             self.assertEqual(ledger.read_text(), f"{other}\n{head} — declined\n")
             for arguments in (["outcome", "E2", "accepted"], ["outcome", "E2", "declined", "--applied", "x"],
                               ["outcome", "P2", "declined"], ["outcome", "E0", "declined"], ["outcome", "E2", "kept"]):
@@ -299,7 +314,7 @@ class CandidatesTests(unittest.TestCase):
             self.assertEqual(candidates.record_ledger_outcome("E1", "declined", "", ledger), (True, declined))
             self.assertEqual(ledger.read_text(), declined + "\n")
             self.assertEqual(list_records.load(keeper.id, identity), before)
-            self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"E1 unchanged: {declined}\n", ""))
+            self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"unchanged: {declined}\n", ""))
             after = list_records.load(keeper.id, identity)
             self.assertEqual((after.state, after.closing_words),
                              (list_records.ItemState.CLOSED, "The efficiency ledger records: declined."))

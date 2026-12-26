@@ -1,4 +1,4 @@
-"""Record AWS launch causes and notify once per region and type streak."""
+"""Record AWS launch causes and notify once per open cause."""
 from __future__ import annotations
 
 import fcntl
@@ -15,7 +15,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from scripts.alerts import active, switch
@@ -30,20 +30,25 @@ from scripts.lib.display_text import display_field
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import session_send_argv
-from scripts.production import duty_alert
+
+if TYPE_CHECKING:
+    from scripts.production import duty_alert
 
 ALERT = 70
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
 JOURNAL = "cloud-gate-launches.jsonl"
-CPU_JOURNAL = "cpu-gate-trial-launches.jsonl"
-PROBLEMS = "aws-launch-problems.json"
+CPU_JOURNAL = ledger.CPU_JOURNAL
+PROBLEMS = "aws-launch-causes.json"
+# Branches without this code still write this file. Read it only when PROBLEMS does not exist.
+OLD_PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
 # The journal anchor uses a fixed hash window in the saved format.
 ANCHOR_WINDOW_BYTES = 4096
 EMPTY_ANCHOR = hashlib.sha256().hexdigest()
 QUOTED_VALUE = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """, re.VERBOSE)
-INTERRUPTIONS = re.compile(r"^Spot interruption on \d+ attempts;\s*")
+REFUSAL_ECHO = re.compile(r"[a-z0-9-]+\.[a-z0-9-]+ in [a-z0-9-]+:\s*[\w.-]*")
+INTERRUPTIONS = re.compile(r"^(?:Spot interruption|AWS machine loss) on \d+ attempts?;\s*")
 
 
 NO_LIVE_SPOT_OFFER = 'No gate variant has a live Spot offer within the cap and available capacity'
@@ -57,7 +62,6 @@ class JournalPosition(TypedDict):
     offset: int
     size: NotRequired[int]
     anchor: NotRequired[str]
-    alert_through: NotRequired[float]
 
 
 class Mark(TypedDict):
@@ -75,18 +79,9 @@ class OpenCause(TypedDict):
     steps: list[str]
     sample: dict[str, object]
     rows: NotRequired[dict[str, int]]
-    legacy_through: NotRequired[float]
     unit: NotRequired[str]
     mark: NotRequired[Mark]
-    pending_notice: NotRequired[str]
-
-
-class LaunchStreak(TypedDict):
-    region: str
-    instance_type: str
-    error_code: str
-    since: float
-    delivery: str
+    delivery: NotRequired[str]
     pending_notice: NotRequired[str]
 
 
@@ -96,7 +91,6 @@ class WatchState(TypedDict):
     cleared: NotRequired[dict[str, float]]
     replay_after: NotRequired[float]
     cpu_journal: NotRequired[JournalPosition]
-    streaks: NotRequired[dict[str, LaunchStreak]]
 
 
 def state_directory() -> Path:
@@ -104,11 +98,18 @@ def state_directory() -> Path:
 
 
 def read_state(directory: Path) -> WatchState:
-    try:
-        encoded = (directory / PROBLEMS).read_bytes()
-    except FileNotFoundError:
-        return {"journal": {"device": 0, "inode": 0, "offset": 0, "size": 0, "anchor": EMPTY_ANCHOR}, "causes": {}}
-    return cast(WatchState, snapshot_codec.parse_snapshot_value(cast(object, json.loads(encoded)), WatchState))
+    """Read the state, or take it from the old file while no state file exists."""
+    for name in (PROBLEMS, OLD_PROBLEMS):
+        try:
+            saved = cast(object, json.loads((directory / name).read_bytes()))
+        except FileNotFoundError:
+            continue
+        state = cast(WatchState, snapshot_codec.parse_snapshot_value(saved, WatchState))
+        # The parser drops unknown fields, so a later save would remove what newer code wrote.
+        if name == PROBLEMS and state != saved:
+            raise ValueError(f"{name} has fields that this code does not know")
+        return state
+    return {"journal": {"device": 0, "inode": 0, "offset": 0, "size": 0, "anchor": EMPTY_ANCHOR}, "causes": {}}
 
 
 def save_state(directory: Path, state: WatchState) -> None:
@@ -170,7 +171,8 @@ def _text(fields: dict[str, object], key: str) -> str:
 AWS_LAUNCH_ERROR = re.compile(
     r'\bAn error occurred \(([A-Za-z0-9_.-]+)\) when calling the ([A-Z][A-Za-z0-9]*) operation\b')
 _LAUNCH_CODE_WORDS = KEY_REFUSED_CODES | ledger.GATE_ZONE_REFUSALS | run_cost.QUOTA_REFUSALS | ledger.SPOT_INTERRUPTION_CODES | {
-    'AccessDenied', 'AccessDeniedException', 'Client.UnauthorizedOperation', 'DryRunOperation', 'EndpointConnectionError', 'Forbidden',
+    'AccessDenied', 'AccessDeniedException', 'Blocked', 'Client.UnauthorizedOperation', 'DryRunOperation',
+    'EndpointConnectionError', 'Forbidden',
     'IdempotentParameterMismatch', 'InsufficientFreeAddressesInSubnet', 'InternalError', 'InternalFailure',
     'InvalidAMIID.NotFound', 'InvalidInstanceID.NotFound', 'InvalidInstanceType', 'InvalidInstanceType.NotFound',
     'InvalidParameter', 'InvalidParameterCombination', 'InvalidParameterValue', 'OptInRequired',
@@ -202,98 +204,120 @@ def capacity_fallback(reason: str) -> bool:
     return reason in (NO_LIVE_SPOT_OFFER, NO_REGIONAL_SPOT_CAPACITY, NO_CLOUD_CAPACITY_CHOICE)
 
 
-def _record_cause(state: WatchState, row: dict[str, object], replay: Counter[str] | None) -> None:
+def _cause_fields(row: dict[str, object]) -> tuple[str, str, str]:
+    reason = _text(row, "reason").removeprefix("TimeoutExpired: ")
+    if error := AWS_LAUNCH_ERROR.search(reason):
+        code, reason = admin_secrets.redact(error[1]), error[2]
+    else:
+        raw_code = _text(row, "error_code")
+        code = launch_error_code(reason) or (admin_secrets.redact(raw_code) if not reason or raw_code in _LAUNCH_CODE_WORDS else "")
+        reason = QUOTED_VALUE.sub("<word>", admin_secrets.redact(reason))
+    stable = re.sub(r"\b[0-9]+\b", "<count>", INTERRUPTIONS.sub("", reason))
+    return hashlib.sha256(json.dumps((code, stable)).encode()).hexdigest(), code, reason
+
+
+def _upgrade(state: WatchState) -> None:
+    old = state["causes"].values()
+    state["causes"] = {}
+    state["replay_after"] = time.time()
+    for cause in old:
+        key, code, reason = _cause_fields(cause["sample"])
+        if key in state["causes"]:
+            first = state["causes"][key]
+            first["count"] += cause["count"]
+            first["first_at"] = min(first["first_at"], cause["first_at"])
+            first["last_at"] = max(first["last_at"], cause["last_at"])
+            first["steps"] = list(dict.fromkeys(first["steps"] + cause["steps"]))
+            if "mark" in cause:
+                _ = first.setdefault("mark", cause["mark"])
+        else:
+            _ = cause.pop("pending_notice", None)
+            cause.update(error_code=code, reason=reason, delivery="", rows={})
+            state["causes"][key] = cause
+
+
+def _record_cause(state: WatchState, row: dict[str, object], replay: Counter[str] | None, notify: bool) -> None:
     result = _text(row, "result")
-    if not result or result in ("launched", "finished", run_cost.EXPIRED_RESULT):
+    if result not in ("refused", "fallback"):
         return
     at = row.get("time")
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
         return
     if replay is not None and at <= state.get("replay_after", -math.inf):
         return
-    error_code, reason = _text(row, "error_code"), _text(row, "reason")
-    detail = INTERRUPTIONS.sub("", reason)
-    if (error_code in CAPACITY_CODES or detail in CAPACITY_CODES or capacity_fallback(detail)
-            or capacity_error(f"({error_code})") or capacity_error(reason)):
+    raw_code, detail = _text(row, "error_code"), INTERRUPTIONS.sub("", _text(row, "reason"))
+    if result == "fallback" and (REFUSAL_ECHO.fullmatch(detail) or capacity_error(detail)
+                                 or (row.get("mode") == "gpu-size-trial" and not raw_code and not detail)):
         return
-    error_code = launch_error_code(reason) or launch_error_code(error_code)
-    aws_error = AWS_LAUNCH_ERROR.search(reason)
-    if aws_error and error_code == aws_error[1]:
-        reason = aws_error[2]
-    else:
-        reason = QUOTED_VALUE.sub("<word>", admin_secrets.redact(reason))
-    key = hashlib.sha256(json.dumps((result, error_code, reason)).encode()).hexdigest()
+    if (raw_code in CAPACITY_CODES or detail in CAPACITY_CODES or capacity_fallback(detail)
+            or "cloud gates are off" in detail.lower()
+            or raw_code in launch_evidence.NormalLaunchRefusal):
+        return
+    key, error_code, reason = _cause_fields(row)
+    if error_code in launch_evidence.NormalLaunchRefusal:
+        return
     cleared_at = state.get("cleared", {}).get(key)
     if cleared_at is not None and at <= cleared_at:
         return
     fingerprint = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
     causes = state["causes"]
     cause = causes.get(key)
-    seen = 0
-    if cause is not None:
-        if "rows" not in cause:
-            cause["legacy_through"] = cause["last_at"]
-            cause["rows"] = {}
-        seen = cause["rows"].get(fingerprint, 0)
     if replay is not None:
         replay[fingerprint] += 1
-        if replay[fingerprint] <= seen or (cause is not None and at <= cause.get("legacy_through", -math.inf)):
-            return
     recorded_job = row.get("gate_job")
     job = cast(dict[str, object], recorded_job) if isinstance(recorded_job, dict) else {}
     step = _text(job, "step") or _text(row, "step") or _text(row, "mode")
     if cause is not None:
-        cause.setdefault("rows", {})[fingerprint] = seen + 1
+        assert "rows" in cause
+        seen = cause["rows"].get(fingerprint, 0)
+        if replay is not None and replay[fingerprint] <= seen:
+            return
+        cause["rows"][fingerprint] = seen + 1
         cause["count"] += 1
         cause["first_at"] = min(cause["first_at"], at)
         cause["last_at"] = max(cause["last_at"], at)
         if step and step not in cause["steps"]:
             cause["steps"].append(step)
-        return
-    cause = OpenCause(result=result, error_code=error_code, reason=reason, count=1, first_at=at, last_at=at,
-                      steps=[step] if step else [], sample=row, rows={fingerprint: 1})
-    if unit := _text(job, "unit") or _text(row, "unit"):
-        cause["unit"] = unit
-    causes[key] = cause
+    else:
+        cause = OpenCause(result=result, error_code=error_code, reason=reason, count=1, first_at=at, last_at=at,
+                          steps=[step] if step else [], sample=row, rows={fingerprint: 1}, delivery="")
+        if unit := _text(job, "unit") or _text(row, "unit"):
+            cause["unit"] = unit
+        causes[key] = cause
+    if notify and not cause.get("delivery"):
+        cause["delivery"] = "Pending"
+        cause["pending_notice"] = f"aws-launch-problem-{uuid4()}"
 
 
-def _record_streak(streaks: dict[str, LaunchStreak], row: dict[str, object], at: float, notify: bool) -> None:
-    region, size = _text(row, 'region'), _text(row, 'instance_type')
-    if not re.fullmatch(r'[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+', region) or not re.fullmatch(r'[a-z0-9-]+\.[a-z0-9-]+', size):
-        return
-    key = f'{region}/{size}'
-    if row.get('result') == 'launched' and row.get('launch_confirmed') is True:
-        _ = streaks.pop(key, None)
-    elif row.get('result') == 'refused':
-        refusal = launch_evidence.classify_launch_row(row, frozenset())
-        if not isinstance(refusal, launch_evidence.OtherLaunchRefusal):
-            return
-        if key in streaks:
-            streaks[key]['error_code'] = refusal.value
-            return
-        streak = LaunchStreak(region=region, instance_type=size, error_code=refusal.value,
-                              since=at, delivery='Pending' if notify else 'Off')
-        if notify:
-            streak['pending_notice'] = f'aws-launch-problem-{uuid4()}'
-        streaks[key] = streak
+def _description(cause: OpenCause) -> str:
+    reason = cause["reason"].rstrip(".")
+    code = cause["error_code"]
+    return f"{reason} ({code})" if code and reason else code or reason or "unknown code"
 
 
-def _notice(streak: LaunchStreak) -> str:
-    return (f'AWS failed to launch {streak["instance_type"]} in {streak["region"]} '
-            f'({streak["error_code"]}). Check the launch log.')
+def _notice(key: str, cause: OpenCause) -> str:
+    command = f"~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems clear {key[:8]}"
+    return f"AWS did not start a test run. Cause: {_description(cause)}. After the fix, run: {command}."
 
 
-def _record_active(state: WatchState) -> None:
-    streaks = state.get('streaks', {})
+def record_active(state: WatchState) -> None:
+    """Make the shown alert agree with the state, also after a branch with old code changed it."""
+    causes = [(key, cause, delivery) for key, cause in state["causes"].items()
+              if (delivery := cause.get("delivery"))]
     try:
-        if not streaks:
+        if not causes:
             active.clear(ALERT)
         else:
-            active.record(ALERT, active.ActiveAlert(happened='AWS launch requests failed.',
-                since=min(streak['since'] for streak in streaks.values()), action='Check the launch log.',
-                notice='\n'.join(_notice(streak) for streak in streaks.values()),
-                sent_to='\n'.join(f'{key}: {streak["delivery"]}' for key, streak in streaks.items()),
-                clears='A confirmed launch clears its region and instance type.'))
+            lines: list[str] = []
+            for key, cause, delivery in causes:
+                last = active.time_mark(cause["last_at"])
+                lines.append(f'{_description(cause)} · {cause["count"]} · {last} · {delivery} · {key[:8]}')
+            alert = active.ActiveAlert(happened="AWS did not start a test run.",
+                since=min(cause["first_at"] for _, cause, _ in causes), action="Clear each cause after the fix.",
+                notice="\n".join(lines), sent_to="\n".join(dict.fromkeys(status for _, _, status in causes)),
+                clears="The receiver clears the line")
+            if active.current(ALERT, time.time()) != alert:
+                active.record(ALERT, alert)
     except OSError as error:
         print(f'AWS launch watch: cannot update the alert ({type(error).__name__})', file=sys.stderr)
 
@@ -320,7 +344,7 @@ def send_notice(receiver: str, text: str, key: str, *, timeout: float) -> Launch
 
 
 def _has_state(directory: Path) -> bool:
-    return any((directory / name).is_file() for name in (JOURNAL, CPU_JOURNAL, PROBLEMS))
+    return any((directory / name).is_file() for name in (JOURNAL, CPU_JOURNAL, PROBLEMS, OLD_PROBLEMS))
 
 
 def start(directory: Path) -> None:
@@ -339,51 +363,38 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
     with exclusive(directory / PROBLEMS_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
-        first_run = not (directory / PROBLEMS).exists()
-        state = read_state(directory)
-        upgrade = "replay_after" not in state
-        streak_upgrade = 'streaks' not in state
-        if upgrade or streak_upgrade:
-            for cause in state["causes"].values():
-                _ = cause.pop("pending_notice", None)
-        if upgrade:
-            state["replay_after"] = time.time()
+        unsaved = not (directory / PROBLEMS).exists()
+        first_run = unsaved and not (directory / OLD_PROBLEMS).exists()
+        try:
+            state = read_state(directory)
+        except ValueError as error:
+            print(f"AWS launch watch: cannot read the state: {error}", file=sys.stderr)
+            return
+        old_form = "replay_after" not in state or any("delivery" not in cause for cause in state["causes"].values())
+        if old_form:
+            _upgrade(state)
+        changed = unsaved or old_form
         notify = switch.allowed(ALERT)
-        streaks = state.setdefault('streaks', {})
-        changed = upgrade or streak_upgrade
-        events: list[tuple[float, dict[str, object]]] = []
         journals: tuple[tuple[str, Literal['journal', 'cpu_journal']], ...] = (
             (JOURNAL, 'journal'), (CPU_JOURNAL, 'cpu_journal'))
         for journal, field in journals:
             previous = state.get(field, JournalPosition(device=0, inode=0, offset=0))
             with _read_launches(directory / journal, previous) as (position, rows, rewind):
-                through = previous.get('alert_through', -math.inf)
-                last = through
-                replay = Counter[str]() if rewind else None
-                for row in rows:
-                    if field == 'journal' and not first_run:
-                        _record_cause(state, row, replay)
-                    at = row.get('time')
-                    if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
-                        continue
-                    last = max(last, at)
-                    if not first_run and (not rewind or not streak_upgrade and at > through):
-                        events.append((at, row))
-                if math.isfinite(last):
-                    position['alert_through'] = last
+                if not first_run:
+                    replay = Counter[str]() if rewind else None
+                    for row in rows:
+                        _record_cause(state, row, replay, notify)
                 changed |= position != previous
                 state[field] = position
-        for at, row in sorted(events, key=lambda event: event[0]):
-            _record_streak(streaks, row, at, notify)
-        pending = [streak for streak in streaks.values() if 'pending_notice' in streak]
+        pending = [cause for cause in state["causes"].values() if "pending_notice" in cause]
         if not notify:
-            for streak in pending:
-                del streak['pending_notice']
-                streak['delivery'] = 'Off'
+            for cause in pending:
+                del cause["pending_notice"]
+                cause["delivery"] = ""
             changed |= bool(pending)
         if changed:
             save_state(directory, state)
-            _record_active(state)
+        record_active(state)
     if notify and pending:
         _send_pending(directory, send)
 
@@ -393,10 +404,13 @@ def _send_pending(directory: Path, send: Callable[[str, str, str], bool] | None)
         if lock is LockResult.BUSY:
             return
         with exclusive(directory / PROBLEMS_LOCK):
-            pending = [(key, token) for key, streak in read_state(directory).get('streaks', {}).items()
-                       if (token := streak.get('pending_notice'))]
+            pending = [(key, token) for key, cause in read_state(directory)['causes'].items()
+                       if (token := cause.get('pending_notice'))]
         if not pending:
             return
+        # Each AWS run imports this module and waits with it. Only a notice needs the staff code.
+        from scripts.production import duty_alert
+
         try:
             configuration = conf.read('aws_target')
             recipient = duty_alert.configured(configuration, 'notification_recipient')
@@ -415,22 +429,22 @@ def _send_pending(directory: Path, send: Callable[[str, str, str], bool] | None)
 def _send_if_pending(directory: Path, send: Callable[[str, str, str], LaunchNoticeResult], recipient: duty_alert.Recipient,
                      key: str, token: str) -> LaunchNoticeResult:
     with exclusive(directory / PROBLEMS_LOCK):
-        streak = read_state(directory).get('streaks', {}).get(key)
-        if streak is None or streak.get('pending_notice') != token or not switch.allowed(ALERT):
+        cause = read_state(directory)['causes'].get(key)
+        if cause is None or cause.get('pending_notice') != token or not switch.allowed(ALERT):
             return False
-        text = _notice(streak)
+        text = _notice(key, cause)
     return send(recipient.address, recipient.message(text), token)
 
 
 def _confirm_notice(directory: Path, key: str, token: str, delivery: str) -> None:
     with exclusive(directory / PROBLEMS_LOCK):
         state = read_state(directory)
-        streak = state.get('streaks', {}).get(key)
-        if streak is not None and streak.get('pending_notice') == token:
-            del streak['pending_notice']
-            streak['delivery'] = delivery
+        cause = state['causes'].get(key)
+        if cause is not None and cause.get('pending_notice') == token:
+            del cause['pending_notice']
+            cause['delivery'] = delivery
             save_state(directory, state)
-            _record_active(state)
+            record_active(state)
 
 
 if __name__ == "__main__":

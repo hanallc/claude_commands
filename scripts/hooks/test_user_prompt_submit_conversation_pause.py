@@ -5,19 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from collections.abc import Callable
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timezone
 from functools import cached_property
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
-from typing import cast, final, override
-from unittest.mock import patch
+from typing import TextIO, cast, final, override
+from unittest.mock import Mock, patch
 
-from scripts.hooks import conversation_pause, goal_card
+from scripts.hooks import conversation_pause, goal_card, prompt_steps
 from scripts.lib import script_prompts
-from scripts.production import goal, staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import courier_index, goal, staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, isolated_staff_file
 
 
 HOOK = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
@@ -27,6 +34,8 @@ LOOP_PROMPTS = (
     "# Autonomous loop tick (dynamic pacing)\n\nRun the autonomous check using the loop instructions.",
     "# Autonomous loop check\n\nYou're being invoked on a timer while the user is away or occupied.",
 )
+HOLD_PROMPT_TIME = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+HOLDS_RULE = "A limit on workers in a message is not valid."
 
 
 @final
@@ -40,9 +49,12 @@ class GoalCardPromptTests(StaffTestCase):
             "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             "HERDR_PANE_ID": "goal-fixture-pane",
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "USER_ZONE": "Asia/Kolkata",
+            "XDG_STATE_HOME": str(self.root / "xdg-state"),
         })))
         # A typed prompt records activity in every session: keep it off the live auto silence state.
-        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(HOOK, "_record_activity")))
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(prompt_steps, "record_activity")))
 
     @cached_property
     def producer(self) -> staff.StaffRow:
@@ -55,6 +67,12 @@ class GoalCardPromptTests(StaffTestCase):
                          goal.ItemStatus("Publish the panel", "Working", "2026-11-25"))
 
     def run_prompt(self, session_id: str, prompt: str, *, agent_id: str = "", codex: bool = False) -> object:
+        result, errors = self.prompt_result(session_id, prompt, agent_id=agent_id, codex=codex)
+        self.assertEqual(errors, "")
+        return result
+
+    def prompt_result(self, session_id: str, prompt: str, *, agent_id: str = "", codex: bool = False
+                      ) -> tuple[object, str]:
         payload = {"session_id": session_id, "prompt": prompt}
         if agent_id:
             payload["agent_id"] = agent_id
@@ -68,8 +86,8 @@ class GoalCardPromptTests(StaffTestCase):
         with (patch.dict(os.environ, identity),
               patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output), redirect_stderr(errors)):
             main()
-        self.assertEqual(errors.getvalue(), "")
-        return cast(object, json.loads(output.getvalue())) if output.getvalue() else {}
+        result: object = cast(object, json.loads(output.getvalue())) if output.getvalue() else {}
+        return result, errors.getvalue()
 
     def assert_context(self, result: object, context: str) -> None:
         self.assertEqual(result, {"hookSpecificOutput": {
@@ -182,6 +200,64 @@ class GoalCardPromptTests(StaffTestCase):
                 self.assert_context(self.run_prompt(self.producer.current_session, WORDS, codex=codex),
                                     "Card is stale: run goal.py card.")
 
+    def test_director_prompts_show_the_holds_in_force(self) -> None:
+        showrunner, director, worker = self.tree()
+        _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
+        timer = self.root / "notifier" / f"showrunner-{showrunner.id}"
+        timer.mkdir(parents=True)
+        _ = (timer / "conf").write_text(f"TARGET=session:{showrunner.id}\n", encoding="utf-8")
+        _ = (timer / "state").write_text("ENABLED=0\n", encoding="utf-8")
+        registry = self.root / "xdg-state" / "holds.json"
+        registry.parent.mkdir()
+        entries = [{
+            "id": scope, "scope": scope, "quote": quote,
+            "source": str(self.root / "fixture.jsonl"), "verified_date": "2026-11-30",
+            "start": "2026-11-30T10:00:00+00:00", "end": f"2026-11-30T{end}:00:00+00:00",
+        } for scope, quote, end in (
+            ("workers", "Pause worker starts.", "13"),
+            ("codex", "Pause Codex starts.", "14"),
+            ("account:claude2", "Keep the account free.", "11"),
+        )]
+        active_context = (
+            'Holds in force: workers until 2026-11-30T18:30:00+05:30: "Pause worker starts." '
+            + 'Holds in force: codex until 2026-11-30T19:30:00+05:30: "Pause Codex starts." '
+            + HOLDS_RULE
+        )
+        peer_prompt = '<cross-session-message from-name="peer">Check the current team.</cross-session-message>'
+        for member, prompt, records, context in (
+            (director, WORDS, [], f"Holds in force: none. {HOLDS_RULE}"),
+            (showrunner, peer_prompt, entries, active_context),
+            (worker, WORDS, entries, ""),
+        ):
+            _ = registry.write_text(json.dumps(records), encoding="utf-8")
+            for codex in (False, True):
+                clock = Mock(now=Mock(return_value=HOLD_PROMPT_TIME))
+                with (self.subTest(role=member.kind, codex=codex),
+                      patch.object(goal_card, "datetime", clock),
+                      patch.object(prompt_steps, "record_activity"),
+                      patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+                    result = self.run_prompt(member.current_session, prompt, codex=codex)
+                    paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
+                    if context:
+                        self.assert_context(result, context)
+                        self.assertEqual(paths.count(registry), 1)
+                    else:
+                        self.assertEqual(result, {})
+                        self.assertNotIn(registry, paths)
+
+    def test_unreadable_holds_registry_leaves_the_other_prompt_context(self) -> None:
+        director = fixture_member("showrunner", name="holds-showrunner")
+        _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
+        registry = self.root / "xdg-state" / "holds.json"
+        registry.mkdir(parents=True)
+        with (patch.object(prompt_steps, "record_activity"),
+              patch.object(goal_card, "context", return_value="Goal text.")):
+            result, errors = self.prompt_result(director.current_session, WORDS)
+        self.assert_context(result, "Goal text.")
+        self.assertEqual(len(errors.splitlines()), 1)
+        self.assertIn("warning", errors.lower())
+        self.assertIn(str(registry), errors)
+
 
 @final
 class ProducerActivityTests(StaffTestCase):
@@ -214,7 +290,7 @@ class ProducerActivityTests(StaffTestCase):
     def activity(self, prompt: str) -> list[list[str]]:
         self.spawned.clear()
         with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.session}),
-              patch.object(HOOK, "_record_typed_prompt"),
+              patch.object(prompt_steps, "record_typed_prompt"),
               patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt}))),
               redirect_stdout(StringIO())):
             cast(Callable[[], None], getattr(HOOK, "main"))()
@@ -233,7 +309,7 @@ class ProducerActivityTests(StaffTestCase):
                 self.assertEqual(self.activity(prompt), [])
 
     def test_the_loop_timer_prompts_are_script_prompts(self) -> None:
-        name = cast(Callable[[conversation_pause.PromptSource, str], str], getattr(HOOK, "activity_name"))
+        name = prompt_steps.activity_name
         for prompt in LOOP_PROMPTS:
             with self.subTest(prompt=prompt[:30]):
                 source = conversation_pause.prompt_source(prompt, frozenset, tuple, lambda _text: False)
@@ -242,3 +318,145 @@ class ProducerActivityTests(StaffTestCase):
         quoted = f"Why does this say: {LOOP_PROMPTS[0]}"
         self.assertIs(conversation_pause.prompt_source(quoted, frozenset, tuple, lambda _text: False),
                       conversation_pause.PromptSource.TYPED)
+
+
+@final
+class CourierPromptTests(StaffTestCase):
+    """The Claude hook gives cargo-courier the time of a typed prompt. A small program below the test root takes the call."""
+
+    session: str = ""
+    program: Path = Path()
+    calls: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.program, self.calls = self.root / "bin/cargo-courier", self.root / "courier.calls"
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+            "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "ESCALATE_STATE_DIR": str(self.root / "escalate"),
+            "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
+            "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
+            "HERDR_PANE_ID": "courier-fixture-pane",
+            "AUTO_SILENCE_COMMAND": "true",
+        })))
+        # A slow start of the program on a loaded machine does not reach the limit.
+        _ = self.enterContext(patch.object(prompt_steps, "COURIER_PROMPT_SECONDS", TEST_HANG_GUARD_SECS))
+        self.session = fixture_member("producer", name="courier-producer").current_session
+
+    def install(self, ending: str = "") -> None:
+        """Install a program that saves its arguments, one on each line, and then runs the shell text."""
+        _ = self.program.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{self.calls}'\n{ending}\n")
+        self.program.chmod(0o755)
+
+    def assert_later_steps_run(self, prompt: str = WORDS, **fields: str) -> None:
+        """Check a step in the middle of the hook, the output at its end, and that no error is printed."""
+        output, errors = StringIO(), StringIO()
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.session}),
+              patch.object(prompt_steps, "record_typed_prompt"), patch.object(prompt_steps, "record_activity") as activity,
+              patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt, **fields}))),
+              redirect_stdout(output), redirect_stderr(errors)):
+            cast(Callable[[], None], getattr(HOOK, "main"))()
+        activity.assert_called_once()
+        self.assertIn("No main goal set.", output.getvalue())
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_a_typed_prompt_gives_its_time_one_time(self) -> None:
+        self.install()
+        before = datetime.now(UTC)
+        self.assert_later_steps_run()
+        *words, at = self.calls.read_text().splitlines()
+        self.assertEqual(words, ["prompt", "record", "--native", f"session:{self.session}", "--at"])
+        self.assertRegex(at, re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$"))
+        self.assertTrue(before <= datetime.fromisoformat(at) <= datetime.now(UTC), at)
+
+    def test_the_call_comes_before_the_first_later_step(self) -> None:
+        self.install()
+        called: list[bool] = []
+
+        def arrival(_prompt: prompt_steps.SubmittedPrompt) -> None:
+            called.append(self.calls.exists())
+
+        with patch.object(prompt_steps, "record_arrival", arrival):
+            self.assert_later_steps_run()
+        self.assertEqual(called, [True])
+
+    def test_other_prompts_give_no_time(self) -> None:
+        self.install()
+        script_prompts.record("courier-fixture-pane", "A pane command")
+        for prompt, fields in (
+            ('<cross-session-message from="uds:/x" from-name="bob">go</cross-session-message>', {}),
+            ("A pane command", {}),
+            ("<task-notification>done</task-notification>", {}),
+            (WORDS, {"agent_id": "helper"}),
+        ):
+            with (self.subTest(prompt=prompt[:30]), patch.object(prompt_steps, "record_activity"),
+                  patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt, **fields}))),
+                  redirect_stdout(StringIO())):
+                cast(Callable[[], None], getattr(HOOK, "main"))()
+                self.assertFalse(self.calls.exists())
+
+    def test_an_absent_program_a_refusal_and_a_damaged_setting_change_nothing(self) -> None:
+        self.assert_later_steps_run()
+        self.install("exit 3")
+        self.assert_later_steps_run()
+        self.assertTrue(self.calls.exists())
+        self.calls.unlink()
+        config = self.root / "damaged"
+        _ = shutil.copytree(os.environ["CONF_DIR"], config)
+        with (config / "send.conf").open("a") as settings:
+            _ = settings.write("\ncourier.program=\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            self.assert_later_steps_run()
+        with patch.object(courier_index, "find_courier", side_effect=RuntimeError("no home")):
+            self.assert_later_steps_run()
+        self.assertFalse(self.calls.exists())
+
+    def test_the_output_of_the_program_does_not_reach_the_model(self) -> None:
+        self.install("printf 'DAMAGED \\377{'; printf 'DAMAGED' >&2")
+        # Only a real process shows the output of a child of the hook.
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("user-prompt-submit-conversation-pause.py"))],
+                              input=json.dumps({"session_id": self.session, "prompt": WORDS}).encode(),
+                              env={**os.environ, "CLAUDE_CODE_SESSION_ID": self.session,
+                                   "CONVERSATION_PAUSE_HOOK_BUDGET": str(TEST_HANG_GUARD_SECS)}, capture_output=True,
+                              timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertTrue(self.calls.exists())
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertIn("No main goal set.", str(cast(object, json.loads(done.stdout))))
+        self.assertNotIn(b"DAMAGED", done.stdout)
+
+    def test_a_program_that_hangs_is_stopped_with_its_children(self) -> None:
+        fifo = self.root / "alive"
+        os.mkfifo(fifo)
+        self.install(f"exec 3>'{fifo}'\nsleep 600 &\necho started >&3\nwait")
+        start = subprocess.Popen
+        alive: list[TextIO] = []
+
+        def launch(command: list[str], **options: object) -> subprocess.Popen[bytes]:
+            child = cast("Callable[..., subprocess.Popen[bytes]]", start)(command, **options)
+            # The open waits for the program, so the limit ends only after the program and its child run.
+            alive.append(self.enterContext(fifo.open(encoding="utf-8")))
+            self.assertEqual(alive[0].readline(), "started\n")
+            return child
+
+        with patch.object(prompt_steps, "COURIER_PROMPT_SECONDS", 0.1), patch.object(subprocess, "Popen", launch):
+            self.assert_later_steps_run()
+        # The end of the file comes when no process of the program holds it.
+        self.assertEqual([stream.read() for stream in alive], [""])
+
+    def test_a_fixture_does_not_find_a_program_of_this_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as machine, tempfile.TemporaryDirectory() as fixture:
+            for name in ("cargo-courier", "cargo-other"):
+                Path(machine, name).touch(0o755)
+            # The empty entry is the current folder.
+            environment = {"PATH": f"{os.pathsep}{machine}"}
+            with (chdir(machine), patch.dict(os.environ, environment),
+                  isolated_staff_file(Path(fixture) / "staff.json", environment)):
+                for search in (os.environ["PATH"], environment["PATH"]):
+                    self.assertIsNone(shutil.which("cargo-courier", path=search))
+                    self.assertIsNotNone(shutil.which("cargo-other", path=search))
+                self.assertRaises(courier_index.CourierAbsent, courier_index.find_courier)
+                environment["PATH"] += f"{os.pathsep}/added"
+            self.assertEqual(environment["PATH"], f"{os.pathsep}{machine}{os.pathsep}/added")

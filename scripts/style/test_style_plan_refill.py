@@ -2,41 +2,94 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import run_import_check, ticket_owner_id
 
 import io
+import os
 import shutil
 import sqlite3
 import subprocess
-import traceback
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import date
 from pathlib import Path
-from typing import cast, final
+from typing import final
 from unittest import mock
 
 
+from scripts.berth import alerts
 from scripts.direct import phase_reservation
 from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
 from scripts.style import rules
-from scripts.style.unit_plans import AllCrates
 from scripts.style import style_ledger
 
-from scripts.production import staff
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records, proposal_issue, staff
+from scripts.production.staff_test_support import fixture_member
 
+from scripts.style.moved_proposals_test_support import move_to_list, write_old_decision
 from scripts.style.style_plan_test_support import StylePlanFixture
 
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_plan_actions_load_modules_before_work(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        refill = ("next-phase", "--unit", "names", "--plan", str(self.plan))
+        run = run_import_check(self.repo, *refill)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        ledger = self.ledger()
+        ticket, = ledger.ticket_open(ticket_owner_id("names"))
+        self.assertEqual(ticket["state"], "assigned")
+        self.assertIn(f"phase written: {ticket['id']}", run.stdout)
+        for path in ticket["files"]:
+            self.record(rule, path, self.tip, ticket["id"])
+        with self.subTest(action="gate"):
+            gate = run_import_check(self.unit, "gate", "--ticket", ticket["id"])
+            self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+            self.assertEqual(gate.stdout, "mechanical\n")
+        ledger.ticket_drop(ticket["id"])
+
+    def test_plan_actions_load_the_modules_of_the_moved_route_before_work(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        keeper = fixture_member("producer", name="morty").id
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
+        decision = self.root / "rust/hanadocs/issues/names.md"
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        write_old_decision(decision, owner, f"style_rule: {rule}", f"style_rule_blob: {blob}", "style_crate: alpha")
+        with style_ledger.open_ledger(self.repo) as ledger:
+            finding = ledger.hold(rule, self.sources[0], 1, "held defect", "restructure", "before", "after", blob, "outside")
+            ledger.file_held(finding.finding_id, decision)
+        item, = move_to_list((decision,), owner, keeper)
+        _ = proposal_issue.approve(decision, {"unit": "names"}, "user", owner, date(2026, 11, 17))
+        with style_ledger.open_ledger(self.repo) as ledger:
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))
+        with self.subTest(action="next-phase"):
+            run = run_import_check(self.repo, "next-phase", "--unit", "names", "--plan", str(self.plan))
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIs(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+        ledger = self.ledger()
+        ticket, = ledger.ticket_open(ticket_owner_id("names"))
+        for path in ticket["files"]:
+            self.record(rule, path, self.tip, ticket["id"])
+        finding = ledger.hold(rule, self.sources[1], 1, "held defect", "restructure", "before", "after", blob, "outside")
+        ledger.file_held(finding.finding_id, decision)
+        with self.subTest(action="gate"):
+            gate = run_import_check(self.unit, "gate", "--ticket", ticket["id"])
+            self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+
     def test_ticket_worker_starts_with_enrollment_and_phase_files(self) -> None:
         run = self.root / "run"
         phase = phase_reservation.phase_directory(run, "7")
         _ = self.plan.write_text("## Phases\n\n### Phase 7 — 7 · status: todo\nEdit the assigned source.\n")
         authorized = tuple(self.sources[:2])
+        alert = f"{alerts.LINE_START}cargo-berth cannot read the worktree /worktrees/hana/unit-b."
 
         def command(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if args[0] == "bash":
@@ -44,14 +97,17 @@ class StylePlanTests(StylePlanFixture):
                                  phase_reservation.AWAITING_FIRST_TOUCH)
                 self.assertEqual((phase / phase_reservation.FILES_FILE).read_text().splitlines(), list(authorized))
                 self.assertEqual(Path(args[args.index("--paths") + 1]).read_text().splitlines(), list(authorized))
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, f"{phase}\n" if "work-folder" in args else "",
+                                               f"other line\n{alert}\n" if args[0] == "bash" else "")
 
-        with (mock.patch.object(subprocess, "run", side_effect=command) as run_command,
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(subprocess, "run", side_effect=command) as run_command,
               mock.patch.object(shutil, "which", return_value="/fixture/bin/cargo-berth"),
               mock.patch.object(berth_board, "read_board", return_value=self.board()),
               mock.patch("scripts.whoami.quota_state.no_worker_mode", return_value=False)):
             style_plan.restore_ticket_worker(run, self.unit, self.plan, "7", authorized)
         self.assertEqual(run_command.call_args.args[0][:2], ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")])
+        self.assertEqual(errors.getvalue(), f"{alert}\n")
 
     def test_ticket_phase_requires_berth_if_the_main_worktree_configures_it(self) -> None:
         with mock.patch.object(shutil, "which", return_value=None):
@@ -81,66 +137,26 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["files"], [self.sources[0]])
 
     def test_planner_reuses_its_catalog_snapshot_and_refreshes_after_writes(self) -> None:
-        _ = self.rule("read")
+        rule = self.rule("read")
         self.sync()
-        with self.ledger() as ledger, ledger.finding_reads():
-            context = style_plan.RefillContext(ledger)
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-            cells = tuple(ledger.cells())
-            # The coverage read commits its cells when it ends; the selection does not hold them.
-            self.assertEqual(ledger._refill_write_batches[-1].operations, [])  # pyright: ignore[reportPrivateUsage]
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                self.assertGreater(cast(tuple[int], connection.execute("SELECT COUNT(*) FROM refill_cells").fetchone())[0], 0)
-            busy = style_plan.BusyFiles(self.board(), frozenset())
-            scopes: dict[rules.Family, AllCrates] = {"names": AllCrates()}
-            base = self.base()
-            with (mock.patch.object(ledger, "_held_rows", wraps=ledger._held_rows) as rows,  # pyright: ignore[reportPrivateUsage]
-                  mock.patch.object(style_plan, "source_line_counts", wraps=style_plan.source_line_counts) as lengths):
-                first = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
-                    definitions, cells, context=context)
-                self.assertTrue(first)
-                self.assertEqual(rows.call_count, 1)
-                reads = lengths.call_count
-                self.assertGreater(reads, 0)
-                second = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
-                    definitions, cells, context=context)
-                self.assertEqual(second, first)
-                self.assertEqual((rows.call_count, lengths.call_count), (1, reads))
-                definition = next(iter(definitions.values()))
-                finding = ledger.hold(definition.rule_id, self.sources[0], 1, "pub fn alpha() {}", "rename",
-                                      "alpha", "better_alpha", definition.blob, "outside")
-                before = sum(not call.args for call in rows.call_args_list)
-                _ = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
-                    definitions, cells, context=context)
-                self.assertEqual(sum(not call.args for call in rows.call_args_list), before + 1)
-                self.assertGreater(lengths.call_count, reads)
-                self.assertIn(finding, context.held[(definition.rule_id, self.sources[0])])
-                # An external commit also starts a new observation.
-                with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                    _ = connection.execute("UPDATE held_findings SET state='waived' WHERE finding_id=?",
-                                           (finding.finding_id,))
-                before = sum(not call.args for call in rows.call_args_list)
-                _ = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
-                    definitions, cells, context=context)
-                self.assertEqual(sum(not call.args for call in rows.call_args_list), before + 1)
-                self.assertNotIn((definition.rule_id, self.sources[0]), context.held)
-            counts = ledger.line_counts(self.tip, self.sources)
-            with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected Git process")):
-                self.assertEqual(ledger.line_counts(self.tip, self.sources), counts)
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                self.assertGreater(cast(tuple[int], connection.execute("SELECT COUNT(*) FROM refill_objects").fetchone())[0], 0)
-        load = rules.load_rules
-
-        def shared_catalog(repo: Path | None) -> tuple[rules.Rule, ...]:
-            self.assertNotIn("_refill_cells", [frame.name for frame in traceback.extract_stack()])
-            return load(repo)
-
-        with mock.patch.object(rules, "load_rules", side_effect=shared_catalog):
-            result, output, errors = self.run_next()
+        with self.ledger() as ledger:
+            first = self.queue_tickets()
+            self.assertTrue(first)
+            revision = ledger.selection_revision()
+            self.assertEqual(self.queue_tickets(), first)
+            self.assertEqual(ledger.selection_revision(), revision)
+            finding = ledger.hold(rule, self.sources[0], 1, "pub fn alpha() {}", "rename",
+                                  "alpha", "better_alpha", next(row.blob for row in rules.load_rules(self.repo) if row.rule_id == rule), "outside")
+            self.assertNotEqual(ledger.selection_revision(), revision)
+            self.assertIn(finding, ledger.held_findings(style_ledger.AllHeldFindings()))
+            _ = self.queue_tickets()
+            revision = ledger.selection_revision()
+            with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                _ = connection.execute("UPDATE held_findings SET state='waived' WHERE finding_id=?", (finding.finding_id,))
+            self.assertNotEqual(ledger.selection_revision(), revision)
+            self.assertNotIn(finding, ledger.held_findings(style_ledger.AllHeldFindings()))
+            self.assertEqual(self.queue_tickets(), first)
+        result, output, errors = self.run_next()
         self.assertEqual(result, 0, output + errors)
 
     def test_repair_first_does_not_read_the_board_or_change_the_plan(self) -> None:
@@ -222,8 +238,9 @@ class StylePlanTests(StylePlanFixture):
     def test_refill_holds_when_the_synced_tip_is_missing(self) -> None:
         _ = self.rule("read")
         self.sync()
-        with mock.patch.object(style_plan, "synced_tip", return_value="0" * 40):
-            code, output, errors = self.run_next()
+        with closing(sqlite3.connect(self.ledger().database)) as connection, connection:
+            _ = connection.execute("UPDATE sync SET tip=? WHERE id=1", ("0" * 40,))
+        code, output, errors = self.run_next()
         self.assertEqual(code, 3, errors)
         self.assertIn("waiting for sync: touched set unknown:", output)
         self.assertEqual(self.count_tickets(), 0)

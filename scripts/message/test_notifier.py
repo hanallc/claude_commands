@@ -6,10 +6,12 @@ from scripts.lib.process_supervisor import launch as launch_process
 
 import json
 import os
+import runpy
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -21,13 +23,15 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.fork_command_test_support import serve_commands, shell_request
+from scripts.lib.fork_test_support import ForkChildren, forked_main
 from scripts.production import staff
 from scripts.production.production_doc import read_production
 from scripts.production.update_registration import scheduled_prompt
 from scripts.production.staff_test_support import isolated_staff_file, fixture_runtime_id, recorded_showrunner
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lib import user_zone
@@ -39,6 +43,31 @@ from scripts.lint.memory_test_support import write_config_fixture
 SCRIPT = Path(__file__).with_name("notifier.sh")
 NOW = 1_700_000_123
 MINUTE = NOW - NOW % 60
+
+
+def serve_timer_helpers(server: socket.socket) -> int:
+    """Load the code before the test creates the owner. Only a child reads the timer data."""
+    from scripts.message import review_hold, roster, send
+    from scripts.production import update_registration
+
+    def run(argv: list[str], folder: Path, environment: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
+        def main() -> int:
+            send.STATE = review_hold.message_state_directory()
+            send.SESSIONS = Path.home() / ".claude" / "sessions"
+            if argv[0] == send.__file__:
+                return send.release_entry(argv[1:])
+            if argv[0] == update_registration.__file__:
+                return update_registration.main()
+            # The sender script reads the owner and creates the roster for this delivery.
+            assert Path(argv[0]).name == "scheduled-send.py"
+            _ = runpy.run_path(argv[0], run_name="__main__")
+            return 0
+
+        return forked_main(main, argv, environment, folder, timeout=timeout)
+
+    _ = roster  # The sender script imports this module in each child.
+    serve_commands(server, run)
+    return 0
 
 
 class NotifierTests(unittest.TestCase):
@@ -53,6 +82,7 @@ class NotifierTests(unittest.TestCase):
         self.send_args: Path = Path()
         self.fake_send: Path = Path()
         self.launcher_dir: Path = Path()
+        self.timer_fds: tuple[int, ...] = ()
         self.socket_path: Path = Path()
         self.live_socket: socket.socket = socket.socket(socket.AF_UNIX)
 
@@ -97,7 +127,7 @@ class NotifierTests(unittest.TestCase):
         launcher.chmod(0o755)
         self.launcher_dir = launcher_dir
         self.addCleanup(self.live_socket.close)
-        self.socket_path = Path(self.enterContext(short_socket_directory())) / "live.sock"
+        self.socket_path = Path(self.enterContext(shared_socket_directory())) / "live.sock"
         self.live_socket.bind(str(self.socket_path))
         self.record("sid-1")
 
@@ -176,7 +206,47 @@ class NotifierTests(unittest.TestCase):
         assert retained is not None
         self.assertEqual(retained.current_session, current)
 
+    def start_timer_helpers(self) -> int:
+        children = self.enterContext(ForkChildren())
+        server, client = socket.socketpair()
+        _ = self.enterContext(server)
+        _ = self.enterContext(client)
+        # Multiprocessing replaces the standard input of its child.
+        stdin = os.dup(0)
+        self.addCleanup(os.close, stdin)
+
+        def serve() -> int:
+            _ = os.dup2(stdin, 0)
+            sys.stdin = open(0, encoding="utf-8", closefd=False)
+            return serve_timer_helpers(server)
+
+        _ = children.start(serve, close_fds=(client.fileno(), self.live_socket.fileno()))
+        server.close()
+        return client.fileno()
+
+    def use_timer_helpers(self, notifier: Path, sender: Path, command: Path, fd: int) -> None:
+        # Each tick has one due timer. Its three shell commands run in sequence.
+        scripts = notifier.parents[1]
+        source = SCRIPT.parents[1]
+        python = scripts / "lib/py"
+        _ = python.write_text(f"""#!/bin/bash
+set -eu
+if [[ "$1" == {shlex.quote(str(scripts))}/* ]]; then
+    script=${{1#{shlex.quote(str(scripts))}/}}
+    shift
+    set -- {shlex.quote(str(source))}/"$script" "$@"
+fi
+case "${{1##*/}} ${{2-}}" in
+    "send.py scheduled-target"|"update_registration.py delivery"|"scheduled-send.py --to") ;;
+    *) exec {shlex.quote(str(source / "lib/py"))} "$@" ;;
+esac
+{shell_request(fd)}""")
+        _ = command.write_text("#!/bin/sh\nexec " + shlex.join([str(python), str(sender)]) + ' "$@"\n')
+        self.timer_fds = (fd,)
+        _ = self.enterContext(mock.patch(__name__ + ".SCRIPT", notifier))
+
     def test_scheduled_timer_without_a_socket_reuses_its_delivery_id_after_a_move(self) -> None:
+        fd = self.start_timer_helpers()
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         row, _document = self.scheduled_owner(f"{prefix}-showrunner")
         name = "fixture-renamed-showrunner"
@@ -221,6 +291,7 @@ def queue(daemon, thread, text, **options):
 
 with (patch.object(send, "machine", return_value=host),
       patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+      patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
       patch.object(codex_daemon, "queue", side_effect=queue)):
     result = send.send(send.parse(args))
 print(result.outcome.upper() + ": " + result.detail)
@@ -238,6 +309,7 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         (self.sessions_dir / "live.json").unlink()
         started = datetime.fromtimestamp(NOW, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=started)
+        command = self.fake_send
         notifier, calls = self.record_fire_processes()
         with (mock.patch(__name__ + ".SCRIPT", notifier), mock.patch.dict(os.environ, {"SHOWN_ZONE": "UTC"})):
             _ = self.successful("fire", name, now=MINUTE + 120, send_rc=3)
@@ -250,6 +322,7 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertIn(f"--production {name}", "\n".join(first))
         receipt = first[first.index("--delivery-id") + 1]
         self.assertTrue(staff.delivery_recorded(row.id, receipt))
+        self.use_timer_helpers(notifier, sender, command, fd)
         record = staff.snapshot()
         current = record.by_id(row.id)
         assert current is not None and isinstance(current.ownership, staff.RecordedOwnership)
@@ -282,7 +355,10 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertFalse(staff.delivery_recorded(row.id, uncertain_id))
         fire_log = (self.state_dir / name / "fire.log").read_text()
         self.assertTrue(staff.delivery_recorded(row.id, following_id), fire_log)
-        self.assertEqual(fire_log.count(f"delivery {uncertain_id!r} is uncertain"), 1)
+        self.assertEqual(fire_log.count("KEPT: fixture lost the queue reply"), 1, fire_log)
+        queued, = (state / "message/queue").glob("*.jsonl")
+        entry = cast(dict[str, object], json.loads(queued.read_text()))
+        self.assertEqual((entry["to"], entry["key"]), (f"staff:{row.id}", uncertain_id))
         delivered = [cast(tuple[str, str], json.loads(line))
                      for line in (state / "deliveries.jsonl").read_text().splitlines()]
         self.assertEqual([thread for thread, _text in delivered],
@@ -310,6 +386,43 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertIn("notices", arguments)
         self.assertTrue(any(value.endswith("/repeat_guard.py") for value in arguments))
         self.assertFalse(self.send_args.exists(), "the tick ran the drain synchronously")
+
+    def test_only_the_default_tick_checks_result_mailboxes(self) -> None:
+        calls = self.root / "launches"
+        launcher = self.launcher_dir / "systemd-run"
+        _ = launcher.write_text(f'#!/bin/sh\nprintf "%s " "$@" >> {shlex.quote(str(calls))}\n')
+        _ = self.successful("tick")
+        self.assertFalse(calls.exists())
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        queue = home / ".local/state/message/queue"
+        queue.mkdir(parents=True, exist_ok=True)
+        for row, dangling in (
+            ({"reason": "busy"}, ""),
+            ({"reason": "Detached run result."}, ""),
+            ({"key": "kept-handoff:kept-attempt:one"}, ""),
+            ({"key": "kept-handoff:kept:two", "text": "Detached run: two"}, ""),
+            ({"result_context": {"role": "source", "after_stop": False}}, ""),
+            ({"reason": "Detached run result."}, "a.jsonl"),
+            ({"reason": "Detached run result."}, "z.jsonl"),
+        ):
+            if dangling:
+                (queue / dangling).symlink_to(queue / "missing")
+            _ = (queue / "worker.jsonl").write_text(json.dumps(row) + "\n")
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
+                **os.environ, "HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"),
+                "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
+            }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if dangling:
+                (queue / dangling).unlink()
+            with self.subTest(row=row, dangling=dangling):
+                if row.get("reason") == "busy":
+                    self.assertNotIn("send.py", calls.read_text())
+                    continue
+                self.assertIn("send.py check-reply-timers", calls.read_text())
+                self.assertIn("send.py check-reply-timers --results-only", calls.read_text())
 
     def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
         launched = self.root / "job-retry.argv"
@@ -388,9 +501,12 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
                 environment["SHOWN_ZONE"] = ""
             else:
                 environment["SHOWN_ZONE"] = zone.stdout.rstrip("\n") if zone.returncode == 0 else ""
-        # A tick can exit before its background jobs finish. Keep ownership until test cleanup.
+        if args[:1] not in (("tick",), ("fire",)):
+            return subprocess.run(command, env=environment, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS, check=False)
+        # A tick or fire command can leave jobs that need a guardian until test cleanup.
         child = self.enterContext(launch_process(
-            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=self.timer_fds,
         ))
         output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
         return subprocess.CompletedProcess(command, child.wait(), output, errors)
@@ -824,7 +940,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertIn(" | skip hold", self.lines()[-1])
         other = socket.socket(socket.AF_UNIX)
         self.addCleanup(other.close)
-        new_path = Path(self.enterContext(short_socket_directory())) / "replacement.sock"
+        new_path = Path(self.enterContext(shared_socket_directory())) / "replacement.sock"
         other.bind(str(new_path))
         self.record("sid-1", new_path, updated=2)
         _ = self.successful("tick", now=MINUTE + 360)
@@ -916,6 +1032,33 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         _ = self.successful("tick", now=MINUTE + 120)
         self.assertEqual(self.wait_for_text(output, "runrun"), "runrun")
 
+    def test_a_marked_line_of_a_run_stays_in_the_fire_log(self) -> None:
+        job = self.root / "job"
+        _ = job.write_text("#!/bin/sh\necho 'plain line'\necho 'fire-log: unit-one: not refused: a | b' >&2\n")
+        job.chmod(0o755)
+        _ = self.successful("new", "example", "--every", "1", "--run", str(job))
+        _ = self.successful("tick", now=MINUTE + 60)
+        _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result exit 0")
+        self.assertEqual([line.split(" | ", 1)[-1] for line in self.lines()],
+                         ["unit-one: not refused: a | b", "run result exit 0"])
+        self.assertEqual(self.run_cli("health", "example", now=MINUTE + 60).returncode, 0)
+
+    def test_overlapping_runs_keep_their_own_marked_lines(self) -> None:
+        job = self.root / "job"
+        # The first run starts the second run and waits for its end.
+        _ = job.write_text(f"#!/bin/sh\nif mkdir {shlex.quote(str(self.root / 'first'))} 2>/dev/null; then\n"
+                           + f"echo 'fire-log: first'\nzsh {shlex.quote(str(SCRIPT))} fire example >/dev/null\n"
+                           + "else echo 'fire-log: second'; fi\n")
+        job.chmod(0o755)
+        _ = self.successful("new", "example", "--every", "1", "--run", str(job))
+        folder = self.state_dir / "example"
+        _ = (folder / ".run-log.999999999.1").write_text("from a stopped run\n")
+        _ = self.successful("fire", "example")
+        self.assertEqual([line.split(" | ", 1)[-1] for line in self.lines()],
+                         ["second", "run result exit 0", "first", "run result exit 0"])
+        self.assertEqual((folder / "run.log").read_text(), "fire-log: first\n")
+        self.assertEqual(list(folder.glob(".run-*")), [])
+
     def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"
         blocked = self.root / "run-blocked"
@@ -928,6 +1071,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         failing = self.run_cli("health", "example", now=MINUTE + 60)
         self.assertEqual(failing.returncode, 1)
         self.assertEqual(failing.stdout.strip(), "failing: last run timeout")
+        self.assertEqual(list((self.state_dir / "example").glob(".run-*")), [])
         self.assertFalse(self.send_args.exists())
 
     def test_run_marker_wait_reports_an_exited_child(self) -> None:

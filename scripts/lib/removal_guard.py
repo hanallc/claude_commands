@@ -19,21 +19,23 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast, final
 
-from scripts.buildlog.repository import build_repository_name, source_git_dir
+from scripts.buildlog.repository import source_git_dir
 from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
-from scripts.lib.build_folder_lock import USER_REMOVAL_ROOTS
-from scripts.production import staff
+from scripts.lib.build_folder_lock import (
+    ProtectedBuildNames, USER_REMOVAL_ROOTS, VERIFY_PREFIX, VERIFY_REPO, VERIFY_UNIT, names_verify_output,
+)
 
 OWNER_MARKER = ".build-folder-owner.json"
 
@@ -41,7 +43,7 @@ PATH_TEMPLATES_KEY = "removal.path_templates"
 CARGO_TAG = "CACHEDIR.TAG"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
-PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
+PROTECTED_TOP = ProtectedBuildNames(LEGACY_TOP | USER_REMOVAL_ROOTS)
 RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A part name can start with a dot (.fingerprint); "." and ".." never match.
@@ -92,6 +94,9 @@ class Form(Enum):
     MAIN = ("<repo>", "main")
     # A per-repository build folder (forms.build.<machine>=per-repository). It stays whole; only its parts go.
     FIXED = ("<repo>", "<fixed>")
+    # The output of a checkout with no output link that is no task clone. It goes whole or stays whole.
+    # check_part refuses it.
+    VERIFY = ("<repo>", VERIFY_UNIT, f"{VERIFY_PREFIX}<hash>")
 
     @property
     def empty(self) -> bool:
@@ -131,7 +136,6 @@ SESSION_OTHER_OWNERS = re.compile(r"claude-[0-9]+|run")
 
 class MirrorForm(Enum):
     MAC = ("<repo>",)
-    LINUX = ("<repo-key>", "<target-slot>")
 
 
 def _matches_shape(tokens: Sequence[str], parts: Sequence[str]) -> bool:
@@ -139,7 +143,7 @@ def _matches_shape(tokens: Sequence[str], parts: Sequence[str]) -> bool:
         return False
     for token, part in zip(tokens, parts, strict=True):
         match token:
-            case "<repo>" | "<repo-key>":
+            case "<repo>":
                 continue
             case "<unit>":
                 allowed = part.casefold() not in ("main", "ci")
@@ -147,8 +151,6 @@ def _matches_shape(tokens: Sequence[str], parts: Sequence[str]) -> bool:
                 allowed = part.isascii() and part.isdecimal()
             case "<short>":
                 allowed = not part.isdecimal()
-            case "<target-slot>":
-                allowed = re.fullmatch(r".+-s[1-9][0-9]*", part) is not None
             case _:
                 allowed = part.casefold() == token
         if not allowed:
@@ -165,9 +167,6 @@ def _mirror_layout(home: Path) -> tuple[Path, MirrorForm]:
         except conf.Unusable as error:
             raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
         return home / configured.relative, MirrorForm.MAC
-    if sys.platform == "linux":
-        # Use the same home-relative root as offload.linux_mirror_root().
-        return home / ".local/state/build-target/mirror", MirrorForm.LINUX
     raise Refused(RefusalReason.OUTSIDE_ROOT)
 
 
@@ -190,6 +189,7 @@ class _MainCheckoutReader(Protocol):
 
 def known_names() -> KnownNames:
     from importlib import import_module
+    from scripts.production import staff
 
     try:
         rows = staff.snapshot().all_rows
@@ -265,6 +265,11 @@ class CheckedEntry:
     root_identity: Identity
     ancestors: tuple[tuple[int, str, Identity], ...]
     mount: str
+    # Git data in TEST_REPOSITORIES does not keep the entry.
+    allows_test_repositories: bool = False
+
+    def allows_git(self, folder: Path) -> bool:
+        return self.allows_test_repositories and folder.is_relative_to(self.path / TEST_REPOSITORIES)
 
     def recheck(self) -> None:
         """Verify the same directory entries below the build root."""
@@ -373,6 +378,8 @@ class RemovalGuard:
     forms: tuple[Form, ...]
     names: KnownNames
     mounts: Mounts
+    # The one exact build folder of a worktree that make creates or finish ends. Its unit name needs no staff unit.
+    recorded_output: Path | None = None
 
     @property
     def root(self) -> Path:
@@ -390,35 +397,36 @@ class RemovalGuard:
             raise Refused(RefusalReason.UNMATCHED_FORM)
         repo = parts[0]
         repo_spelling = repo.removeprefix(".") if MirrorForm.MAC in candidates else repo
-        if any(not NAME.fullmatch(part) or ".." in part for part in (repo_spelling, *parts[1:])):
+        # Only the exact Verify form can have a unit name that starts with a dot.
+        verify = names_verify_output(parts) and Form.VERIFY in candidates
+        if not verify and any(not NAME.fullmatch(part) or ".." in part for part in (repo_spelling, *parts[1:])):
             raise Refused(RefusalReason.UNMATCHED_FORM)
-        forms = tuple(form for form in candidates if _matches_shape(form.value, parts))
+        forms = tuple(form for form in candidates
+                      if (form is Form.VERIFY if verify else _matches_shape(form.value, parts)))
         if not forms:
             raise Refused(RefusalReason.UNMATCHED_FORM)
-        if MirrorForm.LINUX in forms:
-            repo, _, digest = repo.rpartition("-")
-            try:
-                length = conf.read("build_folders").whole("names.repository_key_length")
-            except conf.Unusable as error:
-                raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
-            if not repo or len(digest) != length or not re.fullmatch(r"[a-f0-9]+", digest):
-                raise Refused(RefusalReason.UNMATCHED_FORM)
-            try:
-                staff_repo = build_repository_name(repo)
-            except ValueError as error:
-                raise Refused(RefusalReason.UNMATCHED_FORM, str(error)) from error
-        elif MirrorForm.MAC in forms:
+        if MirrorForm.MAC in forms:
             staff_repo = self.names.mac_mirror_repositories.get(repo, repo)
         else:
             staff_repo = repo
-        if staff_repo not in self.names.repositories:
+        if staff_repo not in self.names.repositories and not (verify and repo == VERIFY_REPO):
             raise Refused(RefusalReason.UNAPPROVED_REPO, repo)
         for form in forms:
-            if "<unit>" not in form.value or parts[1].casefold() in self.names.units:
+            if "<unit>" not in form.value or self._approves_unit(parts):
                 return form
         raise Refused(RefusalReason.UNAPPROVED_UNIT, parts[1])
 
+    def _approves_unit(self, parts: Sequence[str]) -> bool:
+        """The recorded output needs no staff unit, but a reserved name and a machine name stay refused."""
+        unit = parts[1].casefold()
+        return unit in self.names.units or (
+            self.root.joinpath(*parts) == self.recorded_output
+            and unit not in RESERVED_UNIT_NAMES | self.names.fixed_machines)
+
     def _planned_forms(self, path: Path) -> tuple[Path, tuple[Form | MirrorForm, ...]]:
+        # No build form applies here, even when the build root contains this folder.
+        if sys.platform == "linux" and path.is_relative_to(self.home / ".local/state/build-target/mirror"):
+            raise Refused(RefusalReason.OUTSIDE_ROOT)
         in_build = path.is_relative_to(self.root)
         try:
             mirror_root, mirror_form = _mirror_layout(self.home)
@@ -541,7 +549,7 @@ class RemovalGuard:
         relative = anchor.relative_to(self.root).parts if anchor.is_relative_to(self.root) else ()
         fixed = len(relative) == 2 and relative[1].casefold() in self.names.fixed_machines
         folder, form = self.checked_location(anchor, fixed=fixed)
-        if form.empty or not path.is_relative_to(folder) or path == folder:
+        if form.empty or form is Form.VERIFY or not path.is_relative_to(folder) or path == folder:
             raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
         if any(not PART_NAME.fullmatch(name) for name in path.relative_to(folder).parts):
             raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
@@ -683,11 +691,6 @@ class CheckedCleanupPath(Protocol):
     def recheck(self) -> None: ...
 
 
-class CheckedCopySource(CheckedCleanupPath, Protocol):
-    @property
-    def published_copy_path(self) -> Path: ...
-
-
 class ApprovedCleanupEntry(Protocol):
     @property
     def stamp(self) -> tuple[int, ...]: ...
@@ -699,117 +702,6 @@ class ApprovedCleanupEntry(Protocol):
 class ApprovedCleanup:
     entries: Mapping[Path, ApprovedCleanupEntry]
     kind: CleanupRemoval
-
-
-class _CopyEntry(Protocol):
-    @property
-    def size_bytes(self) -> int: ...
-    @property
-    def sha256(self) -> str: ...
-
-
-class _CopyTreeReader(Protocol):
-    def SourceRemoval(self, parent: int, path: Path) -> object: ...
-    def read_manifest(self, fd: int, identities: dict[Path, os.stat_result], *,
-                      removal: object = ...) -> Mapping[Path, _CopyEntry]: ...
-    def mount_identity(self, fd: int) -> int: ...
-    def tree_entries(self, fd: int, mount: int) -> Iterator[tuple[Path, int, os.stat_result, object]]: ...
-    def require_parent_path(self, path: Path, expected: int) -> None: ...
-
-
-def _copy_tree_reader() -> _CopyTreeReader:
-    from importlib import import_module
-
-    # The move module also imports the removal guard through the temporary sweep.
-    return cast(_CopyTreeReader, cast(object, import_module("scripts.lib.session_move")))
-
-
-@dataclass(frozen=True)
-class CopyDestination:
-    path: Path
-    directory: int
-
-
-@dataclass(frozen=True)
-class CheckedGitFile:
-    path: Path
-    device: int
-    inode: int
-    mode: int
-    size: int
-    modified_ns: int
-
-    @classmethod
-    def from_stat(cls, path: Path, info: os.stat_result) -> CheckedGitFile:
-        return cls(path, info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
-
-
-NO_CHECKED_GIT_FILES: frozenset[CheckedGitFile] = frozenset()
-
-
-@dataclass(frozen=True, init=False)
-class ProvedCopyCleanup:
-    """Approve removal of the source entries that match a verified copy."""
-
-    source: Path
-    entries: Mapping[Path, ApprovedCleanupEntry]
-    published_path: Path
-    destination: CopyDestination
-    destination_stamps: Mapping[Path, tuple[int, ...]]
-    checked_git_files: frozenset[CheckedGitFile]
-
-    def __init__(self, checked: CheckedCopySource, source: int, destination: CopyDestination,
-                 entries: Mapping[Path, ApprovedCleanupEntry], *,
-                 checked_git_files: frozenset[CheckedGitFile] = NO_CHECKED_GIT_FILES) -> None:
-        reader = _copy_tree_reader()
-        if (not destination.path.is_absolute() or ".." in destination.path.parts
-                or destination.path.is_relative_to(checked.path) or checked.path.is_relative_to(destination.path)
-                or identity(os.fstat(destination.directory)) == identity(checked.info)):
-            raise ChangedEntry("the copy destination overlaps the source or has an unsafe path")
-        reader.require_parent_path(destination.path, destination.directory)
-        if identity(os.fstat(source)) != identity(checked.info):
-            raise ChangedEntry("the copy proof names a different source")
-        original_ids: dict[Path, os.stat_result] = {}
-        copied_ids: dict[Path, os.stat_result] = {}
-        original = reader.read_manifest(source, original_ids, removal=reader.SourceRemoval(checked.parent, checked.path))
-        copied = reader.read_manifest(destination.directory, copied_ids)
-        if original.keys() != copied.keys() or len(original) != len(entries):
-            raise ChangedEntry("copy differs from the checked source paths")
-        source_links: dict[Identity, Path] = {}
-        target_links: dict[Identity, Path] = {}
-        for path, entry in original.items():
-            before, after = original_ids[path], copied_ids[path]
-            approved = entries.get(checked.path / path)
-            if approved is None or approved.stamp != _stamp(before):
-                raise ChangedEntry(f"entry changed before removal: {checked.path / path}")
-            other = copied[path]
-            if ((entry.size_bytes, entry.sha256, before.st_mode, before.st_mtime_ns)
-                    != (other.size_bytes, other.sha256, after.st_mode, after.st_mtime_ns)):
-                raise ChangedEntry(f"copy differs from the checked source: {path}")
-            if stat.S_ISREG(before.st_mode) and (source_links.setdefault(identity(before), path)
-                                                 != target_links.setdefault(identity(after), path)):
-                raise ChangedEntry(f"copy differs in hard links: {path}")
-        object.__setattr__(self, "source", checked.path)
-        object.__setattr__(self, "entries", MappingProxyType(dict(entries)))
-        object.__setattr__(self, "published_path", checked.published_copy_path)
-        object.__setattr__(self, "destination", destination)
-        object.__setattr__(self, "checked_git_files", checked_git_files)
-        object.__setattr__(self, "destination_stamps", MappingProxyType({
-            path: _stamp(info) for path, info in copied_ids.items()
-        }))
-
-    def require_unchanged_destination(self, approved_target: Path) -> None:
-        path, directory = self.destination.path, self.destination.directory
-        if self.published_path != approved_target or path != approved_target:
-            raise ChangedEntry("the verified copy is not at the approved final target path")
-        reader = _copy_tree_reader()
-        reader.require_parent_path(path, directory)
-        current = {relative: _stamp(info) for relative, _parent, info, _kind
-                   in reader.tree_entries(directory, reader.mount_identity(directory))}
-        reader.require_parent_path(path, directory)
-        current[Path(".")] = _stamp(os.fstat(directory))
-        if current != self.destination_stamps:
-            raise ChangedEntry("the published copy changed during verification")
 
 
 @dataclass(frozen=True)
@@ -858,23 +750,9 @@ def _hold_cleanup_changes(paths: Iterable[Path]) -> AbstractContextManager[objec
     return folders.hold_path_changes(paths)
 
 
-def remove_proved_copy(checked: CheckedCleanupPath, proof: ProvedCopyCleanup, approved_target: Path, *,
-                       before_delete: Callable[[], None], after_copy_check: Callable[[], None]) -> None:
-    """Remove only the checked source after verifying its approved copy."""
-    with _hold_cleanup_changes((checked.path, approved_target)):
-        _remove(checked, proof, None, mode=RemovalPass.CHECK)
-        proof.require_unchanged_destination(approved_target)
-        before_delete()
-        proof.require_unchanged_destination(approved_target)
-        after_copy_check()
-        _delete_cleanup_entries(checked, proof, ())
-
-
 def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget,
                    before_delete: Callable[[], None] | None = None) -> None:
     """Remove the exact entries approved for cleanup."""
-    if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
-        raise ChangedEntry("a copy proof requires removal with an approved move target")
     with _hold_cleanup_changes((checked.path, *(target.checked.path for target in additional))):
         _remove(checked, approval, None, mode=RemovalPass.CHECK)
         for target in additional:
@@ -884,7 +762,7 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
         _delete_cleanup_entries(checked, approval, additional)
 
 
-def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup,
+def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup,
                             additional: tuple[CleanupTarget, ...]) -> None:
     deleted: list[Path] = []
 
@@ -909,16 +787,13 @@ def _matches_cleanup_stamp(expected: tuple[int, ...], info: os.stat_result, unli
     return current == expected
 
 
-def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup | BuildRemoval,
+def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | BuildRemoval,
             account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
     """Remove the checked entry below the held parent descriptor."""
     checked.recheck()
-    cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
-    copied = isinstance(approval, ProvedCopyCleanup)
+    cleanup = isinstance(approval, ApprovedCleanup)
     saved_git = (isinstance(approval, ApprovedCleanup) and approval.kind is CleanupRemoval.SAVED_CHECKOUT)
     session = approval is BuildRemoval.SESSION_FOLDER
-    if isinstance(approval, ProvedCopyCleanup) and approval.source != checked.path:
-        raise ChangedEntry("the copy proof names a different source")
     parents: list[tuple[int, str, Identity]] = []
     unlinked: dict[Identity, int] = {}
 
@@ -929,11 +804,6 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
 
     def visit(parent: int, name: str, path: Path, before: os.stat_result) -> None:
         key = identity(before)
-        if (isinstance(approval, ProvedCopyCleanup) and path.name.casefold() == ".git"
-                and not stat.S_ISDIR(before.st_mode)):
-            if (not stat.S_ISREG(before.st_mode)
-                    or CheckedGitFile.from_stat(path, before) not in approval.checked_git_files):
-                raise ChangedEntry("holds Git work")
         if not isinstance(approval, BuildRemoval):
             expected = approval.entries.get(path)
             if expected is None or not _matches_cleanup_stamp(expected.stamp, before, unlinked.get(key, 0)):
@@ -952,15 +822,16 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 try:
                     names = os.listdir(folder)
                     in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
-                    if not (in_saved_git or copied or session):
+                    in_tests = isinstance(checked, CheckedEntry) and checked.allows_git(path)
+                    if not (in_saved_git or session or in_tests):
                         git_names = {child.casefold() for child in names}
                         if saved_git and path == checked.path and ".git" in names:
                             git_names.discard(".git")
                         if ".git" in git_names or (cleanup and {"head", "objects", "refs"} <= git_names):
-                            raise ChangedEntry("holds Git work" if cleanup else "the folder contains Git metadata")
+                            raise ChangedEntry("holds Git work" if cleanup else GIT_METADATA)
                     if not isinstance(approval, BuildRemoval) and tuple(sorted(names)) != approval.entries[path].children:
                         raise ChangedEntry(f"entries changed before removal: {path}")
-                    marker_last = ".git" in names and (session or ((saved_git or copied) and path == checked.path))
+                    marker_last = ".git" in names and (session or (saved_git and path == checked.path))
                     if marker_last:
                         names.remove(".git")
                     if cleanup:
@@ -1008,7 +879,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
         if account is not None:
             account(str(path), before)
 
-    if not copied and isinstance(checked, CheckedEntry) and checked.form.empty:
+    if isinstance(checked, CheckedEntry) and checked.form.empty:
         os.rmdir(checked.name, dir_fd=checked.parent)
         if account is not None:
             account(str(checked.path), checked.info)
@@ -1087,6 +958,7 @@ class Tool(Enum):
     CARGO = "scratch:cargo"
     RETIRED_GATE = "gate_folders_delete"
     PASS_END = "pass_end"
+    OUTSIDE = "outside"
 
 
 LIST_DIRECTORY = Path(".local/state/removal-lists")
@@ -1121,6 +993,24 @@ class ChangedEntry(OSError):
     """The selected entry changed after assessment."""
 
 
+class WalkStopped(OSError):
+    """A stop request ended the walk, so the entry stays."""
+
+
+# The reason that keeps a build folder with Git work.
+GIT_METADATA = "the folder contains Git metadata"
+# The tests of cargo-berth make Git repositories here, below a build output. Only the kind cargo-berth-output removes them.
+TEST_REPOSITORIES = Path("tmp/cargo-berth-templates")
+
+
+def _never_stop() -> bool:
+    return False
+
+
+# A walk asks this before each entry. The sweep sets it, so a stop signal ends a long walk at once (List 2901).
+WALK_STOP: ContextVar[Callable[[], bool]] = ContextVar("WALK_STOP", default=_never_stop)
+
+
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_nlink,
             info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
@@ -1130,9 +1020,11 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
 class Survey:
     """What one walk of an entry records (List 2901).
 
-    size is the allocated bytes of the entries below the root, and newest is the newest change time of the root
-    and its entries, in nanoseconds. A walk with no checked entry also records the device and mount of each folder
-    and any Git metadata, so accept_survey can check the entry later with no second walk.
+    size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
+    newest change time of the root and its entries, in nanoseconds. newest_file is the newest modification time of the files
+    that are not empty: a cleanup changes the times of folders and makes lock files. A walk with no checked entry also records the
+    device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
+    walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """
 
     fingerprint: str
@@ -1141,25 +1033,69 @@ class Survey:
     root: tuple[int, ...]
     mounts: frozenset[tuple[int, str]]
     has_git: bool
+    test_repositories: bool
+    newest_file: int
 
 
-def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
-    """Record the identity, size and newest change of each entry without following links."""
+def refuse_near_git(checked: CheckedEntry) -> None:
+    """Refuse a folder with .git at its top or below its tmp folder, before a slow walk (List 2901).
+
+    This reads only names and follows no link. The walk of survey still checks each other place, so a folder that
+    this look cannot read goes on to that walk. It does not enter TEST_REPOSITORIES when the entry allows Git data there.
+    """
+    stop_requested = WALK_STOP.get()
+    root = str(checked.path)
+    skipped = str(checked.path / TEST_REPOSITORIES) if checked.allows_test_repositories else ""
+    waiting = [root]
+    while waiting:
+        if stop_requested():
+            raise WalkStopped("a stop signal")
+        folder = waiting.pop()
+        try:
+            with os.scandir(folder) as entries:
+                children = [(entry.name, entry.path, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        except OSError:
+            continue
+        if any(name.casefold() == ".git" for name, _, _ in children):
+            raise ChangedEntry(GIT_METADATA)
+        waiting += [path for name, path, is_folder in children
+                    if is_folder and path != skipped and (folder != root or name == "tmp")]
+
+
+BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
+
+
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+    """Record the identity, size and newest change of each entry without following links.
+
+    With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
+    When the entry allows Git data in TEST_REPOSITORIES and has some, a bare repository at another place keeps it, also
+    without refuse_bare.
+    """
     digest = hashlib.sha256()
     size = 0
-    newest = 0
+    newest = newest_file = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
-    has_git = False
+    has_git = in_tests = other_bare = False
+    linked: set[tuple[int, int]] = set()
+    stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
-        nonlocal size, newest, root, has_git
+        nonlocal size, newest, newest_file, root, has_git, in_tests, other_bare
+        if stop_requested():
+            raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         digest.update(json.dumps((relative, _stamp(info))).encode())
         newest = max(newest, info.st_mtime_ns)
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            newest_file = max(newest_file, info.st_mtime_ns)
         if relative == ".":
             root = _stamp(info)
-        else:
+        elif stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+            size += info.st_blocks * 512
+        elif (inode := (info.st_dev, info.st_ino)) not in linked:
+            linked.add(inode)
             size += info.st_blocks * 512
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -1172,11 +1108,17 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
                     raise ChangedEntry("folder changed during assessment")
                 with os.scandir(descriptor) as entries:
                     names = sorted(entry.name for entry in entries)
+                git = any(child.casefold() == ".git" for child in names)
+                bare = BARE_REPOSITORY_NAMES.issubset(names)
+                if git or bare:
+                    if checked is not None and checked.allows_git(path / relative):
+                        in_tests = in_tests or git or refuse_bare
+                    elif bare and refuse_bare or git and checked is not None:
+                        raise ChangedEntry(GIT_METADATA)
+                    else:
+                        has_git = has_git or git
+                        other_bare = other_bare or bare
                 for child in names:
-                    if child.casefold() == ".git":
-                        if checked is not None:
-                            raise ChangedEntry("the folder contains Git metadata")
-                        has_git = True
                     visit(descriptor, child, f"{relative}/{child}")
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
@@ -1196,7 +1138,9 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
             visit(parent, path.name, ".")
         finally:
             os.close(parent)
-    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git)
+    if in_tests and other_bare:
+        raise ChangedEntry(GIT_METADATA)
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests, newest_file)
 
 
 def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
@@ -1216,7 +1160,7 @@ def accept_survey(found: Survey, checked: CheckedEntry) -> str:
     if any(mount != (checked.info.st_dev, checked.mount) for mount in found.mounts):
         raise Refused(RefusalReason.MOUNT, str(checked.path))
     if found.has_git:
-        raise ChangedEntry("the folder contains Git metadata")
+        raise ChangedEntry(GIT_METADATA)
     return found.fingerprint
 
 
@@ -1295,6 +1239,10 @@ class RemovalList:
         """Record an entry for which the guard grants no removal authority."""
         return self._add(tool, path, anchor, size, evidence, reason, "")
 
+    def add_reviewed(self, path: Path, size: int, reason: str, stamp: str) -> bool:
+        """Record an entry of a review with its fingerprint. The guard grants no removal authority for it."""
+        return self._add(self.tool, path, path, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
+
     def _add(self, tool: Tool, path: Path, anchor: Path, size: int, source: ManualReviewEvidence,
              reason: str, stamp: str) -> bool:
         if path not in self.rows:
@@ -1337,6 +1285,8 @@ class Kept:
     reason: str
     # The cause holds for each row of the output, so its other rows are not tried (List 2901).
     stop: bool = False
+    # The word of the printed line. A part whose delete failed in a stage is not kept.
+    state: str = "kept"
 
 
 class _BuildRemoval(Protocol):
@@ -1359,7 +1309,7 @@ type RowReport = Callable[[ListedEntry, Removed | Kept], None]
 def print_row(row: ListedEntry, result: Removed | Kept) -> None:
     """Print one line for each processed row."""
     if isinstance(result, Kept):
-        print(f"kept {str(row.path)!r}: {single_line(result.reason)}")
+        print(f"{result.state} {str(row.path)!r}: {single_line(result.reason)}")
     else:
         print(f"removed {str(row.path)!r}" + (f": {single_line(result.detail)}" if result.detail else ""))
 
@@ -1398,11 +1348,13 @@ def _remove_rows(rows: Iterable[ListedEntry], guard: RemovalGuard, report: RowRe
             return
 
 
-def remove_list(path: Path, approved_hash: str, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
+def remove_list(path: Path, approved_hash: str, *, select: Callable[[ListedEntry], bool] = lambda row: True,
+                stop_requested: Callable[[], bool] = lambda: False) -> int:
     """Verify the complete list before processing its rows."""
     rows = _verified_rows(path, approved_hash)
     if rows is None:
         return 1
+    rows = tuple(row for row in rows if select(row))
     if not rows:
         return 0
     try:

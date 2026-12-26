@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from scripts.style.style_reader_test_support import listed_sites
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 from scripts.production.cli_fixture import process_boundary
 
@@ -14,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,11 +32,10 @@ from scripts.production.issues import frontmatter
 from scripts.lib import berth_board
 from scripts.style import fake_fmt
 from scripts.style import rules
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 from scripts.style.approved_renames import NoAppliedCheck
 
-from scripts.style.unit_plans import AllCrates
-from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
+from scripts.style.style_plan_test_support import QueueTicket, StylePlanFixture, unit_staff_id
 
 
 @final
@@ -49,16 +51,14 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/alpha/src/nested/a.rs", "pub fn second() {}\npub fn first() {}\n")
         self.tip = self.commit()
         self.sync()
-        ledger = self.ledger()
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        cells = tuple(ledger.cells())
-        scope = AllCrates()
-        with mock.patch.object(ledger, "listed_sites", wraps=ledger.listed_sites) as listed_sites:
-            tickets = style_plan.ranked_candidates(
-                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), ("modules",),
-                scope, {"modules": scope}, self.base("modules"), frozenset(), definitions, cells)
+        self.unit_takes_tip()
+        with self.ledger() as ledger:
+            owners = {(site.path, site.line, site.text): rule for rule in (first, second) for site in listed_sites(ledger, rule)}
+        # Queue replies omit the rule for structure sites. Check the coordinates against the stored listing.
+        tickets = tuple(replace(ticket, sites=tuple(replace(site, rule=site.rule or owners[site.path, site.line, site.text])
+                                                   for site in ticket.sites)) for ticket in self.queue_tickets(("modules",)))
         self.assertEqual(tickets, (
-            style_plan.TicketSelection("structure", "modules", "crates/alpha",
+            QueueTicket("structure", "modules", "crates/alpha",
                 ("crates/alpha/src/lib.rs", "crates/alpha/src/other.rs"), (first, second), sites=(
                     style_ledger.ListedSite(first, "crates/alpha/src/lib.rs", "crates/alpha", 1, "pub fn first() {}"),
                     style_ledger.ListedSite(second, "crates/alpha/src/lib.rs", "crates/alpha", 2, "pub fn second() {}"),
@@ -66,7 +66,7 @@ class StylePlanTests(StylePlanFixture):
                     (first, "crates/alpha/src/lib.rs"), (first, "crates/alpha/src/other.rs"),
                     (second, "crates/alpha/src/lib.rs"), (second, "crates/alpha/src/other.rs"),
                 )),
-            style_plan.TicketSelection("structure", "modules", "crates/alpha", (
+            QueueTicket("structure", "modules", "crates/alpha", (
                 "crates/alpha/src/nested/a.rs", "crates/alpha/src/nested/b.rs", "crates/alpha/src/nested/c.rs",
                 "crates/alpha/src/nested/d.rs", "crates/alpha/src/nested/e.rs", "crates/alpha/src/nested/f.rs",
             ), (first, second), sites=(
@@ -80,16 +80,12 @@ class StylePlanTests(StylePlanFixture):
                 (second, "crates/alpha/src/nested/c.rs"), (second, "crates/alpha/src/nested/d.rs"),
                 (second, "crates/alpha/src/nested/e.rs"), (second, "crates/alpha/src/nested/f.rs"),
             )),
-            style_plan.TicketSelection("structure", "modules", "crates/beta",
+            QueueTicket("structure", "modules", "crates/beta",
                 ("crates/beta/src/lib.rs", "crates/beta/src/other.rs"), (first, second), cells=(
                     (first, "crates/beta/src/lib.rs"), (first, "crates/beta/src/other.rs"),
                     (second, "crates/beta/src/lib.rs"), (second, "crates/beta/src/other.rs"),
                 )),
         ))
-        self.assertEqual(listed_sites.call_args_list, [
-            mock.call(first, "crates/alpha"), mock.call(second, "crates/alpha"),
-            mock.call(first, "crates/beta"), mock.call(second, "crates/beta"),
-        ])
 
     def test_gate_accepts_a_rename_in_a_wrapped_signature(self) -> None:
         original = "\npub(crate) fn normalize_lint_commands(g: &[String]) -> usize {\n    g.len()\n}\n"
@@ -394,6 +390,12 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
         self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
 
+    def test_gate_accepts_an_expanded_shorthand_use(self) -> None:
+        from scripts.style.test_approved_renames import LINT_RUN, RENAMED_LINT_RUN
+        ticket, _, _, _, path = self.outer_binding_ticket(LINT_RUN, line=1, old="status", new="lint_run_status")
+        self.write(path, RENAMED_LINT_RUN)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
     def test_gate_and_checkpoint_accept_a_precisely_proved_format_capture_rename(self) -> None:
         from scripts.style.test_approved_renames import CAPTURE_BINDING_ITEM
         ticket, ledger, finding, issue, path = self.outer_binding_ticket(CAPTURE_BINDING_ITEM)
@@ -514,7 +516,25 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.database.read_bytes(), before)
         self.assertEqual(self.ledger().named_held((finding.finding_id,))[0].rename_disposition, current.rename_disposition)
 
-    def outer_binding_ticket(self, source: str) -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
+    def test_gate_accepts_temp_dir_in_another_test_function(self) -> None:
+        source = """#[test]
+fn lint_idle_before_lint_secs_defaults_when_missing_and_round_trips() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let path = temp_dir.path().join("config.toml");
+}
+#[test]
+fn lint_commands_parse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    assert_eq!(path, expected);
+}
+"""
+        ticket, _, _, _, path = self.outer_binding_ticket(source, line=8, old="dir", new="temp_dir")
+        self.write(path, source.replace("let dir =", "let temp_dir =").replace("= dir.path()", "= temp_dir.path()"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def outer_binding_ticket(self, source: str, *, line: int = 2, old: str = "g",
+                             new: str = "checkout_info") -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
         path = self.sources[0]
         self.write(path, source)
         self.commit_to_every_checkout()
@@ -527,7 +547,7 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_add(judging, ticket_owner_id("judging"), "read", "names", ".", [path], [rule])
         ledger.ticket_assign(judging, "main")
         _ = ledger.ticket_base(judging)
-        finding = ledger.hold(rule, path, 2, source.splitlines()[1], "rename", "g", "checkout_info", blob, judging)
+        finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, blob, judging)
         ledger.file_held(finding.finding_id, issue)
         ledger.ticket_drop(judging)
         ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
@@ -1058,6 +1078,7 @@ class StylePlanTests(StylePlanFixture):
         self.proposals_field(folder)
         with (mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])),
               mock.patch.object(style_proposals, "proposal_command") as start,
+              mock.patch.object(style_next_adapter, "run_cargo_style", wraps=style_next_adapter.run_cargo_style) as select,
               mock.patch.object(style_ledger.Ledger, "cells", autospec=True, side_effect=style_ledger.Ledger.cells) as coverage):
             code, output, errors = self.run_next()
             self.assertEqual(code, 3, errors)
@@ -1065,7 +1086,9 @@ class StylePlanTests(StylePlanFixture):
             self.assertEqual(self.count_tickets(), 0)
             self.assertEqual(frontmatter(issue)["stage"], ["backlog"])
             start.assert_not_called()
-            self.assertEqual(coverage.call_count, 2)
+            coverage.assert_not_called()
+            self.assertEqual(select.call_count, 2)
+            self.assertEqual(output.splitlines().count(f"waiting {issue}: {self.sources[0]} busy"), 2)
         def start_issue(*args: str) -> None:
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(proposal_issue.main(list(args)), 0)
@@ -1075,6 +1098,17 @@ class StylePlanTests(StylePlanFixture):
         ticket = self.ledger().ticket_open(ticket_owner_id("names"))[0]
         self.assertEqual((ticket["kind"], ticket["proposal"], ticket["files"]), ("proposal", str(issue), [self.sources[0]]))
         self.assertEqual(frontmatter(issue)["stage"], ["active"])
+
+    def only_footprint(self, footprint: mock.Mock) -> SimpleNamespace:
+        """Answer only the footprint check. Run each other command."""
+        real = cast(Callable[..., object], subprocess.run)
+
+        def run(command: list[str], **options: object) -> object:
+            if any(part.endswith("style_footprint.py") for part in command):
+                return cast(object, footprint(command, **options))
+            return real(command, **options)
+
+        return SimpleNamespace(run=run)
 
     def test_structure_gate_names_unjudged_cells_before_running_the_footprint_check(self) -> None:
         first = self.rule("structure-first", "tier: D\nfamily: modules\n")
@@ -1089,7 +1123,7 @@ class StylePlanTests(StylePlanFixture):
         footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint)),
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint)),
               redirect_stdout(output)):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 1)
             footprint.assert_not_called()
@@ -1100,7 +1134,7 @@ class StylePlanTests(StylePlanFixture):
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 0)
             footprint.assert_called_once()
         arguments = cast(list[str], footprint.call_args.args[0])
@@ -1125,7 +1159,7 @@ class StylePlanTests(StylePlanFixture):
         with (mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
             footprint.assert_called_once()
         with style_ledger.open_ledger(self.repo) as reopened:
@@ -1147,7 +1181,7 @@ class StylePlanTests(StylePlanFixture):
               mock.patch.object(style_ledger.Ledger, "ticket_origin", return_value=origin),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
+              mock.patch.object(style_plan, "subprocess", self.only_footprint(footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
         arguments = cast(list[str], footprint.call_args.args[0])
         self.assertEqual(arguments[arguments.index("--base") + 1], "base-from-origin")
@@ -1180,8 +1214,7 @@ class StylePlanTests(StylePlanFixture):
             path = f"crates/alpha/src/module{index:02}/file.rs"
             self.write(path, "// source\n" * 200)
             paths.append(path)
-        tip = self.commit()
-        slices = style_plan.read_slices(self.repo, tip, tuple(paths))
+        slices = self.read_slices(paths)
         self.assertEqual({path for group in slices for path in group}, set(paths))
         self.assertEqual(len(slices), 2)
         for group in slices:
@@ -1196,7 +1229,7 @@ class StylePlanTests(StylePlanFixture):
                 path = f"crates/alpha/src/{directory}/file{index:02}.rs"
                 self.write(path, "// source\n" * 200)
                 paths.append(path)
-        slices = style_plan.read_slices(self.repo, self.commit(), tuple(paths))
+        slices = self.read_slices(paths)
         self.assertEqual({path for group in slices for path in group}, set(paths))
         self.assertEqual(len(slices), 2)
         for group in slices:

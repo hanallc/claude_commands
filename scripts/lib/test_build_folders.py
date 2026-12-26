@@ -37,6 +37,7 @@ from scripts.lib import process_supervisor
 from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_fixture, conf_reads, copy_record, folder_publication, git_files,
                          process_group, removal_guard, scratch, testing_folders, testing_marker, unit_runs)
@@ -66,9 +67,9 @@ class ChildPublicationTests(unittest.TestCase):
         # Keep this list in step with the lease P3 mover inventory.
         movers = (
             "agents/detached_runs.py", "agents/shutdown.py", "copies/copies.py", "disks/cleanup_old_folders.py",
-            "lib/build_copies.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
+            "lib/build_copies.py", "lib/build_copy_wait.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
             "lib/removal_guard.py", "lib/scratch.py", "lib/session_folder.py", "lib/session_move.py",
-            "lint/folder_audit.py", "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
+            "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
             "mac_test/offload.py", "production/migrate_gate_words.py", "production/unit_move.py",
             "test_times/module_run.py", "worktree/worktree_links.py", "worktree/worktrees.py",
         )
@@ -90,7 +91,7 @@ class ChildPublicationTests(unittest.TestCase):
             "worktree/worktrees.py": {"git"},
         }
         scripts = Path(__file__).resolve().parents[1]
-        explicit_writes = {"_create_build_folder", "create_verify_pin", "_remove_worktree_registration"}
+        explicit_writes = {"_create_build_folder", "create_verify_pin"}
         for file in movers:
             tree = ast.parse((scripts / file).read_text())
             parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -290,6 +291,7 @@ class FolderFormTests(unittest.TestCase):
             copy_record.ROOT_ENV: str(self.root / "scratch"),
             copy_record.COPIES_ENV: str(self.root / "legacy-workspaces"),
             scratch.HOLDS_ENV: str(self.root / "holds.json"),
+            "BUILD_HOLD_DIR": str(self.root / "holders"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         })))
@@ -499,8 +501,11 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             lookup.assert_not_called()
 
     def test_marked_fixtures_cannot_lock_the_same_outside_root(self) -> None:
-        other = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # The outside root must not share the private tree of the test run, which can hold the whole TMPDIR.
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            root = Path(self.enterContext(shared_socket_directory())).resolve()
         names = (folders.PublicationName(root, root / "repo"),)
         for fixture in (self.root, other):
             config = fixture / "configuration"
@@ -1276,7 +1281,7 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(calls, ["lock", "unlock"])
         self.assertFalse((registration / "locked").exists())
 
-    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+    def released_copy(self) -> Path:
         self.init_repository()
         self.set_origin("git@example.invalid:team/widget.git")
         revision = commit_repository(self.root, "source", allow_empty=True)
@@ -1285,6 +1290,54 @@ for path in (original, staged, original.parent, staged / "child"):
                                        copy_checkout=folders.CopyCheckout(self.root, revision))
         with folders.copy_build_folder(spec) as copy:
             self.assertIs(folders.folder_lease_fields(copy)["ready"], False)
+        return copy
+
+    def test_overlapping_inventories_share_a_released_copy_lock(self) -> None:
+        copy = self.released_copy()
+        current = build_folder_lock.lock_current
+        second: list[folders.HeldFolderLease] = []
+
+        def overlap(path: Path, directory: int, descriptor: int) -> bool:
+            self.assertEqual(path, copy)
+            with mock.patch.object(build_folder_lock, "lock_current", current):
+                second.extend(folders.held_folder_leases())
+            return current(path, directory, descriptor)
+
+        with mock.patch.object(build_folder_lock, "lock_current", side_effect=overlap) as first:
+            self.assertEqual(list(folders.held_folder_leases()), [])
+            first.assert_called_once()
+        self.assertEqual(second, [])
+
+    def test_inventory_reads_the_new_owner_after_the_probe_wait(self) -> None:
+        copy = self.released_copy()
+        record = folders.folder_lease_fields(copy)
+        record.update(released=False, commit="b" * 40)
+        take = build_folder_lock.take_lock
+        configured = folder_publication.probe_timing(wait=True)
+
+        def publish(descriptor: int, mode: int, timing: build_folder_lock.ProbeTiming) -> bool:
+            if timing == configured:
+                _ = folders.lease_path(copy).write_text(json.dumps(record))
+            return take(descriptor, mode, timing)
+
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(build_folder_lock, "take_lock", side_effect=publish):
+                owner, = folders.held_folder_leases()
+            self.assertIsInstance(owner, folders.KnownFolderLease)
+            assert isinstance(owner, folders.KnownFolderLease)
+            self.assertEqual(owner.commit, record["commit"])
+
+    def test_busy_copy_with_a_persistent_released_record_stays_unknown(self) -> None:
+        copy = self.released_copy()
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lease, = folders.held_folder_leases()
+            self.assertIsInstance(lease, folders.UnknownFolderLease)
+            self.assertEqual(lease.path, copy)
+
+    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+        copy = self.released_copy()
         fields = folders.folder_lease_fields(copy)
         self.assertIs(fields["released"], True)
         self.assertIs(fields["ready"], False)
@@ -1647,7 +1700,7 @@ for path in (original, staged, original.parent, staged / "child"):
     def test_clear_kept_copy_stays_out_of_inventory_and_removal(self) -> None:
         from scripts.hana_instances import hana_instances
         from scripts.lib import build_copies
-        from scripts.lint import folder_audit, tmp_sweep
+        from scripts.lint import tmp_sweep
         from scripts.production import staff
 
         copy = self.keep_test_copy()
@@ -1665,7 +1718,7 @@ for path in (original, staged, original.parent, staged / "child"):
 
         with (mock.patch.object(hana_instances, "check_checkout", side_effect=check_while_locked),
               mock.patch.object(hana_instances, "collect_processes", side_effect=AssertionError("read the process table")),
-              mock.patch.object(folder_audit, "process_uses", side_effect=AssertionError("scanned process paths"))):
+              mock.patch.object(tmp_sweep, "process_uses_with_lsof", side_effect=AssertionError("scanned process paths"))):
             row, = folders.kept_build_copies(root)
             self.assertEqual(row, copy)
             self.assertEqual(folders.recheck_kept_copy(row, scan), folders.Clear())
@@ -1680,6 +1733,28 @@ for path in (original, staged, original.parent, staged / "child"):
         prepare.assert_not_called()
         self.assertTrue(copy.path.is_dir())
         self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns, lease.read_bytes(), lease.stat().st_mtime_ns), before)
+
+    def test_kept_copy_refuses_a_closed_inherited_number_that_its_lock_reuses(self) -> None:
+        copy = self.keep_test_copy()
+        with folders.copy_keep_file(copy.path).open() as marker:
+            stale = fcntl.fcntl(marker, fcntl.F_DUPFD, 200)
+        os.close(stale)
+        open_lock = build_folder_lock.open_lock
+        reused: list[int] = []
+
+        def reuse_number(path: Path, directory: int, *, create: bool, exclusive: bool = False) -> int:
+            descriptor = open_lock(path, directory, create=create, exclusive=exclusive)
+            if path != copy.path:
+                return descriptor
+            reused.append(os.dup2(descriptor, stale))
+            os.close(descriptor)
+            return stale
+
+        with (mock.patch.dict(os.environ, {folders.NUMBERED_COPY_LOCK_ENV: str(stale)}),
+              mock.patch.object(build_folder_lock, "open_lock", side_effect=reuse_number),
+              folders.numbered_copy_use_lease(copy.path) as use):
+            self.assertEqual(use, folders.NumberedCopyUseRefused(f"{copy.path}: no available numbered copy source"))
+        self.assertEqual(reused, [stale])
 
     def test_kept_copy_recheck_reports_a_process_in_the_checkout(self) -> None:
         from scripts.hana_instances import hana_instances
@@ -1865,6 +1940,63 @@ for path in (original, staged, original.parent, staged / "child"):
             self.assertEqual(folders.recheck_kept_copy(copy, hana_instances.CheckoutScan([], [])),
                              folders.CheckFailed(reason))
         check.assert_not_called()
+
+    def test_numbered_copy_scan_skips_only_folders_that_stay_absent(self) -> None:
+        from scripts.lib import build_copies
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        revision = commit_repository(self.root, "source", allow_empty=True)
+        with build_copies.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="scan") as copy:
+            pass
+        record = folders.numbered_copy_record(copy.path)
+        assert isinstance(record, folders.NumberedCopySource)
+        root = folders.build_root()
+        lstat = Path.lstat
+        scandir = os.scandir
+        cases = [(step, outcome) for step in ("repository", "unit", "numbers")
+                 for outcome in ("gone", "present again")]
+        cases.append(("repository", "denied"))
+        for index, (step, outcome) in enumerate(cases):
+            with self.subTest(step=step, outcome=outcome):
+                folder = root / f"copies-source-{index}"
+                if step != "repository":
+                    folder /= "unit"
+                folder.mkdir(parents=True, exist_ok=True)
+                errors: list[FileNotFoundError] = []
+
+                def remove_folder(read: Callable[[Path], object]) -> Never:
+                    folder.rmdir()
+                    try:
+                        _ = read(folder)
+                    except FileNotFoundError as error:
+                        errors.append(error)
+                        if outcome == "present again":
+                            folder.mkdir()
+                        raise
+                    self.fail("The scan read the deleted folder")
+
+                def check(path: Path) -> os.stat_result:
+                    if path == folder:
+                        if errors and outcome == "denied":
+                            raise PermissionError(path)
+                        if not errors and step != "numbers":
+                            remove_folder(lstat)
+                    return lstat(path)
+
+                def scan(path: Path) -> object:
+                    if path == folder and step == "numbers":
+                        remove_folder(scandir)
+                    return scandir(path)
+
+                with mock.patch.object(Path, "lstat", check), mock.patch.object(os, "scandir", scan):
+                    records = list(folders.numbered_copy_records())
+                self.assertEqual(len(errors), 1)
+                if outcome == "gone":
+                    self.assertEqual(records, [record])
+                else:
+                    self.assertCountEqual(records, [record, folders.UnreadableNumberedCopySource(folder, str(errors[0]))])
 
     def test_kept_copy_and_unit_walks_share_temporary_folder_rules(self) -> None:
         root = folders.build_root()
@@ -2162,6 +2294,19 @@ for path in (original, staged, original.parent, staged / "child"):
                 (private.parent / ".git").mkdir()
                 with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
                     _ = folders.check_fixed_repository_placement("example", machine="mac")
+
+    def test_configured_fixed_folder_refusal_names_the_rules_without_a_lease(self) -> None:
+        fixed = folders.build_root() / "hana/mac"
+        fixed.mkdir(parents=True)
+        self.assertFalse(folders.lease_path(fixed).exists())
+        reason = f"{fixed}: cannot remove a fixed build folder: the build folder rules configure it"
+        for target in (fixed, fixed.parent):
+            with self.subTest(target=target):
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused) as refusal:
+                    folders.require_no_fixed_build_folders(target)
+                self.assertEqual(str(refusal.exception), reason)
+                with folders.folder_removal_lease(target, children=True, wait=False) as lease:
+                    self.assertEqual(lease, folders.FixedFolderRemovalLeaseRefused(reason))
 
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"
@@ -2593,6 +2738,65 @@ class BuildFolderTests(unittest.TestCase):
                 self.assertIsNotNone(child)
                 self.assertTrue(descriptors)
 
+    def test_git_reads_of_a_copy_start_take_no_exclusive_hold(self) -> None:
+        # Two copies.py runs that start from one checkout read it at the same time (L2887).
+        for arguments in (("config", "--null", "--list"), ("config", "--get-regexp", "remote"),
+                          ("remote", "get-url", "origin"), ("hash-object", "--no-filters", "--", ".envrc"),
+                          ("ls-remote", "origin", "refs/heads/main"), ("cat-file", "-e", "HEAD"), ("show", "-s", "HEAD")):
+            with self.subTest(arguments=arguments):
+                self.assertTrue(folders.git_read_only(arguments))
+        for arguments in (("config", "core.bare", "false"), ("hash-object", "-w", "--", ".envrc"),
+                          ("remote", "set-url", "origin", "url"), ("fetch", "-q", "origin")):
+            with self.subTest(arguments=arguments):
+                self.assertFalse(folders.git_read_only(arguments))
+
+    def test_a_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.copies import copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = copies.git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(copies.git(repo, "config", "--get", "copies.wait").decode().strip(), "done")
+
+    def test_a_build_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.lib import build_copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        git = cast(Callable[..., str], getattr(build_copies, "_git"))
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(git(repo, "config", "--get", "copies.wait"), "done")
+
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
@@ -2626,6 +2830,7 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_pin_creation_and_detached_handoff_check_the_same_folder(self) -> None:
+        import py_compile
         from scripts.lib import verify_script_pin
 
         repo = self.root / "repo"
@@ -2636,7 +2841,17 @@ class BuildFolderTests(unittest.TestCase):
             script.parent.mkdir(parents=True, exist_ok=True)
             _ = script.write_text("#!/bin/sh\n")
             script.chmod(0o700)
+        module = repo / "scripts/lib/build_folders.py"
+        _ = module.write_text("origin = __file__\n")
+        timed = module.with_name("timed.py")
+        _ = timed.write_text("")
         commit = commit_repository(repo, "Add Verify scripts")
+        compiled = module.parent / "__pycache__" / f"build_folders.{sys.implementation.cache_tag}.pyc"
+        _ = py_compile.compile(str(module), cfile=str(compiled), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        _ = py_compile.compile(str(timed), cfile=str(compiled).replace("build_folders", "timed"), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        original = compiled.read_bytes()
         root = self.root / "session"
         parent = root / "run"
         parent.mkdir(parents=True)
@@ -2661,6 +2876,16 @@ class BuildFolderTests(unittest.TestCase):
             name, identity = allocation
             pin, = created
             self.assertEqual(pin.name, name)
+            linked = pin / compiled.relative_to(repo)
+            self.assertEqual(linked.readlink(), compiled)
+            self.assertEqual(list(linked.parent.iterdir()), [linked])
+            child = subprocess.run(
+                [sys.executable, "-ISBv", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import build_folders; print(build_folders.origin)",
+                 str(pin / "scripts/lib")],
+                cwd=pin, capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(child.stdout.strip(), str(pin / module.relative_to(repo)))
+            self.assertIn(f"code object from '{linked}'", child.stderr)
             proof = verify_script_pin.from_code_root(pin, {
                 "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
                 "VERIFY_SCRIPT_COMMIT": commit, "VERIFY_SCRIPT_PIN_IDENTITY": identity,
@@ -2680,6 +2905,9 @@ class BuildFolderTests(unittest.TestCase):
             proof.take_detached_ownership()
             self.assertTrue((pin / ".detached").is_file())
             self.assertFalse((pin / ".verify-owner").exists())
+            proof.remove()
+            self.assertFalse(pin.exists())
+            self.assertEqual(compiled.read_bytes(), original)
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_extract_keeps_its_prefix_after_the_parent_exits(self) -> None:
@@ -2759,6 +2987,8 @@ exec 73<&-
 BUILD_HELPER_ROOT="$pin/scripts"
 SWEEP_EVERY_S=1
 invoke_sweep() { :; }
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 sweep_after_step fixture
 ''')
         verify.chmod(0o700)
@@ -3004,6 +3234,18 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
         self.assertFalse((parent / "nested").exists())
         result = subprocess.run(command, cwd=repository, env=environment, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_parent_that_another_run_makes_during_the_wait_is_used(self) -> None:
+        parent = self.root / "output/test-runs"
+        name = folder_publication.verify_publication_name(folders.PublicationName(self.root, parent))
+
+        def lose_the_race(*_names: object, **_options: object) -> Never:
+            parent.mkdir(parents=True)
+            raise folders.PublicationNameHeld(name.key)
+
+        with mock.patch.object(folders, "hold_publication_names", side_effect=lose_the_race):
+            folders.make_test_runs_parent(parent)
+        self.assertTrue(parent.is_dir())
 
     def test_host_gate_publication_uses_one_lock_with_command_environment(self) -> None:
         gate = self.root / "gate"
@@ -4610,6 +4852,37 @@ locks.probe_retry_seconds=0.005
         self.assertFalse((moved / folder.name).exists())
         self.assertFalse((moved / (folder.name + ".lock")).exists())
 
+    def test_scratch_recheck_accepts_only_the_configured_link_and_its_real_root(self) -> None:
+        real = self.root / "volume"
+        real.mkdir()
+        alias = self.root / "scratch"
+        alias.symlink_to(real, target_is_directory=True)
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.scratch={alias}\n")
+        outside = self.root / "outside"
+        sibling = self.root / "scratch-other"
+        for folder in (real, outside, sibling):
+            folder.mkdir(exist_ok=True)
+            _ = (folder / "payload").write_text(folder.name)
+        other = self.root / "unconfigured"
+        other.symlink_to(real, target_is_directory=True)
+        (real / "escape").symlink_to(outside, target_is_directory=True)
+        with folders.authorized_removal_parent(alias / "payload") as parent:
+            for root in (alias, real):
+                parent.recheck(root / "payload")
+            for folder in (outside, sibling, alias / ".." / outside.name, alias / "escape", other):
+                path = folder / "payload"
+                with self.subTest(path=path):
+                    with self.assertRaises(OSError), folders.authorized_removal_parent(path, root=alias):
+                        self.fail("opened a path outside the scratch root")
+                    with self.assertRaises(OSError):
+                        parent.recheck(path)
+            alias.unlink()
+            alias.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(folders.RemovalTreeChanged):
+                parent.recheck(alias / "payload")
+        for folder in (real, outside, sibling):
+            self.assertEqual((folder / "payload").read_text(), folder.name)
+
     def test_removal_accepts_a_configured_root_alias(self) -> None:
         real = self.root / "volume"
         real.mkdir()
@@ -5443,12 +5716,12 @@ assert not loaded, loaded
         cases: list[tuple[folders.BuildFolderKind, str]] = [
             ("temporary", "hana-key/unit-proof-abcdef"), ("gate", "proof-abcdef"),
             ("standing", "hana-key/unit-gate"), ("editable", "hana-key-unit/proof"),
-            ("mirror", "hana-key/unit-s3"), ("target", "proof"),
+            ("target", "proof"),
         ]
         for kind, expected in cases:
             with self.subTest(kind=kind):
                 spec = folders.BuildFolderSpec(kind=kind, parent=self.root, suffix_length=6,
-                                                repository="hana-key", owner="unit", purpose="proof", number=3,
+                                                repository="hana-key", owner="unit", purpose="proof",
                                                 suffix="abcdef" if kind in ("temporary", "gate") else "")
                 self.assertEqual(folders.build_folder_path(spec), self.root / expected)
         with mock.patch.object(folders, "build_folder_path", wraps=folders.build_folder_path) as naming:
@@ -6723,6 +6996,40 @@ os._exit(0)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
 
+        open_lock, sleep, mark_lock = build_folder_lock.open_lock, time.sleep, build_folder_lock.mark_lock
+        probes: list[int] = []
+
+        def open_probed_stage(path: Path, directory: int, *, create: bool) -> int:
+            descriptor = open_lock(path, directory, create=create)
+            if create and path.name.startswith(".removing-"):
+                probes.append(open_lock(path, directory, create=False))
+                fcntl.flock(probes[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+
+        def end_probe(seconds: float) -> None:
+            while probes:
+                os.close(probes.pop())
+            sleep(seconds)
+
+        with (self.subTest(case="a probe holds the new stage lock"),
+              mock.patch.object(build_folder_lock, "open_lock", open_probed_stage),
+              mock.patch.object(time, "sleep", end_probe)):
+            with folders.tool_folder("fast-track"):
+                pass
+            self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        def fill_disk(descriptor: int) -> None:
+            if any(os.path.samestat(os.fstat(descriptor), lock.stat()) for lock in self.root.glob(".removing-*.lock")):
+                raise OSError(errno.ENOSPC, "no space left")
+            mark_lock(descriptor)
+
+        with (self.subTest(case="the disk has no space for the stage mark"),
+              mock.patch.object(build_folder_lock, "mark_lock", fill_disk)):
+            with self.assertRaisesRegex(OSError, "no space left"), folders.tool_folder("fast-track") as path:
+                pass
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(self.root.glob(".removing-*")), [])
+
     def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
         original = subprocess.run
 
@@ -6731,7 +7038,11 @@ os._exit(0)
                 return systemd_run(argv)
             return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
 
-        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+        home = self.root.parent / "home"
+        home.mkdir()
+        (home / ".claude").symlink_to(Path(__file__).resolve().parents[2])
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
               mock.patch.object(subprocess, "run", side_effect=run)):
             with folders.tool_folder("copies-source", detached_removal=True) as path:
                 _ = (path / "output").write_text("x")

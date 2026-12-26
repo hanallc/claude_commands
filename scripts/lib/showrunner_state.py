@@ -1,15 +1,45 @@
 """Find the shared showrunner state root."""
 import os
 from pathlib import Path
+import pwd
 from typing import NotRequired, TypedDict
+
+from scripts.lib.testing_marker import active_test_run_folder
 
 
 STATE_ROOT_ENV = "SHOWRUNNER_STATE_DIR"
 
 
+def _is_login_home(home: Path) -> bool:
+    return home.resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+
+
 def state_root() -> Path:
     """Return the shared root for records owned by staff."""
-    return Path(os.environ.get(STATE_ROOT_ENV) or Path.home() / ".local/state/showrunner")
+    if root := os.environ.get(STATE_ROOT_ENV):
+        return Path(root)
+    home = Path.home()
+    run = active_test_run_folder()
+    if run is not None and _is_login_home(home):
+        return run / "showrunner-state"
+    return home / ".local/state/showrunner"
+
+
+def record_scope() -> Path | None:
+    """Keep records inside the test run or its separate private state folder."""
+    run = active_test_run_folder()
+    if run is not None:
+        scope = run.resolve()
+        if not os.environ.get(STATE_ROOT_ENV):
+            home = Path.home().resolve()
+            if not home.is_relative_to(scope) and not _is_login_home(home):
+                return home / ".local/state/showrunner"
+        return scope
+    if os.environ.get(STATE_ROOT_ENV):
+        root = state_root().resolve()
+        if root != (Path.home() / ".local/state/showrunner").resolve():
+            return root
+    return None
 
 
 class Showrunner(TypedDict):

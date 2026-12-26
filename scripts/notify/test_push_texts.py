@@ -441,8 +441,9 @@ class PushTextTests(unittest.TestCase):
 
     def test_failed_restart_catalog_examples_name_one_session_and_give_one_resume_command(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}
-        self.assertNotIn("shutdown.move_untrusted", entries)
-        entry = entries["shutdown.restart_failed"]
+        self.assertEqual([text_id for text_id in entries if text_id.startswith("shutdown.")], [])
+        entry = entries["accounts.restart_failed"]
+        self.assertEqual(entry.sender, "accounts")
         expected = {
             "typical": ("trunk did not start on claude4", "trunk --to claude4"),
             "one_long_name": ("trunk-account-migr… did not start on claude3",
@@ -468,14 +469,14 @@ class PushTextTests(unittest.TestCase):
     def test_failed_restart_keeps_the_full_account_and_session_in_the_command(self) -> None:
         account = "claude123456789012345678901234"
         identity = "019b3a40-4250-7000-8000-000000000103"
-        push = push_texts.render("shutdown.restart_failed", session="", identity=identity, account=account)
+        push = push_texts.render("accounts.restart_failed", session="", identity=identity, account=account)
         self.assertEqual(push.title, "A session did not start on claude1234567890…")
         self.assertLessEqual(len(push.title), 44)
         self.assertEqual(push.action, ActionRequired(f"In the natedev session, run: /agents resume {identity} --to {account}"))
-        push = push_texts.render("shutdown.restart_failed", session="account-migration--verification",
+        push = push_texts.render("accounts.restart_failed", session="account-migration--verification",
                                  identity=identity, account="claude3")
         self.assertEqual(push.title, "account-migration… did not start on claude3")
-        push = push_texts.render("shutdown.restart_failed", session="--help", identity=identity, account="claude 4")
+        push = push_texts.render("accounts.restart_failed", session="--help", identity=identity, account="claude 4")
         self.assertEqual(push.action, ActionRequired("In the natedev session, run: /agents resume --to 'claude 4' -- --help"))
 
     def test_every_catalog_example_keeps_email_addresses_out_of_pushes(self) -> None:
@@ -542,26 +543,9 @@ class PushTextTests(unittest.TestCase):
     def test_vault_stops_have_no_phone_template(self) -> None:
         self.assertNotIn("vault.stopped", {entry.id for entry in push_texts.catalog()})
 
-    def test_auto_mode_refusal_says_what_happened_and_what_to_type(self) -> None:
-        entry = next(entry for entry in push_texts.catalog() if entry.id == "auto_mode.refused")
-        self.assertEqual(entry.need, "decision")
-        typical, one_with_rule, no_waits = (PushExample(example.name, push_samples.fill(example.values, name))
-                                            for example, name in zip(entry.examples, ("modules", "messaging", "demo")))
-        modules_message = "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"
-        for example, title, message in (
-            (typical, "modules: 2 commands refused; its build waits", modules_message),
-            (one_with_rule, "messaging: 1 command refused; its work waits",
-             "Session: messaging\nAction: On natedev, in the messaging pane, type: Go: run the refused command"),
-            (no_waits, "demo: 1 command refused",
-             "Session: demo\nAction: On natedev, in the demo pane, type: Go: run the refused command"),
-            (PushExample("long_waits", typical.values | {"waits": "its release waits"}),
-             "modules: 2 commands refused", modules_message),
-        ):
-            with self.subTest(example=example.name):
-                push = push_texts.render_entry(entry, example.values)
-                self.assertEqual(push.title, title)
-                self.assertEqual(push.message, message)
-                self.assertEqual(push.values, example.values)
+    def test_auto_mode_refusals_have_no_phone_template(self) -> None:
+        # List 659: a refused command sends no phone notice; a stopped session asks for a Go with session.needs_go.
+        self.assertNotIn("auto_mode.refused", {entry.id for entry in push_texts.catalog()})
 
     def test_paid_credits_keeps_the_user_approved_lines(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "quota.paid_credits")

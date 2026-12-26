@@ -293,6 +293,38 @@ class WorkerAdmissionTests(StaffTestCase):
                 self.assertEqual(staff.by_id(parent.id), parent)
 
 
+class TurnEndedWithReplyTests(StaffTestCase):
+    def transcript(self, *records: dict[str, object]) -> Path:
+        path = self.root / f"turn-{uuid4().hex}.jsonl"
+        write_text_atomic(path, "".join(json.dumps(record) + "\n" for record in records))
+        return path
+
+    def test_a_codex_turn_that_ended_with_a_reply_waits(self) -> None:
+        prompt: dict[str, object] = {"type": "event_msg", "payload": {"type": "user_message", "message": "Do the work."}}
+        reply: dict[str, object] = {"type": "event_msg", "payload": {"type": "agent_message", "message": "I wait for the run."}}
+        ended: dict[str, object] = {"type": "event_msg", "payload": {"type": "task_complete"}}
+        aborted: dict[str, object] = {"type": "event_msg", "payload": {"type": "turn_aborted"}}
+        self.assertTrue(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended)))
+        # A newer input, an aborted turn or a turn with no reply leaves the worker in the middle of its pass.
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended, prompt)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, aborted)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, ended)))
+
+    def test_a_claude_turn_that_ended_with_a_reply_waits(self) -> None:
+        prompt: dict[str, object] = {"type": "user", "message": {"role": "user", "content": "Do the work."}}
+        reply: dict[str, object] = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "I wait for the run."}]}}
+        ended: dict[str, object] = {"type": "system", "subtype": "turn_duration", "durationMs": 1000}
+        self.assertTrue(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply)))
+
+    def test_a_torn_transcript_gives_no_proof(self) -> None:
+        path = self.root / "torn.jsonl"
+        write_text_atomic(path, '{"type": "user"')
+        with self.assertRaises(ValueError):
+            _ = worker_admission.turn_ended_with_reply(path)
+
+
 class FamilyHandoffTests(StaffTestCase):
     def test_restored_cross_family_workers_skip_full_transcript_extract(self) -> None:
         families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
@@ -329,6 +361,34 @@ class FamilyHandoffTests(StaffTestCase):
                         dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
                         cleanup=lambda _identity: worker_admission.NoDestinationToStop())
                 self.assertEqual(published.row.current_session, identity)
+
+    def test_new_work_starts_an_empty_session_without_an_extract(self) -> None:
+        families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
+        for family in families:
+            with self.subTest(family=family):
+                allowed, transcript, _ = self.source(family, worker_name="new-work")
+                assert isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                row = allowed.slot.row
+                worker_admission.record_dispatch(allowed, "earlier-change", worker_admission.SwitchState.CREATION_INTENT_RECORDED)
+                identity = fixture_runtime_id(f"new-work-{family}-next")
+                fixture_session(identity, staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / "codex"))
+
+                def start(handoff: worker_admission.FamilyHandoff) -> str:
+                    self.assertIsInstance(handoff, worker_admission.NoFamilyHandoff)
+                    return identity
+
+                with (mock.patch.object(worker_admission, "extract_transcript",
+                                        side_effect=AssertionError("new work read the old conversation")),
+                      mock.patch.object(stop_resume, "release_source", return_value=SourceReleased()) as release):
+                    published = worker_admission.switch_worker(allowed, family, start=start,
+                        dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
+                        cleanup=lambda _identity: worker_admission.NoDestinationToStop(),
+                        conversation=worker_admission.SourceConversation.LEAVE)
+                release.assert_called_once()
+                self.assertEqual((published.row.id, published.row.current_session), (row.id, identity))
+                self.assertIs(worker_admission.dispatch_record(allowed.run, allowed.name).state,
+                              worker_admission.SwitchState.NO_RECORD)
+                self.assertTrue(transcript.is_file())
 
     def test_claude_transcript_entries_ignore_api_request_blobs(self) -> None:
         for kind, expected in (("api-request-blob", ""), ("user", "user:\nThe request"),

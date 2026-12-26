@@ -38,19 +38,19 @@ from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
-from collections.abc import Awaitable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lib.agent_program import resolve_program
-from scripts.maintenance.schedule import IntervalHistory
 
 if TYPE_CHECKING:
     # The live readers import these when they run; a disk read starts faster without them.
     import asyncio
     import http.client
+    from urllib.error import HTTPError
 
 
 @dataclass(frozen=True)
@@ -416,6 +416,13 @@ class UsageReadStore(Protocol):
 
     def claim_read(self, login: str, now: datetime) -> UsageReadClaim | UsageReadHeld: ...
     def finish_read(self, login: str, claim: UsageReadClaim, report: Report) -> None: ...
+
+
+class UsageRefusalLog(Protocol):
+    """The usage readings log keeps each refusal of the usage service."""
+
+    def save_usage_refusal(self, login: str, http_status: int, retry_after_seconds: int | None,
+                           at: datetime) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -800,9 +807,8 @@ def codex_home_display(home: Path) -> str:
     return f"~/{home.relative_to(user_home)}" if home.is_relative_to(user_home) else str(home)
 
 
-def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
-    """List account homes without an empty numbered copy of the default home's login."""
-    default = Path.home() / ".codex"
+def numbered_codex_homes() -> list[Path]:
+    """List numbered Codex directories in account order."""
     numbered: list[tuple[int, Path]] = []
     try:
         for child in Path.home().iterdir():
@@ -811,7 +817,13 @@ def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
                 numbered.append((int(match.group(1)), child))
     except OSError:
         pass
-    homes = [default, *(home for _, home in sorted(numbered))]
+    return [home for _, home in sorted(numbered)]
+
+
+def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
+    """List account homes without an empty numbered copy of the default home's login."""
+    default = Path.home() / ".codex"
+    homes = [default, *numbered_codex_homes()]
     if isinstance(workers_home, Path) and workers_home not in homes:
         homes.append(workers_home)
     identity = codex_account(default)
@@ -1110,6 +1122,34 @@ def _claude_usage_headers(token: str) -> dict[str, str]:
     }
 
 
+def _retry_after_seconds(header: str | None, now: datetime) -> int | None:
+    """Read a wait time in seconds or as an HTTP date. None: the answer gave no usable time."""
+    from email.utils import parsedate_to_datetime
+
+    text = (header or "").strip()
+    try:
+        if text.isascii() and text.isdecimal():
+            return int(text)
+        until = parsedate_to_datetime(text)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((until - now).total_seconds()))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _save_usage_refusal(login: str, refusal: HTTPError) -> None:
+    """Keep the refusal in the usage readings log. A failure prints one line and never stops the read."""
+    now = datetime.now(timezone.utc)
+    try:
+        log = cast(UsageRefusalLog, cast(object, import_module("scripts.whoami.agent_notes")))
+        retry_after = _retry_after_seconds(refusal.headers.get("Retry-After"), now)
+        log.save_usage_refusal(login, refusal.code, retry_after, now)
+    except Exception as error:
+        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+        print(f"usage readings: could not save the refusal; {reason}", file=sys.stderr)
+
+
 def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_identity: bool = False) -> Report:
     """Read usage. Check a supplied numbered account before claiming a read."""
     import urllib.error
@@ -1159,6 +1199,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.quota_problem = "Weekly quota: unavailable for this authentication method"
         return report
     claim: UsageReadClaim | UsageReadHeld = UsageReadHeld()
+    refusal: HTTPError | None = None
     try:
         token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if config_dir is None else None
         if not token:
@@ -1220,6 +1261,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.usage_read_outcome = (UsageReadOutcome.REFUSED_401 if error.code == 401 else
                                      UsageReadOutcome.RATE_LIMITED_429 if error.code == 429 else UsageReadOutcome.ERROR)
         report.quota_problem = f"Weekly quota: unavailable (HTTP {error.code}; try Claude /usage)"
+        refusal = error
     except (OSError, OverflowError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         report.quota_problem = "Weekly quota: unavailable (could not read live usage; try Claude /usage)"
     finally:
@@ -1229,6 +1271,9 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
             except (OSError, ValueError) as error:
                 report.store_warnings += (UsageSaveFailed(str(error)),)
                 print(usage_store_warning_line(report.store_warnings[-1]), file=sys.stderr)
+    if refusal is not None:
+        # The log write waits until the read claim is finished.
+        _save_usage_refusal(report.email or "", refusal)
     return report
 
 
@@ -1549,28 +1594,9 @@ def reset_credits(report: Report, summary: object) -> None:
     report.limit_reset_expirations.sort()
 
 
-@dataclass(frozen=True)
-class UnscheduledUsageReads:
-    """Read every selected account; its normal claim guard still applies."""
-
-
-UNSCHEDULED_USAGE_READS = UnscheduledUsageReads()
-
-
-@dataclass(frozen=True)
-class ScheduledUsageReads:
-    """Track account attempt times and the interval for each tool."""
-
-    history: IntervalHistory
-    interval_seconds: float
-    codex_interval_seconds: float
-
-
-async def live_reports(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome, *,
-                       schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> list[Report]:
-    """Live Claude directories and every Codex home, fetched concurrently."""
+async def live_reports(selection: ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
+    """Read Claude accounts and the supplied Codex homes concurrently."""
     import asyncio
-    homes = codex_homes(workers_home)
     directories = list(dict.fromkeys([
         *(named.directory for named in selection.named_accounts),
         *selection.live_directories,
@@ -1578,31 +1604,9 @@ async def live_reports(selection: ClaudeAccountsInUse, workers_home: Path | NoWo
     home_login = claude_on_disk(Path.home() / ".claude").email
     if home_login and Path.home() / ".claude" not in directories:
         directories.append(Path.home() / ".claude")
-    if isinstance(schedule, ScheduledUsageReads):
-        checked_at = time.time()
-        directories = [directory for directory in directories
-                       if schedule.history.is_due(str(directory), schedule.interval_seconds, checked_at)]
-        homes = [home for home in homes
-                 if schedule.history.is_due(str(home), schedule.codex_interval_seconds, checked_at)]
-
-    async def read_account(directory: Path, reading: Awaitable[Report]) -> Report:
-        started_at = time.time() if isinstance(schedule, ScheduledUsageReads) else 0
-        try:
-            report = await reading
-        except Exception:
-            if isinstance(schedule, ScheduledUsageReads):
-                schedule.history.record(str(directory), started_at)
-            raise
-        if isinstance(schedule, ScheduledUsageReads) and report.usage_read_outcome != UsageReadOutcome.HELD:
-            at = (report.usage_read_claim.at.timestamp()
-                  if isinstance(report.usage_read_claim, UsageReadClaim) else started_at)
-            schedule.history.record(str(directory), at)
-        return report
-
     reports = list(await asyncio.gather(
-        *(read_account(directory, asyncio.to_thread(claude_live, directory, use_disk_identity=True))
-          for directory in directories),
-        *(read_account(home, codex_live(home)) for home in homes),
+        *(asyncio.to_thread(claude_live, directory, use_disk_identity=True) for directory in directories),
+        *(codex_live(home) for home in homes),
     ))
     known = {named.directory: named.identity.login for named in selection.named_accounts}
     if home_login:

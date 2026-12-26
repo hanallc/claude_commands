@@ -7,13 +7,17 @@ from datetime import UTC, datetime
 from functools import cached_property
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
+import subprocess
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from queue import SimpleQueue
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -23,17 +27,23 @@ from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import execution_identity, named_machines, placement
+from scripts.build_queue import admission_records, execution_identity, machine_pin_client, named_machines, placement
+from scripts.build_queue import memory_feed, queue_place, queue_snapshot
+from scripts.build_queue.admission_records import GIB
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac,
-                                                        placement_request, publish_candidate)
+from scripts.build_queue.memory_feed_test_support import MemoryFeedFixture, fixture_published_view
+from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, local_candidate,
+                                                        mac_linux_candidate, mac_linux_fixture, placement_request,
+                                                        publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_pressure_reading
 from scripts.mac_test import claim_state, eligibility
-from scripts.lib import build_folders
+from scripts.direct.verify_machine_pin_test_support import ENV_NEEDS_MAC_PIN, PARSER_FUNCTIONS
+from scripts.lib import build_folders, unit_runs
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
@@ -78,14 +88,15 @@ class ProcessChain:
                  folder: Path | None = None) -> None:
         """A detached run: the supervisor's parent is the user manager, and the tool holds its record path.
 
-        Each staff row's open run is the chain folder; a record in another folder is not that row's.
+        With `role`, each staff row's open run is the chain folder. An empty start time leaves the field out of the record.
         """
         record = (folder or self.sessions.parent) / "detached_runs" / "run-1.json"
         record.parent.mkdir(parents=True, exist_ok=True)
         _ = record.write_text(json.dumps({
             "run_id": "run-1", "status": "running", "session_dir": str(record.parent.parent), "worker": "fixture",
             "staff_id": owner, "label": "pair", "command": ["copies.py"], "log": "log", "started_at": 1.0,
-            "pid": supervisor, "supervisor_started": supervisor_started, "director_dir": "", "done_message_file": ""}))
+            "pid": supervisor, "director_dir": "", "done_message_file": "",
+            **({"supervisor_started": supervisor_started} if supervisor_started else {})}))
         write_process(self.proc, SUPERVISOR_PID, parent=1, start="700", name="python3")
         write_process(self.proc, TOOL_PID, parent=SUPERVISOR_PID, name="python3")
         _ = (self.proc / str(TOOL_PID) / "environ").write_bytes(
@@ -103,14 +114,117 @@ class ProcessChain:
             row = OWNERS.get(staff_id)
             return None if row is None else replace(row, run=staff.OpenRun(self.sessions.parent))
 
+        return self.role_from(pid, owner)
+
+    def role_from(self, pid: int, owner: named_machines.MemberReader) -> named_machines.CallerRole:
+        """The role when the staff rows come from this reader; the rows of OWNERS have no open run."""
         return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get, owner=owner)
+
+
+def private_chain(case: unittest.TestCase) -> ProcessChain:
+    """A process chain in a private folder, which also holds the staff run folders."""
+    folder = Path(case.enterContext(tempfile.TemporaryDirectory()))
+    (folder / "sessions").mkdir()
+    _ = case.enterContext(mock.patch.object(unit_runs, "state_dir", return_value=folder / "state"))
+    return ProcessChain(folder / "proc", folder / "sessions")
 
 
 class CallerRoleTests(unittest.TestCase):
     def chain(self) -> ProcessChain:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (folder / "sessions").mkdir()
-        return ProcessChain(folder / "proc", folder / "sessions")
+        return private_chain(self)
+
+    def test_only_a_complete_unmarked_terminal_chain_proves_a_user(self) -> None:
+        chain = self.chain()
+        tool = chain.proc / str(TOOL_PID)
+        shell = chain.proc / str(SHELL_PID)
+        parent = chain.proc / str(SUPERVISOR_PID)
+        write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+        _ = (tool / "environ").write_bytes(b"")
+
+        def write_shell(terminal: bool, marker: str = "") -> None:
+            write_process(chain.proc, SHELL_PID, parent=SUPERVISOR_PID, name="zsh")
+            if terminal:
+                stat = shell / "stat"
+                _ = stat.write_text(stat.read_text().replace(" 0 0 0 ", " 0 0 9 ", 1))
+            _ = (shell / "environ").write_text(marker)
+
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            members = staff.StaffSnapshot(tuple(ROWS.values()))
+            for name, marker, group, terminal, allowed in (
+                ("systemd", "", "run-p1-i2.scope", True, True),
+                ("login", "", "session-1.scope", True, True),
+                ("sshd-session", "", "session-1.scope", True, True),
+                ("ssh", "", "", True, True), ("systemd-run", "", "", True, True),
+                ("bash", "CODEX_THREAD_ID=worker", "", True, False),
+                ("bash", "CLAUDE_CODE_SESSION_ID=agent", "", True, False),
+                ("nohup", "UNIT_RUN_DIR=worker", "", True, False),
+                ("setsid", "UNIT_SESSION_DIR=agent", "", True, False),
+                ("bash", "PLAN_DELEGATE_BOARD_DIR=board", "", True, False),
+                ("bash", "PLAN_DELEGATE_SESSION_DIR=session", "", True, False),
+                ("bash", "UNIT_DETACHED_RECORD=missing", "", True, False),
+                ("claude", "", "", True, False), ("codex-code-mode", "", "", True, False),
+                ("bash", "", "", False, False), ("sshd-session", "", "", False, False),
+                ("systemd", "", "run-x.service", False, False),
+            ):
+                with self.subTest(parent=name, marker=marker, group=group, terminal=terminal):
+                    write_process(chain.proc, SUPERVISOR_PID, name=name)
+                    write_shell(terminal, marker)
+                    for folder in (tool, shell, parent):
+                        _ = (folder / "cgroup").write_text(f"0::/user.slice/app.slice/{group}")
+                    caller = named_machines.hold_caller(members, proc=chain.proc)
+                    self.assertEqual(isinstance(caller, named_machines.UserTerminal), allowed)
+            write_shell(True)
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.UserTerminal)
+            (tool / "environ").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+            _ = (tool / "environ").write_bytes(b"")
+            (parent / "stat").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+
+    def test_a_command_below_the_editor_is_a_command_of_the_user(self) -> None:
+        editor = Path("/home/fixture/zed-editor")
+        for name, programs, shell_name, allowed in (
+            ("the editor", {SUPERVISOR_PID: str(editor)}, "zsh", True),
+            ("an editor with a newer program on disk", {SUPERVISOR_PID: f"{editor} (deleted)"}, "zsh", True),
+            ("another program with the name of the editor", {SUPERVISOR_PID: "/tmp/zed-editor"}, "zsh", False),
+            ("a Claude session between them", {SUPERVISOR_PID: str(editor)}, "claude", False),
+            ("a Codex worker between them", {SUPERVISOR_PID: str(editor)}, "codex-code-mode", False),
+            ("a program that the check cannot read", {SHELL_PID: None, SUPERVISOR_PID: str(editor)}, "zsh", False),
+        ):
+            with self.subTest(name):
+                chain = self.chain()
+                for pid, parent, process in ((TOOL_PID, SHELL_PID, "cargo"), (SHELL_PID, SUPERVISOR_PID, shell_name),
+                                             (SUPERVISOR_PID, 1, "zed-editor")):
+                    write_process(chain.proc, pid, parent=parent, name=process)
+                    program = programs.get(pid, "/usr/bin/fixture")
+                    if program is not None:
+                        (chain.proc / str(pid) / "exe").symlink_to(program)
+                    # An agent can open the editor, so its variables prove nothing.
+                    _ = (chain.proc / str(pid) / "environ").write_text("CLAUDE_CODE_SESSION_ID=agent")
+
+                def user(start: str) -> bool:
+                    return named_machines.user_command(TOOL_PID, start, proc=chain.proc, sessions=chain.sessions,
+                                                       editor=editor)
+
+                self.assertEqual(user(str(TOOL_PID)), allowed)
+                self.assertFalse(user("another start"))
+
+    def test_a_command_at_a_terminal_is_a_command_of_the_user(self) -> None:
+        for name, marker, allowed in (("zsh", "", True), ("zsh", "CLAUDE_CODE_SESSION_ID=agent", False),
+                                      ("claude", "", False)):
+            with self.subTest(name=name, marker=marker):
+                chain = self.chain()
+                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="cargo")
+                write_process(chain.proc, SHELL_PID, parent=SUPERVISOR_PID, name=name)
+                write_process(chain.proc, SUPERVISOR_PID, name="sshd-session")
+                stat = chain.proc / str(SHELL_PID) / "stat"
+                _ = stat.write_text(stat.read_text().replace(" 0 0 0 ", " 0 0 9 ", 1))
+                for pid in (TOOL_PID, SHELL_PID, SUPERVISOR_PID):
+                    _ = (chain.proc / str(pid) / "environ").write_text(marker)
+                    _ = (chain.proc / str(pid) / "cgroup").write_text("0::/user.slice/session-1.scope")
+                self.assertEqual(named_machines.user_command(TOOL_PID, str(TOOL_PID), proc=chain.proc,
+                                                             sessions=chain.sessions), allowed)
 
     def test_a_producer_session_on_the_chain_is_proved(self) -> None:
         chain = self.chain()
@@ -124,7 +238,8 @@ class CallerRoleTests(unittest.TestCase):
         chain.claude(UNIT_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
-            "the unit verify", str(ROWS[UNIT_SESSION].id), session_id=str(ROWS[UNIT_SESSION].current_session)))
+            "the unit verify", str(ROWS[UNIT_SESSION].id), session_id=str(ROWS[UNIT_SESSION].current_session),
+            staff_id=str(ROWS[UNIT_SESSION].id)))
 
     def test_a_showrunner_session_is_not_a_producer(self) -> None:
         chain = self.chain()
@@ -132,7 +247,7 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
             "the showrunner builds", str(ROWS[SHOWRUNNER_SESSION].id),
-            session_id=str(ROWS[SHOWRUNNER_SESSION].current_session)))
+            session_id=str(ROWS[SHOWRUNNER_SESSION].current_session), staff_id=str(ROWS[SHOWRUNNER_SESSION].id)))
 
     def test_a_codex_worker_below_a_producer_is_refused(self) -> None:
         chain = self.chain()
@@ -141,18 +256,32 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
 
+        worker = replace(staff_row("worker", "child", UNKNOWN_SESSION), parent=staff.ReportsTo(ROWS[UNIT_SESSION].id))
+        members = staff.StaffSnapshot((*ROWS.values(), worker))
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            _ = (chain.proc / str(CODEX_PID) / "environ").write_text(f"CODEX_THREAD_ID={PRODUCER_SESSION}")
+            for thread, expected in (("", ROWS[PRODUCER_SESSION]), (UNKNOWN_SESSION, worker),
+                                     ("absent", named_machines.NotProducer("a Codex worker"))):
+                with self.subTest(thread=thread):
+                    _ = (chain.proc / str(TOOL_PID) / "environ").write_text(f"CODEX_THREAD_ID={thread}")
+                    self.assertEqual(named_machines.hold_caller(members, proc=chain.proc), expected)
+                    self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
+
     def test_a_detached_run_is_proved_by_its_run_record(self) -> None:
         bob = str(ROWS[PRODUCER_SESSION].id)
         verify = str(ROWS[UNIT_SESSION].id)
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
             "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
             "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer(
-                "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session))),
+                "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session), staff_id=verify)),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
                              named_machines.NotProducer("a detached run with no staff row")),
             "a record of another supervisor": (bob, SUPERVISOR_PID + 1, "700", named_machines.NotProducer(
                 "a detached run whose supervisor is not on its process chain")),
             "a reused supervisor pid": (bob, SUPERVISOR_PID, "999", named_machines.NotProducer(
+                "a detached run whose supervisor is not on its process chain")),
+            "a record with no supervisor yet": (bob, 0, "", named_machines.NotProducer(
                 "a detached run whose supervisor is not on its process chain")),
         }
         chain = self.chain()
@@ -203,6 +332,39 @@ class CallerRoleTests(unittest.TestCase):
                 chain.detached(str(row.id), folder=folder)
                 self.assertEqual(role(), outside)
 
+    def test_a_run_record_in_the_own_staff_folder_is_proved(self) -> None:
+        """A showrunner with no open run keeps its records in its staff folder; a run can start before the open run."""
+        chain = self.chain()
+        builds = ROWS[SHOWRUNNER_SESSION]
+        builds_id = str(builds.id)
+        chain.detached(builds_id, folder=unit_runs.staff_run_folder(builds_id))
+        proved = named_machines.NotProducer("the showrunner builds", builds_id,
+                                            session_id=str(builds.current_session), staff_id=builds_id)
+        self.assertIsInstance(builds.run, staff.NoRun)
+        with self.subTest("no open run"):
+            self.assertEqual(chain.role_from(TOOL_PID, OWNERS.get), proved)
+        with self.subTest("an open run that started later"):
+            self.assertEqual(chain.role(TOOL_PID), proved)
+
+    def test_a_producer_record_in_its_own_staff_folder_is_refused(self) -> None:
+        chain = self.chain()
+        bob = str(ROWS[PRODUCER_SESSION].id)
+        chain.detached(bob, folder=unit_runs.staff_run_folder(bob))
+        self.assertEqual(chain.role_from(TOOL_PID, OWNERS.get), named_machines.NotProducer(
+            "a detached run whose record is not in the run folder of its staff row"))
+
+    def test_a_run_record_in_the_staff_folder_of_another_row_is_refused(self) -> None:
+        chain = self.chain()
+        unit, showrunner = ROWS[UNIT_SESSION], ROWS[SHOWRUNNER_SESSION]
+        worker = replace(staff_row("worker", "verify-w1", UNKNOWN_SESSION), parent=staff.ReportsTo(unit.id))
+        rows = {**OWNERS, str(worker.id): worker}
+        for label, named in (("a showrunner in the folder of a unit", showrunner),
+                             ("a worker in the folder of its parent", worker)):
+            with self.subTest(label):
+                chain.detached(str(named.id), folder=unit_runs.staff_run_folder(str(unit.id)))
+                self.assertEqual(chain.role_from(TOOL_PID, rows.get), named_machines.NotProducer(
+                    "a detached run whose record is not in the run folder of its staff row"))
+
     def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
         unit = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice"
         cases = {
@@ -246,7 +408,7 @@ class CallerRoleTests(unittest.TestCase):
                 _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::{cgroup}\n")
                 self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
                     "the unit verify", str(ROWS[UNIT_SESSION].id), mac_job=job,
-                    session_id=str(ROWS[UNIT_SESSION].current_session)))
+                    session_id=str(ROWS[UNIT_SESSION].current_session), staff_id=str(ROWS[UNIT_SESSION].id)))
 
     def test_no_proof_is_refused(self) -> None:
         cases = {
@@ -605,6 +767,64 @@ class RealReadingTests(unittest.TestCase):
     def refusals(self, request: wire.PlacementRequest) -> list[str]:
         return named_refusals(self.case.replies(request))
 
+    def lint_step_with_a_natedev_permission(self) -> tuple[wire.PlacementRequest, str]:
+        """A lint step whose run holds proof of the macos fact and can take a natedev permission; and the permission's key."""
+        fixture, server = self.fixture, self.fixture.server
+        permission = wire.MachinePermission("builds-id", "builds", "bob", "natedev", "proof", fixture.clock.now() + 3600)
+        key = service.permission_key("builds-id", "natedev")
+        server.machine_permissions[key] = permission
+        self.case.role_for(named_machines.NotProducer("the showrunner builds", "builds-id"))
+        step = self.step()
+        run = step.run
+        assert isinstance(run, wire.RunIdentity)
+        # An earlier lint step of the run failed on the Mac. This proves the macos fact.
+        write_process(fixture.proc.path, run.pid, start=run.start_time)
+        write_process(fixture.proc.path, os.getpid(), parent=run.pid, name="python3")
+        server.run_steps[admission_records.run_owner(run.pid, run.start_time)] = wire.RunSteps(
+            run, (wire.StepResult("lint", "mac", True, 1),))
+        return replace(step, constraints=replace(step.constraints, command_kind="lint",
+                                                 command=("cargo", "clippy", "--workspace"))), key
+
+    def test_a_macos_step_keeps_the_mac_and_leaves_a_natedev_permission_unused(self) -> None:
+        fixture, server = self.fixture, self.fixture.server
+        lint, key = self.lint_step_with_a_natedev_permission()
+        permission = server.machine_permissions[key]
+        self.assertIsInstance(lint.local, wire.LocalAdmissionContext)
+        macos = needs(lint, "macos")
+        # Memory is free on natedev, so a natedev place would start at once.
+        fixture.free(60 * GIB)
+        write_pressure_reading(fixture.readings.pressure_path)
+        with redirect_stderr(io.StringIO()):
+            reply, = self.case.replies(macos)
+            _ = fixture.run_pass()
+        self.assertFalse(server.reservations)
+        self.assertIsInstance(reply, wire.PlacementWait)
+        self.assertEqual(server.placement_requests[macos.episode].constraints.selection, placement.MacOnlyHost())
+        self.assertEqual((server.machine_permissions, server.pinned_episodes), ({key: permission}, {}))
+        # The next step with no macos fact gets the permission.
+        later = replace(lint, episode=uuid.uuid4().hex)
+        with redirect_stderr(io.StringIO()):
+            _ = self.case.replies(later)
+        self.assertEqual(server.placement_requests[later.episode].constraints.selection, placement.PinnedHost("natedev"))
+
+    def test_a_macos_step_that_waits_with_a_natedev_pin_keeps_it_at_a_new_estimate(self) -> None:
+        fixture, server = self.fixture, self.fixture.server
+        lint, _ = self.lint_step_with_a_natedev_permission()
+        fixture.free(0)
+        first = needs(lint, "macos")
+        # A service from before the macos rule gave this pin, and the state kept it.
+        with redirect_stderr(io.StringIO()), mock.patch.object(named_machines, "offers_mac", return_value=False):
+            _ = self.case.replies(first)
+        self.assertEqual(server.placement_requests[first.episode].constraints.selection, placement.PinnedHost("natedev"))
+        fixture.clock.advance(1)
+        second = replace(first, profile=replace(first.profile, estimated_at=fixture.clock.now()))
+        with redirect_stderr(io.StringIO()):
+            _ = self.case.replies(second)
+            fixture.free(60 * GIB)
+            write_pressure_reading(fixture.readings.pressure_path)
+            _ = fixture.run_pass()
+        self.assertIn(first.episode, server.reservations, "the pinned step starts on natedev")
+
     def test_the_queue_reading_makes_the_candidates(self) -> None:
         # The caller's candidates leave out the Mac; the queue builds them from its own reading (List 2760).
         for mac_allowed in (True, False):
@@ -619,6 +839,46 @@ class RealReadingTests(unittest.TestCase):
                 mac, = (candidate for candidate in saved.candidates if candidate.destination.target == "mac")
                 self.assertEqual(isinstance(mac.eligibility, placement.AllowedHost), mac_allowed)
                 self.assertEqual(saved.selection, placement.ConfiguredOrder())
+
+    def assert_wrapper_step_stays_local(self, step: str, *argv: str) -> None:
+        """The Bash wait of a wrapper cargo step, as queue_place builds it, gets only natedev (L5641, bob 03:13).
+
+        The Mac is free and allowed for the repository, and the request is the check-once admit of the step.
+        """
+        self.mac_on()
+        local = self.fixture.request()
+        if not isinstance(local.profile, admission_records.StepProfile):
+            self.fail("the fixture step has no step profile")
+        local = replace(local, argv=("cargo", *argv), cwd=str(self.repository), profile=replace(local.profile, step=step))
+        request = queue_place.local_placement_request(local, self.repository)
+        self.assertEqual(self.refusals(request), [])
+        saved = self.fixture.server.placement_requests[request.episode]
+        self.assertEqual([candidate.destination.target for candidate in saved.constraints.candidates], ["natedev"])
+        # No new wait text: the step shows the route that an AdmitRequest shows.
+        self.assertEqual(saved.route, admission_records.DIRECT_CARGO)
+
+    def test_a_wrapper_build_step_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("build", "build")
+
+    def test_a_wrapper_test_step_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("nextest", "nextest", "run")
+
+    def test_a_wrapper_install_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("install", "install", "--path", ".")
+
+    def test_a_hand_made_run_that_only_natedev_can_take_never_gets_the_mac(self) -> None:
+        # The Mac is free and allowed, but hand_made found that it cannot take the run; the queue keeps natedev (L5798).
+        from scripts.production import hand_made
+
+        self.mac_on()
+        reason = "the first word /nix/store/fixture/bin/node is in no Mac program folder"
+        request = hand_made.placement_request(hand_made.Request(
+            "trial", ("natedev",), self.repository, ("node", "proof.mjs"), local_reason=reason), self.fixture.request())
+        self.assertEqual(self.refusals(request), [])
+        saved = self.fixture.server.placement_requests[request.episode]
+        self.assertEqual(saved.route, target_config.LocalRequired(reason))
+        self.assertEqual({candidate.destination.target: candidate.eligibility for candidate in saved.constraints.candidates},
+                         {"mac": placement.FixedExclusion(reason), "natedev": placement.AllowedHost()})
 
     def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
         request = self.step()
@@ -817,6 +1077,15 @@ class MachinePermissionTests(unittest.TestCase):
         _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
         self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
 
+    def test_the_permission_pins_a_detached_run_of_a_showrunner_with_no_open_run(self) -> None:
+        _ = self.allow()
+        chain = private_chain(self)
+        showrunner = str(self.showrunner.id)
+        chain.detached(showrunner, folder=unit_runs.staff_run_folder(showrunner))
+        self.case.role_for(chain.role_from(TOOL_PID, OWNERS.get))
+        _, written = self.step(assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac: Mac proof for List 2602", written)
+
     def outside_run(self, pid: int | None = None) -> wire.PlacementRequest:
         """A step outside a run, like the Mac cargo-liner install of mac_queue_run.py; its owner is the runner process."""
         request = replace(self.case.request(names=None), run=wire.NO_RUN, episode=uuid.uuid4().hex)
@@ -904,6 +1173,323 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions,
                       "an admission with no run identity leaves the permission for the run")
 
+    def test_a_gate_or_hand_command_goes_elsewhere_while_the_permitted_machine_is_closed(self) -> None:
+        # List 2754: a gate of verify waited without end for natedev, whose claude_commands lane is 0.
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = mac_linux_fixture(fixture)
+        registry, server = fixture.root / "build_targets.conf", fixture.server
+        both = (mac_linux_candidate(), local_candidate(fixture))
+        gate, step = self.case.request(), self.case.request(names=None)
+        hand_made = replace(step, constraints=replace(step.constraints, command_kind=placement.HAND_MADE_KIND))
+        lane, switch = "lanes.natedev.claude_commands", "enabled.mac-linux"
+        # A run that is in line at a grant does not take it, so each send is a new run.
+        runs = (wire.RunIdentity(step.owner.pid + offset, step.owner.start_time) for offset in itertools.count(1))
+        for name, kind, machine, closed, opened in (
+                ("a gate and a lane of 0", gate, "natedev", f"{lane}=0\n", f"{lane}=1\n"),
+                ("a gate and a machine that is off", gate, "mac-linux", f"{switch}=off\n", f"{switch}=on\n"),
+                ("a hand command", hand_made, "mac-linux", f"{switch}=off\n", f"{switch}=on\n")):
+            with self.subTest(name):
+                _ = write_config_fixture(registry, f"{lane}=1\nlanes.mac-linux.claude_commands=1\n")
+                asked = self.permitted_ask(kind, both, machine, next(runs))
+                key = service.permission_key(str(self.showrunner.id), machine)
+                _ = write_config_fixture(registry, closed)
+                _ = self.send(asked)
+                sent = server.placement_requests[asked.episode].constraints
+                self.assertEqual((sent.candidates, sent.selection), (both, asked.constraints.selection))
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual((server.machine_permissions[key].pinned, server.machine_permissions[key].run),
+                                 (wire.NO_RUN, wire.NO_RUN), "the permission stays for the next run")
+                _ = write_config_fixture(registry, opened)
+                later = replace(asked, episode=uuid.uuid4().hex, run=next(runs))
+                _ = self.send(later)
+                self.assertEqual(server.placement_requests[later.episode].constraints.selection, placement.PinnedHost(machine))
+                permission = server.machine_permissions.pop(key)
+                self.assertIn(later.run, (permission.pinned, permission.run), "the next run that fits gets the permission")
+        with self.subTest("a verify step keeps the machine that verify.sh reads"):
+            asked = self.permitted_ask(step, both, "mac-linux", next(runs))
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertIn(asked.episode, server.pinned_episodes)
+
+    def test_a_waiting_gate_or_hand_command_leaves_a_permitted_machine_that_closes(self) -> None:
+        # List 2754: a gate that already waited with a pin stayed in the line of the machine that closed.
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = mac_linux_fixture(fixture)
+        registry, server = fixture.root / "build_targets.conf", fixture.server
+        both = (mac_linux_candidate(), local_candidate(fixture))
+        gate, step = self.case.request(), self.case.request(names=None)
+        hand_made = replace(step, constraints=replace(step.constraints, command_kind=placement.HAND_MADE_KIND))
+        lane, switch = "lanes.natedev.claude_commands", "enabled.mac-linux"
+        opened = f"{lane}=1\nlanes.mac-linux.claude_commands=1\n{switch}=on\n"
+        runs = (wire.RunIdentity(step.owner.pid + offset, step.owner.start_time) for offset in itertools.count(1))
+
+        def place_of(asked: wire.PlacementRequest) -> str:
+            return next(place.move_id for place in server.places.values() if place.episode == asked.episode)
+
+        def sent_pinned(kind: wire.PlacementRequest, machine: str) -> tuple[wire.PlacementRequest, str]:
+            _ = write_config_fixture(registry, opened)
+            server.machine_permissions.clear()
+            run = next(runs)
+            # Each run has its own arrival time, so each run has its own place.
+            asked = replace(self.permitted_ask(kind, both, machine, run), since=kind.since + run.pid - step.owner.pid)
+            _ = self.send(asked)
+            self.assertEqual(server.placement_requests[asked.episode].constraints.selection, placement.PinnedHost(machine))
+            return asked, place_of(asked)
+
+        with self.subTest("a run that has its place on the machine is not touched"):
+            asked, _ = sent_pinned(gate, "natedev")
+            self.assertIn(asked.episode, server.current_assignments)
+            _ = write_config_fixture(registry, f"{lane}=0\n")
+            _ = self.send(asked)
+            self.assertEqual(server.placement_requests[asked.episode].constraints.selection, placement.PinnedHost("natedev"))
+        # With another run active and little memory, a run for natedev waits.
+        _ = fixture.readings.host_path.write_text(f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {GIB // 1024} kB\n")
+        for name, kind, machine, closed in (
+                ("a gate and a lane of 0", gate, "natedev", f"{lane}=0\n"),
+                ("a gate and a machine that is off", gate, "mac-linux", f"{switch}=off\n"),
+                ("a hand command", hand_made, "mac-linux", f"{switch}=off\n")):
+            with self.subTest(name):
+                asked, place = sent_pinned(kind, machine)
+                self.assertNotIn(asked.episode, server.current_assignments, "the run waits")
+                key = service.permission_key(str(self.showrunner.id), machine)
+                _ = write_config_fixture(registry, closed)
+                _ = self.send(asked)
+                kept = server.placement_requests[asked.episode]
+                self.assertEqual((kept.constraints.candidates, kept.constraints.selection),
+                                 (both, asked.constraints.selection))
+                self.assertEqual(place_of(asked), place, "the run keeps its place")
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual((server.machine_permissions[key].pinned, server.machine_permissions[key].run),
+                                 (wire.NO_RUN, wire.NO_RUN), "the permission is free for the next run")
+                reply, = self.case.replies(asked)
+                self.assertIsInstance(reply, wire.PlacementWait, "the run still waits")
+                self.assertEqual(server.placement_requests[asked.episode].constraints, kept.constraints)
+                # The machine opens again, and the client sends a new estimate time.
+                _ = write_config_fixture(registry, opened)
+                _ = self.send(replace(asked, profile=replace(asked.profile, estimated_at=asked.profile.estimated_at + 1)))
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual(server.machine_permissions[key].pinned, wire.NO_RUN, "the run takes no permission again")
+        with self.subTest("the permission stays with a run while another request of the run has the pin"):
+            asked, _ = sent_pinned(gate, "mac-linux")
+            other = replace(asked, episode=uuid.uuid4().hex, since=asked.since + 0.5)
+            _ = self.send(other)
+            permission, = server.machine_permissions.values()
+            self.assertEqual(permission.pinned, asked.run)
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertEqual(list(server.machine_permissions.values()), [permission])
+            _ = self.send(other)
+            permission, = server.machine_permissions.values()
+            self.assertEqual(permission.pinned, wire.NO_RUN)
+        with self.subTest("a verify step keeps the machine that verify.sh reads"):
+            asked, _ = sent_pinned(step, "mac-linux")
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertIn(asked.episode, server.pinned_episodes)
+
+    def childtrial_command(self, *, machine: str = "mac", gate: bool = False) -> wire.PlacementRequest:
+        """A new hand command or gate of a repository with no Mac lane, for natedev or the Mac, after a permission (List 6427)."""
+        fixture = self.case.fixture
+        # With another run active and little memory, a run for natedev waits.
+        _ = fixture.readings.host_path.write_text(f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {GIB // 1024} kB\n")
+        if machine:
+            _ = self.allow(machine=machine, words="a proof of List 6427")
+        self.as_showrunner()
+        return self.next_childtrial_command(gate=gate)
+
+    def next_childtrial_command(self, *, gate: bool = False) -> wire.PlacementRequest:
+        fixture, number = self.case.fixture, next(self.childtrial_runs)
+        step = readable(placement_request(fixture, scope=claim_state.RepositoryScope("childtrial")), fixture.root)
+        step = replace(step, profile=replace(step.profile, repo="claude_commands"))
+        mac = step.constraints.candidates[0]
+        # The gate targets make a gate, and the command kind makes a hand command.
+        identity = self.case.request().identity if gate else step.identity
+        kind = step.constraints.command_kind if gate else placement.HAND_MADE_KIND
+        return replace(step, identity=identity, episode=uuid.uuid4().hex, since=step.since + number,
+                       run=wire.RunIdentity(step.owner.pid + number, step.owner.start_time),
+                       constraints=replace(step.constraints, command_kind=kind,
+                                           candidates=(local_candidate(fixture), mac)))
+
+    @cached_property
+    def childtrial_runs(self) -> Iterator[int]:
+        return itertools.count(1)
+
+    @cached_property
+    def producer_messages(self) -> SimpleQueue[tuple[str, str]]:
+        """The messages that the service sends to producers."""
+        messages: SimpleQueue[tuple[str, str]] = SimpleQueue()
+
+        def send(recipient: str, message: str, once_key: str = "") -> bool:
+            del once_key
+            messages.put((recipient, message))
+            return True
+
+        _ = self.enterContext(mock.patch.object(admission_alerts, "send_admission_alert", send))
+        return messages
+
+    def assert_no_message(self) -> None:
+        """Wait for each notice thread that started, then read an empty list."""
+        for thread in threading.enumerate():
+            if thread.name == "admission-permission-notice":
+                thread.join(TEST_HANG_GUARD_SECS)
+        self.assertTrue(self.producer_messages.empty())
+
+    def private_builds_page(self) -> None:
+        """Give the Builds page private readings. The service fixture starts after this and sets its own configuration."""
+        page = MemoryFeedFixture()
+        self.addCleanup(page.doCleanups)
+        page.setUp()
+
+    def wait_texts(self, asked: wire.PlacementRequest) -> tuple[str, str]:
+        """Send the request again; return the text of the run log and the wait text of the Builds page row."""
+        with redirect_stderr(io.StringIO()):
+            _ = self.case.fixture.server.run_pass()
+            reply, = self.case.replies(asked)
+        assert isinstance(reply, wire.PlacementWait), reply
+        written = io.StringIO()
+        with mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}), redirect_stderr(written):
+            output = client.WaitOutput()
+            output.placement_notices(reply, placement_events=False)
+            if isinstance(reply.wait, wire.Wait):
+                output(reply.wait, since=reply.since)
+            elif isinstance(reply.wait, wire.PlacementResourceWait):
+                output.resource_wait(reply.wait)
+        published = self.case.fixture.server.published
+        assert isinstance(published, service.PublishedReplies)
+        reading = published.view.reading
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            row = next(row for row in memory_feed.reading()["waiters"] if row["since"] == asked.since)
+        # The tooltip shows the reason of a row that no machine can take, and the machine reasons of each other row.
+        return written.getvalue(), row.get("candidate_reasons", "") if row.get("targets") else row["reason"]
+
+    def test_a_mac_permission_without_a_mac_lane_says_so_and_tells_the_producer_once(self) -> None:
+        # List 6427: a hand command waited for natedev, and no message said that its Mac permission had no effect.
+        self.private_builds_page()
+        sentence = "This repository has no place on the Mac, so the permission has no effect."
+        registry = self.case.fixture.root / "build_targets.conf"
+        both_on = "enabled.mac=on\nenabled.natedev=on\n"
+        for name, gate, settings in (
+                ("a missing lane", False, both_on),
+                ("a gate", True, both_on),
+                ("the Mac is off and the lane is missing", False, "enabled.mac=off\n"),
+                ("each machine is excluded", False, "enabled.mac=on\nenabled.natedev=off\n"),
+                ("a lane of 0", False, both_on + "lanes.mac.childtrial=0\n")):
+            with self.subTest(name):
+                _ = write_config_fixture(registry, settings)
+                messages = self.producer_messages
+                asked = self.childtrial_command(gate=gate)
+                _ = self.send(asked)
+                self.assertIn(sentence, self.wait_texts(asked)[0])
+                recipient, message = messages.get(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(recipient, "bob")
+                self.assertEqual(message.splitlines(), [
+                    "Build queue: your machine permission for builds on mac, repository childtrial.", sentence])
+                second = self.next_childtrial_command(gate=gate)
+                _ = self.send(second)
+                for run in (asked, asked, second):
+                    for text in self.wait_texts(run):
+                        self.assertEqual(text.count(sentence), 1, text)
+                self.case.fixture.restart()
+                for run in (asked, second, self.next_childtrial_command(gate=gate)):
+                    _ = self.send(run)
+                    for text in self.wait_texts(run):
+                        self.assertEqual(text.count(sentence), 1, text)
+                self.assert_no_message()
+                key = service.permission_key(str(self.showrunner.id), "mac")
+                permission = self.case.fixture.server.machine_permissions[key]
+                self.assertEqual((permission.pinned, permission.run), (wire.NO_RUN, wire.NO_RUN), "the permission stays free")
+                # A second permission keeps the text of the run that waits, and its own first run sends its own message.
+                later = self.childtrial_command(gate=gate)
+                for text in self.wait_texts(asked):
+                    self.assertIn(sentence, text)
+                self.assert_no_message()
+                _ = self.send(later)
+                self.assertIn(sentence, messages.get(timeout=TEST_HANG_GUARD_SECS)[1])
+                self.case.fixture.server.machine_permissions.clear()
+
+    def test_a_gate_with_no_mac_lane_says_so_while_the_mac_linux_guest_is_the_only_open_machine(self) -> None:
+        # List 6427: the guest has too little disk space, so each machine is excluded, but the page keeps the guest as a target.
+        self.private_builds_page()
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = mac_linux_fixture(fixture)
+        _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=mac-linux,mac,natedev\nkind.mac=ssh\n"
+            + "platform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\nenabled.natedev=on\n"
+            + "lanes.natedev.claude_commands=0\nlanes.mac-linux.claude_commands=1\n")
+        _ = self.producer_messages
+        asked = self.childtrial_command(gate=True)
+        asked = replace(asked, constraints=replace(asked.constraints, candidates=(
+            mac_linux_candidate(), *asked.constraints.candidates)))
+        _ = self.send(asked)
+        _ = publish_candidate(fixture, fixture.server.placement_requests[asked.episode], placement.TemporaryExclusion("disk"))
+        for text in self.wait_texts(asked):
+            self.assertIn("mac-linux: the target needs more disk space", text)
+            self.assertEqual(text.count(placement.MAC_PERMISSION_WITHOUT_PLACE), 1, text)
+
+    def test_a_mac_permission_without_a_mac_lane_changes_no_wait(self) -> None:
+        # List 6427: the run keeps the candidates, the route and the place of a run with no permission.
+        self.private_builds_page()
+        server = self.case.fixture.server
+        _ = write_config_fixture(self.case.fixture.root / "build_targets.conf", "enabled.mac=on\n")
+        _ = self.producer_messages
+        plain = self.childtrial_command(machine="")
+        _ = self.send(plain)
+        asked = self.childtrial_command()
+        _ = self.send(asked)
+        first, second = (server.placement_requests[run.episode] for run in (plain, asked))
+        self.assertEqual(second.constraints, first.constraints)
+        self.assertEqual(second.route, first.route)
+        self.assertNotIn(asked.episode, server.pinned_episodes)
+        places = [place.episode for place in sorted(server.places.values(), key=lambda place: place.since)]
+        self.assertEqual(places, [plain.episode, asked.episode])
+        self.assertIn("This repository has no place on the Mac", self.wait_texts(asked)[0])
+        self.assertNotIn("This repository has no place on the Mac", self.wait_texts(plain)[0])
+
+    def test_a_mac_permission_for_another_cause_says_nothing_about_a_place(self) -> None:
+        # List 6427: only a missing lane or a lane of 0 gives the sentence, and only for a Mac permission.
+        self.private_builds_page()
+        fixture = cast(PlacementFixture, self.case.fixture)
+        registry = fixture.root / "build_targets.conf"
+        for name, machine, settings in (
+                ("the Mac is off", "mac", "enabled.mac=off\nlanes.mac.childtrial=1\n"),
+                ("the Mac is busy", "mac", "enabled.mac=on\nlanes.mac.childtrial=1\n"),
+                ("no permission", "", "enabled.mac=on\nlanes.mac.childtrial=0\n"),
+                ("a permission for natedev", "natedev", "enabled.mac=on\nlanes.mac.childtrial=0\n"),
+                ("a permission for natedev with a lane of 0", "natedev", "enabled.mac=on\nlanes.natedev.claude_commands=0\n")):
+            with self.subTest(name):
+                _ = write_config_fixture(registry, settings)
+                _ = self.producer_messages
+                asked = self.childtrial_command(machine=machine)
+                _ = self.send(asked)
+                busy = name == "the Mac is busy"
+                if busy:
+                    _ = publish_candidate(fixture, fixture.server.placement_requests[asked.episode],
+                                          placement.TemporaryExclusion("busy"))
+                texts = self.wait_texts(asked)
+                for text in texts:
+                    self.assertNotIn("has no place on the Mac", text)
+                if busy:
+                    self.assertEqual(texts[0], "waiting for mac: busy\n")
+                self.assert_no_message()
+                self.case.fixture.server.machine_permissions.clear()
+
+    def test_a_permission_that_applies_keeps_the_saved_format(self) -> None:
+        # List 6427: an older state has no without_place field, and a permission that applies writes none.
+        _ = self.allow()
+        fixture = self.case.fixture
+        saved = cast(dict[str, dict[str, dict[str, object]]], json.loads((fixture.state_dir / "state.json").read_text()))
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertNotIn("without_place", saved["machine_permissions"][key])
+        fixture.restart()
+        self.assertEqual(fixture.server.machine_permissions[key].without_place, ())
+
+    def permitted_ask(self, kind: wire.PlacementRequest, candidates: tuple[placement.PlacementCandidate, ...],
+                      machine: str, run: wire.RunIdentity) -> wire.PlacementRequest:
+        """Permit the machine for the next run, then make a claude_commands request of this kind."""
+        _ = self.allow(machine=machine, words="a proof of List 2754")
+        self.as_showrunner()
+        return replace(kind, episode=uuid.uuid4().hex, run=run, profile=replace(kind.profile, repo="claude_commands"),
+                       constraints=replace(kind.constraints, candidates=candidates))
+
     def test_an_unused_permission_ends_at_its_time(self) -> None:
         _ = self.allow()
         self.case.fixture.clock.advance(3600)
@@ -911,6 +1497,93 @@ class MachinePermissionTests(unittest.TestCase):
         _, written = self.step()
         self.assertNotIn("pinned", written)
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
+
+    def test_a_pinned_run_that_waits_past_the_end_keeps_the_pin_until_its_assignment(self) -> None:
+        # fusion 17:50 +07 Dec 18: a busy Mac kept the pinned run in line past --until, and the resend lost the pin.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        # A busy Mac closes the attempt, and the queue forgets the episode's request (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        self.case.fixture.clock.advance(3600)
+        _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
+        self.assertNotIn("pinned", written, "another run of the member does not take the pin past the end")
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertIn(key, server.machine_permissions, "another run of the member leaves the waiting pin")
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the permission")
+
+    def test_a_second_run_of_the_unit_leaves_the_permission_to_the_pinned_run_that_waits(self) -> None:
+        # dwight, Dec 22: a later test of the same unit got the Mac place first and took the permission of the waiting probe.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("")], "verify.sh shows the pin only to the pinned run")
+        _, written = self.step(second)
+        self.assertNotIn("pinned", written)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.machine_permissions[key].pinned, first.run)
+        # A busy Mac closes the attempt, and the pinned run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run)
+
+    def test_the_next_run_gets_the_permission_when_the_pinned_run_ends_without_a_place(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        with mock.patch.object(server, "_run_alive", return_value=False):
+            self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+            request, _ = self.step(second)
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.pinned_episodes.get(request.episode), key, "the next run is pinned")
+        self.assertEqual(server.machine_permissions[key].pinned, second)
+
+    def test_a_new_permission_keeps_the_pin_of_the_run_that_waits(self) -> None:
+        # L3116 (nate, dwight Dec 19 01:28 +07): a second permission replaced the first, and the waiting run lost the pin.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.machine_permissions[key].pinned, first.run)
+        _ = self.allow(words="a second window")
+        self.as_showrunner()
+        self.assertEqual(server.machine_permissions[key].pinned, first.run, "the new permission keeps the waiting pin")
+        # A busy Mac closes the attempt, and the run sends a new step (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the new permission")
+
+    def test_an_unreadable_step_in_line_at_the_grant_names_the_permission(self) -> None:
+        # L3116: the refusal named only the repository path and hid that the permission went to the next run.
+        self.as_showrunner()
+        first, _ = self.step()
+        _ = self.allow()
+        self.as_showrunner()
+        request = replace(self.case.request(names=None), run=first.run)
+        unreadable = replace(request, constraints=replace(request.constraints, repository="."))
+        with redirect_stderr(io.StringIO()):
+            refusals = named_refusals(self.case.replies(unreadable))
+        self.assertEqual(refusals, [named_machines.unreadable_refusal(
+            "its repository path is not absolute", named_machines.NotProducer("the showrunner builds", str(self.showrunner.id)))
+            + " Producer bob gave builds a mac permission, and this run was in line at the grant,"
+            + " so the permission goes to the next run."])
 
     def test_natedev_is_the_local_route(self) -> None:
         permission = wire.MachinePermission("1", "builds", "bob", "natedev", "proof", 0.0)
@@ -931,7 +1604,7 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
         self.assertEqual(self.allow(machine="natedev", words="Mac reserved for the shots"), [wire.Refused(
             'a natedev permission needs a test that cannot pass on macOS ("Mac reserved for the shots"). '
-            + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+            + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
             + "/build:status shows the hold. The hold ends at its expiry")])
         refusal, = self.allow(machine="mars")
         self.assertIsInstance(refusal, wire.Refused)
@@ -966,6 +1639,106 @@ class MachinePermissionTests(unittest.TestCase):
             reply = client.allow_machine("builds", "mac", until, "Mac proof for List 2602")
         self.assertEqual(reply, wire.MachinePermissionGranted("builds", "mac", until))
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions)
+
+    def test_the_lean_client_reads_the_pin_that_verify_applies(self) -> None:
+        # L643: verify.sh reads the pin through machine_pin_client, which imports only the wire format.
+        _ = self.allow()
+        self.as_showrunner()
+        with self.case.fixture.serving(), redirect_stderr(io.StringIO()):
+            pin = machine_pin_client.machine_pin()
+        self.assertEqual(pin, wire.MachinePin("mac", "bob", "Mac proof for List 2602"))
+        self.assertIsInstance(self.case.fixture.server.machine_permissions[service.permission_key(str(self.showrunner.id), "mac")].run,
+                              wire.NoRun, "a pin read binds no run")
+
+    def test_the_lean_client_sends_its_run_so_a_run_in_line_at_the_grant_reads_no_pin(self) -> None:
+        # L3152: verify.sh reads the pin at each verify call; BUILDLOG_RUN names the run that asks.
+        self.as_showrunner()
+        waiting, _ = self.step()
+        assert isinstance(waiting.run, wire.RunIdentity)
+        _ = self.allow()
+        self.as_showrunner()
+        with (self.case.fixture.serving(), redirect_stderr(io.StringIO()),
+              mock.patch.dict(os.environ, {"BUILDLOG_RUN": f"{waiting.run.pid}:{waiting.run.start_time}"})):
+            pin = machine_pin_client.machine_pin()
+        self.assertEqual(pin, wire.MachinePin(""))
+
+    def held_run(self) -> tuple[wire.RunIdentity, wire.RunIdentity]:
+        """A run whose first step took the Mac permission, and another run of the same member."""
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step(assign=True)
+        assert isinstance(first.run, wire.RunIdentity)
+        permission = self.case.fixture.server.machine_permissions[service.permission_key(str(self.showrunner.id), "mac")]
+        self.assertEqual(permission.run, first.run, "the first step took the permission")
+        return first.run, wire.RunIdentity(first.run.pid + 1, first.run.start_time)
+
+    def test_a_later_step_reads_the_permission_that_the_first_step_took(self) -> None:
+        # The answer named only a permission that no run took, so the second step of a verify.sh list lost its pin.
+        holder, other = self.held_run()
+        permissions = dict(self.case.fixture.server.machine_permissions)
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("")], "the holder lives")
+        self.assertEqual(self.pin(wire.NO_RUN), [wire.MachinePin("")], "a call outside a run holds nothing")
+        self.assertEqual(self.case.fixture.server.machine_permissions, permissions, "the question takes nothing")
+
+    def test_a_later_verify_call_of_the_holder_can_use_env_and_fetch(self) -> None:
+        # A verify.sh list starts one call for each step, and each call asks the queue. The parser, the client and the service are real.
+        holder, other = self.held_run()
+        direct = Path(__file__).resolve().parents[1] / "direct"
+        repository = self.case.fixture.root / "fetch-repository"
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (repository / ".gitignore").write_text("target/\n")
+        script = "\n".join((
+            "set -u",
+            shell_functions(direct / "verify.sh", "read_machine_pin", *PARSER_FUNCTIONS),
+            f"VERIFY_START_DIR={shlex.quote(str(direct))} MACHINE_PIN= MACHINE_PIN_READ=0 CMD=test",
+            "VERIFY_CALL_ENVIRONMENT=(SHOTS=1)",
+            "parse_routing_arguments sample --env SHOTS --fetch target/shots",
+            'printf "%s\\n" "$MAC_ONLY" "$MAC_REASON" "$MAC_FETCH"'))
+
+        def second_step(run: wire.RunIdentity) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", "-c", script], cwd=repository, text=True, capture_output=True,
+                                  env={**os.environ, "BUILDLOG_RUN": f"{run.pid}:{run.start_time}"}, timeout=TEST_HANG_GUARD_SECS)
+
+        with self.case.fixture.serving(), redirect_stderr(io.StringIO()):
+            held, refused = second_step(holder), second_step(other)
+        self.assertEqual((held.returncode, held.stdout, held.stderr),
+                         (0, "1\nproducer bob: Mac proof for List 2602\ntarget/shots\n", ""))
+        self.assertEqual((refused.returncode, refused.stderr), (2, f"verify.sh: {ENV_NEEDS_MAC_PIN}\n"))
+
+    def test_no_other_run_reads_the_permission_of_a_run_that_ended(self) -> None:
+        _, other = self.held_run()
+        with mock.patch.object(self.case.fixture.server, "_run_alive", return_value=False):
+            self.assertEqual(self.pin(other), [wire.MachinePin("")])
+
+    def test_the_holder_reads_its_permission_after_the_end_time(self) -> None:
+        holder, other = self.held_run()
+        self.case.fixture.clock.advance(3600)
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("")])
+
+    def test_the_holder_reads_its_own_permission_before_an_older_unused_one(self) -> None:
+        holder, other = self.held_run()
+        server, member = self.case.fixture.server, str(self.showrunner.id)
+        unused = wire.MachinePermission(member, "builds", "bob", "natedev", "a Linux proof", self.case.fixture.clock.now() + 60)
+        server.machine_permissions = {service.permission_key(member, "natedev"): unused, **server.machine_permissions}
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("natedev", "bob", "a Linux proof")])
+
+    def test_a_later_repair_step_of_the_holder_stays_on_natedev(self) -> None:
+        # verify.sh sends the macos fact for each step of a Mac pin; a step that writes the tree runs on natedev.
+        holder, _ = self.held_run()
+        request = self.case.request(names=None, facts=("macos", "tree-write"), command=("cargo", "mend", "--fix"))
+        # With the Mac as a candidate, a pin would show.
+        both = (*request.constraints.candidates, local_candidate(self.case.fixture))
+        self.assertEqual({candidate.destination.target for candidate in both}, {"mac", "natedev"})
+        request = replace(request, episode=uuid.uuid4().hex, run=holder,
+                          constraints=replace(request.constraints, candidates=both))
+        self.assertEqual(self.send(request), "")
+        saved = self.case.fixture.server.placement_requests[request.episode]
+        self.assertNotIsInstance(saved.constraints.selection, placement.PinnedHost)
+        self.assertEqual(saved.constraints.candidates, both)
+        self.assertEqual(saved.route, target_config.WRITES_TREE)
 
     def test_a_repeat_send_passes_as_the_first_send_and_takes_no_permission_again(self) -> None:
         # bob 00:54, point 2: the repeat send keeps the pinned route and candidates of the first send.
@@ -1033,6 +1806,111 @@ class MachinePermissionTests(unittest.TestCase):
         following, _ = self.step(wire.RunIdentity(waiting.run.pid + 1, waiting.run.start_time))
         self.assertIn(following.episode, self.case.fixture.server.pinned_episodes, "the next run takes it")
         self.assertNotIn(waiting.episode, self.case.fixture.server.pinned_episodes)
+
+    def pin(self, run: wire.RunIdentity | wire.NoRun) -> list[wire.Reply]:
+        """verify.sh asks for the caller's pin at a verify call of the run (List 2602)."""
+        peer, other = socket.socketpair()
+        with peer, other:
+            return self.case.fixture.server.handle_request(wire.MachinePinRequest(uuid.uuid4().hex, run=run),
+                                                           service.Connection(peer))
+
+    def test_a_worker_permission_does_not_change_the_runs_of_the_other_workers_of_its_unit(self) -> None:
+        # L3152 (nate, I538): dwight's Mac permission for trace473 pinned the runs of impl8, a worker of the same unit.
+        unit = staff_row("unit", "startup", str(uuid.UUID(int=21)))
+        named, other = (replace(staff_row("worker", name, str(uuid.UUID(int=number))), parent=staff.ReportsTo(unit.id))
+                        for name, number in (("trace473", 22), ("impl8", 23)))
+        self.case.fixture.member_row = lambda reference: named if reference == "trace473" else None
+        _ = self.allow("trace473")
+        key = service.permission_key(str(unit.id), "mac", str(named.id))
+        self.assertEqual(self.case.fixture.server.machine_permissions[key].named_id, str(named.id),
+                         "the unit holds the permission for its named worker")
+        self.case.role_for(named_machines.NotProducer("the worker impl8", str(unit.id), staff_id=str(other.id)))
+        request, written = self.step()
+        self.assertEqual(self.pin(request.run), [wire.MachinePin("")])
+        self.assertNotIn("pinned", written)
+        self.assertNotIn(request.episode, self.case.fixture.server.pinned_episodes)
+        self.case.role_for(named_machines.NotProducer("the worker trace473", str(unit.id), staff_id=str(named.id)))
+        assert isinstance(request.run, wire.RunIdentity)
+        run = wire.RunIdentity(request.run.pid + 1, request.run.start_time)
+        self.assertEqual(self.pin(run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        named_request, _ = self.step(run)
+        self.assertEqual(self.case.fixture.server.pinned_episodes.get(named_request.episode), key, "the named worker's run")
+
+    def test_a_worker_permission_leaves_the_waiting_run_of_another_worker_its_own_permission(self) -> None:
+        # List 6007 (dwight, Dec 22): the new permission of test3 took the pin of a waiting run of the worker pin.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        older, newer = (replace(staff_row("worker", name, str(uuid.UUID(int=number))), parent=staff.ReportsTo(unit.id))
+                        for name, number in (("pin", 32), ("test3", 33)))
+        self.case.fixture.member_row = {"errors": unit, "test3": newer}.get
+        as_older, as_newer = (named_machines.NotProducer(f"the worker {row.name}", str(unit.id), staff_id=str(row.id))
+                              for row in (older, newer))
+        _ = self.allow("errors", words="Mac probe")
+        self.case.role_for(as_older)
+        first, _ = self.step()
+        assert isinstance(first.run, wire.RunIdentity)
+        granted, = self.allow("test3", words="Mac test")
+        self.assertIsInstance(granted, wire.MachinePermissionGranted)
+        server = self.case.fixture.server
+        unit_key = service.permission_key(str(unit.id), "mac")
+        worker_key = service.permission_key(str(unit.id), "mac", str(newer.id))
+        self.assertEqual(server.machine_permissions[unit_key].pinned, first.run, "the waiting run keeps its permission")
+        self.assertEqual(server.machine_permissions[worker_key].pinned, wire.NO_RUN)
+        self.case.role_for(as_newer)
+        second = wire.RunIdentity(first.run.pid + 1, first.run.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac test")])
+        request, _ = self.step(second)
+        self.assertEqual(server.pinned_episodes[request.episode], worker_key)
+        self.assertEqual(server.machine_permissions[worker_key].pinned, second)
+        self.case.role_for(as_older)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac probe")])
+        # A busy Mac closes the attempt, and the waiting run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of errors to mac: Mac probe", written)
+        self.assertEqual(server.machine_permissions[unit_key].run, first.run)
+        self.assertEqual(server.machine_permissions[worker_key].run, wire.NO_RUN, "the permission of test3 stays free for its run")
+
+    def test_a_worker_permission_replaces_an_unused_permission_of_its_unit(self) -> None:
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"errors": unit, "test3": worker}.get
+        _ = self.allow("errors")
+        _ = self.allow("test3")
+        self.assertEqual(list(self.case.fixture.server.machine_permissions),
+                         [service.permission_key(str(unit.id), "mac", str(worker.id))])
+
+    def test_a_saved_worker_permission_without_the_worker_in_its_key_keeps_its_waiting_run(self) -> None:
+        # List 6007: a reload finds the key of the unit and the machine for a permission that names a worker.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"test3": worker}.get
+        _ = self.allow("test3")
+        self.case.role_for(named_machines.NotProducer("the worker test3", str(unit.id), staff_id=str(worker.id)))
+        request, _ = self.step()
+        server = self.case.fixture.server
+        old, key = service.permission_key(str(unit.id), "mac"), service.permission_key(str(unit.id), "mac", str(worker.id))
+        server.machine_permissions = {old: server.machine_permissions[key]}
+        server.pinned_episodes = {request.episode: old}
+        server.persist()
+        self.case.fixture.restart()
+        server = self.case.fixture.server
+        self.assertEqual(server.machine_permissions[key].pinned, request.run)
+        self.assertEqual(server.pinned_episodes, {request.episode: key})
+
+    def test_a_run_in_line_at_the_grant_gets_no_pin_at_a_later_verify_call(self) -> None:
+        # L3152: verify.sh asks at each verify call, so a run that started before the grant asks after it.
+        self.as_showrunner()
+        waiting, _ = self.step()
+        _ = self.allow()
+        self.as_showrunner()
+        self.assertEqual(self.pin(waiting.run), [wire.MachinePin("")])
+        assert isinstance(waiting.run, wire.RunIdentity)
+        following = wire.RunIdentity(waiting.run.pid + 1, waiting.run.start_time)
+        self.assertEqual(self.pin(following), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(wire.NO_RUN), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")],
+                         "a call outside a run is not in line")
 
     def test_a_worker_holds_the_permission_of_its_unit(self) -> None:
         unit = staff.StaffId("unit-id")
@@ -1178,11 +2056,11 @@ class OldPermissionLoadTests(unittest.TestCase):
         self.assertEqual(taken.until, granted)
         # The live f010 run took its permission more than 60 minutes ago.
         fixture.clock.advance(3600 + 60)
-        held = cast(Callable[[str, wire.PlacementRequest], tuple[str, wire.MachinePermission] | None],
+        held = cast(Callable[[str, str, wire.PlacementRequest], tuple[str, wire.MachinePermission] | None],
                     getattr(fixture.server, "_held_permission"))
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(held("f010-id", request), (f010, taken), "the live run keeps its pin")
-            self.assertIsNone(held("fastest-id", replace(request, run=wire.NO_RUN)), "an old unused permission ends")
+            self.assertEqual(held("f010-id", "", request), (f010, taken), "the live run keeps its pin")
+            self.assertIsNone(held("fastest-id", "", replace(request, run=wire.NO_RUN)), "an old unused permission ends")
         self.assertIn(f010, fixture.server.machine_permissions)
         self.assertNotIn(fastest, fixture.server.machine_permissions)
         fixture.restart()
@@ -1205,6 +2083,10 @@ class RequestFieldTests(unittest.TestCase):
             "a tree write the command does not prove": (
                 case.request(names=None, facts=("tree-write",), command=("cargo", "build")), target_config.ANY_ELIGIBLE_TARGET),
             "macos": (case.request(names=None, facts=("macos",)), target_config.MAC_ONLY),
+            "a hand made run's local route": (
+                replace(case.request(names=None, route=target_config.LocalRequired("the Mac cannot take the run")),
+                        constraints=replace(case.request(names=None).constraints, command_kind=placement.HAND_MADE_KIND)),
+                target_config.LocalRequired("the Mac cannot take the run")),
             "a gate": (case.request(names=("natedev",), route=target_config.LocalRequired("requires local files")),
                        target_config.ANY_ELIGIBLE_TARGET),
         }

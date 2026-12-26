@@ -2,7 +2,7 @@
 """The one item /next shows from the four lists the user works through, and moving an item to the end.
 
     next_item.py show [--production NAME] [--kind change|proposal|efficiency|question] [--order urgent|oldest|newest] [--all-below]
-    next_item.py show --id C1535|sdlc/C1535 [--production NAME]
+    next_item.py show --id C1535|<list>/C1535 [--production NAME]
     next_item.py move-to-end --kind change|proposal|efficiency|question [--production NAME] [--all-below]
 
 `show` prints the item's kind on the first line, then the item as its list prints it, and pins it
@@ -38,7 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar, cast
 
-from scripts.production import change_review
+from scripts.list_stop.admission import admitted
+from scripts.production import change_review, item_changes
 from scripts.production.store_owner import document_id
 from scripts.production import staff
 from scripts.production.production_doc import Refusal
@@ -149,18 +150,20 @@ def show(kind: str, order: str, production: Path | None, below: bool = False) ->
     return f"{kinds[name]}\n{shown.item}"
 
 
+@item_changes.session
 def show_change(value: str, production: str) -> str:
     """The change row with this ID, as /next shows a change; a row with a verdict, or on no list, is one line."""
     try:
-        target = change_review.resolve_row(value, production=production)
+        target = change_review.show_target(value, production)
         row = next((row for row in change_review.review_rows(target.path) if row["#"] == target.row), None)
         if row is None:
-            return f"{value} is on no review list"
+            return "The change is not on a review list."
         if row.get("Verdict"):
-            return f"{value} has its verdict: {row['Verdict']}"
-        return f"{CHANGE}\n{change_review.describe(row | {'#': change_review.row_display_id(target.path, target.row)})}"
+            return f"{change_review.change_heading(row)} has its verdict: {row['Verdict']}"
+        reply = change_review.with_reply_row(change_review.describe(row), change_review.row_display_id(target.path, target.row))
+        return f"{CHANGE}\n{reply}"
     except change_review.RowNotListed:
-        return f"{value} is on no review list"
+        return "The change is not on a review list."
     except (change_review.ChangeReviewError, OSError) as error:
         raise NextError(f"{CHANGE}: {error}") from None
 
@@ -171,16 +174,22 @@ def move_to_end(kind: str, production: Path | None, below: bool = False, *, key:
     queue = (change_queue(_doc(production), below, prepared=prepared)
              if kind == CHANGE and not isinstance(prepared, ReadChangeLists)
              else read_queue(kind, production, below))
-    present = {entry.key for entry in queue.entries}
+    present = {entry.key: entry.item for entry in queue.entries}
     if key and key not in present:
-        raise NextError(f"no {kind} with key {key} is waiting")
+        raise NextError(f"The selected {kind} is not waiting.")
     key = key or urgency.pinned(queue.name)
     if not key or key not in present:
         raise NextError(f"no {kind} that /next showed is waiting; show one first")
+    if kind == CHANGE and item_changes.native(key) and not item_changes.moved():
+        raise NextError(f"{key} is a List change. The queue command cannot move it.")
     urgency.move_to_end(queue.name, key, datetime.now(user_zone()).replace(tzinfo=None))
-    return f"{kind}: moved {key} to the end"
+    if kind == CHANGE:
+        heading = present[key].partition("\n")[0]
+        return f"{kind}: moved {heading} to the end"
+    return f"{kind}: moved to the end"
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -212,4 +221,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

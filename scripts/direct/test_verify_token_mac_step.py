@@ -10,10 +10,9 @@ import unittest
 
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers
 
-from scripts.build_queue import admission_client, admission_protocol as wire, placement
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.build_queue import placement
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.build_folders_test_support import tool_folders
 from scripts.lib.process_supervisor import ManagedProcess, launch
 
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, RUNNER_STUB, VERIFY
@@ -137,6 +136,26 @@ exec bash "$TEST_REAL_BOARD" "$@"
     def test_mac_stage_releases_its_claim_before_local_fmt_waits_for_the_token(self) -> None:
         self.assert_local_token_wait_has_no_mac_claim(after_mac=True)
 
+    def start_waiting_lint(self, *package: str) -> ManagedProcess[str]:
+        process = self.start_owned_verify("lint", *package, "--no-cache")
+        self.addCleanup(self.stop_verify, process)
+        waiters = self.board / "token_waiters"
+        waiters.mkdir(exist_ok=True)
+        self.wait_until(lambda: any(waiters.glob(f"*.{process.pid}")), "the token wait", (process,), directory=waiters)
+        return process
+
+    def test_a_workspace_lint_ends_a_waiting_package_lint_and_not_the_reverse(self) -> None:
+        self.prepare_claim_boundary()
+        self.addCleanup(self.release_peer_token)
+        self.take_peer_token()
+        package = self.start_waiting_lint("sample")
+        workspace = self.start_waiting_lint()
+        output, errors = package.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(package.returncode, 76, output + errors)
+        _ = self.start_waiting_lint("sample")
+        self.assertEqual(list((self.board / "token_waiters").glob("*.superseded")), [])
+        self.assertIsNone(workspace.poll(), "a package lint must not end the workspace lint")
+
     def prepare_memory_lint(self) -> Path:
         Path(self.environment["BUILD_HOLD_DIR"]).mkdir()
         targets = self.root / "targets.py"
@@ -151,21 +170,7 @@ exec bash "$TEST_REAL_BOARD" "$@"
             "TEST_FREE_NOW_FREE": "1", "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0",
         })
         meminfo = self.hold_memory()
-        admission = caller_admission(self, self.root, self.environment)
-        controls = caller_provider_controls(self, admission)
-        controls.set_host("mac", placement.TemporaryExclusion("busy"))
-        reply_filter = admission.server.reply_filter
-
-        def release_provider(reply: wire.Reply) -> wire.Reply:
-            if isinstance(reply, wire.PlacementWait):
-                for path in (wait for hold in tool_folders(Path(self.environment["TMPDIR"]), "verify")
-                             for wait in hold.glob("placement-*.json.wait")):
-                    notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
-                    if isinstance(notice.last_reply, wire.Wait):
-                        _ = controls.hosts.pop("mac", None)
-            return reply_filter(reply)
-
-        admission.server.reply_filter = release_provider
+        self.keep_mac_busy_until_memory_wait()
         return meminfo
 
     def test_local_fmt_takes_the_token_after_a_memory_wait_leaves_for_the_mac(self) -> None:

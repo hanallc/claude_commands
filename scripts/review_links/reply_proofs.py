@@ -122,7 +122,12 @@ def _read(path: Path) -> NoteProof:
 
 
 def read(identity: NoteIdentity) -> NoteProof:
+    from scripts.production import record_store
+
     path = path_for(identity)
+    if (copy := record_store.view_store_path(path)) != path:
+        # The copy cannot change. A lock would write to the backup.
+        return _read(copy) if copy.exists() else NoteProof()
     if not path.exists():
         return NoteProof()
     with exclusive(path.with_suffix(".lock")):
@@ -160,7 +165,8 @@ def stage_wait(identity: SubmissionIdentity, proof: reply_tokens.ReplyTokenProof
 
 
 @contextmanager
-def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False) -> Generator[None]:
+def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False,
+               published: Callable[[], bool] = lambda: False) -> Generator[None]:
     """Save the proof before the note changes. Hold the note's lock on entry."""
     path = path_for(identity)
     _prepare_folder(path)
@@ -179,7 +185,7 @@ def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False
         try:
             yield
         except Exception:
-            if not moving:
+            if not moving and not published():
                 _write(path, previous)
             raise
 

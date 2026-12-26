@@ -8,13 +8,13 @@ import shutil
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode, urlsplit
 from scripts.production import list_records
 from scripts.review_links import console_paths
@@ -27,6 +27,7 @@ from scripts.review_links import change_page, new_item_dialog
 from scripts.review_links import review_items, review_page
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT
 from scripts.review_links.server_test_support import started_review_server
+from scripts.statusline import rebuild_row
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, REVIEW_CARD_CONFLICT_CHECK, closes_idle_chrome,
     complete_studio_detail, load_tests as load_tests,
@@ -121,6 +122,7 @@ class ListPageFirefoxTests(ListPageFixture):
             f"| C1 | Check the change | {NOW.date().isoformat()} | Read the result. |\n\n## Reviewed"))
         key = "sdlc/C1"
         item = self.add("Check the linked review")
+        _ = self.add("Another item", number=2)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
         members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
         with (patch.object(staff, "snapshot", return_value=members),
@@ -132,7 +134,8 @@ class ListPageFirefoxTests(ListPageFixture):
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
  const dialog=document.querySelector('[data-list-review-dialog]');
- const row=document.querySelector('[data-list-item]');
+ const row=document.querySelector('[data-list-item][data-number="1"]');
+ const other=document.querySelector('[data-list-item][data-number="2"]');
  const link=row.querySelector('a[data-list-review-card]');
  const until=(node,ready)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
@@ -143,19 +146,48 @@ class ListPageFirefoxTests(ListPageFixture):
   observer.observe(node,{attributes:true,childList:true,subtree:true});finish();
  });
  try{
+  for(const method of ['close','escape']){
+   link.click();
+   const opened=dialog.querySelector('iframe');
+   await new Promise(resolve=>opened.addEventListener('load',resolve,{once:true}));
+   const field=opened.contentDocument.querySelector('textarea[name=feedback]');
+   if(method==='close'){
+    field.value='Keep the review draft.';
+    field.dispatchEvent(new opened.contentWindow.Event('input',{bubbles:true}));
+    dialog.querySelector('[data-close]').click();
+   }else{
+    check(field.value==='Keep the review draft.','Close keeps the review draft.');
+    dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+   }
+   if(dialog.open) throw new Error(method+' did not close the dialog.');
+  }
+  const search=document.querySelector('#list-search');
+  search.value='no matching title';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>other.hidden);
+  check(!row.hidden,'The linked draft keeps the parent item.');
+  search.value='';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>!other.hidden);
   link.click();
   const frame=dialog.querySelector('iframe');
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,card=frame.contentDocument,form=card.querySelector('[data-review-form]');
+  check(form.elements.feedback.value==='Keep the review draft.','Escape keeps the review draft.');
+  form.elements.feedback.value='';
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   const toast=()=>top.document.querySelector('[data-send-undo]');
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:503});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},
+    {status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   for(const undo of [true,false]){
    form.requestSubmit(form.querySelector('[value="feedback"]'));
    await until(top.document.body,toast);
@@ -168,7 +200,7 @@ class ListPageFirefoxTests(ListPageFixture):
    check(dialog.querySelector('iframe:not([hidden])')===frame && frame.contentDocument===card,
     'The original form returns.');
    check(form.elements.feedback.value===words,'The original words remain.');
-   const message=undo ? 'Undone. Edit and send again.' : 'Not saved: The test save failed.';
+   const message=undo ? 'Undone. Edit and send again.' : 'The test save failed.';
    check(card.querySelector('[data-review-card-notice]').textContent===message,'The form shows the result.');
   }
  }catch(error){failures.push(String(error));}
@@ -182,7 +214,7 @@ class ListPageFirefoxTests(ListPageFixture):
             {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
+    def test_linked_response_returns_at_undo_and_hides_again_if_too_late(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 
         page, card = self.linked_response_documents()
@@ -204,28 +236,49 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Can I use it on a phone?';
-  let releaseHold;
-  view.fetch=url=>String(url).endsWith('/undo') ? Promise.resolve(view.Response.json({outcome:'undone'})) :
-   new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
+  let releaseHold,replyUndo,finishSend;
+  view.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(view.Response.json({}));
+   if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
+   if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
+   return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
+  };
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(dialog.open && !frame.hidden && !toast(),'The List dialog stays open until the hold response.');
+  check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
   releaseHold();
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   check(!dialog.open && frame.hidden && toast().querySelector('span').textContent==='Sent to sdlc.',
    'The List dialog closes when the toast names the owner.');
   toast().querySelector('button').click();
+  check(replyUndo && dialog.open && !frame.hidden && frame.hasAttribute('data-saving') &&
+   form.getClientRects().length && form.elements.feedback.value===words,'Undo must show the dialog before the reply.');
+  if(LATE){
+   replyUndo(view.Response.json({outcome:'already sent'},{status:409}));
+   await until(()=>finishSend,'The card did not request the result.');
+   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
+    'A late Undo must hide the dialog and show the reason.');
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},
+    {headers:{'X-Send-Hold-Outcome':'result'}}));
+   await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
+   return;
+  }
+  replyUndo(view.Response.json({outcome:'undone'}));
   await until(()=>dialog.open && !frame.hasAttribute('data-saving'),'Undo did not reopen the Response.');
   check(!frame.hidden && form.elements.feedback.value===words,'Undo returns the same Response and words.');
  }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ finally{await fetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 })();
 </script>'''
-        page = page.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+        for late in (False, True):
+            with self.subTest(late=late):
+                script = probe.replace(b"LATE", json.dumps(late).encode())
+                markup = page.replace(b"</body>", script + b"</body>", 1)
+                self.assertEqual(window_probe_results(
+                    {list_page.PAGE_PATH: markup, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -287,14 +340,29 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Keep the words until the outcome is known.';
-  view.fetch=(_url,options)=>{
-   const sent=new view.Headers(options?.headers).get('X-Review-Save-Attempt');
-   if(sent) attempt=sent;
-   return Promise.reject(new TypeError('Connection lost.'));
+  const attempts=[];
+  let connected=false;
+  view.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
+   const headers=new view.Headers(options?.headers);
+   const sent=headers.get('X-Review-Save-Attempt');
+   if(!sent || url==='/console/review-save-failure') return window.fetch(url,options);
+   attempt ??=sent;
+   attempts.push(headers.get('X-Undo-Request'));
+   if(!connected) throw new TypeError('Connection lost.');
+   if(sent!==attempt) failures.push('The retry changed the attempt ID.');
+   return view.Response.json({});
   };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>!frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  await until(()=>attempts.length,'The first save did not start.');
+  const pending=JSON.parse(localStorage.getItem('console-save:'+attempts[0]));
+  if(new URLSearchParams(pending?.body).get('feedback')!==words) failures.push('The outbox lost the words.');
+  connected=true;
+  window.dispatchEvent(new Event('online'));
+  view.dispatchEvent(new view.Event('online'));
+  await until(()=>attempts.length>1 && !frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  if(attempts.some(id=>id!==attempts[0])) failures.push('The retry changed the hold ID.');
   dialog.querySelector('[data-close]').click();
   const copy=()=>document.querySelector('[data-unsaved-review-key]');
   if(dialog.querySelector('iframe') || copy()?.querySelector('textarea').value!==words)
@@ -359,6 +427,7 @@ class ListPageFirefoxTests(ListPageFixture):
         list_place = studio_page.PAGE_PATH + '#' + urlencode({"show": "working", "item": f"{MORTY.id}/{item.id}"})
         review_place = review_page.PAGE_PATH + '#' + urlencode({"show": "Done", "type": "question", "q": "keep"})
         destination = "/proof" + console_paths.console_place_query("studio", list_place) + "&" + urlencode({"at.review": review_place})
+        kept_words = "Keep these words of the old form."
         probe = r'''<script>
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const params=new URLSearchParams(location.search);
@@ -422,13 +491,29 @@ async function inspect(){
   later.click();
   await animationFrames(cardWin);
  }
+ async function checkKeptAction(card){
+  const reply=await pressOldReviewForm(card,KEPT_WORDS,advance);
+  check(reply.status===200 && reply.kept===true && reply.applied===false && reply.words_saved===true,
+   'The server keeps the words of the old form and does not apply Works. '+JSON.stringify(reply));
+  const note=()=>win.recordDetails(row()).querySelector('.unapplied-save')?.textContent ?? '';
+  await changed(doc.body,()=>note() && !dialog.open && !dialog.querySelector('iframe'),
+   'the card closes and the item shows the action that was not applied');
+  check(note().includes('Your Works at') && note().includes('was not applied.') && note().includes(reply.reason) &&
+   note().includes(KEPT_WORDS),'The item shows the action, the reason and the words. '+note());
+  check(doc.querySelector('[data-review-refresh-error]').hidden,'The List shows no error for the kept action.');
+  const again=await readCard(link('sdlc/C1')),form=again.querySelector('[data-review-form]');
+  check(form?.querySelector('[value="works"]') && !again.querySelector('[data-state="Done"]'),
+   'The change stays open for a new action.');
+  check(form?.elements.feedback.value==='' && again.querySelector('[data-review-body]').textContent.includes('The source changed again.'),
+   'The card shows the current text and no unsent words.');
+ }
  check(!dialog.querySelector('iframe'),'List loads no card before a click.');
  for(const cell of doc.querySelectorAll('.record-id')){
   if(cell.closest('tbody').hidden) continue;
   check(win.getComputedStyle(cell).whiteSpace==='nowrap','The ID cell does not wrap.');
  }
  await animationFrames(win);
- const listURL=win.location.href,historyLength=history.length;
+ const listURL=win.location.href;
  const reviewPlace=()=>new URL(location.href).searchParams.get('at.review');
  let savedReviewPlace=reviewPlace();
  const search=doc.querySelector('#list-search');
@@ -442,6 +527,8 @@ async function inspect(){
  check(!win.recordIsOpen(waitingRow),'The waiting item starts closed.');
  waitingLink.scrollIntoView({block:'center',behavior:'instant'});
  const waitingCard=await readCard(waitingLink);
+ // Back leaves one forward entry. Later overlays must reuse it.
+ const historyLength=history.length;
  const waitingTop=waitingRow.getBoundingClientRect().top;
  // A phone shows the card full screen, and the List reflows under it at the full width.
  const reflows=matchMedia('(max-width:680px)').matches;
@@ -451,11 +538,15 @@ async function inspect(){
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
   'The window heading names the item number and title.');
  check(win.recordIsOpen(waitingRow),'The summary opens its item behind the window.');
- check(waitingCard.querySelector('.review-box-meta').textContent.includes('The owner checks the error.'),
-  'The metadata shows the Waiting reason.');
+ check(waitingCard.querySelector('.list-row.open .review-waiting-why').textContent.includes('The owner checks the error.'),
+  'The open row shows the Waiting reason.');
+ check(win.getComputedStyle(dialog,'::backdrop').backgroundColor==='rgba(255, 255, 255, 0.08)',
+  'The light backdrop keeps the list visible.');
  check(!waitingCard.querySelector('[data-review-body] section').getClientRects().length,
   'The body hides the section that repeats the title.');
+ const closed=new Promise(resolve=>win.addEventListener('popstate',resolve,{once:true}));
  dialog.querySelector('button').click();
+ await closed;
  check(!dialog.open && win.recordIsOpen(waitingRow) && doc.activeElement===waitingLink,
   'Close keeps the item open and focuses its link.');
  const closedTop=waitingRow.getBoundingClientRect().top;
@@ -484,6 +575,12 @@ async function inspect(){
  done.body.dispatchEvent(new done.defaultView.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
  check(!dialog.open && doc.activeElement===doneLink && win.recordIsOpen(row()) && win.scrollY===doneScroll,
   'Escape closes the dialog, keeps the item open at its scroll position, and focuses its link.');
+ await readCard(doneLink);
+ win.history.back();
+ await changed(dialog,()=>!dialog.open,'Back closes the record');
+ await animationFrames(win);
+ check(doc.activeElement===doneLink && win.recordIsOpen(row()) && win.scrollY===doneScroll,
+  'Back returns to the source link at the same scroll position.');
  let readyLink=link('sdlc/C1');
  const ready=await readCard(readyLink);
  await animationFrames(win);
@@ -491,10 +588,11 @@ async function inspect(){
  const form=ready.querySelector('[data-review-form]');
  check(!!form.querySelector('[value="works"]') && !!form.querySelector('[value="feedback"]') &&
   !!form.querySelector('[data-later-toggle]'),'The card shows the Review actions.');
- const head=ready.querySelector('.review-box-header'),body=ready.querySelector('.review-box-scroll');
+ const head=ready.querySelector('.list-row.open'),body=ready.querySelector('.review-box-scroll');
  const foot=form.closest('footer'),panel=body.querySelector('.review-panel');
- check(head.querySelector('h1').textContent===expectedTitle && !ready.querySelector('.list-row'),
-  'The header shows the full title without a table row.');
+ check(head.querySelector('.review-title').textContent===expectedTitle &&
+  ready.querySelectorAll('.list-table .list-row').length===1 && panel.closest('[data-record-inline-detail]'),
+  'The open item row shows the full title and the inline record.');
  const box=ready.querySelector('.review-box'),frame=ready.defaultView.frameElement;
  if(box.hasAttribute('data-whole-scroll')){
   check(!direct && (short || params.has('cap')),'Only a short window scrolls the whole card.');
@@ -515,8 +613,8 @@ async function inspect(){
    'The frame contains the entire footer and at least 96 pixels of the body.');
  }
  await inspectLater(ready);
- const columns=ready.defaultView.getComputedStyle(panel).gridTemplateColumns.split(' ').length;
- check(columns===(ready.defaultView.innerWidth<800 ? 1 : 2),'The card changes columns at 800 pixels.');
+ check(panel.matches('.list-panel-column') && ready.defaultView.getComputedStyle(panel).display==='block',
+  'The record uses the item column at every width.');
  const phone=direct || document.querySelector('.mobile-header').getClientRects().length>0;
  check(phone===(direct || new URLSearchParams(location.search).has('phone')),'The List uses the expected layout.');
  const area=dialog.querySelector('[data-page-window-actions]');
@@ -546,7 +644,7 @@ async function inspect(){
   const tall=await readCard(link('sdlc/C3',extra));
   await animationFrames(tall.defaultView);
   const box=tall.querySelector('.review-box'),scroll=tall.querySelector('.review-box-scroll');
-  const tallFoot=tall.querySelector('.review-box-footer'),title=box.querySelector('h1');
+  const tallFoot=tall.querySelector('.review-box-footer'),title=box.querySelector('.list-row.open .review-title');
   check(title.textContent===tallTitle && box.scrollHeight>box.clientHeight,
    'The box scrolls with the full 12-line title.');
   box.scrollTop=box.scrollHeight;
@@ -566,6 +664,7 @@ async function inspect(){
  }
  if(!short && (direct || params.has('cap'))){
   await checkReviewCardConflict(ready,direct ? 'phone' : 'cap',check,advance);
+  await checkKeptAction(ready);
   await report();return;
  }
  if(short){await report();return;}
@@ -601,6 +700,7 @@ async function inspect(){
   readyLink=link('sdlc/C1');
   const draft=await readCard(readyLink);
   draft.querySelector('[name=feedback]').value='Keep this draft when I switch tabs.';
+  draft.querySelector('[name=feedback]').dispatchEvent(new draft.defaultView.Event('input',{bubbles:true}));
   for(const visibility of ['hidden','visible']){
    Object.defineProperty(doc,'visibilityState',{configurable:true,value:visibility});
    doc.dispatchEvent(new win.Event('visibilitychange'));
@@ -615,15 +715,15 @@ async function inspect(){
   await animationFrames(window);
   check(listFrame.hidden && dialog.open,'Changing console pages keeps a card that has a draft.');
   const beforeReturn=row(),listBeforeReturn=doc.querySelector('[data-list]'),fetchBeforeReturn=win.fetch.bind(win);
-  let releaseCounts,countsStarted;
-  const heldCounts=new Promise(resolve=>{releaseCounts=resolve;});
-  const readingCounts=new Promise(resolve=>{countsStarted=resolve;});
+  let releaseLinks,linksStarted;
+  const heldLinks=new Promise(resolve=>{releaseLinks=resolve;});
+  const readingLinks=new Promise(resolve=>{linksStarted=resolve;});
   win.fetch=async(url,options)=>{
-   if(String(url).includes('?counts=')){countsStarted();await heldCounts;}
+   if(String(url).includes('?linked-reviews=1')){linksStarted();await heldLinks;}
    return fetchBeforeReturn(url,options);
   };
   document.querySelector('.nav-entry[data-page="studio"]').click();
-  await readingCounts;
+  await readingLinks;
   check(doc.querySelector('[data-list]')!==listBeforeReturn && row()===beforeReturn && win.recordIsOpen(row()),
    'The List refreshes and keeps the open row node while it reads links.');
   check(draft.querySelector('[name=feedback]').value==='Keep this draft when I switch tabs.',
@@ -632,7 +732,7 @@ async function inspect(){
   close.click();
   check(!dialog.open && retainedLink && doc.activeElement===retainedLink,
    'Close focuses the retained link while the List loads its links.');
-  releaseCounts();
+  releaseLinks();
   await animationFrames(win);
   check(doc.activeElement===link('sdlc/C1'),'Focus stays on the link after loading.');
   win.fetch=fetchBeforeReturn;
@@ -653,8 +753,9 @@ async function inspect(){
    }
    return fetchList(url,options);
   };
-  savedWindow.fetch=(_url,options)=>Promise.resolve(savedWindow.Response.json({
-   answer:'works',words_saved:Boolean(options.body.get('feedback').trim()),detail_unavailable:true}));
+  savedWindow.fetch=async(url,options)=>String(url).endsWith('/confirm') ? savedWindow.Response.json({}) :
+   savedWindow.Response.json({answer:'works',words_saved:Boolean(new URLSearchParams(options.body).get('feedback').trim()),
+    detail_unavailable:true});
   savedForm.requestSubmit(savedForm.querySelector('[value=works]'));
   await reading;
   check(!dialog.open && doc.activeElement===link('sdlc/C1'),
@@ -712,16 +813,17 @@ async function inspect(){
    };
   }
   const fetchCard=cardWin.fetch.bind(cardWin);
-  let undoRequests=0,sendReads=0;
+  let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return cardWin.Response.json({});
    if(url===hold+'/undo'){
     undoRequests++;
-    return cardWin.Response.json({outcome:'undone'});
+    return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:503});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -730,6 +832,7 @@ async function inspect(){
   };
   const words='Keep these words through the failure and conflict.';
   formInCard().elements.feedback.value=words;
+  formInCard().elements.feedback.dispatchEvent(new cardWin.Event('input',{bubbles:true}));
   submit('feedback');
   check(!dialog.open && sendingFrame.isConnected,'Send closes the modal and keeps the card frame.');
   const toast=()=>document.querySelector('[data-send-undo]');
@@ -739,17 +842,25 @@ async function inspect(){
   const other=await readCard(link('sdlc/C2'));
   check(dialog.open && other.querySelector('[data-state="Done"]') && sendingFrame.hidden,
    'A second card opens while the send waits.');
-  close.click();
   toast().querySelector('button').click();
+  const offer=dialog.querySelector('[data-list-card-undo] button');
+  check(releaseUndo && offer?.textContent==='Open it' && offer.getClientRects().length && sendingFrame.hidden,
+   'Undo offers the first card while the other card remains open.');
+  offer?.click();
+  check(!sendingFrame.hidden && close.disabled && formInCard().elements.feedback.value===words,
+   'Open it shows the draft before the Undo reply.');
+  releaseUndo();
   await changed(dialog,()=>dialog.open && !close.disabled,'Undo reopens the card');
   check(undoRequests===1 && sendReads===0 && status()==='Undone. Edit and send again.' &&
    formInCard().elements.feedback.value===words && card.activeElement===formInCard().elements.feedback,
    'Undo restores the card and focuses its draft.');
   submit('feedback');
+  check(dialog.open && !other.defaultView.frameElement.hidden,'The second card returns after Send.');
+  close.click();
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
-  check(status()==='Not saved: The test save failed.','The failure remains visible.');
+  check(status()==='The test save failed.','The failure remains visible.');
   check(sendReads===1 && formInCard().elements.feedback.value===words,'Failure restores the card and its words.');
   await checkReviewCardConflict(card,'short',check,advance);
   delayRefresh=true;
@@ -758,7 +869,7 @@ async function inspect(){
  const refreshed=new Promise((resolve,reject)=>{
   const notice=card.querySelector('[data-review-card-notice]');
   const saveObserver=new card.defaultView.MutationObserver(()=>{
-   if(notice.textContent.startsWith('Not saved:')){
+   if(!notice.hidden && notice.textContent){
     saveObserver.disconnect();observer.disconnect();reject(new Error(notice.textContent));
    }
   });
@@ -780,8 +891,9 @@ async function inspect(){
    'the refused List action ends');
   check(listReads===1 && !dialog.open && button('works').disabled,
    'A refused List action starts one refresh and keeps the saved form disabled.');
+  const sentPosts=reviewPosts;
   submit('works');
-  check(reviewPosts===4,'The saving form sends no second POST during the refresh.');
+  check(reviewPosts===sentPosts,'The saving form sends no second POST during the refresh.');
   releaseRefresh();
  }
  await refreshed;
@@ -806,20 +918,38 @@ const inspectPage=()=>{void inspect().catch(error=>{failures.push(String(error))
 if(direct) inspectPage();
 else listFrame.addEventListener('load',inspectPage,{once:true});
 if(direct || shot){const image=new Image();image.hidden=true;image.src='/complete';document.body.append(image);}
-</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
+</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('KEPT_WORDS', json.dumps(kept_words)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
         standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
 document.addEventListener('DOMContentLoaded',async()=>{
- const failures=[];
+ const pressed=JSON.parse(sessionStorage.getItem('pressed-old-form') ?? 'null'),failures=pressed?.failures ?? [];
+ const check=(ok,text)=>{if(!ok) failures.push(text);};
  try{
-  if(!document.querySelector('.review-box [data-review-form]')) throw new Error('The checked Review card has no form.');
-  await checkReviewCardConflict(document,'standalone',(ok,text)=>{if(!ok) failures.push(text);},async()=>{
-   if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
-  });
+  const form=document.querySelector('.review-box [data-review-form]');
+  if(!form) throw new Error('The checked Review card has no form.');
+  if(!pressed){
+   const advance=async()=>{
+    if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
+   };
+   await checkReviewCardConflict(document,'standalone',check,advance);
+   // The card loads again after the reply. The next load of this script reads the result.
+   sessionStorage.setItem('pressed-old-form','{}');
+   const reply=await pressOldReviewForm(document,KEPT_WORDS,advance);
+   sessionStorage.setItem('pressed-old-form',JSON.stringify({failures,reply}));
+   return;
+  }
+  const {reply}=pressed,shown=document.querySelector('.review-box').textContent;
+  check(reply?.status===200 && reply.kept===true && reply.applied===false && reply.words_saved===true,
+   'The server keeps the words of the old form and does not apply Works. '+JSON.stringify(reply));
+  check(form.querySelector('[value="works"]') && form.elements.feedback.value==='' && shown.includes('The source changed again.'),
+   'The change stays open with its current text and no unsent words.');
+  check(shown.includes('Works') && shown.includes('was not applied') && shown.includes(KEPT_WORDS),
+   'The card shows the action that was not applied and its words. '+shown);
+  check(shown.includes(reply?.reason),'The card shows the reason. '+shown);
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
-</script>'''
+</script>'''.replace('KEPT_WORDS', json.dumps(kept_words))
         shell = shell.replace('</body>', probe + '</body>')
         proof = os.environ.get("LIST_OVERLAY_SCREENSHOT")
         _ = (self.root / "config/scratch.conf").write_text(
@@ -836,10 +966,23 @@ document.addEventListener('DOMContentLoaded',async()=>{
                                                "Open the linked change. " + "Check each recorded result. " * 160)
                 elif size in ("1474,600", "600,900", "390,900", "500,800", "screenshot"):
                     initial = original.replace("Open the linked change.", instructions)
+                elif size == "standalone":
+                    # A linked change opens its List item. Use an unlinked change for the standalone card.
+                    initial = original.replace("| C1 |", "| C6 |")
                 _ = listing.write_text(initial)
                 browser_root = root / size.replace(",", "x")
                 results: list[list[str]] = []
                 complete = threading.Event()
+                build_allowed = threading.Event()
+                build_allowed.set()
+                build = review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+
+                def delayed_build(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+                    _ = build_allowed.wait(30)
+                    return build(cache)
+
+                send = Mock(return_value=change_page.DeliveryConfirmed())
+                source_texts = iter(("The source changed while the card was open.", "The source changed again."))
 
                 class Probe(serve.ReviewLinksHandler):
                     @override
@@ -872,29 +1015,36 @@ document.addEventListener('DOMContentLoaded',async()=>{
                     @override
                     def do_POST(self) -> None:
                         if self.path == "/advance-overlay":
-                            _ = listing.write_text(initial.replace('Open the linked change.',
-                                'The source changed while the card was open.'))
+                            _ = listing.write_text(initial.replace('Open the linked change.', next(source_texts)))
                             self.json_response(200, {})
                             return
                         if self.path == "/results":
                             results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
                             self.json_response(200, {})
+                            build_allowed.set()
                             complete.set()
                             return
+                        if size == "standalone":
+                            # The card must show its own save before the next Review build ends.
+                            build_allowed.clear()
                         super().do_POST()
 
                 with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(browser_root)}),
+                      patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", delayed_build),
                       patch.object(time, "time", return_value=now.timestamp()),
                       patch.object(serve, "ReviewLinksHandler", Probe),
                       patch.object(serve, "loaded_module_stamps", return_value={}),
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                      patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-                      patch.object(change_page, "deliver"), patch.object(change_review, "_commit"),
-                      patch.object(change_page, "feature_review_id", return_value=""),
+                      patch.multiple(change_page, recover_pending=Mock(), deliver=Mock(), send_to_staff=send,
+                                     feature_review_id=Mock(return_value="")),
+                      patch.object(list_page, "recover_pending"), patch.object(change_review, "_commit"),
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),
                       patch.object(list_page, "counts_strip", return_value=""),
-                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server):
+                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server,
+                      # News must report the menu of the test shell or the console reloads during the probe.
+                      patch.object(server, "console_pages", return_value=pages),
+                      patch.object(server, "console_rebuilds", return_value=console.UnavailablePage())):
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()
                     try:
@@ -911,7 +1061,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         elif size == "1440,620":
                             route += "&cap=1"
                         elif size == "standalone":
-                            route = review_page.card_url("sdlc/C1") + "&standalone-proof=1"
+                            route = review_page.card_url("sdlc/C6") + "&standalone-proof=1"
                         elif size == "600,900":
                             route += "&phone=1"
                         url = f"http://127.0.0.1:{server.server_port}" + route
@@ -923,16 +1073,25 @@ document.addEventListener('DOMContentLoaded',async()=>{
                             result = self.firefox_view(url, None, width, height, complete, dark=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
                         else:
-                            with self.firefox().page(url, width, height, dark=True):
-                                self.assertTrue(complete.wait(35), "The browser must report the overlay results.")
+                            # The desktop case holds the request for links that the published snapshot lacks.
+                            with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
+                                  if size == "1440,1000" else nullcontext()):
+                                self.settle_studio(server)
+                                with (firefox := self.firefox()).page(url, width, height, dark=True):
+                                    if not complete.wait(35):
+                                        self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
+                        build_allowed.set()
                         complete.set()
                         server.shutdown()
                         thread.join(5)
                 self.assertEqual(results, [[]])
+                reviewed = {row["#"]: row["Verdict"] for row in change_review.review_snapshot(listing).reviewed}
                 if size in ("1440,1000", "600,900"):
-                    reviewed = {row["#"]: row["Verdict"] for row in change_review.review_snapshot(listing).reviewed}
                     self.assertIn("works", reviewed["C1"].casefold())
+                elif size in ("1440,620", "390,900", "standalone"):
+                    self.assertEqual(reviewed.keys(), {"C2"})
+                    self.assertEqual(sum(kept_words in str(call) for call in send.call_args_list), 1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_list_links_show_the_target_inside_the_console(self) -> None:
@@ -1290,8 +1449,9 @@ frame.addEventListener('load',async()=>{
                             result = self.firefox_view(destination, Path(proof), 1440, 1100, complete, dark=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
                         else:
-                            with self.firefox().page(destination, 1440, 1100, dark=True):
-                                self.assertTrue(complete.wait(30), "The browser must report the result of the link click.")
+                            with (firefox := self.firefox()).page(destination, 1440, 1100, dark=True):
+                                if not complete.wait(30):
+                                    self.fail(firefox.probe_failure("The browser must report the result of the link click."))
                         self.assertEqual(results, [[]])
             finally:
                 complete.set()
@@ -1449,7 +1609,7 @@ window.fetch=async(_url,options)=>{
   const checkUnread=()=>{
    check(!row().hidden && recordIsOpen(row()) && detail().querySelector('.question-unread') &&
     detail().querySelector('[value="read"]')?.textContent==='Mark read','Answered keeps the open unread answer.');
-   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
+   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 0 need you'),
     'The Answered count agrees with the visible row.');
   };
   checkUnread();
@@ -1492,21 +1652,25 @@ const open=async(show,key='',fresh='')=>{
   frame.onload=resolve;
   frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
  });
- if(key) await waitForDetail(row());
+ // A page load can show a kept page first. Wait for the current version.
+ while(frame.contentDocument.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+ if(key) await waitForDetail();
 };
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
-async function waitForDetail(item){
+async function waitForDetail(){
  const end=performance.now()+5000;
- while(!recordIsOpen(item) || !recordDetails(item)?.querySelector('[data-feedback-form]')){
+ // The current detail replaces an old one.
+ while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]') ||
+  recordDetails(row()).querySelector('[data-old-detail]')){
   if(performance.now()>end) throw new Error('The item did not load its feedback form.');
   await new Promise(resolve=>setTimeout(resolve,25));
  }
 }
 async function openDetail(item){
  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
- await waitForDetail(item);
+ await waitForDetail();
 }
 const hasDot=()=>row().dataset.unread==='true';
 const act=async (action,words='')=>{
@@ -1541,6 +1705,7 @@ const change=async path=>{
   check(!row().hidden && hasDot(),'the item starts unread');
   check(await act('question','Which check passed?')==='','the first question saves without a status message');
   check(!row().hidden && !hasDot(),'the saved question keeps the row in All and clears the dot');
+  await openDetail(row());
   check(recordDetails(row()).querySelector('[data-waiting-questions] time[datetime]'),
    'the save response supplies the asked time for the waiting row');
   const key=row().dataset.key;
@@ -1590,10 +1755,8 @@ const change=async path=>{
    'The unread item moves from Working to Answering after the question saves.');
   const nextQuestion=(current)=>recordDetails(current).querySelector('[data-waiting-questions] [data-question="Q2"]');
   const firstAnswer=(current)=>recordDetails(current).querySelector('[data-log-index="Q1-answered"]');
-  check(nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
-   'the Ask response keeps the first answer in the log beside the new waiting question');
   await open('all',key);
-  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
+  check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row())?.textContent.includes('The gate passed.'),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
   await open('answered');
@@ -1610,7 +1773,7 @@ const change=async path=>{
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
     currentDoc.getElementById('filter-show-answered').dataset.filterCount==='1' &&
-    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 1 need you',message);
+    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you',message);
   };
   await openDetail(original);
   const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
@@ -1707,77 +1870,69 @@ const change=async path=>{
                 server.shutdown()
                 thread.join()
 
-    def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
-        added = self.add("Merge the needsme unit", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=1)
-        item = the_list.mark_read(MORTY.id, added.id, source="nate")
-        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
+    def test_browser_needs_me_go_rows_send_go_and_no(self) -> None:
+        # List 3193: the Go requests show oldest first above the Needs me rows; Needs me counts them.
+        first = self.add("Merge the needsme unit", number=1, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        second = self.add("Push the test branch", number=2)
+        _ = the_list.add_ask(MORTY.id, first.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        with patch.object(the_list, "now", return_value=the_list.now() + timedelta(minutes=5)):
+            _ = the_list.add_ask(MORTY.id, second.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                                 why="The safety check refused the push.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         results: list[list[str]] = []
         complete = threading.Event()
-        key = f"{MORTY.id}/{item.id}"
         probe = """<!doctype html><meta charset="utf-8">
 <style>iframe{width:100%;height:calc(100vh - 24px);border:0}</style>
 <iframe></iframe><script>
 const frame=document.querySelector('iframe'), errors=[];
 const check=(ok,message)=>{if(!ok) errors.push(message);};
 const settle=async (done,message)=>{
- for(let tries=0;tries<200 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,25));
+ for(let tries=0;tries<1200 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,25));
  check(done(),message);
 };
 (async()=>{
  try{
   await new Promise(resolve=>{
    frame.onload=resolve;
-   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me',item:'KEY'});
+   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me'});
   });
-  const doc=frame.contentDocument,win=frame.contentWindow;
-  const row=doc.querySelector('[data-number="1"]');
-  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
-   doc.getElementById('filter-show-question').dataset.filterCount==='0','Needs me alone counts the open Go.');
-  await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
-  const state=row.querySelector('.list-row [data-label="State"]');
-  check(Array.from(state.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Needs me',
-   'The State box has one Needs me pill.');
-  const box=win.recordDetails(row).querySelector('[data-ask]');
-  const button=box?.querySelector('[data-go-form] button');
-  const note=button && doc.getElementById(button.getAttribute('aria-describedby'));
-  check(box?.querySelector('h3')?.textContent==='Needs your go' &&
-   box.compareDocumentPosition(win.recordDetails(row).querySelector('.list-item-fields'))&Node.DOCUMENT_POSITION_FOLLOWING,
-   'The open row shows the Go box above the item fields.');
-  check(button?.textContent==='Go' && note?.tagName==='SMALL' && note.textContent==='Pressing Go sends your go to sdlc.',
-   'The Go button has the small text through aria-describedby.');
-  button.focus();
-  check(doc.activeElement===button,'The Go button takes the keyboard focus.');
-  const words=win.recordDetails(row).querySelector('[data-feedback-form] textarea[name=words]');
-  words.value='Check the merge result.';
-  words.dispatchEvent(new win.Event('input',{bubbles:true}));
-  button.click();
-  await settle(()=>!box.isConnected && row.hidden,'Go closes the box and the item leaves Needs me.');
-  // List 1059: the Go box becomes the line that says where the Go went.
-  check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
-   'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
-   'The Go box changes to the Go sent line.');
-  doc.getElementById('filter-show-all').click();
-  await settle(()=>!row.hidden,'All shows the saved item.');
-  row.querySelector('.list-toggle').click();
-  const retry=()=>win.recordDetails(row).querySelector('[data-action-words-retries] button');
-  await settle(()=>retry()?.textContent==='Retry Go delivery','The item offers a delivery retry.');
-  const draft=win.recordDetails(row).querySelector('[data-feedback-form] textarea[name=words]');
-  check(draft.value==='Check the merge result.','The box keeps the words after a failed send.');
-  draft.value='Keep the newer words.';
-  draft.dispatchEvent(new win.Event('input',{bubbles:true}));
-  retry().click();
-  await settle(()=>!retry(),'Retry finishes the saved Go delivery.');
-  check(draft.value==='Keep the newer words.','Retry keeps the newer words.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','The Needs me count is 0 after Go.');
-  check(row.dataset.state==='Working' && row.querySelector('.list-row [data-label="State"] .list-state')?.textContent==='Working',
-   'The Go on the last ask sets the waiting row to Working in place.');
+  const doc=frame.contentDocument;
+  // The page also reads the delivery status from the path of an answer. Only a saved answer counts here.
+  const saved=new Set(),nativeFetch=frame.contentWindow.fetch;
+  frame.contentWindow.fetch=(url,options)=>{
+   const reply=nativeFetch(url,options),answer=String(url).match(/list-go(-no)?$/);
+   if(answer && !String(options.body).includes('delivery-mode=status'))
+    void reply.then(response=>{if(response.status===200) saved.add(answer[0]);},()=>{});
+   return reply;
+  };
+  const section=doc.querySelector('[data-stops-now]');
+  const rows=()=>[...section.querySelectorAll('[data-action^="list-go/"]')].filter(row=>!row.hidden);
+  await settle(()=>rows().length===2 && !section.hidden,'Needs me shows two Go rows.');
+  check(section.querySelector('[data-stops-count]').textContent==='2','The group heading counts two rows.');
+  check(rows()[0].querySelector('h2')?.textContent==='Merge needsme to main.',
+   'The oldest request is first: '+rows().map(row=>row.querySelector('h2')?.textContent).join(' | '));
+  check(section.compareDocumentPosition(doc.querySelector('.list-table'))&Node.DOCUMENT_POSITION_FOLLOWING,
+   'The rows that stop work are above the table.');
+  check(!doc.querySelector('[data-waits-heading]').hidden,'The Waits for you heading shows.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='3','Needs me counts both Go requests and the marked item.');
+  const go=rows()[0].querySelector('[data-go-box-form="go"] button');
+  const no=rows()[0].querySelector('[data-go-box-form="no"] button');
+  check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
+  const answered=rows()[0];
+  go.click();
+  check(answered.hidden,'Go hides the row at once.');
+  await settle(()=>rows().length===1 && section.querySelector('[data-stops-count]').textContent==='1',
+   'The refresh keeps one request.');
+  rows()[0].querySelector('[data-go-box-form="no"] button').click();
+  await settle(()=>!rows().length && section.hidden,'The group hides after the last answer.');
+  await settle(()=>saved.size===2,'The server saves both answers.');
+  await settle(()=>doc.getElementById('filter-show-needs-me').dataset.filterCount==='0',
+   'The Go response removes the final Needs me mark.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
-</script>""".replace('LIST_PATH', studio_page.PAGE_PATH).replace('KEY', key).encode()
+</script>""".replace('LIST_PATH', studio_page.PAGE_PATH).encode()
 
         class Probe(serve.ReviewLinksHandler):
             @override
@@ -1796,21 +1951,13 @@ const settle=async (done,message)=>{
                 else:
                     super().do_POST()
 
-        target_sends = 0
-
-        def send_to_target(recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
-            nonlocal target_sends
-            if recipient == OWNER.id:
-                target_sends += 1
-                if target_sends <= 3:
-                    raise OSError("The target is offline.")
-
         with (patch.object(serve, "ReviewLinksHandler", Probe),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),
-              patch.object(change_page, "send_to_staff", side_effect=send_to_target) as delivery,
-              serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
+              patch.object(change_page, "send_to_staff"),
+              started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
@@ -1821,15 +1968,9 @@ const settle=async (done,message)=>{
                 complete.set()
                 server.shutdown()
                 thread.join()
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual((the_list.open_asks(saved), saved.state), ((), list_records.ItemState.WORKING))
-        self.assertIn(list_records.GoGiven(saved.asks[0]), [change.what for change in saved.log])
-        self.assertEqual(sorted(cast(str, sent.args[0]) for sent in delivery.call_args_list),
-                         sorted([OWNER.id] * 4 + [MORTY.id]))
-        target_calls = [sent for sent in delivery.call_args_list if sent.args[0] == OWNER.id]
-        self.assertEqual(len({(sent.args[2], sent.kwargs["key"]) for sent in target_calls}), 1)
-        self.assertIn("Nate's words:\nCheck the merge result.", cast(str, target_calls[-1].args[2]))
-
+        given, refused = list_records.load(MORTY.id, first.id), list_records.load(MORTY.id, second.id)
+        self.assertEqual((given.asks[0].state, refused.asks[0].state),
+                         (list_records.GoState.GIVEN, list_records.GoState.CLOSED_NO))
 
 if __name__ == '__main__':
     _ = unittest.main()

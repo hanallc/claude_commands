@@ -18,10 +18,9 @@ import math
 import os
 from pathlib import Path
 import re
-import socket
 import sys
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
 from scripts.lib.conf_reads import RECOVERY_REPOSITORY_FALLBACK_ENV as RECOVERY_REPOSITORY_FALLBACK_ENV
@@ -35,9 +34,15 @@ if TYPE_CHECKING:
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
-_AWS_TARGET_KEY_RENAMES = {
-    "refresh_interval_s": "account_refresh_interval_seconds",
-    "refresh_timeout_s": "account_refresh_timeout_seconds",
+_SETTING_KEY_RENAMES = {
+    "accounts": {
+        "next_move_percent": "move.next_percent",
+        "rate.restart_report_delay_minutes": "rate.restart_usage_report_delay_minutes",
+    },
+    "aws_target": {
+        "refresh_interval_s": "account_refresh_interval_seconds",
+        "refresh_timeout_s": "account_refresh_timeout_seconds",
+    },
 }
 
 
@@ -590,10 +595,25 @@ def _parse(source: str) -> dict[str, Setting]:
 
 def current_setting_key(stem: str, key: str) -> str:
     """Return the current key and keep its host suffix."""
-    if stem != "aws_target":
+    renames = _SETTING_KEY_RENAMES.get(stem)
+    if renames is None:
         return key
-    name, dot, host = key.partition(".")
-    return _AWS_TARGET_KEY_RENAMES.get(name, name) + dot + host
+    for old, current in renames.items():
+        if key == old or key.startswith(old + "."):
+            return current + key[len(old):]
+    return key
+
+
+class _StoredRow(NamedTuple):
+    """One row of a config text; the section is empty above the first section line."""
+
+    section: str
+    key: str
+    setting: Setting
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.section}.{self.key}" if self.section else self.key
 
 
 def may_have_host_override(source: str) -> bool:
@@ -605,16 +625,23 @@ def may_have_host_override(source: str) -> bool:
 def _parsed(source: str) -> tuple[tuple[str, Setting], ...]:
     """Parse each config text one time; the service and the tests read the same files again and again."""
     settings: dict[str, Setting] = {}
-    previous = ""
+    for row in _stored_rows(source):
+        _ = settings.setdefault(row.key, row.setting)
+    return tuple(settings.items())
+
+
+def _stored_rows(source: str) -> Iterator[_StoredRow]:
+    previous = section = ""
     for index, raw in enumerate(source.splitlines()):
         line = (_COMMENT.split(raw, maxsplit=1)[0] if "#" in raw else raw).strip(_CONF_WHITESPACE)
-        if line and not line.startswith("["):
+        if line.startswith("["):
+            section = line[1:].partition("]")[0].strip(_CONF_WHITESPACE)
+        elif line:
             key, separator, value = line.partition("=")
             if separator:
-                _ = settings.setdefault(key.strip(_CONF_WHITESPACE),
-                                        Setting(value.strip(_CONF_WHITESPACE), previous, index))
+                yield _StoredRow(section, key.strip(_CONF_WHITESPACE),
+                                 Setting(value.strip(_CONF_WHITESPACE), previous, index))
         previous = raw.strip(_CONF_WHITESPACE)
-    return tuple(settings.items())
 
 
 def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
@@ -674,6 +701,56 @@ def settings(source: str) -> dict[str, Setting]:
     return _parse(source)
 
 
+def has_sections(source: str) -> bool:
+    return any(row.section for row in _stored_rows(source))
+
+
+def named_settings(source: str) -> dict[str, Setting]:
+    """Return each row by the names that select it for a change.
+
+    In a file with sections, `section.key` selects a row. The key alone selects it only when one section has the key.
+    """
+    if not has_sections(source):
+        return settings(source)
+    named: dict[str, Setting] = {}
+    short: dict[str, list[_StoredRow]] = {}
+    for row in _stored_rows(source):
+        if row.full_name not in named:
+            named[row.full_name] = row.setting
+            short.setdefault(row.key, []).append(row)
+    for key, rows in short.items():
+        if len(rows) == 1:
+            _ = named.setdefault(key, rows[0].setting)
+    return named
+
+
+def _full_name(source: str, key: str) -> str:
+    """Return `section.key` for a stored row. A key of two or more sections is an error; an unknown key stays as it is."""
+    names = list(dict.fromkeys(row.full_name for row in _stored_rows(source) if key in (row.full_name, row.key)))
+    if key in names or not names:
+        return key
+    if len(names) > 1:
+        raise ValueError(f"this key is in {len(names)} sections. Use {', '.join(names[:-1])} or {names[-1]}")
+    return names[0]
+
+
+def full_name(file: str | Path, key: str) -> str:
+    """Return the one name of a stored row for the live write, the waiting list and the commit."""
+    source = path(file)
+    try:
+        return _full_name(source.read_text(encoding="utf-8"), key)
+    except (OSError, UnicodeError, ValueError) as error:
+        raise Unusable(f"{source}: {key}: {error}") from error
+
+
+def _editable_settings(source: Path, key: str) -> dict[str, Setting]:
+    contents = source.read_text(encoding="utf-8")
+    if not has_sections(contents):
+        return _read_settings(contents, source)
+    _ = _full_name(contents, key)
+    return named_settings(contents)
+
+
 def host_key_name(host_name: str) -> str:
     """Return the lower-case short host name for configuration keys."""
     return host_name.partition(".")[0].lower()
@@ -681,13 +758,9 @@ def host_key_name(host_name: str) -> str:
 
 def local_host_key_name() -> str:
     """Return the local host name for configuration keys."""
+    import socket  # Loaded here: most config reads need no host name (L643).
+
     return host_key_name(socket.gethostname())
-
-
-def effective_key(settings: dict[str, Setting], key: str, *, host_name: str) -> str:
-    """Select the override for the specified short host name when it exists."""
-    _require_lower_case(key)
-    return _effective_key(settings, key, host_key_name(host_name))
 
 
 def _effective_key(settings: dict[str, Setting], key: str, host: str) -> str:
@@ -925,7 +998,7 @@ def editable_line(file: str | Path, key: str) -> tuple[int, str]:
     _require_lower_case(key)
     source = path(file)
     try:
-        settings = _read_settings(source.read_text(encoding="utf-8"), source)
+        settings = _editable_settings(source, key)
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
@@ -943,7 +1016,7 @@ def check(file: str | Path, key: str, value: str) -> None:
     _require_lower_case(key)
     source = path(file)
     try:
-        setting = _setting(_read_settings(source.read_text(encoding="utf-8"), source), key)
+        setting = _setting(_editable_settings(source, key), key)
         _limits(setting.limit, value, source, key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}={value!r}: {error}") from error

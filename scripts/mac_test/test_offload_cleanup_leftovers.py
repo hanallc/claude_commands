@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 import unittest
 from unittest import mock
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib import build_folders
 from scripts.mac_test import claim_state, eligibility, offload
@@ -37,8 +37,8 @@ class RunnerFenceCommandTests(unittest.TestCase):
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         # Pin all command bytes, including the export that appends fd 8 to COPIES_MIRROR_LEASE_FDS.
         for scope, expected in (
-            ("run", "aa974597e6540faa1cbf8dc1baebb63e907ce18c922dbde6eeb047c3f48e70b9"),
-            ("claims/alpha.json", "c3181a778303aee368b2265286886e714c29e5440771649982f9c4f17e7620bc"),
+            ("run", "f9c5c7ee685ab03a4ba3883ef02a265675ba9488394a5ed891456ec560e5363e"),
+            ("claims/alpha.json", "89028d12cc59c6dcaa0c56dafd28d7842587c7a30ddc302c9d6ea019d3af775a"),
         ):
             with self.subTest(scope=scope):
                 command = offload.fenced_start_command(identity, "mac", "printf 'mac_exit=42\\n'", scope_key=scope)
@@ -169,7 +169,7 @@ class OffloadCommandTests(SeededCleanupFixture):
         response = subprocess.CompletedProcess(["ssh"], 0, "leftovers=0\nrc=0\n", "")
         with mock.patch.object(subprocess, "run", return_value=response) as run:
             result = offload.check_leftovers(connection, "retained-host", repository)
-        self.assertEqual(result, offload.LeftoversEnded())
+        self.assertEqual(result, offload_folder_record.LeftoversEnded())
         arguments = cast(list[str], run.call_args.args[0])
         self.assertEqual(arguments[-2], "retained-host")
         self.assertNotIn("current-host", arguments)
@@ -198,7 +198,8 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.fixture["run_cleanup_line"] = ""
         self.fixture["run_ssh_status"] = 255
         for status in (0, 42):
-            for outcome in ("clean", "remaining", "missing_status", "ssh_error"):
+            outcomes = ("clean", "remaining") if status else ("clean", "remaining", "missing_status", "ssh_error")
+            for outcome in outcomes:
                 with self.subTest(status=status, outcome=outcome):
                     self.reset_leftover_case()
                     self.fixture["run_status_line"] = f"mac_exit={status}"

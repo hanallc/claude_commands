@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol
 import unittest
 import unittest.case as unittest_case
 
+from scripts.lib.python_startup.message_guard_test_support import end_write_path_answers, write_path_answers
 from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
 
 if TYPE_CHECKING:
@@ -272,6 +273,7 @@ class RepositoryReadAudit:
 
     def __init__(self, root: Path, folders: set[str], contents: set[str]) -> None:
         self.roots = tuple(dict.fromkeys((os.path.realpath(root), os.path.abspath(root))))
+        self.prefixes = tuple(root + "/" for root in self.roots)
         self.folders = folders
         self.contents = contents
         self.process_id = os.getpid()
@@ -286,7 +288,8 @@ class RepositoryReadAudit:
         self.current_frame = currentframe
         self.file_status = os.stat
         self.is_regular = stat.S_ISREG
-        self.write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+        self.non_read_flags = (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+                               | getattr(os, "O_PATH", 0))
 
     def absolute_path(self, path: str, cwd: str) -> str:
         return self.normalize(path if path.startswith("/") else cwd + "/" + path)
@@ -371,16 +374,26 @@ class RepositoryReadAudit:
     def __call__(self, event: str, arguments: tuple[object, ...]) -> None:
         if event not in {"os.scandir", "os.listdir", "subprocess.Popen", "open"}:
             return
-        if self.current_process() != self.process_id:
-            return
         try:
+            if event == "open":
+                flags = arguments[2]
+                if not isinstance(flags, int) or flags & self.non_read_flags:
+                    return
+                mode = arguments[1]
+                if isinstance(mode, str) and (not mode.startswith("r") or "+" in mode):
+                    return
+                path = arguments[0]
+                # A dot component or a repeated slash can change the prefix during normalization.
+                if (isinstance(path, str) and path.startswith("/") and not path.startswith(self.prefixes)
+                        and "/." not in path and "//" not in path):
+                    return
+            if self.current_process() != self.process_id:
+                return
             target = self.folders
             if event == "open":
-                mode, flags = arguments[1:3]
-                if (not isinstance(flags, int) or flags & self.write_flags
-                        or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
-                    return
                 paths = self.listed_folder(arguments[0], self.current_directory())
+                if not paths:
+                    return
                 paths = {path for path in paths if path not in {".", "/"}
                          and not path.startswith("config/") and "__pycache__" not in path.split("/")}
                 if not paths:
@@ -424,7 +437,7 @@ class RepositoryReadAudit:
 # so the module has no record and a selection keeps it.
 #
 # The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
-# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
+# The AWS merge gate sets it until the first green merge gate of the day (the producer, List 643, Dec 1).
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 RECORD_USED_READS: Final = "RECORD_USED_READS"
@@ -461,7 +474,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     config_inputs = bool(os.environ.get("CONF_INPUT_SCOPE") and os.environ.get("CONF_READ_LOG"))
     written: set[str] = set()
     state = {"descriptor": -1, "device": -1, "inode": -1}
-    write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+    non_read_flags = (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+                      | getattr(os, "O_PATH", 0))
     copy_names = frozenset({"copy_file", "copy_with_bytecode", "copy_config_file_fixture"})
 
     def under_roots(path: str) -> bool:
@@ -538,7 +552,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             cwd = current_directory()
             if event == "open":
                 mode, flags = arguments[1:3]
-                if (not isinstance(flags, int) or flags & write_flags
+                if (not isinstance(flags, int) or flags & non_read_flags
                         or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
                     return
                 path = absolute(arguments[0], cwd)
@@ -770,15 +784,57 @@ def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadW
 
 
 def install_live_config_guard(folder: str, violation_log: str, startup_hook: str) -> None:
-    """Reject Python writes to the live config and record the first attempt."""
-    canonical = os.path.realpath
+    """Reject Python reads and writes of the live config and record the first attempt."""
+    realpath = os.path.realpath
+    open_path, read_link, close, lstat = os.open, os.readlink, os.close, os.lstat
+    path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
 
-    def entry_path(path: str) -> str:
-        parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
-        return os.path.normpath(os.path.join(canonical(parent), name))
+    def canonical(path: str, answers: dict[str, str]) -> str:
+        if (resolved := answers.get(path)) is None:
+            resolved = answers[path] = kernel_path(path)
+        return resolved
 
-    roots = (entry_path(folder), canonical(folder))
+    def kernel_path(path: str) -> str:
+        if path_flag:
+            try:
+                name = ""
+                try:
+                    descriptor = open_path(path, path_flag | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    parent, name = os.path.split(path)
+                    if not path.startswith("/") or name in {"", ".", ".."}:
+                        raise
+                    try:
+                        _ = lstat(path)
+                    except FileNotFoundError:
+                        descriptor = open_path(parent, path_flag | os.O_CLOEXEC)
+                    else:
+                        # A dangling link can point into the protected folder.
+                        raise
+                try:
+                    resolved = read_link(f"/proc/self/fd/{descriptor}")
+                finally:
+                    close(descriptor)
+                if resolved.startswith("/") and not resolved.endswith(" (deleted)"):
+                    return os.path.join(resolved, name) if name else resolved
+            except (OSError, ValueError):
+                pass
+        return realpath(path)
+
+    def entry_path(path: str, answers: dict[str, str]) -> str:
+        parent, _, name = path.rstrip("/").rpartition("/")
+        resolved = canonical(parent or "/", answers)
+        if name in {"", ".", ".."}:
+            return os.path.normpath(os.path.join(resolved, name))
+        return resolved.rstrip("/") + "/" + name
+
+    roots = (entry_path(folder, {}), canonical(folder, {}))
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
+    # A test machine can link the live folder to the checkout. A read is live only through this spelling.
+    normalize = os.path.normpath
+    read_prefix = normalize(folder).rstrip(os.sep) + os.sep
+    # normpath keeps two leading slashes, and the kernel reads them as one.
+    read_prefixes = (read_prefix, os.sep + read_prefix)
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
@@ -787,58 +843,91 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             # macOS uses command 50 for F_GETPATH.
             raw = fcntl.fcntl(descriptor, 50, bytes(1024)).split(b"\0", 1)[0]
             return os.fsdecode(raw)
-        return os.readlink(f"/proc/self/fd/{descriptor}")
+        return read_link(f"/proc/self/fd/{descriptor}")
 
-    def check(value: object, directory_fd: object = -1, *, follow_entry: bool) -> None:
+    def refuse(operation: str, path: str) -> None:
         nonlocal reported
+        if not os.path.isfile(startup_hook):
+            return
+        attempt = f"{operation} live configuration at {path}"
+        if operation == "read":
+            attempt += "; set CONF_DIR to the config folder of a checkout, or give the test its own settings"
+        if not reported:
+            try:
+                with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
+                    _ = log.write(f"{attempt}\n")
+            except FileNotFoundError:
+                if not os.path.isfile(startup_hook):
+                    return
+                raise
+            reported = True
+        raise AssertionError(f"Test attempted to {attempt}")
+
+    def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
         try:
             if isinstance(value, int):
                 path = descriptor_path(value)
             elif isinstance(value, (str, bytes)):
-                path = os.fsdecode(value)
-                if not os.path.isabs(path) and isinstance(directory_fd, int) and directory_fd >= 0:
-                    path = os.path.join(descriptor_path(directory_fd), path)
+                path = value if isinstance(value, str) else os.fsdecode(value)
             else:
                 return
-            absolute = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
-            resolved = canonical(absolute) if follow_entry else entry_path(absolute)
+            absolute = path
+            if not path.startswith("/"):
+                if not isinstance(value, int) and isinstance(directory_fd, int) and directory_fd >= 0:
+                    absolute = os.path.join(descriptor_path(directory_fd), path)
+                if not absolute.startswith("/"):
+                    absolute = os.path.join(os.getcwd(), absolute)
+            resolved = canonical(absolute, answers) if follow_entry else entry_path(absolute, answers)
         except (OSError, ValueError):
             return
         if resolved in roots or resolved.startswith(prefixes):
-            if not os.path.isfile(startup_hook):
-                return
-            if not reported:
-                try:
-                    with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
-                        _ = log.write(f"{absolute}\n")
-                except FileNotFoundError:
-                    if not os.path.isfile(startup_hook):
-                        return
-                    raise
-                reported = True
-            raise AssertionError(f"Test attempted to write live configuration at {absolute}")
+            refuse("write", absolute)
 
-    def check_entry(value: object, directory_fd: object = -1) -> None:
-        check(value, directory_fd, follow_entry=False)
+    def check_entry(value: object, directory_fd: object, answers: dict[str, str]) -> None:
+        check(value, directory_fd, answers, follow_entry=False)
+
+    write_events = frozenset({"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
+                              "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
+                              "os.removexattr", "os.truncate"})
 
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event == "open":
-            path, _, flags = arguments
+            path, flags = arguments[0], arguments[2]
+            if not isinstance(flags, int):
+                return
+            if not flags & write_flags:
+                # The guards resolve a path with O_PATH, which reads no content.
+                if (isinstance(path, (str, bytes)) and not flags & path_flag
+                        and (spelled := normalize(os.fsdecode(path))).startswith(read_prefixes)):
+                    refuse("read", spelled.replace("//", "/"))
+                return
+        elif event not in write_events:
+            return
+        answers = write_path_answers(audit, arguments)
+        try:
+            check_write(event, arguments, answers)
+        except BaseException:
+            end_write_path_answers()
+            raise
+
+    def check_write(event: str, arguments: tuple[object, ...], answers: dict[str, str]) -> None:
+        if event == "open":
+            path, flags = arguments[0], arguments[2]
             # The event omits dir_fd. The working directory may be wrong.
-            if isinstance(flags, int) and flags & write_flags and isinstance(path, (str, bytes)) and os.path.isabs(path):
+            if isinstance(path, (str, bytes)) and os.path.isabs(path) and isinstance(flags, int):
                 exclusive = flags & os.O_CREAT and flags & os.O_EXCL
-                check(path, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
+                check(path, -1, answers, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
         elif event in {"os.rename", "os.link"}:
-            check_entry(arguments[0], arguments[2])
-            check_entry(arguments[1], arguments[3])
+            check_entry(arguments[0], arguments[2], answers)
+            check_entry(arguments[1], arguments[3], answers)
         elif event == "os.symlink":
-            check_entry(arguments[1], arguments[2])
-        elif event in {"os.mkdir", "os.remove", "os.rmdir", "shutil.rmtree", "os.chmod", "os.chown", "os.utime"}:
-            check_entry(arguments[0], arguments[-1])
+            check_entry(arguments[1], arguments[2], answers)
         elif event in {"os.setxattr", "os.removexattr"}:
-            check_entry(arguments[0])
+            check_entry(arguments[0], -1, answers)
         elif event == "os.truncate":
-            check(arguments[0], follow_entry=True)
+            check(arguments[0], -1, answers, follow_entry=True)
+        else:
+            check_entry(arguments[0], arguments[-1], answers)
 
     sys.addaudithook(audit)
 
@@ -862,7 +951,8 @@ import sys
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 
-""" + getsource(install_live_config_guard)
+""" + getsource(write_path_answers) + "\n\n" + getsource(end_write_path_answers) + "\n\n"
+        + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
         + used_hook
         + """
@@ -882,10 +972,12 @@ if spec is not None and spec.loader is not None:
     previous = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = (str(hook.parent) if previous is None
                                 else os.pathsep.join((str(hook.parent), previous)))
-    install_live_config_guard(str(folder), str(violation_log), str(hook))
     try:
         if used_log:
             install_used_read_log(roots, used_log)
+        # The first load prepares the test process: the hook of the installed launcher reads the live settings.
+        _ = unittest.TestLoader().loadTestsFromNames([])
+        install_live_config_guard(str(folder), str(violation_log), str(hook))
         yield
     finally:
         if previous is None:
@@ -895,7 +987,7 @@ if spec is not None and spec.loader is not None:
         hook.unlink(missing_ok=True)
         if violation_log.exists():
             with violation_log.open(encoding="utf-8") as log:
-                raise AssertionError(f"Test attempted to write live configuration at {log.readline().rstrip()}")
+                raise AssertionError(f"Test attempted to {log.readline().rstrip()}")
 
 
 @dataclass(frozen=True)
@@ -1399,7 +1491,7 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
     _ = os.environ.pop(RECORD_USED_READS, None)
     record_inputs = os.environ.pop(RECORD_MODULE_INPUTS, None) == "1"
-    violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
+    violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-violations"
     try:
         from scripts.lib import conf_reads
     except ImportError:
@@ -1431,6 +1523,23 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
             run_module(log, run_root, violation_log)
 
 
+@contextmanager
+def checkout_settings() -> Generator[None]:
+    """Let the tests of a run by hand read the settings of this checkout, as in a gate run.
+
+    The runner removes its own folders later. With CONF_DIR set, that removal counts as a test on the live build root.
+    """
+    settings = Path(__file__).resolve().parents[2] / "config"
+    if os.environ.get("CONF_DIR") or not settings.is_dir():
+        yield
+        return
+    os.environ["CONF_DIR"] = str(settings)
+    try:
+        yield
+    finally:
+        _ = os.environ.pop("CONF_DIR", None)
+
+
 def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log: Path) -> None:
     start_dir, pattern, *tests = sys.argv[1:]
     output = os.environ.pop("TEST_TIMES_OUT", None)
@@ -1450,7 +1559,7 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             # A gate rerun names the failed tests of its module.
             names = [f"{module}.{test}" for module in names for test in tests]
         # The guard reads this file, so the read audit starts after it.
-        with guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
+        with checkout_settings(), guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
             if isinstance(TimedRunner.destination, TimesOutput):
                 TimedRunner.scanned_folders = set()
                 TimedRunner.read_contents = set()
@@ -1519,10 +1628,16 @@ def run_with_descendant_cleanup(
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
+    from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report
 
     if not adopt_descendants():
         start_collection()
-        run(owner, cleanup.enter_context(private_run_roots(owner)))
+        run_root = cleanup.enter_context(private_run_roots(owner))
+        with private_report(str(run_root)):
+            try:
+                run(owner, run_root)
+            finally:
+                check_failures()
         return
     parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1543,6 +1658,7 @@ def run_with_descendant_cleanup(
         if cast(int, libc.prctl(1, 0, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot watch the gate parent")
     run_root = cleanup.enter_context(private_run_roots(owner))
+    _ = cleanup.enter_context(private_report(str(run_root)))
     watch = (start_watch(owner.root, run_root / "used-reads.log") if isinstance(owner, GateModuleLease)
              else NoChildReadWatch())
     watch_fds = [watch.descriptor] if isinstance(watch, ChildReadWatch) else []
@@ -1623,6 +1739,12 @@ def run_with_descendant_cleanup(
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
                        Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")
         watch.close()
+    try:
+        check_failures()
+    except (OSError, AssertionError) as error:
+        print(f"module_run.py: {error}", file=sys.stderr, flush=True)
+        if exit_code == 0:
+            exit_code = 1
     cleanup.close()
     if received or exit_code < 0:
         number = received or -exit_code

@@ -11,16 +11,21 @@ completes.
    (the repository's full `HEAD` id) and `${PHASE_DIR}/progress_baseline_status`
    (`git status --short`) at the phase's first launch, before the worker opens.
    A git failure stops the launch. Later launches, including fixes and reopened
-   phases, keep both first baselines. Ad hoc work uses `${SESSION_DIR}/phases/adhoc`.
+   phases, keep both first baselines.
 2. Close the outgoing phase before opening this one, per <PassOwnership/>: when a
    finished phase's record is still active, run `progress_history.py finish-phase
    --session-dir "${SESSION_DIR}" --status completed` first. A phase opened
    beside one still running leaves that one open. Then run
    `progress_history.py start-phase --session-dir "${SESSION_DIR}"
    --phase-id <id> --phase-title <title> --work-order-file
-   "${PHASE_DIR}/implementation_prompt.md"`. When the phase heading is only in a
-   phase worktree's plan, add `--plan-doc <that plan>`. Use `ad hoc` plus scope without a
-   phased plan; pass the original prompt only. Both run before the dispatch in
+   "${PHASE_DIR}/implementation_prompt.md"`.
+   For a sequenced plan, use `start-phase --phase-id <number> --phase-title "<title>" --item L<number>`.
+   Keep `--session-dir` and `--work-order-file`. Omit `--plan-doc`.
+   For a phased plan, when the phase heading is only in a
+   phase worktree's plan, add `--plan-doc <that plan>`. Add `--item L<n>` when
+   the work serves a List item that neither the phase id nor a `List <n>` line in
+   the prompt names. Without a plan, use `ad hoc` plus scope.
+   Pass the original prompt only for ad hoc work. Both run before the dispatch in
    step 4, never after it.
 3. `~/.claude/config/models.conf` owns worker family/model/effort, one row
    per kind. On a worker's first phase, its kind is its opening role from the Work
@@ -38,7 +43,8 @@ completes.
 5. Apply <LongLivedWorkers/> and launch both workers together, `impl` first, under <ToolingContract/>.
    Inspect `worker.py list all`.
    Omit `--to` for automatic selection, or pass a retained worker's short name.
-   The worker command reuses idle or stopped workers and retains their native conversations.
+   The worker command reuses idle or stopped workers and starts an empty conversation for each new phase.
+   It does not start a paused or exited worker.
    It refuses selection when all suitable workers are busy.
 
    Use these commands with the selected worker names:

@@ -62,21 +62,24 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=1\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
         reason = "The owner cannot receive messages."
         outcomes = (
-            (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
+            (change_page.DeliveryUnconfirmed(held=True), "Saved. The sender has not confirmed delivery."),
             (RuntimeError(reason), f"Delivery failed: {reason}"),
         )
         status = 'document.querySelector("[data-hidden-action-status]")'
-        for error, message in outcomes:
+        for outcome, message in outcomes:
             with self.subTest(message=message):
                 item = self.file_repaired_report("Fix the menu")
                 release = threading.Event()
 
-                def send(*_args: object, **_options: object) -> None:
+                def send(*_args: object, **_options: object) -> change_page.DeliveryUnconfirmed:
                     self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-                    raise error
+                    if isinstance(outcome, RuntimeError):
+                        raise outcome
+                    return outcome
 
                 with (patch.object(change_page, "send_to_staff", side_effect=send),
                       patch.object(change_page, "alert_delivery_failures", return_value=False),
@@ -84,7 +87,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     try:
                         self.open_not_fixed_probe(origin, item, show="delivered")
                         self.studio_click("repairButton()")
-                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        # The row shows Working at the press; the pending status follows with the server reply.
                         pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                         self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                         self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
@@ -97,7 +100,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_pending_after_another_card_opens_during_undo(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\n")
         item = self.file_repaired_report("Fix the menu")
         other = self.file_repaired_report("Fix the toolbar")
         release = threading.Event()
@@ -115,11 +118,11 @@ class ListPageDeliveryTests(ListPageFixture):
             try:
                 self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
-                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("repairRow().dataset.state==='Working'")
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
-                                                   + "repairRow().hasAttribute('data-send-held')"), True)
-                # The row shows Working at Undo end; the pending status follows with the server reply.
+                                                   + "repairRow().dataset.state==='Working'"), True)
+                # The row shows Working at the press; the pending status follows with the server reply.
                 pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                 self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
@@ -133,8 +136,8 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
         item = self.file_repaired_report("Fix the menu")
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
-        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(held=True)),
               self.studio_review_server() as origin):
             self.open_not_fixed_probe(origin, item)
             _ = self.studio_evaluate("repairButton().click()")
@@ -146,7 +149,7 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:
         item = self.file_repaired_report("Fix the menu")
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         reason = "The owner cannot receive messages."
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False),
@@ -177,10 +180,10 @@ class ListPageDeliveryTests(ListPageFixture):
   const response=await actualFetch(path,options);
   if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='not works'){
    if(response.status!==202) throw new Error('The server did not hold the Not fixed POST.');
-   const held=await response.json();
+   const held=await response.clone().json();
    if(!postedHolds.length && held.seconds!==UNDO_SECONDS) throw new Error('The server used the wrong Undo time.');
    postedHolds.push(held.hold);
-   throw new TypeError('The fixture lost the held POST response.');
+   if(postedHolds.length===1) throw new TypeError('The fixture lost the held POST response.');
   }
   if(String(path)==='/send-hold/'+postedHolds[0] && response.status===200){
    result=await response.clone().json();
@@ -198,10 +201,8 @@ class ListPageDeliveryTests(ListPageFixture):
  words.dispatchEvent(new Event('input'));
  button.click();
  await settled();
- if(postedHolds.length!==2 || postedHolds[0]!==postedHolds[1] || result)
-  throw new Error('Both lost responses must refer to the same hold.');
- button.click();
- await settled();
+ if(postedHolds.length!==2 || postedHolds[0]!==postedHolds[1])
+  throw new Error('The page must repeat the lost POST with the same hold.');
  const stored=()=>Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
  // A pending read during a slow release shows the saved repair, and the page ends the delivery in the background.
  const deadline=performance.now()+WAIT_SECONDS*1000;
@@ -223,9 +224,9 @@ class ListPageDeliveryTests(ListPageFixture):
             chrome = self.chrome()
             try:
                 chrome.navigate(f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}")
-                # The script has three waits of up to wait_seconds; each one fails with its own words first.
+                # The script has two waits of up to wait_seconds; each one fails with its own words first.
                 reply = chrome.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
-                                       "returnByValue": True}, chrome.session, timeout=3 * wait_seconds + 5)
+                                       "returnByValue": True}, chrome.session, timeout=2 * wait_seconds + 5)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
                                  {"posts": 2, "receipt": "delivered", "state": "Working", "stored": False})
@@ -270,7 +271,7 @@ class ListPageDeliveryTests(ListPageFixture):
   }
   if(String(path).startsWith('/send-hold/')){
    resultSignal=options.signal;
-   return Response.json({reason:'The hold result is unavailable.'},
+   return Response.json({reason:'The hold result is unavailable.',keep_seconds:2592000},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
   }
   if(new URL(path,location.href).searchParams.has('not-fixed-request')){
@@ -293,23 +294,23 @@ class ListPageDeliveryTests(ListPageFixture):
  check(Boolean(form.dataset.sending),'The card waits for the incomplete Undo body.');
  deadline.controller.abort(new DOMException('The fixture timed out.','TimeoutError'));
  await until(()=>!form.dataset.sending && !button.disabled,'The Undo timeout did not release the card.');
- check(!undo() && !resultSignal,'The timeout clears the Undo toast and defers the result read until retry.');
+ check(!undo(),'The timeout clears the Undo toast.');
  const key=Object.keys(sessionStorage).find(name=>name.includes('/list-not-fixed-v1/'));
  const saved=JSON.parse(sessionStorage.getItem(key));
  check(saved?.payload.request===initial.id && words.value===text,'The timeout keeps the request and the words.');
  check(form.querySelector('[data-send-status]').textContent.includes('The Undo response timed out.'),
   'The card reports the timeout.');
+ // The page finds no result, so it sends the same request again without a press.
+ await until(()=>requests.length===2,'The page did not repeat the original request.');
+ check(deadlines.get(resultSignal)?.milliseconds===configured,'The result read uses the configured timeout.');
+ check(requests[1].toString()===requests[0].toString(),'The repeat uses the original signed payload.');
+ finishPost({not_fixed_receipt:{request:initial.id,state:'delivered'}});
  button.click();
- await until(()=>requests.length===2,'Retry did not send the original request.');
- const resumed=deadlines.get(resultSignal)?.milliseconds;
- check(resumed>configured+RELEASE_GRACE_MS && resumed<=configured+undoSeconds*1000+RELEASE_GRACE_MS,
-  'The resumed result deadline allows the remaining Undo time and grace.');
- check(requests[1].toString()===requests[0].toString(),'Retry uses the original signed payload.');
- finishPost({status:503,reason:'The fixture did not confirm delivery.'});
- await until(()=>!form.dataset.sending,'Retry did not finish.');
+ await until(()=>!Object.keys(sessionStorage).some(name=>name.includes('/list-not-fixed-v1/')),
+  'The next press did not read the saved result.');
+ check(requests.length===2,'The next press sends no other request.');
 """
-        self.browser_action_sequence(steps.replace("RELEASE_GRACE_MS", str(send_hold.RELEASE_GRACE_SECONDS * 1000)),
-                                     add_item=False, reduced_motion=True)
+        self.browser_action_sequence(steps, add_item=False, reduced_motion=True)
 
 
 if __name__ == '__main__':

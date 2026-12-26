@@ -35,6 +35,38 @@ class StepFactTests(unittest.TestCase):
             registry = conf.read(path)
             self.assertEqual(target_config.macos_target(registry), "studio")
 
+    def test_a_second_mac_first_in_the_order_keeps_the_macos_steps_on_the_mac(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = (Path(folder) / "mac.conf").write_text("")
+            _ = path.write_text("targets=studio,mac\n" + "".join(
+                f"kind.{name}=ssh\nplatform.{name}=macos\nsettings.{name}=mac.conf\n" for name in ("studio", "mac")))
+            self.assertEqual(target_config.macos_target(conf.read(path)), "mac")
+
+
+class SettingsPathTests(unittest.TestCase):
+    def test_one_command_resolves_a_settings_path_once_and_the_next_command_resolves_it_again(self) -> None:
+        with TemporaryDirectory() as raw:
+            folder = Path(raw).resolve()
+            path, link = folder / "build_targets.conf", folder / "studio.conf"
+            for name in ("first", "second"):
+                _ = (folder / name).write_text("")
+            _ = path.write_text("targets=studio\nkind.studio=ssh\nplatform.studio=macos\nsettings.studio=studio.conf\n")
+
+            def settings() -> Path:
+                target, = target_config.read_registered_targets(path)
+                assert isinstance(target, target_config.SshTarget), target
+                return target.settings
+
+            link.symlink_to(folder / "first")
+            with target_config.command_configuration():
+                self.assertEqual(settings(), folder / "first")
+                link.unlink()
+                link.symlink_to(folder / "second")
+                self.assertEqual(settings(), folder / "first")
+            for _ in range(2):
+                self.assertEqual(settings(), folder / "second")
+
 
 class LaneConfigurationTests(unittest.TestCase):
     def test_missing_guest_switch_cannot_recover_an_on_value(self) -> None:
@@ -61,6 +93,7 @@ class LaneConfigurationTests(unittest.TestCase):
                 + "lanes.natedev.hana=1\n"
                 + "lanes.natedev.hana.gpu_tests=4\n"
                 + "lanes.mac.hana=2\n"
+                + "platform.studio=macos\nlanes.studio.hana=2\n"
                 + "lanes.mac-linux.claude_commands=2\n")
             registry = conf.read(path)
             for repository, expected in (("missing", target_config.ClosedLane()), ("disabled", target_config.ClosedLane()),
@@ -70,7 +103,7 @@ class LaneConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(conf.Unusable, "expected 0 or a positive integer"):
                 _ = target_config.lane_limit(registry, "natedev", "old_word")
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), target_config.CappedLane(4))
-            for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands")):
+            for target, repo in (("mac", "hana"), ("studio", "hana"), ("mac-linux", "claude_commands")):
                 with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):
                     _ = target_config.lane_limit(registry, target, repo)
 

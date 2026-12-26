@@ -11,13 +11,17 @@ Pointing files: `commands/unit/direct.md`, `commands/unit/checkpoint.md`,
 `commands/plan/phase_review.md`.
 
 <PhaseEnd>
+If the plan is outside the repository, edit it in place.
+Do not stage the outside plan or its `-next.md` file.
+Skip the shrink commit for an outside plan.
+
 Style ticket completion uses <StyleTicketEnd/> in `docs/direct/style_unit.md`.
 
 Run these steps in order for each completed loop or verbose phase:
 
 1. **Code commit.** Run <CheckpointCommit/> for the phase's code, tests, and
-   plan doc with `status: done` and its Work Order still in place. Its
-   reservation release, <PushCheckpoint/>, and `review-trial` line happen here.
+   plan doc. Keep the Work Order in place. The checkpoint releases the
+   reservation, runs <PushCheckpoint/> and prints the `review-trial` line.
 2. **Code ready notice.** Before sending <ProductionUnit/> item 3's checkpoint
    notice, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py eta --session-dir <SESSION_DIR> --phase-id <next> --time <HH:MM> --basis checkpoint`.
@@ -37,7 +41,7 @@ Run these steps in order for each completed loop or verbose phase:
    also beside a running phase.
 4. **Add-on check.** Run <ConsiderNextItems/>.
 5. **Worker cleanup and completion.** Run the worker half of <PhaseCleanup/> before the next launch.
-   Retain pane workers and their native conversations under <LongLivedWorkers/>.
+   Retain the staff rows of pane workers under <LongLivedWorkers/>. The next phase starts an empty conversation.
    Then run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
    inactive reservation state file before the next phase writes its own.
    Then run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/pass_end.py --session-dir <SESSION_DIR>`.
@@ -45,15 +49,16 @@ Run these steps in order for each completed loop or verbose phase:
    Send a printed `removal list:` path to the showrunner.
    When the phase used its own model worktree and the merge notice says the phase is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>`.
    Exit 0 means the checkout, its build output and both branches are gone.
-   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for bob.
+   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for the staff member that the line names.
    Exit 4 means uncommitted work: file the printed line as a question for nate.
    Exit 1 prints the reason the worktree stays.
    Use a distinct short name `p<phase id>` for each phase.
 6. **Next launch.** In loop mode or an active auto window with a next phase,
    run <NextPhase/> through that phase's <LaunchImplementation/>. The review has
    settled its Work Order; the phase's workers do not edit the plan doc.
-7. **Shrink beside the workers.** Open a `progress_history.py` activity labelled
-   `shrink`. In an enrolled repository, make the shrink's first plan-doc
+7. **Shrink beside the workers.** For a sequenced plan, check all pending items per <RunPhaseShrink/> in `docs/direct/run_phase_review.md`.
+   Defer each shrink until the List shows Delivered or Closed for that item.
+   Open a `progress_history.py` activity labelled `shrink`. In an enrolled repository, make the shrink's first plan-doc
    write with the Edit tool, so the edit hook claims the plan doc for the
    running phase's reservation; a write from a script is never claimed. Run
    <RunPhaseShrink/> on the completed phase, then <ShrinkCommit/>,
@@ -63,7 +68,12 @@ Run these steps in order for each completed loop or verbose phase:
    turn holding on them. <DispatchContract/> allows this synchronous work after
    launch besides the main review.
 
-When no todo phase remains, run step 7, then <NextPhase/> for <FinalGate/> in `docs/direct/final_gate_commit.md`.
+Use the headings of the current plan.
+For `### Item` headings, use <NextPhase/> even at the end of the sequenced plan.
+For `### Phase` headings, finish the phased plan even if the owner moves to the List.
+When no todo phase remains, run step 7.
+Then follow <NextPhase/> from <FinalGate/> in `docs/direct/final_gate_commit.md` through <RunSummary/>.
+After the summary, a moved owner reads the List per steps 1 to 4 of <NextPhase/>.
 When a <PeriodicCI/> point is due (outside a production), run step 7 before
 step 6, so CI runs on a clean tree; then the CI point, then step 6.
 When a todo phase remains but verbose mode is outside an auto window, run step

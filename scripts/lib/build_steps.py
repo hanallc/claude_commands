@@ -72,7 +72,7 @@ class FastTrackGateCommand:
     source: str
     commit: str
     owner: str
-    deadline: str
+    limit_seconds: str
     arguments: tuple[str, ...]
 
 
@@ -134,6 +134,9 @@ QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", "pre-mer
                       HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
 GATE_STEPS = frozenset({"gate", "test-affected"})
+# These steps compile or format and run no program, or they record their test start (nextest).
+# A memory chart can name each part of their run.
+MEMORY_CHART_STEPS = CARGO_BUILD_VERBS - {"run", "r", "test", "t", "bench", "miri"} | {"fmt"}
 # A known AWS fault prevented a verdict. Request placement after settlement.
 GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
@@ -270,11 +273,11 @@ def fast_track_gate_command(argv: Sequence[str]) -> FastTrackGateCommand | Other
     program = parse_command_program(argv)
     if isinstance(program, OtherCommand) or program[0] != "fast_track.py" or len(program[1]) < 9:
         return OTHER_COMMAND
-    action, source, commit, owner, deadline, separator, *arguments = program[1]
+    action, source, commit, owner, limit_seconds, separator, *arguments = program[1]
     if action != "check-gate" or separator != "--" or arguments[:3] != [
             "./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]:
         return OTHER_COMMAND
-    return FastTrackGateCommand(source, commit, owner, deadline, tuple(arguments))
+    return FastTrackGateCommand(source, commit, owner, limit_seconds, tuple(arguments))
 
 
 def build_call_arguments(argv: Sequence[str]) -> Sequence[str]:
@@ -347,7 +350,7 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
         return job
     from scripts.production import land_runs
 
-    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
+    if not isinstance(land_runs.merge_land(proc, lineage.processes), land_runs.NoMergeLand):
         return StepJob("pre-merge-test")
     return job
 
@@ -379,13 +382,23 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments or "--types-only" in arguments:
+    if "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)
     if "--tests-only" in arguments:
         return _test_job(arguments, affected=False)
     return StepJob("integrate", unit=_option(arguments, "--unit"), branch=branch)
+
+
+def runs_tests(command: Sequence[str]) -> bool:
+    """Identify test steps in a direct command or a copy."""
+    copied = copies_run_command(command)
+    inner = copied.arguments if isinstance(copied, CopiesRunCommand) else command
+    job = command_job(inner)
+    return isinstance(job, StepJob) and any(
+        part in ("test", "test-all", "test-modules", "test-affected", "final", "example-test")
+        for part in job.step.split(","))
 
 
 def gate_job_for_command(argv: Sequence[str]) -> StepJob | GateJobNotRecorded:

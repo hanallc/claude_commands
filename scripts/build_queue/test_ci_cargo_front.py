@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
@@ -155,10 +156,12 @@ import runpy
 import signal
 from unittest import mock
 from scripts.build_queue import admission_records as records, step_estimator
+from scripts.build_queue.program_stop_test_support import killed_programs_end
 from scripts.buildlog import store
 from scripts.lib import conf
 faulthandler.register(signal.SIGUSR2)
-with mock.patch.object(records, 'read_memory_config', side_effect=PermissionError('runner config')), \\
+with killed_programs_end(), \\
+     mock.patch.object(records, 'read_memory_config', side_effect=PermissionError('runner config')), \\
      mock.patch.object(step_estimator, 'step_estimate', side_effect=PermissionError('runner history')), \\
      mock.patch.object(conf, 'read', side_effect=PermissionError('runner config path')), \\
      mock.patch.object(store, 'locked_rows', side_effect=PermissionError('runner history path')):
@@ -258,7 +261,7 @@ class CargoLifetimeTests(unittest.TestCase):
                 expected_folders = (cargo_dir, devshell_dir) if explicit else (devshell_dir, cargo_dir)
                 self.assertEqual(paths.split(os.pathsep),
                     [*(str(folder) for folder in expected_folders), *os.environ["PATH"].split(os.pathsep)])
-                self.assertEqual((temporary, module_path), (str(job_temporary), "job-module-path"))
+                self.assertEqual((temporary, module_path), (str(job_temporary), startup_pythonpath("job-module-path")))
                 self.assertEqual(list(shared.iterdir()), expected_shared)
                 self.assertEqual(list(job_temporary.iterdir()), [])
                 self.assertEqual(len(fixture.history()), 1)
@@ -293,7 +296,8 @@ class CargoLifetimeTests(unittest.TestCase):
         environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
-            "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
+            "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": "",
+            "GITHUB_REPOSITORY": "hanallc/hana", "GITHUB_RUN_ID": "4242", "GITHUB_RUN_ATTEMPT": "2"}
         return self.enterContext(launch([sys.executable, "-c", DENIED_HOME_FRONT,
             "--cargo", str(cargo), "--", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, env=environment, cwd=fixture.root))
@@ -344,6 +348,20 @@ class CargoLifetimeTests(unittest.TestCase):
                     self.assertFalse(fixture.server.reservations)
             self.assertNotEqual(first_data["pid"], second_data["pid"])
             self.assertEqual(sorted(cast(int, row["status"]) for row in fixture.history()), [0, 0])
+
+    def test_the_running_step_names_the_github_run_of_the_front(self) -> None:
+        with AdmissionFixture() as fixture, fixture.serving():
+            child = self.start_front(fixture, "build")
+            data = self.started(child)
+            self.supply_front_memory(fixture, child)
+            with fixture.loop_turn():
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            step, = (step for step in reply.reading.view.running if step.pid == child.pid)
+            self.assertEqual(step.github_run, records.GitHubRun("hanallc/hana", 4242, 2))
+            os.kill(int(str(data["pid"])), signal.SIGUSR1)
+            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, output + errors)
 
     def test_nonbuilding_cargo_passes_through_during_an_admission_outage(self) -> None:
         for arguments in (["--version"], ["clippy", "--version"]):
@@ -462,7 +480,7 @@ class CargoLifetimeTests(unittest.TestCase):
 
     def test_cargo_reaps_an_ended_child_while_another_child_stops(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=10.0)
+            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=TEST_HANG_GUARD_SECS)
             with fixture.serving(), ExitStack() as cleanup:
                 front = self.start_front(fixture, "build", cargo_script=FAKE_CARGO_WITH_CLEANUP_CHILDREN)
                 ending = cast(int, self.started(front)["ending"])
@@ -601,6 +619,16 @@ class JobStartTests(unittest.TestCase):
         request, = sent
         self.assertEqual(request.since, 1_000_000.0)
         self.assertEqual(request.job_start, records.JobStart(999_700.0))
+
+
+class GitHubRunTests(unittest.TestCase):
+    def test_a_missing_or_malformed_value_gives_no_github_run(self) -> None:
+        self.assertEqual(records.parse_github_run("hanallc/hana", "4242", "2"), records.GitHubRun("hanallc/hana", 4242, 2))
+        for values in (("", "4242", "2"), ("hanallc/hana", "", "2"), ("hanallc/hana", "4242", ""),
+                       ("hana", "4242", "2"), ("hanallc/hana/x", "4242", "2"), ("hanallc/hana\n", "4242", "2"),
+                       ("hanallc/hana", "run", "2"), ("hanallc/hana", "-4", "2"), ("hanallc/hana", "4242", "0")):
+            with self.subTest(values=values):
+                self.assertEqual(records.parse_github_run(*values), records.GITHUB_RUN_NOT_RECORDED)
 
 
 class RunnerHomeTests(unittest.TestCase):

@@ -27,14 +27,16 @@ from scripts.agents import member_launch, pane_record, remote, shutdown, stop_re
 from scripts.herdr import pane_reader, foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
-from scripts.production import unit_lookup
+from scripts.production import production_admission, unit_lookup
+from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.message import sessions
-from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
+from scripts.lib import atomic_file, build_folders, land_main, main_publish, main_push_lock, models_registry, output_sweep_request, registry_rows
 from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_main_checkout_fixture
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.rename_rerun_test_support import saved_fixture
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
@@ -51,17 +53,27 @@ def setUpModule() -> None:
 
 class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
     def test_codex_showrunner_saves_its_pane_before_identity_is_available(self) -> None:
-        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
-        cases = {
-            "same-foreground": ("pilot-terminal", False),
-            "stopped-after-opening": ("pilot-terminal", False),
-            "replacement-foreground": ("", True),
-        }
         from scripts.production.staff_test_support import use_test_tree
+
+        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
 
         parent = staff.by_path("top")
         assert parent is not None
         _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
+        self.check_pending_codex_showrunner(prefix)
+
+    def test_live_codex_showrunner_continues_its_first_start(self) -> None:
+        self.check_pending_codex_showrunner("live-showrunner")
+
+    def test_live_codex_showrunner_drops_an_empty_start_and_uses_the_current_role(self) -> None:
+        self.check_pending_codex_showrunner("live-dropped", {"empty-start": ("pilot-terminal", False)})
+
+    def check_pending_codex_showrunner(self, prefix: str, cases: dict[str, tuple[str, bool]] | None = None) -> None:
+        cases = cases or {
+            "same-foreground": ("pilot-terminal", False),
+            "stopped-after-opening": ("pilot-terminal", False),
+            "replacement-foreground": ("", True),
+        }
         home, _, _ = write_pilot_account(self.env)
 
         def pilot_login(directory: Path | None = None) -> str | None:
@@ -70,20 +82,20 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         self.env.update(config_environment(self.root / "config"))
-        registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
-        })
+        registry = self.root / "pilot-models.conf"
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
-                                                     "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
+                                                     "supported_reasoning_levels": [{"effort": "xhigh"}, {"effort": "high"}]}]}) + "\n")
         self.env.update(MODELS_CONFIG_FILE=str(registry), MODELS_LAUNCH_CONFIGURATION="", MODELS_CONFIG_TIER_ONLY="1")
         self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
         for case, (saved_terminal, replacement_foreground) in cases.items():
             with self.subTest(case=case):
-                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground)
+                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground, registry)
 
     def assert_pending_codex_recovery(self, name: str, home: Path, saved_terminal: str,
-                                      replacement_foreground: bool) -> None:
+                                      replacement_foreground: bool, registry: Path) -> None:
+        role = f"showrunner.{name}"
+        _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
         identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
         doc = self.doc(name)
         environment: dict[str, str] = {}
@@ -97,8 +109,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
-                   timeout_ms: int, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                   timeout_ms: int, unset_environment: frozenset[str],
+                   configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
             del agent, timeout_ms
+            self.assertIn("MODELS_CONFIG_FILE", unset_environment)
             self.assertEqual((space, title, Path(cwd), kind), (name, name, doc.parent, "codex"))
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
@@ -146,7 +160,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
-              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": pane, "terminal_id": "pilot-terminal"}]),
+              patch.object(herdr, "codex_processes_for_launch", return_value=()),
+              patch.object(herdr, "close_agent") as closed,
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))) as activity,
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
               patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
@@ -167,12 +184,46 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             submitted.assert_not_called()
             claim_before = claim.read_bytes()
             staff_before = self.staff.staff_file.read_bytes()
+            if name.endswith("-empty-start"):
+                activity.return_value = herdr.PaneAtShell()
+                current = PILOT_PROFILE.replace(":xhigh", ":high")
+                _ = write_registry(registry, {"roles": {role: current}})
+                again = self.run_command(name)
+                self.assertIn(add_unit.dropped_start(name), again.stdout, again.stderr)
+                self.assertIn("identity is unavailable", again.stderr)
+                closed.assert_called_once_with("agents", pane)
+                self.assertEqual(started.call_count, 2)
+                fields = add_unit.read_opening(claim)
+                self.assertEqual(fields["profile"], current)
+                # The pane at the shell also proves the end of a start without a process mark.
+                del fields["launch_marker"]
+                _ = claim.write_text(json.dumps(fields))
+                self.assertIn(add_unit.dropped_start(name), self.run_command(name).stdout)
+                self.assertEqual((started.call_count, closed.call_count), (3, 2))
+                # A pane ID alone does not prove the pane of this start.
+                fields = add_unit.read_opening(claim)
+                fields["terminal"] = ""
+                _ = claim.write_text(json.dumps(fields))
+                self.assertIn(f"{name}: pane {pane} stays open.", self.run_command(name).stdout)
+                self.assertEqual((started.call_count, closed.call_count), (4, 2))
+                return
             starting = False
             if replacement_foreground:
                 foreground_identity = fixture_runtime_id(name + "-replacement")
                 foreground_pid = pid + 1
                 foreground_started = "replacement-start"
-            retry = self.run_command(name)
+            # The role can change to Claude while the Codex process runs. A live start also keeps its account.
+            live = name.startswith("live-")
+            changed = "claude:opus:high" if live else f"claude:opus:high, {PILOT_PROFILE}"
+            _ = write_registry(registry, {"roles": {role: changed}})
+            if live:
+                checked = self.run_command(name, "--check")
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertEqual(claim.read_bytes(), claim_before)
+            with patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("the account changed")
+                              ) if live else nullcontext():
+                retry = self.run_command(name)
+            _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
             started.assert_called_once()
             if replacement_foreground:
                 self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
@@ -198,7 +249,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 (home / "sessions").symlink_to(rollout.parent, target_is_directory=True)
                 _ = rollout.write_text(json.dumps({
                     "type": "event_msg", "timestamp": (at + timedelta(seconds=1)).isoformat(),
-                    "payload": {"type": "user_message", "message": f"/showrunner:produce {doc}"},
+                    "payload": {"type": "user_message", "message": add_showrunner.opening_prompt(doc, "codex", False)},
                 }) + "\n")
                 foreground_pid += 1
                 foreground_started = "resumed-start"
@@ -221,6 +272,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         owner = staff.by_path(name)
         assert owner is not None
         self.assertEqual((owner.current_session, owner.home), (identity, staff.SessionHome(home)))
+        self.assertEqual(owner.kind, "showrunner" if name.startswith("live-") else "test_showrunner")
+        self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
 
 class AddUnitRerunTests(AddUnitTestCase):
@@ -264,7 +317,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         assert isinstance(request.session, add_unit.ResumedSession)
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
+            checked = self.cli("alpha", "docs/plans/given.md", "--resume",
                                request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
@@ -296,11 +349,223 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertTrue(pending.exists(), "model discovery removed the pending opening")
             self.assertEqual(pending.read_bytes(), before)
             with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped at new backend")) as launch:
-                result = self.cli("alpha", "--plan", "docs/plans/given.md")
+                result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("stopped at new backend", result.stderr)
         launch.assert_called_once()
         self.assertFalse(pending.exists(), "execution retained the dead pending opening")
+
+    def test_live_claude_unit_continues_its_conversation_with_the_saved_settings(self) -> None:
+        with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
+            stopped = self.cli("alpha", "docs/plans/given.md")
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        pending = self.checkout / ".git/add-unit-openings/alpha.json"
+        opening = add_unit.read_opening(pending)
+        self.assertEqual((opening["model"], opening["effort"]), ("opus", "xhigh"))
+        home = Path(opening["config_dir"])
+        self.assertEqual(home.name, ".claude2")
+        # The conversation is in the folder of another account.
+        transcript = home.with_name(".claude3") / "projects/fixture" / f"{opening['session_id']}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        # The Claude fixture made an empty transcript in the folder of the first account.
+        (home / "projects/fixture" / transcript.name).unlink()
+        saved = pending.read_bytes()
+        # The role changes to Codex before the repeat. Code Mode has no saved value.
+        self.write_agent_config(family="codex", claude_set=False)
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        for conversation, code_mode in ((True, False), (True, True), (False, False)):
+            _ = transcript.write_text('{"type":"user"}\n' + json.dumps({"type": "repl-mode", "replMode": code_mode}) + "\n")
+            with (self.subTest(conversation=conversation, code_mode=code_mode),
+                  patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                  patch.object(unit_lookup, "labeled_session", return_value=None),
+                  patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("Codex start")),
+                  patch.object(herdr, "launch_agent", side_effect=RuntimeError("stopped at launch")) as launch):
+                _ = pending.write_bytes(saved)
+                if not conversation:
+                    transcript.unlink()
+                again = self.cli("alpha", "docs/plans/given.md")
+                if conversation:
+                    self.assertIn("stopped at launch", again.stderr)
+                    self.assertNotIn("dropped", again.stdout)
+                    self.assertTrue(pending.exists())
+                    arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--resume") + 1], opening["session_id"])
+                    environment = cast(dict[str, str], launch.call_args.args[4])
+                    self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(home))
+                    self.assertEqual(environment.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"), "1" if code_mode else None)
+                    self.assertIn(member_launch.KEPT_LAUNCH_ENV, environment)
+                    self.assertFalse(Path(environment[member_launch.KEPT_LAUNCH_ENV]).exists())
+                else:
+                    launch.assert_not_called()
+                    self.assertIn(add_unit.dropped_start("alpha"), again.stdout, again.stderr)
+                    self.assertIn("Codex start", again.stderr)
+                    self.assertFalse(pending.exists())
+
+    def test_a_new_start_takes_the_row_of_a_claude_start_without_a_conversation(self) -> None:
+        first = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"))
+        self.assertNotEqual(first.current_session, self.env.get("FAKE_CLAUDE_SESSION_ID"))
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{first.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text('{"type":"user"}\n')
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("a session opened")) as launch:
+            kept = self.cli("alpha", "docs/plans/given.md")
+        launch.assert_not_called()
+        self.assertEqual((kept.returncode, kept.stderr), (
+            2, "add_unit: alpha is stopped and keeps its conversation. Run agents resume alpha.\n"))
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha"), first)
+        transcript.unlink()
+        with patch.object(sessions, "session_liveness", wraps=sessions.session_liveness) as liveness:
+            finished = self.successful("alpha", "docs/plans/given.md")
+        self.assertIn("alpha started:", finished.stdout)
+        self.assertIn(first.current_session, [call.args[0] for call in liveness.call_args_list])
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+        self.assertEqual((row.id, row.current_session), (first.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
+
+    def test_the_plan_of_a_stopped_brief_unit_gives_its_row_to_the_new_session(self) -> None:
+        started = self.successful("alpha", "Write the plan first.")
+        self.assertIn("alpha started:", started.stdout)
+        brief = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"),
+                                               plan=f"docs/plans/{self.production_name}-alpha.md")
+        self.assertNotEqual(brief.current_session, self.env["FAKE_CLAUDE_SESSION_ID"])
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{brief.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text('{"type":"user"}\n')
+        document = self.doc.read_bytes()
+        with patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)):
+            running = self.cli("alpha", "docs/plans/given.md")
+        self.assertEqual((running.returncode, running.stderr), (
+            2, "add_unit: alpha still runs its brief. Run agents stop alpha, then repeat this start.\n"))
+        self.assertEqual(self.doc.read_bytes(), document)
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped before the launch")):
+            stopped = self.cli("alpha", "docs/plans/given.md")
+        self.assertIn("stopped before the launch", stopped.stderr)
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha").current_session, brief.current_session)
+        # The switch to the plan is saved. The retry still replaces the brief conversation.
+        _ = self.successful("alpha", "docs/plans/given.md")
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+        self.assertEqual((row.id, row.current_session), (brief.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
+        self.assertTrue(transcript.exists())
+        self.assertEqual(list((self.checkout / ".git/add-unit-replaced-briefs").iterdir()), [])
+
+    def test_main_brief_publishes_only_the_stub_before_launch(self) -> None:
+        _ = self.git("switch", "-c", "main")
+        _ = self.doc.write_text(self.production_doc("main"))
+        _ = self.git("commit", "-am", "Use main for this production")
+        _ = self.git("push", "origin", "main")
+        _ = self.git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.origin)
+        head = self.git("rev-parse", "main")
+        words = "Keep the committed brief in the unit worktree."
+        with (saved_fixture(self.root) as restore, saved_fixture(self.staff.root) as restore_staff,
+              patch.object(output_sweep_request, "submit_merged_worktree_sweep")):
+            for case in ("current", "behind", "settings", "push failure", "lost reply",
+                         "interrupted", "plan transition", "attach"):
+                with self.subTest(case=case):
+                    restore_staff()
+                    restore()
+                    unit = "beta" if case == "attach" else "alpha"
+                    stub = f"docs/plans/build-followups-{unit}.md"
+                    base = head
+                    if case == "current":
+                        hook = self.checkout / ".claude/config/post_push.sh"
+                        hook.parent.mkdir(parents=True, exist_ok=True)
+                        _ = hook.write_text("exit 7\n")
+                    if case == "settings":
+                        setting = self.checkout / "config/local.conf"
+                        setting.parent.mkdir(exist_ok=True)
+                        _ = setting.write_text("pending=true\n")
+                        _ = self.git("add", str(setting))
+                        _ = self.git("commit", "-m", "tune(local): pending change")
+                    if case == "behind":
+                        base = self.git("commit-tree", "main^{tree}", "-p", head, "-m", "Advance main")
+                        _ = self.git("push", "origin", f"{base}:main")
+                    if case in ("plan transition", "attach"):
+                        _ = (self.checkout / stub).write_text(f"# {unit}\n")
+                        _ = self.git("add", stub)
+                        _ = self.git("commit", "-m", f"production(build-followups): add unit {unit} (brief)")
+                        _ = self.git("push", "origin", "main")
+                        base = self.git("rev-parse", "main")
+                        _ = self.git("worktree", "add", "-b", unit, str(self.unit_tree(unit)), "main")
+                        _ = unit_config.write(self.unit_tree(unit), unit_config.UnitConfig(
+                            unit_config.PlanFile(Path(stub)), unit_config.NoAppPort(), ()))
+                    _ = self.plan.write_text("Staged plan\n")
+                    _ = self.git("add", str(self.plan))
+                    _ = (self.checkout / ".gitignore").write_text("local-only\n")
+                    remit = stub if case == "plan transition" else words
+                    if case == "attach":
+                        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+                        _, trace = self.prepare_attach()
+                        with patch.object(main_publish, "publish_paths", side_effect=main_publish.Refusal("push failed")):
+                            result = self.cli(unit, stub, "--attach", identity, "--cwd", str(self.unit_tree(unit)))
+                        self.assertEqual(trace, ["stop"], result.stderr)
+                        self.assertIn(shlex.join(["--resume", identity, "--cwd", str(self.unit_tree(unit))]), result.stderr)
+                        self.assertNotIn("--attach", result.stderr)
+                        continue
+                    if case == "push failure":
+                        hook = self.origin / "hooks/pre-receive"
+                        hook.parent.mkdir(exist_ok=True)
+                        _ = hook.write_text("#!/bin/sh\necho 'fixture refused push' >&2\nexit 1\n")
+                        hook.chmod(0o755)
+                        result = self.cli("alpha", remit)
+                        hook.unlink()
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("push", result.stderr)
+                        self.assertEqual(self.git("diff-files", "--name-only", "--", stub), "")
+                        self.assertEqual(self.git("ls-files", "--", stub), "")
+                        self.assertEqual(self.git("show", ":docs/plans/given.md"), "Staged plan")
+                        self.assertIn(shlex.join(["--production", self.production_name, "alpha", remit]), result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                    if case == "lost reply":
+                        land = land_main.land
+
+                        def lose_reply(checkout: Path, commit: str) -> None:
+                            _ = land(checkout, commit)
+                            raise land_main.LandError("lost push reply")
+
+                        with patch.object(land_main, "land", side_effect=lose_reply):
+                            result = self.cli("alpha", remit)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("lost push reply", result.stderr)
+                        self.assertIn(shlex.join(["--production", self.production_name, "alpha", remit]), result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                    if case in ("interrupted", "plan transition"):
+                        with patch.object(main_publish, "install_live_checkout", side_effect=OSError("interrupted after push")):
+                            result = self.cli("alpha", remit)
+                        self.assertIn("interrupted after push", result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                    self.assertFalse(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
+                    result = self.successful("alpha", remit)
+                    if case == "current":
+                        self.assertIn("post-push hook: failed (exit 7)", result.stderr)
+                        self.assertIn("--retry-hook", result.stderr)
+                    tip = self.git("rev-parse", "main", cwd=self.origin)
+                    if case == "plan transition":
+                        self.assertIn(self.git("rev-list", "--count", f"{base}..{tip}"), ("1", "2"))
+                        self.assertEqual(self.git("log", "-1", "--format=%s", tip),
+                                         "production(build-followups): add unit alpha (plan)")
+                    else:
+                        self.assertEqual(self.git("rev-parse", "main^", cwd=self.origin), base)
+                    if case == "settings":
+                        self.assertEqual(self.git("rev-parse", "main^"), tip)
+                        self.assertEqual(self.git("show", "main:config/local.conf"), "pending=true")
+                        self.assertFalse((self.unit_tree("alpha") / "config/local.conf").exists())
+                    else:
+                        self.assertEqual(self.git("rev-parse", "main"), tip)
+                    self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.unit_tree("alpha")), tip)
+                    self.assertEqual(self.git("diff", "--name-only", base, tip), "" if case == "plan transition" else stub)
+                    self.assertEqual(self.git("diff", "--cached", "--name-only"), "docs/plans/given.md")
+                    self.assertEqual(self.git("show", ":docs/plans/given.md"), "Staged plan")
+                    self.assertEqual((self.checkout / ".gitignore").read_text(), "local-only\n")
+                    self.assertTrue(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
 
     def test_retry_after_brief_commit_updates_the_worktree_before_launch(self) -> None:
         commit = add_unit.commit_unit
@@ -310,14 +575,14 @@ class AddUnitRerunTests(AddUnitTestCase):
             raise OSError("stopped after brief commit")
 
         with patch.object(add_unit, "commit_unit", side_effect=interrupted):
-            stopped = self.cli("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+            stopped = self.cli("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         worktree = self.unit_tree("alpha")
         config = unit_config.read(worktree)
         assert isinstance(config, unit_config.UnitConfig)
         assert isinstance(config.plan, unit_config.PlanFile)
         self.assertFalse((worktree / config.plan.path).exists())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((worktree / config.plan.path).read_bytes(), (self.checkout / config.plan.path).read_bytes())
         self.assertEqual(self.git("-C", str(worktree), "rev-parse", "HEAD"),
                          self.git("rev-parse", "build-followups"))
@@ -325,14 +590,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         before = (self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                   self.git("-C", str(worktree), "rev-parse", "HEAD"))
         starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                           self.git("-C", str(worktree), "rev-parse", "HEAD")), before)
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()), starts)
 
     def test_retry_finishes_a_registered_unit_checkout(self) -> None:
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
         with patch.object(worktrees, "ensure_target_link", side_effect=OSError("output setup stopped")):
             stopped = self.cli(*arguments)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
@@ -355,7 +620,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
     def test_retry_finishes_an_empty_pending_unit_checkout(self) -> None:
         tree = self.unit_tree("alpha")
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
 
         def stop_before_git(request: build_folders.LinkedEditableRepository) -> None:
             self.assertEqual(request.path, tree)
@@ -389,7 +654,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record_path = worktree_records.record_file(tree)
             expected = worktrees.output_record("origin", "alpha", "worktree")
 
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
 
         self.assertEqual(worktree_records.read_record(record_path),
                          replace(legacy, owner="alpha", merge_branch="build-followups", layout=expected))
@@ -403,7 +668,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = publish(worktree, config)
             raise OSError("stopped after config publication")
 
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--port", "8123",
+        arguments = ("alpha", "docs/plans/given.md", "--port", "8123",
                      "--responsibility", "nightly")
         with patch.object(unit_config, "write", side_effect=interrupted):
             stopped = self.cli(*arguments)
@@ -493,11 +758,185 @@ class AddUnitRerunTests(AddUnitTestCase):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="legacy-missing-pane")
 
+    def test_retirement_after_interrupted_staff_enrollment_releases_the_pilot_name(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        ensure = add_unit.ensure_staff_unit
+
+        def interrupt(*args: object, **kwargs: object) -> None:
+            _ = cast(Callable[..., staff.StaffRow], ensure)(*args, **kwargs)
+            raise SystemExit(91)
+
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            with patch.object(add_unit, "ensure_staff_unit", side_effect=interrupt) as enrollment:
+                self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent", unit_type="merge")
+                enrollment.assert_called_once()
+            member = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
+                                         unit_type="direct")
+
+    def test_retirement_after_a_lost_owner_reply_releases_the_pilot_name(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        publish = staff.publish_owner
+
+        def lose_reply(expected: staff.StaffRow, native_session: staff.StaffId, family: staff.NativeFamily,
+                       host: str, *, started_at: datetime, unit_process: staff.UnitProcess | None = None) -> staff.StaffRow:
+            _ = publish(expected, native_session, family, host, started_at=started_at, unit_process=unit_process)
+            raise SystemExit(91)
+
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            with patch.object(staff, "publish_owner", side_effect=lose_reply) as publication:
+                self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent", unit_type="merge")
+                publication.assert_called_once()
+            record = staff.authority_snapshot()
+            member = record.by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            self.assertTrue(add_unit.unit_intent_path(production, pilot.name).exists())
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
+                                         unit_type="direct")
+
+    def test_ordinary_test_unit_retry_recovers_its_older_opening_without_an_intent(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        worktree = self.unit_tree(pilot.name)
+        member = self.prepare_restored_worktree(pilot.name, worktree, branch=f"{pilot.name}-worktree")
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            self.assertFalse(add_unit.unit_intent_path(production, pilot.name).exists())
+            pending = add_unit.opening_record(production, pilot.name)
+        legacy = pending.parent.parent / pending.name
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        saved = json.dumps({"session_id": member.current_session, "unit_type": "direct", "prompt": "Resume work"})
+        _ = legacy.write_text(saved)
+        with patch.object(add_unit, "account_for_launch", side_effect=Refusal("fixture stopped before launch")) as select:
+            result = self.cli(pilot.name, "--resume", member.current_session, "--cwd", str(worktree))
+        self.assertIn("fixture stopped before launch", result.stderr)
+        request = cast(add_unit.RequestedUnitLaunch, select.call_args.args[0])
+        self.assertFalse(request.allow_namesakes)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(pending.read_text(), saved)
+
+    def test_one_remaining_intent_cannot_claim_an_unidentified_pane(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            other_doc = production.doc.with_name("other-production.md")
+            _ = other_doc.write_bytes(production.doc.read_bytes())
+            other = self.staff.record_production(pilot.parent.name + "-other", other_doc, log=Path("docs/other-log.md"))
+            intent = add_unit.unit_intent_path(production, pilot.name)
+            with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertIn("pilot start deferred", result.stderr)
+            self.assertFalse(add_unit.unit_intent_path(read_production(other), pilot.name).exists())
+            pending = add_unit.opening_record(production, pilot.name)
+            legacy = pending.parent.parent / pending.name
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            saved = json.dumps({"session_id": "", "pane": "w1:p2", "unit_type": "direct"})
+            _ = legacy.write_text(saved)
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(pending.exists())
+            self.assertEqual(legacy.read_text(), saved)
+            self.assertIn("cannot verify the production", result.stderr)
+            self.assertIn(shlex.join(["rm", "--", str(legacy)]), result.stderr)
+
+    def test_upgrade_recovers_the_flat_base_after_a_test_brief_commit(self) -> None:
+        self.check_flat_brief_base(after_commit=True)
+
+    def test_upgrade_recovers_the_flat_base_before_a_test_brief_commit(self) -> None:
+        self.check_flat_brief_base(after_commit=False)
+
+    def check_flat_brief_base(self, *, after_commit: bool) -> None:
+        pilot = prepare_pilot_launch(self)
+        commit = add_unit.commit_unit
+        brief = "Keep the brief after the upgrade."
+
+        def interrupted(request: add_unit.UnitLaunch, transition: add_unit.NoPlanTransition | add_unit.BriefToPlanTransition) -> None:
+            if after_commit:
+                commit(request, transition)
+            raise OSError("interrupted brief commit")
+
+        with patch.object(add_unit, "commit_unit", side_effect=interrupted):
+            stopped = pilot_cli(self, pilot.name, brief, "--account", "codex2")
+        self.assertIn("interrupted brief commit", stopped.stderr)
+        folder = self.checkout / ".git" / "add-unit-admissions"
+        legacy = folder / f"{pilot.name}.base"
+        _ = (folder / pilot.parent.id / legacy.name).rename(legacy)
+        worktree = self.unit_tree(pilot.name)
+        self.assertEqual(legacy.read_text().strip(), self.git("-C", str(worktree), "rev-parse", "HEAD").strip())
+        with patch.object(add_unit, "launch_session", side_effect=Refusal("fixture stopped before launch")):
+            result = pilot_cli(self, pilot.name, brief, "--account", "codex2")
+        self.assertIn("fixture stopped before launch", result.stderr)
+        self.assertEqual(self.git("-C", str(worktree), "rev-parse", "HEAD"), self.git("rev-parse", "HEAD"))
+        self.assertFalse(legacy.exists())
+
+    def test_interrupted_admissions_keep_separate_bases_for_same_named_test_units(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        identity = staff.native_id(fixture_runtime_id("other-parent"))
+        other = replace(production, owner=replace(pilot.parent, id=identity, current_session=identity, name="other"))
+        launch = add_unit.UnitLaunch(production=production, identity=add_unit.UnitIdentity(pilot.name, pilot.name),
+            worktree=self.unit_tree(pilot.name), branch="fixture", plan=add_unit.PlanGiven(Path("docs/plans/given.md")),
+            port=add_unit.OmittedCell(), session=add_unit.NewSession(), timeout=5)
+        ready = add_unit.ReadyToLaunch(launch, add_unit.NoUnitRow(), add_unit.DirectorAgent("fixture", add_unit.DefaultEffort()))
+        second = ready._replace(launch=replace(launch, production=other))
+        with (patch.object(add_unit, "admit_unit", return_value=add_unit.UnitAdmissionPending()),
+              patch.object(add_unit, "write_stub"), patch.object(add_unit, "commit_unit", side_effect=OSError("interrupted")) as commit,
+              patch.object(add_unit, "git") as git):
+            for request, base in ((ready, "first"), (second, "second")):
+                git.return_value = CompletedProcess([], 0, base, "")
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    _ = add_unit.publish_unit(request)
+            commit.side_effect = None
+            _ = add_unit.publish_unit(second)
+            folder = self.checkout / ".git" / "add-unit-admissions"
+            first_base = folder / pilot.parent.id / f"{pilot.name}.base"
+            self.assertEqual(first_base.read_text().strip(), "first")
+            self.assertFalse((folder / identity / first_base.name).exists())
+            git.return_value = CompletedProcess([], 0, "first", "")
+            _ = add_unit.publish_unit(ready)
+            self.assertFalse(first_base.exists())
+
+    def test_retiring_one_pilot_preserves_another_productions_pending_opening(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
+            identity = staff.native_id(fixture_runtime_id("other-parent"))
+            other = replace(production, owner=replace(pilot.parent, id=identity, current_session=identity, name="other"))
+            pending = add_unit.opening_record(other, pilot.name)
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            saved = json.dumps({"session_id": "", "pane": "w2:p2", "unit_type": "merge"})
+            _ = pending.write_text(saved)
+            member = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
+            self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
+            self.assertEqual(pending.read_text(), saved)
+
     def test_add_unit_reuses_the_name_after_an_admitted_pilot_retires(self) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
-        cases: tuple[tuple[str, staff.UnitType | None], ...] = (("explicit", "direct"), ("default", None))
+        cases: tuple[tuple[str, staff.UnitType | None], ...] = (("explicit", "direct"), ("default", None), ("legacy", None))
         for mode, unit_type in cases:
             with self.subTest(unit_type=mode):
                 name = f"{pilot.name}-{mode}"
@@ -508,16 +947,21 @@ class AddUnitRerunTests(AddUnitTestCase):
                     assert member is not None
                     path = add_unit.unit_intent_path(production, name)
                     self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
-                    self.assertEqual(add_unit.read_opening(add_unit.opening_record(production, name))["unit_type"], "merge")
+                    pending = add_unit.opening_record(production, name)
+                    self.assertEqual(add_unit.read_opening(pending)["unit_type"], "merge")
+                    legacy = pending.parent.parent / pending.name
+                    if mode == "legacy":
+                        _ = pending.rename(legacy)
                     token = uuid4().hex
                     staff.remove_unit_for_retirement(member, pilot.parent, (), token)
                     staff.finish_unit_retirement(member.id, token)
                     with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                        models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                        models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     self.assertNotIn(f"unit.{name}", models_registry.parse_registry(pilot.registry.read_text())["roles"])
                 self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
                                              unit_type=unit_type)
                 with patch.dict(os.environ, self.env):
+                    self.assertFalse(legacy.exists())
                     reused = staff.authority_snapshot().by_current_session(fixture_runtime_id(name + "-reused"))
                     assert reused is not None
                     self.assertEqual((reused.name, reused.unit_type), (name, staff.UnitDetails("direct")))
@@ -551,7 +995,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                       patch.object(herdr, "codex_processes_for_launch", return_value=()),
                       patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
                       patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-                    result = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+                    result = pilot_cli(self, pilot.name, "--account", "codex2")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("the enrolled Codex conversation still runs", result.stderr)
                 self.assertIn(f"Run agents stop {member.id} to stop the enrolled unit.", result.stderr)
@@ -572,13 +1016,25 @@ class AddUnitRerunTests(AddUnitTestCase):
                                         f"the Codex account daemon still holds conversation {native}") as refusal:
                 add_unit.require_stopped_codex_unit(member.name, member)
             add_unit.require_stopped_codex_unit(member.name, member)
-        self.assertIn("Repeat Add Unit after the daemon releases it.", str(refusal.exception))
+        self.assertEqual(str(refusal.exception),
+                         f"{member.name}: the Codex account daemon still holds conversation {native}. "
+                         + "A connection may still have it open. "
+                         + "Repeat Add Unit after the last session that uses it ends.")
         self.assertNotIn("agents stop", str(refusal.exception))
 
     def test_codex_retry_resumes_the_retained_session_after_agents_stop(self) -> None:
         self.assert_codex_stop_then_retry()
 
-    def assert_codex_stop_then_retry(self, *, replacement: bool = False) -> None:
+    def test_codex_retry_recovers_a_flat_opening_after_a_handoff(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, legacy=True)
+
+    def test_retirement_after_an_interrupted_codex_reopen_releases_the_flat_opening(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, retire=True)
+
+    def test_retired_flat_handoff_requires_the_original_codex_receipt(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, retire=True, legacy=True)
+
+    def assert_codex_stop_then_retry(self, *, replacement: bool = False, legacy: bool = False, retire: bool = False) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
@@ -604,6 +1060,8 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = rollout.write_text(json.dumps({"type": "event_msg", "timestamp": delivered_at.isoformat(),
                                                "payload": {"type": "user_message", "message": fields["prompt"]}}) + "\n")
         claim = pending.read_bytes()
+        if legacy and not retire:
+            _ = pending.rename(pending.parent.parent / pending.name)
         pid = 199111
         live_pid = True
         native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
@@ -629,7 +1087,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
               patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-            refused = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            refused = pilot_cli(self, pilot.name, "--account", "codex2")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn(f"the enrolled Codex conversation still runs as {identity}.", refused.stderr)
             self.assertEqual(pending.read_bytes(), claim)
@@ -668,14 +1126,42 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(pane_reader, "native_process", return_value=native),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(add_unit, "submit_codex_director", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as submit):
-            if not replacement:
+            if not replacement or retire:
                 open_tab.side_effect = TimeoutError("The fixture could not open the pane.")
-                interrupted = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+                interrupted = pilot_cli(self, pilot.name, "--account", "codex2")
                 self.assertEqual(interrupted.returncode, 2, interrupted.stderr)
                 self.assertIn("The fixture could not open the pane.", interrupted.stderr)
                 self.assertEqual(add_unit.read_opening(pending)["resume"], identity)
                 open_tab.side_effect = None
-            retried = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            retried = None if retire else pilot_cli(self, pilot.name, "--account", "codex2")
+        if retire:
+            legacy_path = pending.parent.parent / pending.name
+            _ = pending.rename(legacy_path)
+            if legacy:
+                old = {key: value for key, value in add_unit.read_opening(legacy_path).items()
+                       if not key.startswith("handoff_")}
+                _ = legacy_path.write_text(json.dumps(old))
+            with patch.dict(os.environ, self.env):
+                current = staff.authority_snapshot().by_id(member.id)
+                assert current is not None
+                token = uuid4().hex
+                staff.remove_unit_for_retirement(current, pilot.parent, (), token)
+                staff.finish_unit_retirement(member.id, token)
+                with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                if legacy:
+                    saved = legacy_path.read_bytes()
+                    wrong = add_unit.read_opening(legacy_path)
+                    wrong["prompt_confirmed_at"] = wrong["launched_at"]
+                    _ = legacy_path.write_text(json.dumps(wrong))
+                    refused = pilot_cli(self, pilot.name, "--account", "codex2")
+                    self.assertIn("cannot verify the production", refused.stderr)
+                    self.assertEqual(add_unit.read_opening(legacy_path), wrong)
+                    _ = legacy_path.write_bytes(saved)
+                self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
+            self.assertFalse(legacy_path.exists())
+            return
+        assert retried is not None
         self.assertEqual(retried.returncode, 0, retried.stderr)
         start.assert_called_once()
         self.assertEqual(start.call_args.args[4][-2:], ["resume", identity])
@@ -689,7 +1175,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
     def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str, native_suffix: str = "",
                                 unit_type: staff.UnitType | None = None) -> None:
-        options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
+        options = ("docs/plans/given.md",) if case == "plan" else ()
         if unit_type is not None:
             options = (*options, "--unit-type", unit_type)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
@@ -1046,7 +1532,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key.removesuffix(".model"), models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
@@ -1067,7 +1553,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 with self.subTest(reply=reply):
                     peer.reset_mock(return_value=True)
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key.removesuffix(".model") in roles, reply != (0, "absent"))
@@ -1090,7 +1576,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     peer.reset_mock()
                     clear.reset_mock()
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key])
                     expected: frozenset[str] = frozenset((key,)) if reply == (0, "absent") else frozenset()
                     clear.assert_called_once_with(expected)
@@ -1144,7 +1630,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(remote, "other_machine", return_value="mac"),
                   patch.object(remote, "run_remote", side_effect=OSError("fixture check failed")) as peer,
                   redirect_stderr(stderr)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
                 self.assertEqual(peer.call_count, calls)
                 self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], PILOT_PROFILE)
@@ -1163,14 +1649,43 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], updated)
+
+    def test_prune_preserves_an_older_pilot_before_retry_after_a_document_move(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            intent = add_unit.unit_intent_path(production, pilot.name)
+            with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertIn("pilot start deferred", result.stderr)
+            locator = staff.record_path().with_name("pilot-launch-intents") / pilot.parent.id / intent.name
+            locator.unlink()
+            before = pilot.registry.read_bytes()
+            write_legacy_receipt(pilot.parent.id)
+            destination = staff.LiveDoc(remote.local_machine(), production.doc.with_name("moved-production.md"))
+            production_admission.prepare_document_rebind(pilot.parent, destination)
+            _ = production.doc.rename(destination.path)
+            # Prune can run before Staff records the new document path.
+            key = f"unit.{pilot.name}.model"
+            record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
+            with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}),
+                  patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(staff, "local_snapshot", return_value=record),
+                  patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(pilot.registry.read_bytes(), before)
+            peer.assert_not_called()
+            moved = production_admission.complete_document_rebind(pilot.parent, destination)
+            self.assertEqual(locator.read_text().strip(), str(intent))
+            self.assertEqual(add_unit.unit_intent_path(read_production(moved), pilot.name), intent)
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)
         identity, pane, pid = fixture_runtime_id(pilot.name), "w1:p1", 199100
         worktree = self.unit_tree(pilot.name)
-        options = ("--standby", "--account", "codex2")
+        options = ("--account", "codex2")
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
             authority = role_map.read_authoritative_role_map()
@@ -1219,7 +1734,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         before_prune = pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
         with self.subTest(operation="prune after the production document moves"):
             moved = replace(pilot.parent, doc=staff.LiveDoc("mac", self.root / "moved-production.md"))
@@ -1227,7 +1742,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                   patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before_prune)
             peer.assert_not_called()
         with self.subTest(operation="prune without retirement evidence or a launch intent"):
@@ -1236,7 +1751,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             try:
                 with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                       patch.object(remote, "run_remote", return_value=(0, "absent"))):
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(pilot.registry.read_bytes(), before_prune)
             finally:
                 _ = intent.write_bytes(saved_intent)
@@ -1492,7 +2007,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
+        arguments = ("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
                      "--autocompact", "200k")
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
@@ -1514,7 +2029,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_closed_pending_session_does_not_block_a_different_marked_session(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
@@ -1522,7 +2037,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
         self.assertFalse(any(fixture_claude_pane_launch(row) or row[2:4] == ["agent", "prompt"]
@@ -1531,13 +2046,13 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_other_live_pending_session_is_refused_and_keeps_its_record(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5678))):
-            refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+            refused = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(refused.returncode, 2, refused.stderr)
         self.assertIn("pending opening does not name the session that carries the unit's session label", refused.stderr)
         self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
@@ -1545,7 +2060,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_unsubmitted_opening_on_rerun_is_a_refusal_then_can_finish(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         arguments = self.agent_arguments()
@@ -1557,11 +2072,11 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked)):
             with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("pane busy")):
-                refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+                refused = self.cli("alpha", "docs/plans/given.md")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn("add_unit: alpha: opening prompt not submitted: pane busy", refused.stderr)
             self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
 
@@ -1576,10 +2091,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                 write(path, text)
 
         with patch.object(add_unit, "write_text_atomic", side_effect=interrupted_stub):
-            stopped = self.cli("alpha", "--brief", "Keep every source word.")
+            stopped = self.cli("alpha", "Keep every source word.")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         # Locate by its content after the rerun, without relying on the stub naming rule.
-        finished = self.successful("alpha", "--brief", "Keep every source word.")
+        finished = self.successful("alpha", "Keep every source word.")
         self.assertIn("alpha started:", finished.stdout)
         stubs = [path for path in self.plan.parent.glob("*.md") if "Keep every source word." in path.read_text()]
         self.assertEqual(len(stubs), 1)
@@ -1589,7 +2104,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_started_session_without_opening_gets_its_prompt_on_rerun_without_second_start(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         arguments = self.agent_arguments()
@@ -1610,7 +2125,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(herdr.Herdr, "submit_opening_prompt",
                            submit_prompt)):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0].text, "/unit:direct docs/plans/given.md")

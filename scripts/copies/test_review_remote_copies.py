@@ -16,6 +16,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,21 +33,125 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
-from scripts.lib import build_folders, conf, file_lock, scratch
+from scripts.lib import build_folders, conf, copy_record, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.fork_command_test_support import shell_request
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
-from scripts.mac_test import eligibility, offload
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture, write_private_build_roots
+from scripts.mac_test import eligibility, offload, offload_folder_record
 from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
 from scripts.build_targets import target_config
 from scripts.production.cli_fixture import ImmutableGitSeed
+
+
+RECEIVER_CLOCK = """
+import os, runpy, socket, sys, time
+from pathlib import Path
+socket.gethostname = lambda: 'mirror-host'
+from scripts.mac_test import floor_claims
+
+case = Path(os.environ["REMOVAL_CASE"]).name
+advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
+clock = time.monotonic
+read = floor_claims.claim_reader_reply
+
+def timed_read(command, deadline):
+    # Advance only the receiver clock. The caller and all children keep real time.
+    remote = command[0] == "ssh"
+    if case in ("partial", "exit") and not remote:
+        time.monotonic = lambda: clock() + advance
+    result = read(command, deadline)
+    if case == "combined" and not remote:
+        time.monotonic = lambda: clock() + advance
+    if remote and case in ("record", "receipt"):
+        time.monotonic = lambda: clock() + advance
+    return result
+
+floor_claims.claim_reader_reply = timed_read
+"""
+
+
+# Use the private checkout so the receiver starts the fixture readers and sees no sender patches.
+RECEIVER_SERVER = """
+import os, socket, sys
+from pathlib import Path
+socket.gethostname = lambda: "mirror-host"
+del os.environ["STAFF_FILE"]
+# Let the real claim and receipt readers reuse bytecode in this private checkout.
+no_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = False
+from scripts.lib.fork_command_test_support import serve_commands
+from scripts.lib.fork_test_support import forked_main
+from scripts.copies import copies
+from scripts.mac_test import floor_claims, mac_test
+from scripts.production import staff
+from scripts.build_queue import admission_records
+from scripts.lib import build_folders, scratch
+from scripts.agents import worker_lifecycle
+from scripts.lint import tmp_sweep
+sys.dont_write_bytecode = no_bytecode
+checkout = Path.cwd()
+
+def receive():
+    (Path(os.environ["REMOVAL_CASE"]) / "receiver.pid").write_text(str(os.getpid()))
+    os.environ["REMOVAL_RECEIVER"] = "1"
+    del os.environ["STAFF_FILE"]
+    os.chdir(checkout)
+    exec(clock, {})
+    return copies.main()
+
+def run(argv, folder, environment, timeout):
+    return forked_main(receive, argv, environment, folder, timeout=timeout)
+
+clock = sys.argv[2]
+with socket.socket(fileno=int(sys.argv[1])) as server:
+    serve_commands(server, run)
+"""
+
+
+@contextmanager
+def fork_removal_receivers(launcher: Path) -> Generator[None]:
+    """Keep the fixture SSH shell and the real reader processes for each receiver."""
+    checkout = launcher.resolve().parents[2]
+    server, client = socket.socketpair()
+    with server, client:
+        fd = client.fileno()
+        reader = launcher.with_name("py-reader")
+        _ = launcher.rename(reader)
+        _ = launcher.write_text(f"""#!/bin/bash
+set -eu
+[[ "$1" == */copies.py && "$2" == mirror-remove ]] || exec {shlex.quote(str(reader))} "$@"
+{shell_request(fd)}""")
+        launcher.chmod(0o755)
+        run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
+
+        def pass_socket(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+            if argv[0] == "ssh" and " mirror-remove " in argv[-1]:
+                options["pass_fds"] = (fd,)
+            return run(argv, **options)
+
+        with subprocess.Popen([sys.executable, "-S", "-c", RECEIVER_SERVER, str(server.fileno()), RECEIVER_CLOCK],
+                              cwd=checkout, pass_fds=(server.fileno(),)) as process:
+            server.close()
+            try:
+                with mock.patch.object(subprocess, "run", pass_socket):
+                    yield
+            finally:
+                client.close()
+                try:
+                    _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+                if process.returncode:
+                    raise RuntimeError(f"Receiver server exited with status {process.returncode}")
 
 
 def removal_command(request: str) -> tuple[dict[str, str], list[str]]:
@@ -123,6 +228,8 @@ class RemoteEntryTests(unittest.TestCase):
         self.source = self.root / "checkout"
         _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\nsweep_floor_roots=/tmp ~/rust ~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
 
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> remote_copy_records.RemoteMirror:
         return remote_copy_records.RemoteMirror(owner, copies.SelectedRepository("repository"), "host",
@@ -317,6 +424,31 @@ class RemoteEntryTests(unittest.TestCase):
         self.assertFalse((actual / "repository").exists(), diagnostic)
         self.assertTrue(link.is_symlink())
 
+    def test_mirror_removal_accepts_the_configured_scratch_link_even_after_removal(self) -> None:
+        scratch_root = copy_record.root()
+        tree = scratch_root / "gate-mac-gate-X"
+        mirror = self.mirror_record(path=tree)
+        self.assertEqual(publish_mirror(mirror), 0)
+        real = scratch_root.rename(self.root / "real-scratch")
+        scratch_root.symlink_to(real, target_is_directory=True)
+        payload = tree / "payload"
+        _ = payload.write_text("mirror")
+        args = mirror_arguments(mirror, "mirror-remove")
+        for present in (True, False):
+            with self.subTest(present=present):
+                before = set(real.iterdir())
+                args.check = True
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertEqual(set(real.iterdir()), before)
+                if present:
+                    self.assertEqual(payload.read_text(), "mirror")
+                args.check = False
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertFalse(tree.exists())
+                if not present:
+                    self.assertEqual(set(real.iterdir()), before)
+                self.assertTrue(scratch_root.is_symlink())
+
     def test_mirror_receive_and_remove_refuse_an_alias_outside_the_build_root(self) -> None:
         build = build_folders.build_root()
         build.mkdir(parents=True, exist_ok=True)
@@ -425,8 +557,8 @@ class RemoteEntryTests(unittest.TestCase):
             return run(command, descriptors, environment)
 
         with mock.patch.object(copies, "run_mirror_receiver", replace_before_launch):
-            self.assertEqual(copies.mirror_run(args), 0)
-        self.assertTrue((held / "repository/payload").is_file())
+            self.assertEqual(copies.mirror_run(args), 1)
+        self.assertFalse((held / "repository/payload").exists())
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_standing_checkout_offload_records_and_removes_the_gate_owner(self) -> None:
@@ -468,14 +600,37 @@ class RemoteEntryTests(unittest.TestCase):
         self.assertEqual(copies.owned_remote_mirrors("alpha"), [mirror])
 
     def test_local_session_clone_check_and_removal_use_no_ssh(self) -> None:
-        session_root = self.root / "session"
-        session_root.mkdir()
+        build = self.root / "protected/build"
+        build.mkdir(parents=True)
+        settings = conf.path("build_folders")
+        write_private_build_roots(settings, build)
+        self.addCleanup(build.parent.chmod, build.parent.stat().st_mode)
+        build.parent.chmod(0o555)
+        (self.root / "session").mkdir()
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "11111111-1111-4111-8111-111111111111"}):
             tree = copies.clone(self.source, "gate:local-removal", "clone", owner="alpha",
                                 repository="repository", session="clone-session", register_mirror=True)
-        self.assertEqual(tree.parent.parent, session_root)
+        self.assertEqual(tree.parent, copy_record.build_root() / "origin/alpha")
         mirror, = copies.owned_remote_mirrors("alpha")
         self.assertEqual(mirror.host, "localhost")
+        root_link = self.root / "linked-build"
+        root_link.symlink_to(build, target_is_directory=True)
+        parent_link = self.root / "linked-parent"
+        parent_link.symlink_to(build.parent, target_is_directory=True)
+        outer = floor_claims.mirror_parent_lock_path(tree)
+        self.assertEqual(outer.parent, build / "origin")
+        # Hold only the outer lock so the sibling lock cannot cause the refusal.
+        with outer.open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for root in (build, root_link, parent_link / build.name):
+                with self.subTest(root=root):
+                    write_private_build_roots(settings, root)
+                    alias = root / "origin/alpha" / tree.name
+                    self.assertEqual(floor_claims.mirror_parent_lock_path(alias), outer)
+                    args = mirror_arguments(replace(mirror, path=str(alias)), "mirror-remove")
+                    with self.assertRaises(copies.MirrorClaimRefused):
+                        _ = copies.mirror_remove(args)
+        write_private_build_roots(settings, build)
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         read_claims = floor_claims.claim_reader_reply
         checked: list[bool] = []
@@ -910,38 +1065,27 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                 return pid
         self.fail(f"The fixture did not report {label}")
 
-    def test_slot_shell_child_keeps_the_lease_after_both_parents_end(self) -> None:
+    def test_shell_child_keeps_the_lease_after_its_parents_end(self) -> None:
+        self.mirror = self.root / ".local/state/build-target/mirror/repository"
         mirror = self.mirror_record()
         self.assertEqual(publish_mirror(mirror), 0)
-        tool_home = self.root / "slot-tools"
+        tool_home = self.root / "tools"
         lint = tool_home / ".claude/scripts/lint/lint"
         lint.parent.mkdir(parents=True)
         _ = lint.write_text("#!/bin/bash\n(cd /; exec sleep 600) &\nprintf 'SHELL %s\\n' \"$$\"\nprintf 'CHILD %s\\n' \"$!\"\nwait\n")
         lint.chmod(0o755)
-        program = '''
-import os
-import subprocess
-import sys
-from scripts.mac_test import linux_runner
-print('RUNNER', os.getpid(), flush=True)
-subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.execution_descriptors())
-'''
         command = [sys.executable, str(Path(copies.__file__)), "mirror-use", "--path", mirror.path,
                    "--owner", mirror.owner, "--repository", mirror.repository.name,
-                   "--session", mirror.session, "--", sys.executable, "-c", program, str(lint)]
+                   "--session", mirror.session, "--", "bash", str(lint)]
         owner = self.enterContext(launch_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         with ExitStack() as descriptors:
             try:
                 if owner.stdout is None:
                     self.fail("The owner has no output stream")
                 output = cast(TextIO, owner.stdout)
-                runner = self.reported_pid(output, "RUNNER")
                 shell = self.reported_pid(output, "SHELL")
                 child = self.reported_pid(output, "CHILD")
-                self.assertGreater(runner, 0)
                 self.assertGreater(child, 0)
-                runner_end = open_descendant_pidfd(runner)
-                _ = descriptors.callback(os.close, runner_end)
                 shell_end = open_descendant_pidfd(shell)
                 _ = descriptors.callback(os.close, shell_end)
                 child_end = open_descendant_pidfd(child)
@@ -952,11 +1096,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
                     except subprocess.TimeoutExpired:
                         self.fail(f"owner {owner.pid} did not exit after SIGTERM")
-                    for pid, descriptor in ((runner, runner_end), (shell, shell_end)):
-                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                        self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0],
-                                        f"process {pid} did not exit after SIGKILL")
-                    with self.assertRaisesRegex(copies.CopyError, "holder-session"):
+                    signal.pidfd_send_signal(shell_end, signal.SIGKILL)
+                    self.assertTrue(select.select([shell_end], [], [], TEST_HANG_GUARD_SECS)[0],
+                                    f"process {shell} did not exit after SIGKILL")
+                    with self.assertRaises(build_folders.PublicationNameHeld):
                         _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
                     self.assertTrue((self.mirror / ".copy-record.json").exists())
                 finally:
@@ -1059,7 +1202,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         repository: eligibility.KnownRepository) -> remote_copy_records.RemoteMirror:
             self.assertEqual(repository.name, "repository")
             self.assertEqual(selected.target, "mac")
-            return replace(self.mirror_record(selected.owner, self.mirror.parent / f"slot-{selected.slot}"),
+            return replace(self.mirror_record(selected.owner, self.mirror.parent / "slot-1"),
                            session=selected.holder_session)
 
         with (
@@ -1073,7 +1216,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
             mock.patch.object(offload, "copy_tree_with_key", return_value=offload.CopiedTree(offload.KnownTreeKey("tree"))),
             mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(free_gib, "host")),
-            mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()),
+            mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()),
             mock.patch.object(offload, "remote_test_command", return_value="true"),
             mock.patch.object(offload, "release_claim", side_effect=release),
             mock.patch.object(controller, "stream_mac_run", side_effect=stream),
@@ -1175,7 +1318,6 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             adoption.assert_called_once()
             self.assertEqual(claim_state.read_claims(paths), ())
         self.assertIsInstance(result, offload.PassedOnMac)
-        self.assertEqual(controller.attempt_evidence.slot, 1)
         self.assertEqual(copies.owned_remote_mirrors("unused-owner"), [unused])
         self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
         self.assertEqual(json.loads((Path(unused.path) / ".copy-record.json").read_text())["owner"], unused.owner)
@@ -1298,7 +1440,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         launcher = self.root / ".claude/scripts/lib/py"
         original = launcher.with_name("py-original")
         _ = launcher.rename(original)
-        _ = launcher.write_text(f"#!{sys.executable} -S\n" + '''import os
+        _ = launcher.write_text(f"#!{sys.executable} -S\n" + f"RECEIVER_CLOCK = {RECEIVER_CLOCK!r}\n" + """import os
 from pathlib import Path
 import sys
 import time
@@ -1319,15 +1461,14 @@ if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
     os.environ["REMOVAL_RECEIVER"] = "1"
     del os.environ["STAFF_FILE"]
     os.chdir(Path(__file__).resolve().parents[2])
-    command = ("import runpy, socket, sys; socket.gethostname = lambda: 'mirror-host'; "
-               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    command = RECEIVER_CLOCK + 'sys.argv = sys.argv[1:]\\nrunpy.run_path(sys.argv[0], run_name="__main__")'
     os.execv(sys.executable, [sys.executable, "-S", "-c", command, *arguments])
 if os.environ.get("REMOVAL_RECEIVER"):
     if program == "floor_claims.py" or (program == "-c" and "def read_claims(" in arguments[1]):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
-        if case.name == "combined":
-            time.sleep(6 if reader == "local" else 9)
+        if case.name == "combined" and reader == "remote":
+            time.sleep(9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1343,25 +1484,26 @@ if os.environ.get("REMOVAL_RECEIVER"):
         os.environ["STAFF_FILE"] = os.environ["REMOVAL_STAFF_FILE"]
 original = str(Path(__file__).with_name("py-original"))
 os.execv(original, [original, *arguments])
-''')
+""")
         launcher.chmod(0o755)
         owner = staff.native_id("11111111-1111-4111-8111-111111111111")
         parent = staff.native_id("22222222-2222-4222-8222-222222222222")
         receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
-        # Allow eight times the measured work before the block or the end of a successful removal.
-        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
-        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
-        # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
-        for name, receiver_seconds, started, refusal in (
-            ("combined", 14, "remote", "claim evidence unavailable"),
-            ("partial", 6, "local", "claim evidence unavailable"),
-            ("exit", 6, "local", "claim evidence unavailable"),
-            ("record", 11, "remote", "timed out acquiring lock"),
-            ("receipt", 17, "receipt", "staff remote deadline expired"),
-            ("fits", 15, "receipt", ""),
+        # The combined case charges six seconds to the local read and nine to the remote read.
+        # Each read fits alone. Together they exceed the shared 14 s deadline.
+        for name, receiver_seconds, advance, started, refusal in (
+            ("combined", 14, 6, "remote", "claim evidence unavailable"),
+            ("partial", 6, 4, "local", "claim evidence unavailable"),
+            ("exit", 6, 4, "local", "claim evidence unavailable"),
+            ("record", 11, 7, "remote", "timed out acquiring lock"),
+            ("receipt", 17, 12, "receipt", "staff remote deadline expired"),
+            ("fits", 15, 0, "receipt", ""),
         ):
+            if name == "partial":
+                # The combined case starts a new interpreter through the real fixture SSH.
+                self.enterContext(fork_removal_receivers(launcher))
             with self.subTest(wait=name):
                 _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
                 allowance = remote_copy_records.load_config().git_timeout_seconds
@@ -1379,6 +1521,7 @@ os.execv(original, [original, *arguments])
                 lock_path = floor_claims.record_lock_path(tree)
                 hold = file_lock.exclusive(lock_path) if name == "record" else nullcontext()
                 with (mock.patch.dict(os.environ, {"REMOVAL_CASE": str(case),
+                                                  "REMOVAL_ADVANCE_SECONDS": str(advance),
                                                   "REMOVAL_STAFF_FILE": str(staff_file)}), hold):
                     before = time.monotonic()
                     error = None
@@ -1387,7 +1530,7 @@ os.execv(original, [original, *arguments])
                             copies.remove_remote_mirror(mirror, retirement=request)
                     except copies.CopyError as caught:
                         error = caught
-                    elapsed = time.monotonic() - before
+                    elapsed = time.monotonic() - before + advance
                 children = ", ".join(sorted(path.stem for path in case.glob("*.pid")))
                 diagnostic = f"{elapsed:.3f}s of {allowance}s; receiver result: {error}; children: {children}"
                 self.assertLess(elapsed, allowance, diagnostic)

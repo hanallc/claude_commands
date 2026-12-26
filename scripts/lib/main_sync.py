@@ -9,8 +9,9 @@ with an incoming path.
 
 Each run appends a JSON line to SYNC_LOG. Each blocked run with --notify calls
 send.py with a key for the host and state. send.py limits delivery to one message
-per main_sync_repeat_minutes window from send.conf. A successful run changes no
-notification state. Fetch failures advise github-warmup only when
+per main_sync_repeat_minutes window from send.conf. A successful run keeps the sync notice state.
+On the Mac, each run also checks GitHub sign-in when the agent is warm.
+After a fetch failure, the job recommends github-warmup only if
 github-warm-status fails, times out, or is missing.
 
 Exit 0 means the checkout is at origin/main. Exit 1 means the run is blocked.
@@ -71,6 +72,7 @@ ABSENT_FILE = GitFileState("000000", "")
 class Outcome:
     state: str
     detail: str
+    notices: tuple[str, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -159,6 +161,13 @@ def _finish_interrupted_update(checkout: Path, move: waiting_rows.CheckoutMove,
     remove: list[str] = []
     for name in sorted(tracked | (untracked & added)):
         try:
+            # The move compares cleaned settings and merges both the index and the live file.
+            # A raw restore here would discard local keys before that comparison.
+            if (name in waiting_rows.SETTINGS_PATHS and name in head_files and name in target_files
+                    and head_files[name].mode == target_files[name].mode == "100644"
+                    and (checkout / name).is_file() and not (checkout / name).is_symlink()
+                    and not (checkout / name).parent.is_symlink()):
+                continue
             if name in tracked and index_files.get(name, ABSENT_FILE) not in (
                     head_files.get(name, ABSENT_FILE), target_files.get(name, ABSENT_FILE)):
                 blocking_details.append(name)
@@ -260,9 +269,9 @@ def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_r
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    main_publish.apply_live_move(checkout, move, pending)
+    notices = main_publish.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
-    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
+    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}", notices)
 
 
 def state_dir() -> Path:
@@ -274,8 +283,9 @@ def record(outcome: Outcome, checkout: Path, now: float) -> None:
     folder = state_dir()
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / SYNC_LOG).open("a", encoding="utf-8") as log:
-        _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
-                                  "detail": outcome.detail}) + "\n")
+        for notice in (*outcome.notices, outcome.detail):
+            _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
+                                      "detail": notice}) + "\n")
 
 
 # The main sync failed row on the Alerts page (scripts/alerts/registry.py).
@@ -294,6 +304,21 @@ def notify(name: str, outcome: Outcome) -> None:
                        check=False, capture_output=True)
 
 
+def check_github_sign_in() -> None:
+    """The Mac has no CI poll. Use its request and alert rules after the sync."""
+    if sys.platform != "darwin":
+        return
+    try:
+        # The checkout can contain an old or broken module, even after a successful sync.
+        from scripts.buildlog.ci import gh_get, warm
+
+        if warm():
+            _ = gh_get("rate_limit", {})
+    except (Exception, SystemExit):
+        # The optional check must preserve the sync result.
+        return
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="main_sync.py", description="Fast-forward a main checkout to origin/main.")
     _ = parser.add_argument("--checkout", default="~/.claude")
@@ -306,6 +331,7 @@ def main(argv: list[str]) -> int:
     record(outcome, checkout, time.time())
     if outcome.blocked and notify_name:
         notify(notify_name, outcome)
+    check_github_sign_in()
     return 1 if outcome.blocked else 0
 
 

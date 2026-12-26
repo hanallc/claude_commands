@@ -41,12 +41,12 @@ class CommandStubTests(unittest.TestCase):
                 self.assertIn(f"**Usage:** `/unit:{unit_type}", selected.read_text())
 
         direct = command.read_text()
-        for removed in ("**Standing:**", "StandingPlanRefill", "standing_plan_refill.md", "Standing plans"):
+        for removed in ("**Standing:**", "StandingPlanRefill", "standing_plan_refill.md", "Standing plans",
+                        "<HeldAstraRoles/>", "held_astra_roles.md"):
             with self.subTest(removed=removed):
                 self.assertNotIn(removed, direct)
         self.assertIn("<StyleReview/>", direct)
         self.assertIn("commands/unit/style_review.md", direct)
-        self.assertIn("<HeldAstraRoles/>", direct)
         ticket = (REPO / "commands/unit/style.md").read_text().split("<StyleTicketExecution>\n", 1)[1].split("</StyleTicketExecution>", 1)[0]
         for before, after in (
             ("<DualReview/>", "<Synthesize/>"),

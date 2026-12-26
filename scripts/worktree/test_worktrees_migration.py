@@ -27,7 +27,8 @@ from scripts.buildlog.store import host_name
 from scripts.agents import remote
 from scripts.build_queue import mac_run
 from scripts.herdr import pane_reader, herdr, pane_launch
-from scripts.lib import build_folders, conf, git_exclude, git_files, scratch
+from scripts.lib import build_folders, conf, git_exclude, git_files, peer_reach, scratch
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.message import sessions
 from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import require_prefix_before_legacy, write_config_fixture
@@ -540,6 +541,37 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"main output {other} -> {self.root}/build/other/main", result.stdout)
         self.assertEqual((other / "target").readlink(), self.root / "build/other/main")
 
+    def test_a_saved_branch_read_that_fails_on_the_mac_raises_its_reason(self) -> None:
+        """An unread branch must never look like a worktree with no branch."""
+        for reply, reason in ((answer(0, '["one"]\n'), ""), (answer(1, '["one"]\n', "cannot read\n"), "cannot read"),
+                              (subprocess.CompletedProcess(["ssh"], 0, '["one"]\n', ""), peer_reach.NO_EXIT_CODE)):
+            with (self.subTest(reason=reason), hidden_exit_codes(), patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(subprocess, "run", return_value=reply) as run):
+                if reason:
+                    with self.assertRaisesRegex(OSError, reason):
+                        _ = worktrees.remote_saved_branches("mac", [Path("/fixture/one")])
+                else:
+                    self.assertEqual(worktrees.remote_saved_branches("mac", [Path("/fixture/one")]), ["one"])
+                self.assertEqual(cast(str, run.call_args.kwargs["input"]), '["/fixture/one"]')
+
+    def test_a_mac_migration_gives_the_exit_code_of_the_mac_and_prints_its_lines(self) -> None:
+        """SSH ends with 0 for each command, as on the Mac."""
+        binaries = self.root / "mac-bin"
+        binaries.mkdir()
+        ssh = binaries / "ssh"
+        for ending, work, expected, printed, reason in (
+                ('sh -c "$work"', "echo one; echo; echo two; exit 3", 3, "one\n\ntwo\n", ""),
+                ('sh -c "$work"', "printf last", 0, "last", ""),
+                ("echo one", "exit 0", 1, "one\n", "migrate on ")):
+            with (self.subTest(ending=ending, work=work), redirect_stdout(StringIO()) as output,
+                  redirect_stderr(StringIO()) as errors,
+                  patch.dict(os.environ, {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"})):
+                _ = ssh.write_text(f'#!/bin/sh\nfor work; do :; done\n{ending}\nexit 0\n', encoding="utf-8")
+                ssh.chmod(0o755)
+                self.assertEqual(worktrees._run_on_mac(work), expected)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(output.getvalue().rstrip("\n"), printed.rstrip("\n"))
+                self.assertTrue(errors.getvalue().startswith(reason), errors.getvalue())
+
     def test_run_ssh_waits_for_ssh_to_end_on_sigterm(self) -> None:
         marker = self.root / "ended"
         # The fake ssh sends SIGTERM to the caller, sleeps briefly, and then records whether it leads its own session.
@@ -716,6 +748,22 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
 
+    def test_migration_takes_the_home_branch_from_the_staff_row(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        home = self.add_linked_tree(main, self.trees / "origin/cables/physical", "cables")
+        probe = self.add_linked_tree(main, self.trees / "origin/cables/probe", "cables-probe")
+        # No staff row names this folder as a home, so its bare unit branch is off the rule.
+        stray = self.add_linked_tree(main, self.trees / "origin/drums/stray", "drums")
+        self.migration_unit("cables", staff.PresentWorktree(remote.local_machine(), home))
+        dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        for folder in (home, probe):
+            self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        self.assertIn(f"keep {stray}: unit unknown", dry.stdout)
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=True), "cables")
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=False), "cables-physical")
+
     def test_migration_uses_producer_model_paths_and_checks_the_branch_suffix(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
@@ -732,8 +780,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        # The folder name "worktree" does not mark a home; only a staff row does.
+        self.assertIn(f"keep {home}: unit unknown", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
         self.assertIn(f"keep {unknown}: unit unknown", dry.stdout)
@@ -1424,7 +1474,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         for mark in marks:
             mark.touch()
         scan = worktrees._migration_processes  # pyright: ignore[reportPrivateUsage]
-        git = worktree_records.git
+        rename = build_folders.rename_checked
         events: list[str] = []
 
         def assert_held(event: str) -> None:
@@ -1439,14 +1489,13 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 assert_held("scan")
             return scan(paths, ignored_fds=ignored_fds)
 
-        def git_under_lock(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            if arguments[:2] == ("worktree", "move"):
-                assert_held("rename")
-            return git(repo, *arguments, check=check)
+        def rename_under_lock(source: Path, target: Path, expected: tuple[int, int]) -> None:
+            assert_held("rename")
+            rename(source, target, expected)
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(worktrees, "_migration_processes", scan_under_lock),
-              patch.object(worktrees, "git", git_under_lock), redirect_stdout(StringIO())):
+              patch.object(build_folders, "rename_checked", rename_under_lock), redirect_stdout(StringIO())):
             self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 0)
         self.assertEqual(events, ["scan", "rename"])
         for mark in marks:
@@ -1794,10 +1843,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.layout_fixture()
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
         foreign_store = git_files.at(self.repository).common_dir
-        cases = product(("valid", "foreign", "missing"), (False, True), ("move.old", "source_key"))
-        for state, history_first, source_field in cases:
-            with (self.subTest(state=state, history_first=history_first, source_field=source_field),
-                  tempfile.TemporaryDirectory(dir=self.root) as folder):
+        for state in ("valid", "foreign", "missing"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory(dir=self.root) as folder:
                 root = Path(folder)
                 build = root / "build"
                 _ = write_config_fixture(config, f"roots.workspace={root}/trees\nroots.build={build}\n"
@@ -1813,13 +1860,15 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     current = worktrees.read_move(worktrees.move_file(old))
                 self.assertEqual(current.stage, worktrees.MoveStage.FINISHED)
                 other_source = root / "earlier-source"
-                move_old, record_source = (member, other_source) if source_field == "move.old" else (other_source, member)
                 earlier_identity = worktrees.FolderIdentity.read(clone)
-                history = replace(current, source=earlier_identity, destination=earlier_identity,
-                                  move=replace(current.move, old=move_old, new=member.with_name("historical")),
-                                  record_source=record_source)
-                self.assertNotEqual(current.destination, history.destination)
-                journals = (history, current) if history_first else (current, history)
+
+                def journal_view(history_first: bool, source_field: str) -> worktrees.MigrationJournalView:
+                    move_old, record_source = (member, other_source) if source_field == "move.old" else (other_source, member)
+                    history = replace(current, source=earlier_identity, destination=earlier_identity,
+                                      move=replace(current.move, old=move_old, new=member.with_name("historical")),
+                                      record_source=record_source)
+                    self.assertNotEqual(current.destination, history.destination)
+                    return worktrees.MigrationJournalView((history, current) if history_first else (current, history), {})
 
                 checkout = git_files.at(member)
                 registration = checkout.git_dir / "gitdir"
@@ -1832,10 +1881,24 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 clone_new = member.with_name("clone")
                 list_file = root / "list"
                 _ = list_file.write_text(f"{clone} fixture-unit clone\n{member} fixture-unit moved-member\n")
+                plan = worktrees.plan_worktree_migration
+
+                def compare_plans(selection: worktrees.MigrationSelection, snapshot: staff.StaffSnapshot,
+                                  folders: worktrees.MigrationFolders, journals: worktrees.MigrationJournalView,
+                                  locations: worktrees.MigrationLocations) -> worktrees.WorktreeMigration:
+                    expected = plan(selection, snapshot, folders, journals, locations)
+                    for history_first, source_field in product((False, True), ("move.old", "source_key")):
+                        if not history_first and source_field == "move.old":
+                            continue
+                        with self.subTest(history_first=history_first, source_field=source_field):
+                            view = journal_view(history_first, source_field)
+                            self.assertEqual(plan(selection, snapshot, folders, view, locations), expected)
+                    return expected
+
                 with (patch.dict(os.environ, environment, clear=True),
-                      patch.object(worktrees, "_migration_journals",
-                                   return_value=worktrees.MigrationJournalView(journals, {}))):
-                    with redirect_stdout(dry := StringIO()):
+                      patch.object(worktrees, "_migration_journals", return_value=journal_view(False, "move.old"))):
+                    with (redirect_stdout(dry := StringIO()),
+                          patch.object(worktrees, "plan_worktree_migration", compare_plans)):
                         self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=True), 0)
                     self.assertFalse(clone_new.exists())
                     self.assertEqual(registration.read_bytes(), registration_before)

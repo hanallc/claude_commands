@@ -1,8 +1,10 @@
 """Find transcript folders and open plain and compressed transcripts."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISDIR
 import json
@@ -10,9 +12,10 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import tempfile
 import time
-from typing import BinaryIO, TypedDict, cast
+from typing import IO, BinaryIO, TypedDict, cast
 
 
 class ContentBlock(TypedDict, total=False):
@@ -106,17 +109,23 @@ def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = N
     return sorted(directories), first_error
 
 
-def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
+def codex_transcript_homes(extra_homes: Iterable[Path] = (), *, check_deadline: Callable[[], None] | None = None) -> list[Path]:
     """List transcript homes with the configured home first, without login filtering."""
     root = Path.home()
-    numbered = sorted((home for home in root.glob(".codex*")
-                       if re.fullmatch(r"\.codex[0-9]+", home.name) and home.is_dir()),
-                      key=lambda home: int(home.name.removeprefix(".codex")))
+    numbered: list[Path] = []
+    for home in root.glob(".codex*"):
+        if check_deadline:
+            check_deadline()
+        if re.fullmatch(r"\.codex[0-9]+", home.name) and home.is_dir():
+            numbered.append(home)
+    numbered.sort(key=lambda home: int(home.name.removeprefix(".codex")))
     homes = [Path(configured).expanduser()] if (configured := os.environ.get("CODEX_HOME")) else []
     homes.extend(home.expanduser() for home in extra_homes)
     homes.extend((root / ".codex", *numbered))
     distinct: dict[Path, Path] = {}
     for home in homes:
+        if check_deadline:
+            check_deadline()
         _ = distinct.setdefault(home.resolve(), home)
     return list(distinct.values())
 
@@ -151,14 +160,62 @@ def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator
         raise OSError(f"Cannot read the projects folder for {config_dir}. {error}") from error
 
 
-def transcript_stems(root: Path) -> list[str]:
-    """Name each plain or compressed transcript under root once, without a path for each file."""
-    stems: dict[str, None] = {}
-    for _, _, names in os.walk(root):
+def _first_rollout_day(thread_id: str) -> str:
+    """Allow the previous UTC day because Codex uses the local date."""
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", thread_id):
+        return ""
+    milliseconds = int(thread_id[:13].replace("-", ""), 16)
+    try:
+        day = datetime.fromtimestamp(milliseconds / 1000, timezone.utc).date()
+    except (ValueError, OverflowError, OSError):
+        return ""
+    return (day - timedelta(days=1)).strftime("%Y/%m/%d")
+
+
+def _rollout_files(root: Path, threads: frozenset[str], check_deadline: Callable[[], None] | None = None) -> Generator[tuple[str, str]]:
+    """Skip date folders that precede all requested threads."""
+    first = min((_first_rollout_day(key) for key in threads), default="")
+    for folder, children, names in os.walk(root):
+        if check_deadline:
+            check_deadline()
+        if first and children:
+            parts = Path(folder).relative_to(root).parts
+            if len(parts) < 3:
+                width = 4 if not parts else 2
+                length = (4, 7, 10)[len(parts)]
+                children[:] = [child for child in children if len(child) != width or not child.isdigit()
+                               or first[:length] <= "/".join((*parts, child))]
         for name in names:
-            if (logical := name.removesuffix(".zst")).endswith(".jsonl"):
-                stems[logical.removesuffix(".jsonl")] = None
-    return list(stems)
+            if check_deadline:
+                check_deadline()
+            logical = name.removesuffix(".zst")
+            if logical.endswith(".jsonl") and (not threads or logical.removesuffix(".jsonl")[-36:] in threads):
+                yield folder, name
+
+
+_ALL_THREADS: frozenset[str] = frozenset()
+
+
+def transcript_stems(root: Path, threads: frozenset[str] = _ALL_THREADS) -> list[str]:
+    """Name each matching plain or compressed transcript once."""
+    return list(dict.fromkeys(name.removesuffix(".zst").removesuffix(".jsonl")
+                              for _, name in _rollout_files(root, threads)))
+
+
+def codex_rollouts(root: Path, thread_id: str, *, check_deadline: Callable[[], None] | None = None) -> Generator[Path]:
+    """Prefer the plain copy of each matching rollout."""
+    if check_deadline:
+        check_deadline()
+    if len(thread_id) != 36 and not check_deadline:
+        yield from transcript_paths(root, f"**/*{thread_id}.jsonl")
+        return
+    threads = frozenset((thread_id,)) if len(thread_id) == 36 else _ALL_THREADS
+    for folder, name in _rollout_files(root, threads, check_deadline):
+        if not threads and not name.removesuffix(".zst").endswith(f"{thread_id}.jsonl"):
+            continue
+        path = Path(folder) / name
+        if path.suffix != ".zst" or not uncompressed_path(path).exists():
+            yield path
 
 
 def distinct_files(paths: Iterable[Path]) -> list[Path]:
@@ -172,6 +229,16 @@ def in_account_projects(source: Path) -> bool:
     account = projects.parent
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     return projects.name == "projects" and account.name.startswith(".claude") and account.parent == home
+
+
+def in_codex_account_sessions(source: Path, thread: str) -> bool:
+    """Whether a resolved path is the rollout of the thread in a Codex account in the password-file home."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if not source.is_relative_to(home):
+        return False
+    folders = source.relative_to(home).parts[:-1]
+    return (len(folders) == 5 and folders[0].startswith(".codex") and folders[1] == "sessions"
+            and bool(thread) and source.name.startswith("rollout-") and source.name.endswith(f"-{thread}.jsonl"))
 
 
 def transcript_source(path: Path) -> Path:
@@ -261,30 +328,80 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         yield stream
 
 
-def compressed_transcript_lines(path: Path) -> Generator[bytes]:
-    """Read compressed transcript lines in order through a pipe."""
+@dataclass(frozen=True)
+class ByteRange:
+    """A part of the plain text of a transcript, from the start of one line to the end of a line."""
+
+    start: int = 0
+    end: int = sys.maxsize
+
+
+WHOLE_FILE = ByteRange()
+
+
+def _lines_before(stream: IO[bytes], offset: int, end: int) -> Iterator[bytes]:
+    """Yield each line that ends at or before the end. The stream is at the offset."""
+    for line in stream:
+        offset += len(line)
+        if offset > end:
+            return
+        yield line
+
+
+def compressed_transcript_lines(path: Path, *, offset: int = 0, end: int = sys.maxsize) -> Generator[bytes]:
+    """Read compressed transcript lines in order through a pipe. An early end stops the decoder."""
     command = ["zstd", "-q", "-d", "-c"]
     with path.open("rb") as source, subprocess.Popen(
         command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as decoder:
         assert decoder.stdout is not None
         with decoder.stdout:
+            if offset:
+                from scripts.lib import operation_deadline
+
+                # Blocks skip the prefix at the speed of the decoder.
+                output: IO[bytes] = decoder.stdout
+                left = offset
+                while left and (block := output.read(min(left, 1 << 20))):
+                    operation_deadline.check()
+                    left -= len(block)
+            if end < sys.maxsize:
+                yield from _lines_before(decoder.stdout, offset, end)
+                return
             yield from decoder.stdout
         if status := decoder.wait():
             raise subprocess.CalledProcessError(status, command)
 
 
-def transcript_lines(path: Path) -> Generator[bytes]:
+def transcript_lines(path: Path, *, offset: int = 0, end: int = sys.maxsize) -> Generator[bytes]:
     """Yield plain or compressed transcript lines without writing a file."""
     source = transcript_source(path)
     if source.suffix == ".zst":
         try:
-            yield from compressed_transcript_lines(source)
+            yield from compressed_transcript_lines(source, offset=offset, end=end)
         except subprocess.CalledProcessError as error:
             raise OSError(f"Cannot decompress transcript {source}: {error}") from error
         return
     with source.open("rb") as stream:
-        yield from stream
+        if offset:
+            _ = stream.seek(offset)
+        yield from stream if end == sys.maxsize else _lines_before(stream, offset, end)
+
+
+def transcript_lines_from_end(path: Path) -> Iterator[bytes]:
+    """Read newest entries first without loading the whole conversation."""
+    with open_transcript(path) as stream:
+        offset = stream.seek(0, os.SEEK_END)
+        pending = b""
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            _ = stream.seek(offset)
+            lines = (stream.read(size) + pending).split(b"\n")
+            pending = lines[0]
+            yield from reversed(lines[1:])
+        if pending:
+            yield pending
 
 
 def compress_transcript(path: Path, output: BinaryIO) -> int:

@@ -1,6 +1,7 @@
 """Shared fixtures for copy order tests."""
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from contextlib import ExitStack, suppress
 from contextvars import Context
 from pathlib import Path
@@ -31,7 +32,9 @@ from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_envi
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_copies, build_folders, conf, copy_record, nix_env
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.fork_test_support import ForkChild, ForkChildren, STARTUP_WARNING_FILTERS
+from scripts.lib.helper_tree_test_support import link_verify_bytecode
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.mac_test import offload
@@ -223,7 +226,7 @@ class StartedStep(TypedDict):
 
 class CopyOrderFixture(unittest.TestCase):
     repository_seed: ClassVar[ImmutableGitSeed]
-    child_bytecode: ClassVar[Path]
+    child_bytecode: ClassVar[dict[str, str]]
     root: Path = Path()
     source: Path = Path()
     copy_root: Path = Path()
@@ -242,19 +245,25 @@ class CopyOrderFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="copy-order-seed-")))
-        cls.child_bytecode = seed / "bytecode"
+        cls.child_bytecode = child_bytecode_environment(seed / "bytecode")
         cls.repository_seed = ImmutableGitSeed.create(seed / "git", "main", "Copy Tests", "copies@example.invalid",
             {"Cargo.toml": "[workspace]\n", "tracked.txt": "committed\n", "gate.py": GATE_COMMAND,
              ".gitignore": "target/\n"})
+
+    def configure_bytecode(self, environment: MutableMapping[str, str]) -> None:
+        for key in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"):
+            _ = environment.pop(key, None)
+        # Children can write: verify.sh runs a new copy of the scripts, and only its first start compiles them.
+        if "PYTHONPYCACHEPREFIX" in self.child_bytecode:
+            environment["PYTHONPYCACHEPREFIX"] = self.child_bytecode["PYTHONPYCACHEPREFIX"]
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="copy-order-"))).resolve()
         environment = {**copies_environment(self.root, repository="origin"), **build_fixture_sessions("")}
         _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, Path(environment["CONF_DIR"]) / "build_admission.conf")
-        # Reuse child imports in a private cache outside the checkout.
-        environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        self.configure_bytecode(os.environ)
         # Clear the run variables of an outer run, so that each launcher asks for its own admission.
         for key in CALLER_RUN_VARIABLES:
             _ = os.environ.pop(key, None)
@@ -366,7 +375,7 @@ class CopyOrderFixture(unittest.TestCase):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def start_shell_cargo(self, runtime: Path) -> Launcher:
+    def start_shell_cargo(self, runtime: Path, *, shell: bool = True) -> Launcher:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         _ = config.write_text(config.read_text().replace("folders.check=report", "folders.check=enforce"))
         self.assertEqual(conf.read("build_folders").text("folders.check"), "enforce")
@@ -384,6 +393,7 @@ class CopyOrderFixture(unittest.TestCase):
 
             assert sys.argv[1:] == ["build", "--manifest-path", str(Path.cwd() / "Cargo.toml")]
             assert Path(sys.argv[-1]).is_file()
+            assert os.environ.get("MOLD_JOBS") == "1", os.environ.get("MOLD_JOBS")
             assert os.environ["CARGO_FOLDER_CHECKED"] == "1"
             target = Path(os.environ["CARGO_TARGET_DIR"])
             assert target == Path.cwd() / "target"
@@ -399,12 +409,16 @@ class CopyOrderFixture(unittest.TestCase):
             "PATH": os.pathsep.join((str(front), str(tools), os.environ["PATH"])),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
             "CARGO_WRAPPER_CGROUP_FILE": str(self.root / "unscoped-cgroup"),
+            "CARGO_MAKEFLAGS": f"--jobserver-auth=fifo:{self.root}/pool",
+            "MOLD_JOBS": "4",
             "BUILDLOG_SCOPE": "0",
             "BUILDLOG_STEP_SCOPE": "",
             "CARGO_FOLDER_CHECKED": "",
             "XDG_RUNTIME_DIR": str(runtime),
         }
         with mock.patch.dict(os.environ, environment):
+            if not shell:
+                return self.start(("cargo", "build", "--manifest-path", "{tree}/Cargo.toml"))
             return self.start(("bash", "-c", 'cargo build --manifest-path "$PWD/Cargo.toml" && ./target/debug/app'),
                               "--publish", "target/debug/app")
 
@@ -462,6 +476,13 @@ class CopyOrderFixture(unittest.TestCase):
             if since_age:
                 self.assertLess(first.since, started_at - since_age / 2)
 
+    def private_verify_source(self) -> VerifyMacOffloadFixture:
+        from scripts.direct.verify_doc_test_support import install_verify_answers
+
+        tools = self.verify_source()
+        install_verify_answers(tools.home)
+        return tools
+
     def verify_source(self) -> VerifyMacOffloadFixture:
         tools = VerifyMacOffloadFixture()
         tools.root = self.root / "verify"
@@ -470,7 +491,9 @@ class CopyOrderFixture(unittest.TestCase):
         _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, tools.root / "build_admission.conf")
         _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, tools.home / ".claude/config/build_admission.conf")
         tools.environment.update(self.build_sessions)
-        tools.environment["PYTHONPYCACHEPREFIX"] = str(self.child_bytecode)
+        self.configure_bytecode(tools.environment)
+        if "PYTHONPYCACHEPREFIX" not in self.child_bytecode:
+            link_verify_bytecode(tools.home)
         real_git = shutil.which("git")
         assert real_git is not None
         shutil.rmtree(tools.root / ".git")

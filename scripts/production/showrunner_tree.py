@@ -86,7 +86,7 @@ def highest_running(runners: list[showrunners.Showrunner], *, record: staff.Staf
     production must hear once, a machine-wide fault, goes to these.
     """
     tree = edges(record=record)
-    running = {runner["name"] for runner in runners if runner["socket"]}
+    running = {runner["name"] for runner in runners if runner["socket"] or runner.get("address")}
 
     def covered(production_name: str) -> bool:
         while production_name in tree:
@@ -95,7 +95,7 @@ def highest_running(runners: list[showrunners.Showrunner], *, record: staff.Staf
                 return True
         return False
 
-    return [runner for runner in runners if runner["socket"] and not covered(runner["name"])]
+    return [runner for runner in runners if runner["name"] in running and not covered(runner["name"])]
 
 
 def tree_lines(runners: list[showrunners.Showrunner], *, record: staff.StaffSnapshot | None = None) -> list[str]:
@@ -119,26 +119,32 @@ class ParentCycle(ValueError):
     """The requested source edge would make a showrunner its own ancestor."""
 
 
-def check_attach(child: str, parent: str, *, record: staff.StaffSnapshot | None = None) -> None:
-    """Check the source-side attach rules before either record changes."""
-    record = staff.snapshot() if record is None else record
-    test_rows = {row.name: row for row in record.find(kind="test_showrunner")}
-    if child in test_rows or parent in test_rows:
-        if child not in test_rows or parent not in test_rows:
-            raise ValueError("A test production requires a test parent.")
+def check_registered(names: tuple[str, ...], *, record: staff.StaffSnapshot, test: bool) -> None:
+    """Require an update timer and a readable registration for each named showrunner."""
+    if test:
         discovered = showrunners.registered_showrunners(membership=record, kind="test_showrunner")
         known = {runner["name"] for runner in discovered}
     else:
         known = showrunners.timer_names()
         discovered = showrunners.registered_showrunners()
-    for production_name in (child, parent):
+    for production_name in names:
         if production_name not in known:
             raise ValueError(f"{production_name} has no update timer, so it has no showrunner to attach")
+    for runner in showrunners.require_complete(discovered):
+        if runner["name"] in names and runner["session"] and (why := showrunners.name_refusal(runner["name"], runner["session"])):
+            raise ValueError(why)
+
+
+def check_attach(child: str, parent: str, *, record: staff.StaffSnapshot | None = None) -> None:
+    """Check the source-side attach rules before either record changes."""
+    record = staff.snapshot() if record is None else record
+    test_rows = {row.name: row for row in record.find(kind="test_showrunner")}
+    test = child in test_rows or parent in test_rows
+    if test and (child not in test_rows or parent not in test_rows):
+        raise ValueError("A test production requires a test parent.")
+    check_registered((child, parent), record=record, test=test)
     if child == parent:
         raise ValueError(f"{child} cannot report to itself")
-    for runner in showrunners.require_complete(discovered):
-        if runner["name"] in (child, parent) and runner["socket"] and (why := showrunners.name_refusal(runner["name"], runner["session"])):
-            raise ValueError(why)
     tree = _production_edges(child, record)
     if child in tree and tree[child] != parent:
         raise ValueError(f"{child} already reports to {tree[child]}; detach it first")

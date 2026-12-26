@@ -1,15 +1,18 @@
 """A killed checkpoint resumes unfinished work using its own merge evidence."""
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from pathlib import Path
-from typing import TextIO, Unpack, final
+from typing import TextIO, Unpack, cast, final
 from unittest.mock import patch
 import builtins
+import subprocess
 import unittest
 
 from scripts.production import (
     checkpoint_gate, checkpoint_run_test_support as group_tests, land_queue, land_runs, merge_bisect,
-    merge_checkpoint, merge_group_record,
+    merge_checkpoint, merge_group_record, production_doc, staff,
 )
 from scripts.production.checkpoint_run_test_support import (
     Killed, MergeGroupRerunFixture, setUpModule as setUpModule,
@@ -157,14 +160,16 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
 
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
-        new_gate = self.gates[previous_calls]
-        self.assertEqual((new_gate.commit, new_gate.present), (new_main, frozenset({moved})))
+        self.assertIn((new_main, frozenset({moved})),
+                      [(call.commit, call.present) for call in self.gates[previous_calls:]])
         self.assertNotIn(validation_tip, {call.commit for call in self.gates[previous_calls:]})
         validation_refs = self.git("for-each-ref", "--format=%(objectname)",
                                    f"refs/checkpoint-groups/{recovered.group_id}/validation", cwd=self.gate_checkout)
         self.assertNotIn(validation_tip, validation_refs.splitlines())
-        self.assertEqual(recovered.evidence[-1].purpose, merge_bisect.Purpose.MAIN)
-        self.assertEqual(recovered.evidence[-1].commit, new_main)
+        main_runs = [run for run in recovered.evidence[len(interrupted.evidence):]
+                     if run.purpose is merge_bisect.Purpose.MAIN]
+        # A red main runs twice before the hold. Each run of main uses the new main.
+        self.assertEqual({run.commit for run in main_runs}, {new_main})
         self.assertEqual(self.origin_tip("production"), self.start)
 
     def test_pending_checkpoint_resumes_the_live_group_and_ledger(self) -> None:
@@ -173,17 +178,19 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         contents = f"alpha 2 {alpha.commit}\nbeta 2 {beta.commit}\n"
         _ = queued.write_text(contents, encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            land_queue.add("queued batch", batch=str(queued), commits=[], first=False, before=None)
+            land_queue.add("queued batch", batch=str(queued), commits=[])
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
         save_outcome = merge_group_record.GroupRecord.set_outcome
+        returned: list[str] = []
 
         def stop_after_the_first_return(group: merge_group_record.GroupRecord, row: land_queue.BatchCommit,
                                         outcome: merge_bisect.Outcome,
                                         **changes: Unpack[merge_group_record._MemberUpdate],  # pyright: ignore[reportPrivateUsage]
                                         ) -> merge_group_record.GroupRecord:
             updated = save_outcome(group, row, outcome, **changes)
-            if row.commit == alpha.commit and outcome is merge_bisect.Outcome.SENT_BACK:
+            if outcome is merge_bisect.Outcome.SENT_BACK:
+                returned.append(row.commit)
                 raise Killed()
             return updated
 
@@ -196,25 +203,30 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
                 with self.assertRaises(Killed):
                     _ = self.batch(alpha, beta)
             interrupted = self.group()
-            self.assertIs(interrupted.members[0].outcome, merge_bisect.Outcome.SENT_BACK)
-            self.assertIs(interrupted.members[1].outcome, merge_bisect.Outcome.PENDING)
+            # Each row is decided by its own runs, so either row can go back first (List 2714).
+            first, = returned
+            second, second_name = (beta, "beta") if first == alpha.commit else (alpha, "alpha")
+            self.assertEqual({member.row.commit: member.outcome for member in interrupted.members},
+                             {first: merge_bisect.Outcome.SENT_BACK, second.commit: merge_bisect.Outcome.PENDING})
             self.assertIsNone(interrupted.hold)
             with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
                 rows = land_queue.read_items()
             assert not isinstance(rows, land_queue.NoLine)
             row, approved = rows
             self.assertEqual(row["label"], "queued batch")
-            self.assertEqual(approved["commits"], [beta.commit])
+            self.assertEqual(approved["commits"], [second.commit])
             self.assertEqual(approved.get("claimed_by"), interrupted.group_id)
             self.assertEqual(Path(row["batch"]).read_text(encoding="utf-8"), contents)
             previous_calls = len(self.gates)
-            result = self._resume_batch(beta)
+            result = self._resume_batch(second)
 
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
-        self.assertEqual(recovered.ledger, interrupted.ledger)
-        self.assertEqual(len(self.gates), previous_calls)
+        # The resume keeps the ledger and does not test the returned row again.
+        self.assertEqual(recovered.ledger[:len(interrupted.ledger)], interrupted.ledger)
+        self.assertTrue(all(call.present == frozenset({second_name}) for call in self.gates[previous_calls:]),
+                        self.gates[previous_calls:])
         self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.SENT_BACK)
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertEqual(land_queue.read_items(), [row])
@@ -224,7 +236,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         first_tip: list[str] = []
 
         def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
-            if call.main != self.start and "delta" in call.present:
+            if call.main != self.start:
                 first_tip.append(call.main)
                 self.assertEqual(call.promoted, call.main)
                 raise Killed()
@@ -232,17 +244,125 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
 
         with self.gate(stop_between_parts), self.assertRaises(Killed):
             _ = self.batch(*rows)
-        (published,) = first_tip
+        # delta is the one green part of the first level, so it merges first. The next level on the new tip stops.
+        (published,) = set(first_tip)
         one_entry, = self.entries()
-        self.assertEqual(one_entry[0], rows[0].item)
+        self.assertEqual(one_entry[0], rows[2].item)
         interrupted = self.group()
         with self.gate(self._verdict):
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         group = self.group()
         self.assertEqual(group.group_id, interrupted.group_id)
-        self.assertEqual(group.members[0].published_tip, published)
+        delta = next(member for member in group.members if member.row.commit == rows[2].commit)
+        self.assertEqual(delta.published_tip, published)
         self._check_completed(rows)
+
+    def _retire(self, name: str) -> AbstractContextManager[object]:
+        """Remove the staff row of a unit from each later read of the staff record."""
+        read = staff.snapshot
+
+        def without_unit() -> staff.StaffSnapshot:
+            record = read()
+            return replace(record, rows=tuple(row for row in record.rows if row.name != name))
+
+        return patch.object(staff, "snapshot", side_effect=without_unit)
+
+    def _run_claim(self, group_id: str) -> subprocess.CompletedProcess[str]:
+        """Continue the group as land_queue.py run-group does, with the lines of all its members."""
+        with patch.object(merge_checkpoint, "main", side_effect=lambda: land_queue.run_claim(group_id)):
+            result = self.invoke([])
+        self.last_batch_output: str = result.stdout + result.stderr
+        return result
+
+    def _refs(self, unit: str) -> tuple[str, str, str]:
+        """The checkout and the branches of a unit."""
+        branch = f"{unit}-branch"
+        return (self.git("rev-parse", "HEAD", cwd=self.root / unit), self.git("for-each-ref", f"refs/heads/{branch}"),
+                self.git("for-each-ref", f"refs/heads/{branch}", cwd=self.origin))
+
+    def test_a_group_continues_after_the_unit_of_a_merged_member_retires(self) -> None:
+        # List 5994: the unit pugsley retired after its row merged, and its open group could not continue.
+        rows = self._three_rows()
+        delta = rows[2]
+
+        def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            if call.main != self.start:
+                raise Killed()
+            return self._verdict(call)
+
+        with self.gate(stop_between_parts), self.assertRaises(Killed):
+            _ = self.batch(*rows)
+        interrupted = self.group()
+        self.assertEqual([member.row.commit for member in interrupted.members if member.completion_receipt], [delta.commit])
+        before, entry = self._refs("delta"), self.entries()
+        delete, notify = merge_checkpoint.delete_landed_branch, merge_checkpoint.send_showrunner_message
+        with (self._retire("delta"), self.gate(self._verdict),
+              patch.object(merge_checkpoint, "delete_landed_branch", side_effect=delete) as deleted,
+              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=notify) as notices):
+            result = self._run_claim(interrupted.group_id)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self._check_completed(rows)
+        requests = [cast(merge_checkpoint.MergeRequest, call.args[0]) for call in deleted.call_args_list]
+        self.assertEqual([request.unit.name for request in requests], ["alpha"])
+        messages = [cast(str, call.args[2]) for call in notices.call_args_list]
+        self.assertTrue(any("alpha phase 2" in message for message in messages), messages)
+        self.assertFalse(any("delta" in message for message in messages), messages)
+        self.assertNotIn("send delta:", result.stdout)
+        self.assertEqual(self._refs("delta"), before)
+        self.assertEqual([item for item, _ in self.entries() - entry], [rows[0].item])
+
+    def test_a_part_completes_after_the_unit_of_its_first_finished_row_retires(self) -> None:
+        rows = self.row("gamma", 1), self.row("delta", 2)
+        save_outcome = merge_group_record.GroupRecord.set_outcome
+
+        def stop_after_the_first_receipt(group: merge_group_record.GroupRecord, row: land_queue.BatchCommit,
+                                         outcome: merge_bisect.Outcome,
+                                         **changes: Unpack[merge_group_record._MemberUpdate],  # pyright: ignore[reportPrivateUsage]
+                                         ) -> merge_group_record.GroupRecord:
+            _ = save_outcome(group, row, outcome, **changes)
+            raise Killed()
+
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_group_record.GroupRecord, "set_outcome", new=stop_after_the_first_receipt):
+                with self.assertRaises(Killed):
+                    _ = self.batch(*rows)
+            interrupted = self.group()
+            finished, = (member.row.unit for member in interrupted.members if member.completion_receipt)
+            before = self._refs(finished)
+            publish = merge_checkpoint.publish_review_after_promotion
+            with (self._retire(finished), patch.object(merge_checkpoint, "delete_landed_branch") as deleted,
+                  patch.object(merge_checkpoint, "send_showrunner_message") as notice,
+                  patch.object(merge_checkpoint, "publish_review_after_promotion", side_effect=publish) as review):
+                result = self._run_claim(interrupted.group_id)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.outcomes(gamma=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.MERGED)
+        deleted.assert_not_called()
+        self.assertFalse(any(finished in cast(str, call.args[2]) for call in notice.call_args_list), notice.call_args_list)
+        self.assertNotIn(f"send {finished}:", result.stdout)
+        self.assertEqual(self._refs(finished), before)
+        review.assert_called_once()
+
+    def test_a_group_stops_when_the_unit_of_a_pending_member_retires(self) -> None:
+        rows = self._three_rows()
+
+        def stop(_: group_tests.GroupGateCall) -> tuple[int, str]:
+            raise Killed()
+
+        with self.gate(stop), self.assertRaises(Killed):
+            _ = self.batch(*rows)
+        interrupted = self.group()
+        with self._retire("delta"), self.gate(self._verdict):
+            with self.assertRaisesRegex(land_queue.Refusal, "delta: no unique staff entry"):
+                _ = self._run_claim(interrupted.group_id)
+        self.assertEqual(self.origin_tip(), self.start)
+
+    def test_a_retired_unit_refuses_each_use_except_its_name(self) -> None:
+        unit = merge_checkpoint.RetiredUnit.named("delta")
+        self.assertEqual(unit.name, "delta")
+        for use in (lambda: unit.plan, lambda: unit.worktree, lambda: unit.branch, lambda: unit.staff_id):
+            with self.assertRaisesRegex(production_doc.Refusal, "^delta has no staff row"):
+                _ = use()
 
     def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:
         rows = self._three_rows()
@@ -258,7 +378,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.group().group_id, recorded.group_id)
-        self.assertEqual(self.group().members[0].published_tip, published)
+        self.assertEqual(self.group().members[-1].published_tip, published)
         self.assertEqual(sum(call.commit == published for call in self.gates), 1)
         self._check_completed(rows)
 

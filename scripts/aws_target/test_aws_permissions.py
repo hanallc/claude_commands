@@ -17,6 +17,8 @@ PACKAGE = ROOT / 'scripts/aws_target'
 TEMPLATE = ROOT / 'docs/plans/builds-aws/cloudformation.json'
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
+SIGNED_READS = frozenset({('s3api', 'get-object'), ('s3api', 'list-objects-v2')})
+
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
 SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
     'aws_cli.py': frozenset(),
@@ -25,8 +27,8 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
                                 ('service-quotas', 'get-service-quota')}),
     'cloud_gate.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances'),
                                 ('ec2', 'describe-spot-price-history'), ('ec2', 'run-instances'),
-                                ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
-                                ('s3api', 'list-objects-v2'), ('s3api', 'put-object')}),
+                                ('ec2', 'terminate-instances'), ('s3api', 'put-object')}),
+    'gate_wait.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances')}),
     'gpu_size_trial.py': frozenset({
         ('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
         ('ec2', 'describe-instance-types'), ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
@@ -119,7 +121,7 @@ class ScalerPermissionTests(unittest.TestCase):
 
     def test_each_listed_scaler_call_is_allowed_by_a_scaler_policy(self) -> None:
         allowed = scaler_allowed_actions()
-        for name, calls in SCALER_CALLS.items():
+        for name, calls in {**SCALER_CALLS, 's3_presign.py': SIGNED_READS}.items():
             for service, operation in sorted(calls):
                 with self.subTest(module=name, operation=operation):
                     for action in iam_actions(service, operation):

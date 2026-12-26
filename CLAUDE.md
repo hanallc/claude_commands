@@ -38,8 +38,3 @@ Applies to every session when coding and reviewing code. `/unit:direct` imports 
 
 ## fixes that need no approval
 - A fix for a broken build, a red main or the merge queue never needs my approval. nate, 2026-12-11.
-
-## working with the user
-
-### iterative problem solving
-When iterating on a problem that doesn't resolve within a couple of attempts, **always** create an attempts log in the project memory directory. Log every approach tried — what was changed, the reasoning, and the result. Update the log **before** moving to the next attempt. Inform the user whenever a new entry is added (e.g. "Updated attempts log — attempt #N: ...") so they know progress is being tracked without having to ask.

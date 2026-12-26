@@ -23,6 +23,18 @@ class ConsoleTextCheckTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
         self.enterContext(unavailable_console_rewrite())
 
+    def test_image_caption_requires_no_work_history(self) -> None:
+        words = ("Item 585", "List 585", "L585", "l2929u", "merge", "On main", "branch", "commit",
+                 "tip", "gate", "phase", "whole-item")
+        failures = check.fast_check(", ".join(words), "image caption", list_item="L2929")
+        self.assertEqual(tuple(failure.quote for failure in failures), words)
+        self.assertTrue(check.fast_check("Item 585", "image caption"))
+        self.assertFalse(check.fast_check("The tips appear when you open the panel.", "image caption"))
+        for label in ("Item 2929", "List 2929", "L2929"):
+            self.assertFalse(check.fast_check(f"{label} shows a dash for delivered changes.",
+                                              "image caption", list_item="L2929"))
+        self.assertFalse(check.fast_check("On main", "reply"))
+
     def test_model_refuses_once_and_a_save_clears_the_refusal(self) -> None:
         key = check.draft_key("test-reply", "4")
         other = check.draft_key("test-reply", "5")
@@ -80,6 +92,14 @@ class ConsoleTextCheckTests(unittest.TestCase):
         with patch.object(review, "review_question", return_value=outage):
             self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
                              check.Settled("The run passed.", "timeout"))
+
+    def test_settle_makes_no_review_before_the_rewrite_of_a_fixed_rule_finding(self) -> None:
+        """Nate waits for the save, and the rewrite repairs the finding."""
+        simple = "The display check passed."
+        with rewriting_reader(simple) as seen:
+            self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2237")),
+                             check.Settled(simple))
+            self.assertEqual(seen, [simple])
 
     def test_settle_keeps_the_answer_when_the_first_review_gives_no_findings(self) -> None:
         original = "Keep the current display."
@@ -185,6 +205,19 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 self.assertEqual(check.fast_check(f"Open {path}.", "reply"),
                                  (review.RuleFailure("omit-file-path", path),))
 
+    def test_a_quoted_screen_text_ends_no_sentence(self) -> None:
+        """List 2474: a question mark in a quoted screen text is not a sentence end."""
+        for quoted in ("'Do you trust the files in this folder?'", "‘Do you trust it? Yes.’",
+                       '"Trust this folder?"', "“Trust this folder?”", "`trust?`"):
+            with self.subTest(quoted=quoted):
+                point = f"The tab shows {quoted} and waits. You do nothing. The fix is due Dec 21."
+                self.assertEqual(check.fast_check(point, "reply"), ())
+                long_point = point + " Then it runs."
+                self.assertEqual(check.fast_check(long_point, "reply"),
+                                 (review.RuleFailure("point-at-most-three-sentences", long_point),))
+        ends = "The tab asks 'Trust this folder?' Nate says yes. It runs. It stops."
+        self.assertEqual(check.fast_check(ends, "reply"), (review.RuleFailure("point-at-most-three-sentences", ends),))
+
     def test_short_capitalized_token_does_not_end_a_sentence(self) -> None:
         point = "Ask Dr. Lane. The window opens. The test starts."
         self.assertEqual(check.fast_check(point, "reply"), ())
@@ -203,14 +236,13 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 _ = draft.write_text(f"## {title}\n\nRead ../notes/proof.")
                 self.assertEqual(check.main(arguments), 1)
                 self.assertIn("omit-file-path: ../notes/proof", errors.getvalue())
-                reader.assert_not_called()
+                # The refusal of the fixed rule gives the review too, and it is the one refusal.
+                reader.assert_called_once_with(review.QuestionKey("proposal", str(draft.resolve())),
+                                               f"## {title}\n\nRead ../notes/proof.", console_kind="proposal")
 
-                accepted = f"## {title}\n\nThe labels stay visible."
-                _ = draft.write_text(accepted)
-                reader.return_value = review.QuestionAccepted(accepted)
+                _ = draft.write_text(f"## {title}\n\nThe labels stay visible.")
                 self.assertEqual(check.main(arguments), 0)
-                reader.assert_called_once_with(review.QuestionKey("proposal", str(draft.resolve())), accepted,
-                                               console_kind="proposal")
+                reader.assert_called_once()
 
     def test_cli_uses_the_resolved_file_for_the_review_scope(self) -> None:
         with TemporaryDirectory() as folder:
@@ -248,7 +280,8 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 key = check.draft_key("test-field", kind)
                 with self.assertRaises(ValueError) as refused:
                     check.require(text, kind, identity=key)
-                self.assertEqual(str(refused.exception), f"Revise the {kind} draft. console-standard-5: Step B")
+                self.assertEqual(str(refused.exception),
+                                 f"Revise the {kind} draft. console-standard-5: Step B. {check.FIXED_RULES}")
                 reader.assert_called_once()
                 rewriter.assert_not_called()
                 approval.assert_not_called()
@@ -264,7 +297,7 @@ class ConsoleTextCheckTests(unittest.TestCase):
             with (redirect_stderr(errors),
                   patch.object(review, "review_question", return_value=review.QuestionReviewFailed(text, (reason,)))):
                 self.assertEqual(check.main(["--kind", "question", "--file", str(draft)]), 1)
-            self.assertEqual(errors.getvalue(), f"Console text: Revise the question draft. {reason}\n")
+            self.assertEqual(errors.getvalue(), f"Console text: Revise the question draft. {reason}. {check.FIXED_RULES}\n")
 
     def test_console_reader_holds_a_rewrite_with_its_quote(self) -> None:
         text = "Step B finished."

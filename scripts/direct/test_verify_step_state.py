@@ -19,6 +19,7 @@ from scripts.direct.verify_helper_harness_test_support import verify_helper_harn
 from scripts.direct.verify_mac_offload_test_support import VERIFY
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 INVOKE = VERIFY.parent.parent / "lint/invoke.sh"
@@ -143,7 +144,7 @@ os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *sys.a
         )
         scripts = Path(step_record.__file__).resolve().parent.parent
         functions += shell_functions(INVOKE, "buildlog_step_compiles", "fmt_cargo", "invoke_mend", "invoke_clippy", "invoke_clippy_fix")
-        functions += shell_functions(scripts / "lint/memory_gate.sh", "build_hold_applies", "buildlog_target_admitted")
+        functions += shell_functions(scripts / "lint/memory_gate.sh", "build_hold_applies")
         setup = r'''
 PY=${CLAUDE_PYTHON:-$TEST_REAL_PYTHON}
 STEP_RECORD_SCRIPT=$TEST_REAL_DIRECT/step_record.py
@@ -187,6 +188,9 @@ initialize_step_record
         self.assertEqual(self.verbs(starts), ["start", "write"])
 
     def test_two_tree_steps_reuse_the_record_and_restore_the_call_decision(self) -> None:
+        # The shell harness has no stop_verify_helper function for a long step.
+        waits = Path(self.fixture.environment["CONF_DIR"]) / "waits.conf"
+        _ = write_config_fixture(waits, f"size.fast.seconds={TEST_HANG_GUARD_SECS}\n")
         starts = self.observe()
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])

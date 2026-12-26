@@ -1,12 +1,14 @@
 """Render one navigation shell for the administrative pages."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from hashlib import sha256
+import hashlib
 import html
 import importlib
 import json
@@ -19,14 +21,14 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
-from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import staff
+from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
+from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, quota_badge, record_table, review_link,
-    review_legacy, review_submissions,
+    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, review_link,
+    review_legacy, review_submissions, save_outbox, waiting_presses,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -37,14 +39,37 @@ PHONE_QUERY = "(max-width:680px)"
 PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
-REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
+MENU_VERSION = "__MENU_VERSION__"
+ACTION_FIELDS = ("item", "jump", "row", "key", "filter-key", "body")
+REVIEW_PLACE_SCRIPT = (review_legacy.SCRIPT
+    + f"const actionCardKey=new RegExp({json.dumps('^(?:' + for_you.CARD_KEY.pattern + ')$')});"
+    + f"const actionFields={json.dumps(ACTION_FIELDS)},needsMeQuery={json.dumps(FOR_YOU_QUERY)};"
+    + r"""function actionPlace(params){
+ return actionFields.some(name=>params.getAll(name).some(key=>actionCardKey.test(key)));
+}
+reviewPlaceOptions.actionPlace=actionPlace;
+function legacyReviewPlace(params, legacy=''){
+ if(actionPlace(params)){
+  for(const name of new Set(params.keys())) params.delete(name);
+  if(parent!==window){
+   history.replaceState(null,'',location.pathname);
+   window.frameElement?.openNeedsMe?.();
+  }else location.replace('/console/'+needsMeQuery);
+  return;
+ }
+ if(params.get('type')==='for-you'){
+  params.delete('type');
+  if(!params.has('item')) params.delete('item-kind');
+  history.replaceState(null,'',location.pathname+'#'+params);
+  if(parent!==window) parent.postMessage('console-place',location.origin);
+ }
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
  reviewPlace(params,legacy);
 }
-"""
+""")
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug", "workflow"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -172,6 +197,13 @@ def _move_profile(profile: moves.PreviewProfile) -> str:
     return f"{profile['family']}:{profile['model']}:{profile['effort']}" if profile["model"] else ""
 
 
+def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bool:
+    if left["family"] != "claude" or right["family"] != "claude":
+        return left == right
+    return (left["effort"] == right["effort"]
+            and session_footer.claude_model_key(left["model"]) == session_footer.claude_model_key(right["model"]))
+
+
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
@@ -211,8 +243,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                 # The controller checks the destination home before it confirms a family switch.
                 observed_account = observed_account or account
             proved = (bound is not None and expected_revision == revision
-                      and bound["profile"] == item["profile"] and bound["account"] == account
-                      and status == "confirmed" and observed is not None and _move_profile(observed) == desired
+                      and _same_profile(bound["profile"], item["profile"]) and bound["account"] == account
+                      and status == "confirmed" and observed is not None and _same_profile(observed, item["profile"])
                       and bool(account) and observed_account == account and bool(revision))
             state = ("proved" if proved else "saved" if (profile_key and status == "confirmed") or status == "scheduled"
                      else "failed" if status == "rolled back" else "pending")
@@ -235,7 +267,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
     return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
-                revision=report["revision"], reason=report["reason"])
+                revision=report["revision"], reason=report["reason"],
+                actual_account=report.get("actual_account", ""))
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
@@ -315,8 +348,8 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                     raise ValueError("The named profile must belong to a test role.")
             else:
                 row = record.by_id(staff.StaffId(request.scope.member))
-                if row is None or not moves.is_test_profile_member(row, request.scope.role):
-                    raise ValueError("Select a current test member by its ID.")
+                if row is None or not moves.is_profile_member(row, request.scope.role):
+                    raise ValueError("Select a current member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -425,36 +458,61 @@ def accounts_move_data() -> dict[str, object]:
     record = staff.initial_snapshot()
     snapshot = models_registry.preview_snapshot()
     revision = snapshot.revision
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_upcoming_move_lines=False)
-    account_rows = [dict(label=account.label, family=account.tool) for row in reading.rows
-                    if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
+    # The labels alone: a status read also scans the live sessions of every role (List 2801).
+    numbered = (account for label in accounts.claude_status_labels() | accounts.codex_status_labels()
+                if isinstance(account := parse_account_label(label), NumberedAccountLabel))
+    account_rows = [dict(label=account.label, family=account.tool)
+                    for account in sorted(numbered, key=lambda account: (account.tool, account.number))]
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
     pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
+
+    def display_name(row: staff.StaffRow) -> str:
+        if row.kind == "worker" and (parent := record.parent_of(row)) is not None:
+            return f"{parent.name}/{row.name}"
+        return row.name
+
+    cache: models_registry.ProfileSettingsCache = {}
+    by_role = {role: [row for row in record.rows if moves.is_profile_member(row, role)]
+               for role, group, _, _ in moves.PROFILE_ROLES if group}
+    member_names = {row.id: display_name(row) for rows in by_role.values() for row in rows}
+    counts = Counter(member_names.values())
+    for rows in by_role.values():
+        for row in rows:
+            if counts[member_names[row.id]] > 1:
+                member_names[row.id] = record.qualified_name(row)
     needs_capacity = False
     for role, group, member_role, title in moves.PROFILE_ROLES:
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
-            profile = models_registry.resolve_owned_profile(owner, snapshot)
+            profile = models_registry.resolve_owned_profile(owner, snapshot, cache=cache)
         except ValueError:
             value = ""
         else:
             value = profile.triple.value()
-        for row in record.rows:
-            if not group or not moves.is_test_profile_member(row, role):
-                continue
+        for row in sorted(by_role.get(role, ()), key=lambda row: member_names[row.id]):
             member_owner = models_registry.resolve_profile_owner(role, row.id, record)
-            profile = models_registry.resolve_owned_profile(member_owner, snapshot)
+            live = not is_test_kind(row.kind)
+            family: models_registry.ProfileFamily = models_registry.member_family(row) if live else "assigned"
+            try:
+                profile = models_registry.resolve_owned_profile(member_owner, snapshot, requested_family=family, cache=cache)
+            except models_registry.MissingRoleModel:
+                profile = None
+            if not live and isinstance(row.ownership, staff.RecordedOwnership):
+                family = row.ownership.family
+            elif profile:
+                family = profile.settings.kind
             home = row.home
             account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
-            override = profile.key == member_owner.key
-            members.append(dict(id=row.id, name=row.name, group=group, account=account, profile=profile.triple.value(),
-                                role=role, role_label=member_role, source=profile.key, override=override, revision=revision,
-                                family=row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership)
-                                else profile.settings.kind))
-        editable = pilot_registry and bool(value)
+            override = profile is not None and models_registry.is_named_profile_key(profile.key, "worker" if group == "workers" else role)
+            members.append(dict(id=row.id, name=member_names[row.id], group=group, live=live,
+                                account=account, profile=profile.triple.value() if profile else "",
+                                role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
+                                family=family))
+        editable = bool(value) and (pilot_registry or bool(group))
         needs_capacity |= bool(group) and editable
-        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
+        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable,
+                                  live=not pilot_registry))
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
@@ -466,9 +524,9 @@ def accounts_move_data() -> dict[str, object]:
         names = ("", *sorted(key.components[0] for key in model_keys if key.role == role and key.components))
         for name in names:
             owner = models_registry.resolve_profile_owner(role, name, record)
-            profile = models_registry.resolve_owned_profile(owner, snapshot)
+            profile = models_registry.resolve_owned_profile(owner, snapshot, cache=cache)
             key = owner.key.removesuffix(".model")
-            members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
+            members.append(dict(id=key, name=key, group=role, live=False, profile_key=key, account="", profile=profile.triple.value(),
                                 source=profile.key, override=profile.key == owner.key, revision=revision,
                                 editable=_test_named_profile(record, name)))
     profiles = _accounts_profile_choices(snapshot)
@@ -509,8 +567,13 @@ class NewsRequest:
         return cast(T, self.results[function])
 
 
+class PageNotRead(Enum):
+    """The page exists, but its items have no result yet."""
+    NO_RESULT = auto()
+
+
 # A page's items function names the items that wait on the page, such as its waiting changes.
-ItemsFunction = Callable[[NewsRequest], frozenset[str]]
+ItemsFunction = Callable[[NewsRequest], frozenset[str] | PageNotRead]
 
 
 @dataclass(frozen=True)
@@ -536,7 +599,7 @@ class ConsolePage:
 
 
 def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[ConsolePage, ...]:
-    """Resolve configured pages in file order without hiding unavailable entries."""
+    """Resolve all configured pages and sort them by label."""
     values = conf.read("console").values()
     identities = dict.fromkeys(key.split(".")[1] for key in values
                                if re.fullmatch(r"page\.[a-z][a-z0-9_-]*\.(label|icon|title|url|items)", key))
@@ -555,7 +618,7 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
                                  resolve_items(prefix + "items", items) if items else None))
     if not pages:
         raise ValueError("console.conf has no page entries")
-    return tuple(pages)
+    return tuple(sorted(pages, key=lambda page: page.label.casefold()))
 
 
 def read_rebuilds() -> AvailablePage | UnavailablePage:
@@ -602,13 +665,13 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
-type NewsItemSets = Mapping[str, frozenset[str]]
+type NewsItemSets = Mapping[str, frozenset[str] | PageNotRead]
 
 
 def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
     """Collect the waiting item keys for each available page."""
     request = NewsRequest(root)
-    item_sets: dict[str, frozenset[str]] = {}
+    item_sets: dict[str, frozenset[str] | PageNotRead] = {}
     for page in pages:
         if page.items is None or not isinstance(page.destination, AvailablePage):
             continue
@@ -627,10 +690,22 @@ class NewsItemInterval:
     finished_at: float
     item_sets: NewsItemSets
 
+    @property
+    def not_read(self) -> tuple[str, ...]:
+        return tuple(identity for identity, items in self.item_sets.items() if isinstance(items, PageNotRead))
+
 
 @dataclass(frozen=True)
 class NewsItemsUnread:
     """No news request has collected item sets yet."""
+
+
+@dataclass(frozen=True)
+class NewsAnswer:
+    """Name the pages with new items and the pages that have no result yet."""
+
+    new: tuple[str, ...]
+    not_read: tuple[str, ...]
 
 
 class NewsItemCache:
@@ -640,19 +715,26 @@ class NewsItemCache:
         self._root: Path = root
         self._lock: Lock = Lock()
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+        self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
-               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> NewsAnswer:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
-        with self._lock:
+        def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+            view = record_store.list_view()
+            if (isinstance(interval, NewsItemsUnread) or interval.not_read or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
-                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+                interval = NewsItemInterval(pages, monotonic(), item_sets)
+            return view, interval
+
+        with self._lock:
+            self._view, self._interval = record_store.stable_list_read(collect)
+            interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
-            return _record_news(self._root, pages, opened, interval.item_sets)
+            return NewsAnswer(_record_news(self._root, pages, opened, interval.item_sets), interval.not_read)
 
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
@@ -681,7 +763,7 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+def _unseen_items(seen: Mapping[str, frozenset[str]], scope: str, items: frozenset[str]) -> frozenset[str]:
     return items - seen.get(scope, frozenset())
 
 
@@ -763,6 +845,8 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
         for identity, items in item_sets.items():
+            if isinstance(items, PageNotRead):
+                continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
@@ -780,94 +864,69 @@ def icon_svg(name: str) -> str:
     return page_frame.icon_svg(name)
 
 
-class ForYouEntry(TypedDict):
-    """One short action entry with a console card link."""
-
-    key: str
-    kind: str
-    title: str
-    command: str
-    machine: str
-    requested_by: str
-    href: str
-
-
-class CompleteForYouPayload(TypedDict):
-    """The confirmed count and at most two open entries."""
+class StudioCount(TypedDict):
+    """Report the Studio count and any sources that failed."""
 
     available: Literal[True]
     count: int
-    entries: list[ForYouEntry]
+    saved: NotRequired[int]
+    stale: NotRequired[bool]
+    partial: NotRequired[bool]
+    kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
     unavailable: NotRequired[list[str]]
 
 
-class StaleForYouPayload(TypedDict):
-    """The stale count and at most two open entries."""
-
-    available: Literal[True]
-    count: int
-    stale: Literal[True]
-    kept_parts: tuple[for_you.ForYouCountPart, ...]
-    entries: list[ForYouEntry]
-    unavailable: NotRequired[list[str]]
-
-
-class PartialForYouPayload(StaleForYouPayload):
-    """The count that includes an incomplete source read."""
-
-    partial: Literal[True]
-
-
-class UnavailableForYouPayload(TypedDict):
-    """The console has no count to show."""
-
+class UnavailableStudioCount(TypedDict):
     available: Literal[False]
     unavailable: NotRequired[list[str]]
 
 
-type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
+type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
-def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
-    """Send the count from current stores and the native status line fields."""
-    status = snapshot.status_line_actions()
-    count = snapshot.count_with_current_stores()
-    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
-                                  "rebuild_machines": status.rebuild_machines}
-    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
-        payload["count"] = count.value
-    if status.rebuild_reasons:
-        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
-    if isinstance(status.other_count, int):
-        payload["other_count"] = status.other_count
-    if status.partial:
-        payload["partial"] = True
-    return payload
-
-
-def for_you_payload() -> ForYouPayload:
-    """Read the cards and count for the console."""
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus,
+                    waiting: Iterable[waiting_presses.WaitingPress] = ()) -> ForYouPayload:
+    """Read the count for the console. `saved` is the part of the count that a saved answer already answers."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
-    snapshot = for_you.read_for_console()
+    snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
     unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
     if isinstance(count, for_you.UnavailableOpenCount):
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
-    entries: list[ForYouEntry] = []
-    for row in snapshot.open_rows[:2]:
-        entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
-    payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
+    actions = snapshot.open_rows
+    questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
+    answers: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for press in waiting:
+        keeper, _, number = press.item.partition("/")
+        if number.removeprefix("L").isdecimal():
+            place = staff.StaffId(keeper), int(number.removeprefix("L"))
+            answers[place] = answers.get(place, frozenset()) | {press.answer}
+    studio = the_list.studio_count(count.value, questions, snapshot.members, answers=answers)
+    total = studio.total
+    saved = studio.saved + sum(
+        not answers.get((staff.StaffId(target.keeper), target.number), frozenset[str]()).isdisjoint(("", row.key))
+        for row in actions if (target := row.question_target) is not None)
+    missing: list[for_you.ForYouCountPart] = []
+    if "staff" in unavailable:
+        missing.append(for_you.ForYouCountPart.STAFF)
+    if studio.incomplete_list:
+        missing.append(for_you.ForYouCountPart.LIST)
+    if missing:
+        previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
+            count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
+        count = for_you.PartialOpenCount(total, (*previous, *missing))
+    payload: StudioCount
     if isinstance(count, for_you.PartialOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "partial": True,
-                   "kept_parts": count.affected_parts, "entries": entries}
+        payload = {"available": True, "count": total, "stale": True, "partial": True,
+                   "kept_parts": count.affected_parts}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "kept_parts": count.kept_parts,
-                   "entries": entries}
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
-        payload = {"available": True, "count": count.value, "entries": entries}
+        payload = {"available": True, "count": total}
+    if saved:
+        payload["saved"] = saved
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -897,7 +956,7 @@ def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.Staf
     return PageOwnerControl(shown, recipient)
 
 
-def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
+def _unavailable_owner_controls(pages: tuple[str, ...], definition: workflow.Definition) -> str:
     """Use the configured owners in the console's unavailable view."""
     if not pages:
         return ""
@@ -920,7 +979,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     if not controls:
         return ""
     try:
-        dialog = new_item_dialog.render_unavailable_page() if show_dialog else ""
+        dialog = new_item_dialog.render_unavailable_page(definition) if show_dialog else ""
     except conf.Unusable as error:
         print(f"review-links New item limits: {error}", file=sys.stderr)
         return ""
@@ -928,7 +987,32 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
-    """Render the navigation entries and page frames."""
+    """Render the navigation entries and page frames, with the version of the menu."""
+    definition = workflow.read()
+    menu = _menu_document(pages, rebuilds, definition)
+    content = menu.replace(MENU_VERSION, _document_version(menu), 1)
+    unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
+    if isinstance(rebuilds, UnavailablePage):
+        unavailable += ("rebuilds",)
+    controls = _unavailable_owner_controls(unavailable, definition)
+    content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
+    if controls:
+        content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
+    return content.encode("utf-8")
+
+
+def menu_version(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+    """Name the menu that the server shows now. An open console with another version loads again."""
+    return _document_version(_menu_document(pages, rebuilds, workflow.read()))
+
+
+def _document_version(menu: str) -> str:
+    return hashlib.sha256(menu.encode("utf-8")).hexdigest()[:16]
+
+
+def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage,
+                   definition: workflow.Definition) -> str:
+    """Render the menu without the owner names, which can change while the menu stays the same."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
     for page in pages:
@@ -947,22 +1031,24 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
-                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
-    position = next((index for index, page in enumerate(pages) if page.identity == "placement_disk"), len(pages))
-    entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
-                   + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
-                   + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
+                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '')
+                       # The Studio count is the Needs me count: what stops work now and what waits for nate.
+                       + ('<b data-studio-count hidden></b>' if available and page.identity == "studio" else '') + '</a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
                .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
+    content = content.replace("/* Outage style. */", console_down.STYLE)
+    content = content.replace("<!-- OUTAGE -->", console_down.VIEW)
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
+    content = content.replace("/* Outage script. */", console_down.script(settings))
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
     content = content.replace("<!-- SHELL -->", f'data-refresh-seconds="{settings.number("page_refresh_seconds")}" '
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
-                              + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}"')
+                              + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}" data-menu-version="{MENU_VERSION}"')
     content = content.replace("<!-- REBUILD -->", icon_svg("refresh-cw"))
+    content = content.replace("<!-- NEEDS ME -->", html.escape(FOR_YOU_QUERY, quote=True))
     content = content.replace("<!-- SETTINGS -->", '<a class="nav-entry" href="?page=settings" data-page="settings" '
                               + f'data-url="{SETTINGS_PATH}" data-title="Settings" aria-label="Settings">'
                               + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
@@ -978,59 +1064,35 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
-    content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT, 1)
+    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
-    unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
-    if isinstance(rebuilds, UnavailablePage):
-        unavailable += ("rebuilds",)
-    controls = _unavailable_owner_controls(unavailable)
-    content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
-    if controls:
-        content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
-    return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
+    content = content.replace("/* Phone query */", PHONE_QUERY)
+    return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
 
 NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
- const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
- const countKey='console.for-you.count';
- const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
- let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
- let source=0;
+ const entries=document.querySelectorAll('[data-page=studio],[data-mobile-page=studio]');
+ const countKey='console.needs-me.count';
+ let count=0,saved=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
  try{
-  const saved=JSON.parse(localStorage.getItem(countKey));
-  if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;stale=true;}
+  const last=JSON.parse(localStorage.getItem(countKey));
+  if(Number.isSafeInteger(last) && last>=0){count=confirmed=last;stale=true;}
  }catch(_){}
  function draw(){
+  // The Studio and the server can hold the same answer. It leaves the count one time.
+  const shown=Math.max(0,count-Math.max(held,saved));
   for(const entry of entries){
-   entry.hidden=count===0;
-   entry.querySelector('[data-for-you-count]').textContent=String(count);
+   const badge=entry.querySelector('[data-studio-count]');
+   if(!badge) continue;
+   badge.hidden=shown===0;
+   badge.textContent=String(shown);
    entry.toggleAttribute('data-stale',stale);
-   entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
+   if(entry.hasAttribute('data-mobile-page')) entry.hidden=shown===0;
   }
   showNavLabel();
  }
- function rememberCount(){
-  try{localStorage.setItem(countKey,String(count));}catch(_){}
- }
- function keepCount(){
-  count=fallbackCount;stale=true;
- }
- function updateFromFrame(event){
-  const frame=event.target;
-  if(!frame.matches?.('iframe[data-console-page=for-you]')) return;
-  const cards=frame.contentDocument?.querySelector('[data-for-you-cards]');
-  if(cards?.hasAttribute('data-count')){
-   const hidden=Number(cards.dataset.hiddenCount || 0);
-   count=Math.max(0,Number(cards.dataset.count)-hidden);stale=cards.hasAttribute('data-count-stale');
-   if(!hidden){
-    if(!cards.hasAttribute('data-count-partial')) fallbackCount=count;
-    if(cards.hasAttribute('data-count-confirmed')) rememberCount();
-   }
-  }else keepCount();
-  draw();
- }
- document.addEventListener('for-you-snapshot',updateFromFrame);
  const quota=document.getElementById('nav-quota'),quotaIcons=/* Quota icons. */ {};
  function drawQuota(alert){
   if(!quota || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -1048,32 +1110,36 @@ function createNavBadges(showNavLabel){
   if(!alertMark.firstChild) alertMark.innerHTML=alertIcon;
   alertMark.dataset.alertLevel=alert.level;
  }
+ // The Studio count adds the For you actions, the Go requests and the items that wait for nate.
  async function refresh(){
-  if(reading || document.visibilityState!=='visible') return;
-  // The open page or its held Clear supplies the count.
-  const readCount=!actionFrame(), own=source;
-  if(!readCount && !quota && !alertMark) return;
-  const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
-  reading=true;completionPending=false;
+  if(reading){again=true;return;}
+  if(document.visibilityState!=='visible') return;
+  reading=true;again=false;
   try{
-   const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
+   const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
-   if(!readCount || own!==source) return;
-   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
+   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0)
+    throw Error('Invalid count.');
    count=value.count;
-   const partial=value.partial===true;
+   saved=Number.isSafeInteger(value.saved) ? value.saved : 0;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
-   stale=(value.stale===true || partial) && !comparisonOnly;
-   if(!partial) fallbackCount=count;
-   if(!value.stale && !partial) rememberCount();
+   stale=(value.stale===true || value.partial===true) && !comparisonOnly;
+   if(!stale){
+    confirmed=Math.max(0,count-saved);
+    try{localStorage.setItem(countKey,String(confirmed));}catch(_){}
+   }
   }catch(error){
-   if(readCount && own===source) keepCount();
-  }
-  finally{
-   reading=false;draw();
-   if(completionPending) refresh();
+   // A failed read shows the last complete count.
+   if(confirmed!==null){count=confirmed;saved=0;}
+   stale=true;
+  }finally{
+   reading=false;
+   // This read began after the last snapshot, so its count already leaves out the rows that the Studio released.
+   if(!again) held=nextHeld;
+   draw();
+   if(again) refresh();
   }
  }
  addEventListener('message',event=>{
@@ -1081,12 +1147,23 @@ function createNavBadges(showNavLabel){
   const frame=[...document.querySelectorAll('iframe')].find(item=>item.contentWindow===event.source);
   if(frame && (event.data==='for-you-completed' || (event.data==='accounts-quota-cleared'
       && frame.dataset.consolePage==='accounts'))){
-   if(event.data==='for-you-completed') actionFrame()?.contentWindow.postMessage(event.data,location.origin);
-   completionPending=true;refresh();
+   // The Studio reads its rows that stop work again.
+   if(event.data==='for-you-completed')
+    document.querySelector('iframe[data-console-page=studio]')?.contentWindow.postMessage(event.data,location.origin);
+   refresh();
   }
  });
+ // The Studio sends this event when its rows that stop work change. Its held rows leave the count at once.
+ document.addEventListener('for-you-snapshot',event=>{
+  const value=event.detail?.held;
+  nextHeld=Number.isSafeInteger(value) && value>=0 ? value : 0;
+  // A released row stays out of the count until a new read, because the last count can still include it.
+  held=Math.max(held,nextHeld);
+  draw();
+  refresh();
+ });
  draw();
- return {refresh,sourceChanged(){source++;completionPending=true;refresh();}};
+ return {refresh};
 }
 '''
 
@@ -1149,6 +1226,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .frame-area{flex:1;min-height:0;position:relative}
 .frame-area iframe{position:absolute;inset:0;display:block;border:0;width:100%;height:100%;background:var(--page)}
 .frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}
+/* Outage style. */
 #page-unavailable{height:100%}
 #page-unavailable #review-new-item .new-item-page-capture{display:none}
 .unavailable-owners{position:absolute;inset:16px 24px auto;display:flex;justify-content:flex-end}
@@ -1169,10 +1247,10 @@ border-radius:9px;background:var(--notice-text);color:var(--notice);font-size:11
 @media /* Phone query */{.shell,.shell.collapsed{display:flex;flex-direction:column}
 .mobile-header{height:56px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px;
 background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
-.mobile-for-you{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
+.mobile-needs-me{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
 border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
-.mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
-.collapsed .mobile-for-you [data-for-you-count]{position:static}
+.mobile-needs-me[aria-current=page],.mobile-needs-me:hover{background:var(--active);color:var(--accent)}
+.collapsed .mobile-needs-me [data-studio-count]{position:static}
 .sidebar{position:fixed;inset:56px auto 0 0;width:/* Page list width */;box-shadow:10px 0 32px #0002;overflow-y:auto}
 .sidebar .brand,.collapsed .sidebar{display:none}
 .workspace{flex:1;width:100%}
@@ -1184,16 +1262,16 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 /* Button states. */
 .rebuild-slot{display:none!important}
 .nav-bottom{margin-top:auto}
-[data-for-you-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+[data-studio-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
  background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
-[data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
-.collapsed [data-for-you-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
+[data-stale] [data-studio-count]{outline:1px dotted var(--accent);outline-offset:2px}
+.collapsed [data-studio-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
 aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
-<a class="mobile-for-you" href="?page=for-you" data-mobile-page="for-you" aria-label="For you" hidden>
-<span>For you</span><b data-for-you-count></b></a></header>
+<a class="mobile-needs-me" href="<!-- NEEDS ME -->" data-mobile-page="studio" hidden>
+<span><!-- NEEDS ME LABEL --></span><b data-studio-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
@@ -1210,16 +1288,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
 <!-- UNAVAILABLE OWNERS --></section></div></main>
 </div>
+<!-- OUTAGE -->
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
   const shell = document.getElementById('console-shell');
+  /* Outage script. */
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
   const phone = matchMedia('/* Phone query */');
   const entries = [...document.querySelectorAll('.nav-entry')];
   const sidebar = document.querySelector('.sidebar');
-  const mobileForYou = document.querySelector('[data-mobile-page=for-you]');
+  const mobileNeedsMe = document.querySelector('[data-mobile-page=studio]');
   const tooltip = document.getElementById('nav-tooltip');
   let hoveredEntry, keyboardEntry;
   function showNavLabel() {
@@ -1235,7 +1315,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const label = entry.querySelector('.entry-label').firstChild.textContent;
     const suffix = !entry.dataset.url ? ' · Not available'
       : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
-    tooltip.textContent = entry.querySelector('[data-for-you-count]') ? entry.getAttribute('aria-label') : label + suffix;
+    tooltip.textContent = label + suffix;
     tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
     tooltip.style.setProperty('--label-top', middle + 'px');
   }
@@ -1253,7 +1333,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
   const pages = [...entries, rebuildLink];
-  const pageLinks = [...pages, mobileForYou];
+  const pageLinks = [...pages, mobileNeedsMe];
   const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
   const unavailable = document.getElementById('page-unavailable');
@@ -1264,8 +1344,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const frames = new Map();
   const frameNavigation = new WeakMap();
   const placeKey = identity => 'at.' + identity;
-  const legacyTypes = new Map([['changes','change'],['questions','question'],['investigations','investigation']]);
-  const reviewEntry = entries.find(entry => entry.dataset.page === 'review');
   const studioEntry = entries.find(entry => entry.dataset.page === 'studio');
   const storageKey = 'admin-console.navigation-collapsed';
   let desktopCollapsed = false;
@@ -1324,22 +1402,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     return true;
   }
   function record(entry) {
-    let place, state = history.state;
+    let place;
     try {
       const frame = frames.get(entry.dataset.page);
       if (!frameNavigation.get(frame)?.canRecord()) return;
       const child = frame.contentWindow;
       const at = child.location;
       place = placeOf(entry, at.pathname + at.search + at.hash);
-      if (entry.dataset.page === 'review') {
-        const table = child.history.state?.recordTable;
-        state = table ? {reviewPlace: {place, table}} : null;
-      }
     } catch (_) { return; }
     const url = new URL(location.href);
     if (place === entry.dataset.url) url.searchParams.delete(placeKey(entry.dataset.page));
     else url.searchParams.set(placeKey(entry.dataset.page), place);
-    history.replaceState(state, '', url);
+    history.replaceState(history.state, '', url);
   }
   function frameFor(entry) {
     let frame = frames.get(entry.dataset.page);
@@ -1350,8 +1424,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame.consoleLinkHandler = openFrameLink;
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
-    const restored = history.state?.reviewPlace;
-    if (entry.dataset.page === 'review' && restored?.place === target) frame.reviewPlace = restored;
     let pendingPlace, readyDocument, retry;
     let reloading = false;
     const recordPlace = () => record(entry);
@@ -1399,10 +1471,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       }
     });
     frame.addEventListener('console-document-ready', connectDocument);
+    const slowLoad = outage.watchLoad();
     frame.addEventListener('load', () => {
+      clearTimeout(slowLoad);
       let loaded = false;
       try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}
       if (!loaded) {
+        outage.check();
         // Retry a browser error page at the latest place.
         clearTimeout(retry);
         retry = setTimeout(() => {
@@ -1427,42 +1502,105 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const marked = entries.filter(entry => entry.querySelector('.new-mark'));
   const labels = new Map(marked.map(entry => [entry, entry.getAttribute('aria-label')]));
   const menuNew = document.getElementById('menu-new');
-  let fresh = new Set();
+  let fresh = new Set(), unsaved = '';
   function showNews() {
     marked.forEach(entry => {
-      const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');
+      // A page whose seen-save failed keeps its mark, so the failure shows (docs/console_pages.md).
+      const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);
       entry.querySelector('.new-mark').hidden = !value;
       entry.setAttribute('aria-label', labels.get(entry) + (value ? ' — New items' : ''));
     });
     menuNew.hidden = !marked.some(entry => !entry.querySelector('.new-mark').hidden);
     showNavLabel();
   }
+  // A new menu loads when no page holds typed words, an open dialog or a send without a result.
+  // The address keeps the open page and its place.
+  const pageWork = new WeakMap();
+  function watchWork(view) {
+    const doc = view.document;
+    if (pageWork.has(doc)) return;
+    const work = {sends: 0, typed: new Set()};
+    pageWork.set(doc, work);
+    const send = view.fetch;
+    const countedSend = async request => {
+      work.sends++;
+      try { return await send.apply(view, request); }
+      finally { work.sends--; }
+    };
+    view.fetch = (...request) => {
+      const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
+      return outage.watch(method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request));
+    };
+    doc.addEventListener('input', event => work.typed.add(event.target), true);
+    doc.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') watchFrame(event.target); }, true);
+    doc.querySelectorAll('iframe').forEach(watchFrame);
+  }
+  function watchFrame(frame) {
+    try { if (frame.contentDocument) watchWork(frame.contentWindow); } catch (_) {}
+  }
+  function hasWords(field) {
+    if (!field.isConnected) return false;
+    if (field.isContentEditable) return field.textContent.trim() !== '';
+    if (!field.matches('textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=range])')) return false;
+    // The address restores a [data-reload-safe] field, so its text is a draft only while it has focus.
+    if (field.hasAttribute('data-reload-safe') && field !== field.ownerDocument.activeElement) return false;
+    return field.value !== '' && field.value !== field.defaultValue;
+  }
+  function holdsWork(view) {
+    const doc = view.document, work = pageWork.get(doc);
+    if (work?.sends || [...work?.typed ?? []].some(hasWords)) return true;
+    if (doc.sendActive?.() || doc.hasUnresolvedImagePaste?.() || view.pageHoldsInput?.()) return true;
+    return [...doc.querySelectorAll('iframe')].some(frame => {
+      try { return Boolean(frame.contentDocument) && holdsWork(frame.contentWindow); } catch (_) { return false; }
+    });
+  }
+  watchWork(window);
+  const menuKey = 'console.menu-load';
+  let newMenu = '', menuTimer;
+  function checkMenu(version) {
+    let loaded = '';
+    try {
+      if (sessionStorage.getItem(menuKey) === shell.dataset.menuVersion) sessionStorage.removeItem(menuKey);
+      loaded = sessionStorage.getItem(menuKey);
+    } catch (_) {}
+    // A load that did not give the new menu does not repeat.
+    newMenu = version && version !== shell.dataset.menuVersion && version !== loaded ? version : '';
+    clearInterval(menuTimer);
+    if (!newMenu) return;
+    menuTimer = setInterval(loadMenu, 1000);
+    loadMenu();
+  }
+  function loadMenu() {
+    const current = pages.find(entry => entry.hasAttribute('aria-current'));
+    const frame = frames.get(current?.dataset.page);
+    if (frame && !frameNavigation.get(frame).canRecord() || holdsWork(window)) return;
+    clearInterval(menuTimer);
+    if (frame) record(current);
+    try { sessionStorage.setItem(menuKey, newMenu); } catch (_) { return; }
+    location.reload();
+  }
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
+    // Rebuilds do not have news marks.
+    // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
+    const opened = current === rebuildLink || !document.hasFocus()
+      ? '' : current.dataset.page;
     try {
-      // Rebuilds and For you do not have news marks.
-      // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
-      const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
-        ? '' : current.dataset.page;
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
         body: new URLSearchParams({open: opened})});
-      if (!response.ok) return;
-      fresh = new Set((await response.json()).new);
-      showNews();
-    } catch (_) {}
-  }
-  function select(identity, navigate = false, destination) {
-    const kind = legacyTypes.get(identity);
-    if (kind && reviewEntry) {
-      const url=new URL(location.href);
-      const previous=new URL((destination ?? url).searchParams.get(placeKey(identity)) || '/console/changes.html',location.origin);
-      const filters=recordPlaceParams(reviewPlaceOptions,previous);
-      filters.set('type',kind);legacyReviewPlace(filters,kind);
-      url.searchParams.set('at.review','/console/review.html#'+filters);
-      openConsolePlace(reviewEntry, url, navigate);
-      return;
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const news = await response.json();
+      // A page with no result yet keeps its mark.
+      fresh = new Set([...news.new, ...(news.not_read ?? []).filter(page => fresh.has(page))]);
+      checkMenu(news.menu);
+      unsaved = '';
+    } catch (_) {
+      unsaved = opened;
     }
+    showNews();
+  }
+  function select(identity, navigate = false) {
     const selected = pages.find(entry => entry.dataset.page === identity) || entries.find(entry => !entry.hidden);
     if (!selected) return;
     pageLinks.forEach(entry => {
@@ -1475,10 +1613,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     url.searchParams.set('page', selected.dataset.page);
     history.replaceState(history.state, '', url);
     const path = selected.dataset.url;
-    const actionFrame = frames.get('for-you');
-    if (actionFrame && selected.dataset.page !== 'for-you' && !actionFrame.hasAttribute('data-clear-pending')) {
-      releaseForYouFrame(actionFrame);
-    }
     frames.forEach((frame, page) => { if (page !== selected.dataset.page) frame.hidden = true; });
     unavailable.hidden = Boolean(path);
     unavailableOwners.forEach(owner => { owner.hidden = owner.dataset.unavailableOwner !== selected.dataset.page; });
@@ -1492,15 +1626,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         if (opened) frame.contentWindow.postMessage('console-shown', location.origin);
       }
     }
-    if (Boolean(actionFrame) !== frames.has('for-you')) badges.sourceChanged();
     // Opening a page clears its mark at once; the server records the open page.
     showNews();
     loadNews();
     if (navigate && phone.matches) collapse(true);
-  }
-  function releaseForYouFrame(frame) {
-    frame.remove();
-    frames.delete('for-you');
   }
   function openConsolePlace(entry, destination, navigate = true) {
     const identity = entry.dataset.page;
@@ -1523,11 +1652,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (url.origin !== location.origin || url.pathname !== '/console/') return;
     studioPlace(url);
     const identity = url.searchParams.get('page');
-    if (reviewEntry && legacyTypes.has(identity)) {
-      event.preventDefault();
-      select(identity, true, url);
-      return;
-    }
+    // The server opens an address whose page has no entry, such as an old Review link.
     const entry = pages.find(page => page.dataset.page === identity);
     if (!entry) return;
     event.preventDefault();
@@ -1541,7 +1666,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const current = new URL(location.href);
     const page = linkPage(entry);
     const place = current.searchParams.get(placeKey(page));
-    if (page === 'studio' && studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
+    // The phone Needs me link opens the Needs me list of the Studio.
+    if (entry === mobileNeedsMe && studioEntry) openConsolePlace(studioEntry, new URL(entry.href, location.href));
+    else if (page === 'studio' && studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
       current.searchParams.set(placeKey('studio'), studioEntry.dataset.url);
       openConsolePlace(studioEntry, current);
     } else select(page, true);
@@ -1553,6 +1680,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   });
   phone.addEventListener('change', () => collapse(phone.matches || desktopCollapsed));
   document.getElementById('nav-dismiss').addEventListener('click', () => collapse(true, true));
+  document.addEventListener('keydown', event => {
+    if (document.getElementById('console-down').open) event.stopImmediatePropagation();
+  }, true);
   document.addEventListener('keydown', event => { if (event.key === 'Escape') collapse(true, true); });
   // Space outside a control goes to the open page, so a page such as Builds can pause without a click in its frame first.
   document.addEventListener('keydown', event => {
@@ -1583,14 +1713,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     } catch (_) {}
   }
   const badges = createNavBadges(showNavLabel);
-  document.addEventListener('for-you-snapshot', event => {
-    const frame = frames.get('for-you');
-    if (frame === event.target && frame.hidden && !frame.hasAttribute('data-clear-pending')) {
-      releaseForYouFrame(frame);
-      badges.sourceChanged();
-    }
-  });
   const start = new URL(location.href);
+  // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
+  if (start.searchParams.get('page') === 'for-you' && studioEntry) {
+    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
+    for (const [name, value] of needsMe) start.searchParams.set(name, value);
+    history.replaceState(history.state, '', start);
+  }
   if (studioPlace(start)) history.replaceState(history.state, '', start);
   select(start.searchParams.get('page'));
   function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }

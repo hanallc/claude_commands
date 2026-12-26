@@ -4,9 +4,13 @@ Read these contracts at their named steps in `/unit:style`.
 `docs/direct/phase_reservation.md` remains authoritative for reservation states and ticket release.
 
 <StandingPlanRefill>
+For a team that uses the List, `next-phase` creates one Working Task named `Style tickets`.
+It shows the counts of open, merged and dropped tickets. Each ticket stays in the ledger and has no List item.
+
 Apply at startup, after restart or compaction, and at each ticket boundary, including an empty plan.
 
-1. Read every `${SESSION_DIR}/phases/*/delegated_phase_reservation_state.json`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_paths.py "${SESSION_DIR}"` to list the work folders.
+   Read `delegated_phase_reservation_state.json` in each one.
 2. Recover each pending publication or release under <StyleCheckpoint/> before running `next-phase`.
 3. Stop refill if recovery fails.
 4. Run the refill command:
@@ -141,7 +145,7 @@ Create no commit, push, or merge request for this path.
 <StyleTicketEnd>
 Require checkpoint and release confirmation before completing a ticket.
 Apply <PhaseCleanup/> and <RecordPhaseCompletion/> after release confirmation.
-Retain worker rows and native conversations under <LongLivedWorkers/>.
+Retain worker rows under <LongLivedWorkers/>. The next ticket starts an empty conversation.
 Apply <StandingPlanRefill/> at the next boundary, even without a todo phase.
 </StyleTicketEnd>
 

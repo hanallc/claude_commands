@@ -1,14 +1,25 @@
 """Question records and their JSON form."""
 from __future__ import annotations
 
+import hashlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
+from scripts.lib.showrunner_state import state_root
 from scripts.production.staff import StaffId
+
+
+def lock_path(source: Path, question_id: str) -> Path:
+    """Use one lock for the send and the answer to this question."""
+    folder = state_root() / "question-locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{source.resolve()}\0{question_id}".encode()).hexdigest()
+    return folder / f".question-{key}.lock"
 
 
 @dataclass(frozen=True)
@@ -67,6 +78,11 @@ class StoredQuestion(StoredQuestionRecipient):
     asked_at: str
     words: str
     answer: StoredAnswer | None
+
+
+def shown_words(words: str, picture_lines: Iterable[str]) -> str:
+    """Add the lines of the later pictures to the words of a question for display. The saved words do not change."""
+    return "\n".join((words, *picture_lines))
 
 
 def recipient_fields(recipient: QuestionRecipient) -> StoredQuestionRecipient:

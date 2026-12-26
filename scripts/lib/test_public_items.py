@@ -1,11 +1,16 @@
 """Check Hana promotions against private Git and Studio records."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import chdir
 from dataclasses import dataclass, field
 from enum import StrEnum
+from io import StringIO
 import os
 from pathlib import Path
+import runpy
+import subprocess
+import sys
 from time import perf_counter
 from typing import cast, override
 from unittest.mock import patch
@@ -14,6 +19,8 @@ from urllib.parse import urlencode
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import public_items
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import record_store, staff, the_list
@@ -24,6 +31,27 @@ _HANA = "git@github.com:hanallc/hana.git"
 _CRATE = "crates/sample"
 _LIB = f"{_CRATE}/src/lib.rs"
 _INNER = f"{_CRATE}/src/inner.rs"
+
+
+def fork_approval_reader() -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Use a fresh copy of the imported modules for each promotion in the matrix."""
+    run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+    scripts = Path(__file__).resolve().parents[1]
+    reader = scripts / "review_links/public_item_approvals.py"
+    command = [str(scripts / "lib/py"), "-P", str(reader)]
+
+    def launch(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if argv != command:
+            return run(argv, **options)
+
+        def main() -> None:
+            sys.stdin = StringIO(cast(str, options["input"]))
+            _ = runpy.run_path(str(reader), run_name="__main__")
+
+        return forked_main(main, [str(reader)], cast(dict[str, str], options["env"]), Path.cwd(),
+                           timeout=TEST_HANG_GUARD_SECS)
+
+    return launch
 
 
 class Approval(StrEnum):
@@ -224,6 +252,7 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                                   "crates/other/src/lib.rs": "pub struct Across;\n"},
                           after={"crates/other/src/lib.rs": ""}),
         )
+        launch = fork_approval_reader()
         for case in cases:
             with self.subTest(case=case.title):
                 if case.approval is not Approval.NO_ASK:
@@ -233,7 +262,12 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                     manifest += 'autolib = false\n[[bin]]\nname = "runner"\npath = "src/runner.rs"\n'
                 base = self.commit({f"{_CRATE}/Cargo.toml": manifest, _LIB: "", **case.before})
                 tip = self.commit({case.source_file: case.source, **case.after})
-                result = self.check(base, tip)
+                # The first case also checks the real shim and a cold interpreter.
+                if case is cases[0]:
+                    result = self.check(base, tip)
+                else:
+                    with patch.object(subprocess, "run", new=launch):
+                        result = self.check(base, tip)
                 if case.waiting:
                     self.assertIsInstance(result, public_items.WaitingPromotion)
                     assert isinstance(result, public_items.WaitingPromotion)

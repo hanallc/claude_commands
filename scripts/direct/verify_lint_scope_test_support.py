@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.bytecode_test_support import child_bytecode_environment
+from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, link_verify_bytecode, verify_test_environment
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
@@ -12,6 +13,7 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_pressure_reading
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -224,6 +226,25 @@ exit 0
 '''
 
 
+def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
+    """Link the compiled files of the gate into the private home, or keep private ones until the class ends."""
+    child = {name: value for name, value in environment.items() if name != "PYTHONDONTWRITEBYTECODE"}
+    bytecode = child_bytecode_environment(root.parent / "bytecode")
+    if "PYTHONPYCACHEPREFIX" not in bytecode:
+        link_verify_bytecode(root / "home")
+    return {**child, **bytecode}
+
+
+def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
+    """Remove the compiled file of a changed source: a private copy, or the link to the file of the gate."""
+    source = path.absolute()
+    name = Path(importlib.util.cache_from_source(str(source))).name
+    if prefix := environment.get("PYTHONPYCACHEPREFIX"):
+        (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
+    elif (link := source.parent / "__pycache__" / name).is_symlink():
+        link.unlink()
+
+
 class VerifyLintScopeFixture(unittest.TestCase):
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
@@ -239,7 +260,7 @@ class VerifyLintScopeFixture(unittest.TestCase):
         builder.build_fixture()
         cls.fixture_root = builder.root
         cls.fixture_seed = directory / "seed"
-        cls.fixture_environment = builder.environment.copy()
+        cls.fixture_environment = verify_class_environment(cls.fixture_root, builder.environment)
         _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
         shutil.rmtree(builder.root)
 
@@ -375,6 +396,7 @@ if __name__ == "__main__":
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
+        clear_verify_bytecode(path, self.environment)
 
     def write_shell(self, path: Path, source: str) -> None:
         _ = path.write_text("#!/bin/sh\n" + source, encoding="utf-8")
@@ -449,7 +471,7 @@ raise SystemExit(128 + signal if signal else result.returncode)
         return subprocess.run(
             ["bash", "-c", 'set -euo pipefail\nrun() { "$@"; }\n' + formatter
              + 'workspace_taplo "$@"', "taplo-fixture", *arguments],
-            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root)},
+            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root), "HOLD_WAIT_DIR": str(self.root)},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 

@@ -16,11 +16,14 @@ from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.production import staff
-from scripts.berth.work_order import PHASE_ID as PHASE_ID
+from scripts.berth.work_order import MARKDOWN_FENCE_PATTERN as MARKDOWN_FENCE_PATTERN, PHASE_ID as PHASE_ID
 from scripts.lib import conf, unit_runs
 from scripts.production import session_staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
-from scripts.direct.recorder_state import STATE_FILENAME as STATE_FILENAME  # noqa: E402
+from scripts.direct.recorder_state import (  # noqa: E402
+    STATE_FILENAME as STATE_FILENAME,
+    run_events_path as run_events_path,
+)
 
 
 # How far the percentage beside an ETA is assumed to be off when no calibration
@@ -74,15 +77,6 @@ SECTION_HEADING_PATTERN = re.compile(
 # A phase heading needs a status marker or a separator followed by a title.
 PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
 PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR.pattern}\S")
-MARKDOWN_FENCE_PATTERN = re.compile(
-    r"""
-    ^ (?P<fence>(?P<marker>[`~])(?P=marker){2,})(?!(?P=marker))
-      (?:(?<=~)[^\n]*|[^`\n]*)\n
-    .*?
-    ^ [ ]{0,3}(?P=fence)(?P=marker)*[ \t]*$
-    """,
-    re.MULTILINE | re.DOTALL | re.VERBOSE,
-)
 
 
 class PlanPhase(TypedDict):
@@ -216,11 +210,6 @@ def read_run_events(path: Path) -> list[dict[str, object]]:
 
 def history_root() -> Path:
     return unit_runs.history_root()
-
-
-def run_events_path(session_dir: Path) -> Path:
-    """The events file of the run that uses this session folder."""
-    return history_root() / "runs" / f"{session_dir.name}.jsonl"
 
 
 def resolve_plan_path(working_dir: Path, value: str) -> Path:

@@ -32,6 +32,8 @@ Use `/showrunner:units` for production status.
 | `scripts/direct/progress_history.py` | `progress` restarts the unit's instance on every call, refused ones included, and names its next tick in the report's clock line. |
 
 
+| `scripts/production/producer_wakeup.py` | The run of the `producer-wakeup` instance: one fixed message to each producer at a set interval. |
+
 | `scripts/production/production_lifecycle.py` | `wrap` removes the showrunner instance. |
 
 | `scripts/agents/restart.py`, `restart_support.py` | Legacy record-driven restart restores the recorded notifier state. The shared session stop leaves notifier state unchanged. |
@@ -69,6 +71,9 @@ The root is `$NOTIFIER_STATE_DIR`, default `~/.local/state/notifier`. Each insta
   - A skip logs `<stamp> | skip <reason>`. Reasons include `check timeout`, `check exit <rc>`, `session not running`, `session lookup exit <rc>`, and `hold`.
   - A hold release logs `<stamp> | hold released: socket changed|two intervals`.
   - A run logs `<stamp> | run result exit <rc>` or `<stamp> | run result timeout`. Exit `0` records success.
+  - A line that a run prints with the mark `fire-log: ` logs `<stamp> | <line without the mark>` before its result.
+- `run.log` holds the output of the last run that ended.
+- `.run-log.<pid>.<random>` holds the output of one run while it runs, so runs that overlap do not mix. It becomes `run.log` when the run ends, also after a timeout. The next run removes a file whose notifier process is gone.
 
 At the root: `.tick.lock`, `.last_tick` (epoch of the latest tick) and `notifier.log` (instance removals and lock or tick failures). `tick` creates the root only when it is absent.
 
@@ -97,8 +102,11 @@ job (15 s) → notifier.sh tick
   wait for every subshell, release .tick.lock
 ```
 
+After the lock, the tick starts the job `unit-run-end-recovery` (`progress_history.py recover-run-ends`).
+This job also recovers detached runs whose waiter died. See “Detached run recovery” in `long-lived-workers.md`.
+
 A run-only instance (`RUN`) is not run inside the tick. `launch_run` starts `notifier.sh run-due <name>` in its own transient service (`systemd-run --user --collect --quiet --no-block --unit session-notifier-<name>-<pid>-<random>` on Linux; on the Mac a `launchctl submit` job that runs `run-due-and-remove`, which removes its own label). The Mac job is then started with `launchctl kickstart gui/<uid>/<label>`: on macOS 27 a submitted job is only registered and never runs on its own (measured 2026-10-16). With neither launcher, or when the Mac kickstart fails (the tick then removes the label), the tick logs `run launcher unavailable: <name>; waiting after tick` to `notifier.log` and runs the job once it has released `.tick.lock`.
-The job claims its slot and replaces `<instance>/run.log` with the command output. The `zselect` watchdog sends TERM at `TIMEOUT`.
+The job claims its slot and writes the command output to its own file. When the run ends, that file replaces `<instance>/run.log`. The `zselect` watchdog sends TERM at `TIMEOUT`.
 A background child of the tick would die with the tick's cgroup or launchd job.
 
 The slot is claimed before the check runs, so a concurrent tick or `fire` cannot send the same slot twice, and a skip uses up its slot: the next try is one interval later. The check runs as a background process with a `zselect` watchdog that kills it after `TIMEOUT` seconds. `TIMEOUT` is also the relay's delivery limit.
@@ -217,6 +225,56 @@ The instance is `unit-<run id>`, or `delegate-<run id>` for a run under the form
 Health exit 1 prints `TICKS FAILING (<health line without "failing: ">)`.
 A row without a run produces no health check.
 
+### Producer wakeup
+
+`scripts/production/producer_wakeup.py` sends each current producer one fixed message about its top priority item.
+A run-only instance starts it one time each hour, outside all sessions.
+The first interval starts when the instance is made. A restart or an account move of a producer does not stop it.
+
+- **Order.** Each run reads the producers from the staff record. It sends to the due producers that waited longest.
+  A producer without a saved time goes first. Test producers get no message.
+- **Hold.** A paused or exited producer gets no message. It keeps its saved time and counts as a current producer.
+  A pause of its timers in a conversation with nate is no such hold. The message then waits in the producer's group
+  until `producer_batch_minutes` after the last input of nate.
+- **Settings.** `config/producer_wakeup.conf` holds `repeat_hours`, `tolerance_minutes` and `run_share`. Each run reads them.
+  `repeat_hours` is the time between two messages to one producer.
+  `run_share` is the largest part of the producers that gets a message in one run. The count rounds up.
+- **Send.** `send.py` sends a normal message to `staff:<id>` with the key `producer-wakeup`.
+  The key stops a second message to one producer inside the interval, also in a new session.
+- **Tolerance.** A producer is due `tolerance_minutes` before `repeat_hours` ends, and `--repeat-minutes` has the same value.
+  For 4 hours and 30 minutes of tolerance, this value is 210 minutes.
+  A run can start some seconds early, and a message can arrive `producer_batch_minutes` after its send.
+  If the tolerance is not shorter than `repeat_hours`, the run sends no message to a producer and exits 1.
+- **State.** `~/.local/state/producer-wakeup/accepted-sends.json` holds the time of the last accepted send by staff ID.
+  A lock in the same folder stops two runs at the same time. A run removes the entry of a staff row that is no current producer.
+  A run reports a damaged file, uses no saved time, and exits 1. A saved time in the future is damage.
+  The next send that saves a time replaces the file. Until then, each run reports it and exits 1.
+- **Results.** `sent`, `kept` and `queued` save the time and use one place of the run. `skipped` does neither.
+  `pending` also saves the time and uses a place, because the message can still arrive. The run exits 1.
+  Each other result saves no time and uses no place. The run continues with the next producer and exits 1.
+- **Failure notice.** A run that exits 1 sends one message to the holder of `message-owner-notices`.
+  The message has the time of the run, the reason lines of its output, and the `health` command of the instance.
+  The key has the UTC date, so `send.py` accepts one notice each day.
+  The reason of a later fault of that day is only in `run.log`, until the next run ends.
+  If no staff row holds the duty, the default console owner gets the message, with a line about the missing holder.
+  If the notice fails, the run prints one line on stderr. The exit code, the saved times and the messages to producers do not change.
+  Without a readable staff record, no notice goes out.
+
+This command makes the instance on natedev:
+
+```sh
+zsh ~/.claude/scripts/message/notifier.sh new producer-wakeup --every 60 --timeout 1500 --run "$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/producer_wakeup.py"
+```
+
+The timeout of 1500 seconds permits a send to each of 7 producers at the full time limit of the sender, 193 seconds.
+These sends use 1351 seconds, so a failure notice after them has 149 seconds. If the timeout stops the notice,
+the next failed run of the day sends its own notice.
+This command removes the instance:
+
+```sh
+zsh ~/.claude/scripts/message/notifier.sh remove producer-wakeup
+```
+
 ## Invariants
 
 - Every script runs on Linux and the Mac: no GNU-only `sed -i` or `0,/re/`, no GNU `timeout`. Clock, locks and waits use zsh modules (`zsh/datetime`, `zsh/system` `zsystem flock`, `zsh/zselect`). Python runs only through `scripts/lib/py`, never `python3`.
@@ -242,12 +300,15 @@ A row without a run produces no health check.
 - Every message, `--help` text, comment and docstring under `scripts/` that names a run of `/unit:direct` calls it a "unit run" (`Unit run`, `unit run`, `mid-unit-run`) (user, 2026-10-08); `phase_table.py --help` reads `Show or refresh a unit run's plan phases.` Nothing is called "delegate" (user, 2026-10-20): the directories are `scripts/direct/` and `docs/direct/`, the config is `config/direct.conf`, the variables are `UNIT_*`, the hook module is `scripts/hooks/direct_run.py`, a run's directory is the "unit session directory" (the session-start hook prints `Unit session directory:`), and the agent that receives the work is a "worker". Stored data moves to new names: the history folder is `~/.local/state/unit-history` and the run archive `usage-model/unit-archive` once `unit_runs.py move-history` moves them on each machine; the buildlog field is `unit_session`, renamed in the log files on their next index read; findings record `--caught-by worker`. Until then, and for records already written, these readers keep the old word: the `plan-delegate` and `delegate-archive` folder names, the `plan-delegate` skill in old events, the `delegate_session` field rename, `--caught-by delegate` (accepted and stored as `worker`, and counted in old history), the `delegate.` task names in the history ledger, a phase's `delegated_phase_reservation_state.json`, `/tmp/claude/delegate` and the `delegate-` notifier prefix. The last three go with the old run folder. The roles audit still matches `/unit:delegate` in old transcripts and text.
   The dated review `docs/direct_footprint_review.md` also retains the name. The check: `git grep -niwE 'delegates?' -- scripts commands docs ':!docs/plans'`; any hit outside that list breaks the rule.
 
-- **Run folders and staff.** A new run goes in its director's session folder, `/session/<name>/run/<run id>/`
-  (user decision 8, 2026-11-15); before the session root exists it goes in `/tmp/claude/unit/<run id>/`.
-  Each `run` folder in a session folder is a run root, so a run keeps its id.
+- **Run folders and staff.** A unit has one run folder, `/session/<name>/unit/`, and one folder beside it for each piece of work
+  (user, 2026-12-20, List 5699). The recorder state in that folder holds the run id of the current start.
+  A new start moves the state of the ended run to `unit/ended_runs/<run id>.json`.
+  A search for a run id also finds the unit folder that holds its ended state.
+  Without the director's session folder, `prepare_session.sh` exits 2 and starts no run.
+  An older open run stays in `/session/<name>/run/<run id>/` until it ends.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
   The director's staff row stores the open run in `run`.
-  `prepare_session.sh` sets the pointer.
+  `prepare_session.sh` sets the pointer. With an open run, it prints the folder of that run.
   `end_session.sh` clears the pointer only while it still names that run.
 
 - `prepare_session.sh`'s last line is `Session ready at <dir>`; the `next_due=` or `notifier instance not created:` line comes before it.
@@ -377,3 +438,12 @@ Entries outside Claude projects do not affect the refusal count or the exit stat
 A session with no working folder in any transcript has no destination.
 Both modes keep its folder and report it, but it does not affect the refusal count or the exit status.
 The command refuses an existing destination unless the journal identifies it as the result of the pending move.
+
+## Console watch
+
+After the tick releases its lock, it checks `for_you.host` in `console.conf`.
+Only that machine starts `console-watch` through `launch_job`.
+The tick returns without waiting for the health check.
+The fixed unit name prevents two checks from running at the same time.
+A connected read can span several ticks. The watch allows `console_down.no_answer_seconds` (60 seconds) for the answer.
+A tick with `NOTIFIER_STATE_DIR` set to a test folder skips the watch.

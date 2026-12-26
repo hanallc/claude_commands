@@ -8,11 +8,12 @@ Make each prompt complete after compaction. Keep sections 9 and 10 inline.
 A follow-up may use the section 7 pointer.
 Review prompts include sections 7 and 9 and the <ReviewPromptContract/> opening.
 Codex review prompts also include section 3's command block.
+For a console page change, name `docs/console_pages.md` in the prompt.
 
 1. Role: instruct the worker to write code directly without questions.
    Name its slot and Work Order role under <PhaseTeam/>.
-   For a retained conversation, state its slot, current phase, and assigned role.
-   Use opening wording for a replacement conversation.
+   The first prompt of each phase is an opening prompt. The worker knows nothing of the earlier phase.
+   In a later prompt of the same phase, state the slot, the current phase, and the assigned role.
 2. Boundaries: prohibit commits, branches, and unrelated edits.
    State both file sets under <TeamFilePartition/>. Block changes to a peer's files.
    Require the summary in the final reply, because the launcher saves that reply as the summary.
@@ -38,19 +39,18 @@ Codex review prompts also include section 3's command block.
    `copies.py run ... -- scripts/lib/py scripts/production/gate.py --tests-only --module <suite>/<file>.py`.
    Send longer test work to a worker with write access.
    From a worker with write access, start longer commands as detached runs.
+   Always run `hana_shot.py launch` and `hana_shot.py shot --launch` without `--shutdown` attached to your session.
    Use each verify.sh line as listed. It detaches itself.
    Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
    For Python test runs, pass `--kind python-tests` before `--`.
-   To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+   Background commands have an 8 GiB limit (`command.memory_max_gib`) that `systemd-run` can only reduce, so use `/build:hand_made` for more memory.
+   To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
    Include `--collect` in each `systemd-run` command that starts a transient unit.
    A successful start returns at once with the run, its pid and its log.
-   A live twin takes priority over config/detached_runs.conf live_run_limit.
-   Exit 4 refuses a new run at that limit and names the live runs.
-   Wait for a run's result, or put more files in one run. Never run attached after exit 4.
    Exit 3 means the caller has no registered worker route; run attached only for that exit.
    Keep working if you have other work; otherwise end your turn. The result
-   (pass or fail, exit code, log path, last lines) arrives as your next
+   (verdict, exit code or memory limit, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
    The run's record and log stay until your pass ends; then they are deleted.
@@ -61,8 +61,8 @@ Codex review prompts also include section 3's command block.
    Run `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>`.
    Use the run's `.json` file beside its log as `<record>`.
    The command checks the supervisor and command identity before it stops the command group.
-   Your pass stays active if your native session record verifies the run's owner staff ID.
-   The supervisor sends you the STOPPED result with your reason.
+   Your pass stays active even when the director stops the run.
+   You receive the STOPPED result and the reason as your next message.
    If the supervisor dies, the next start or worker restore reaps the record and delivers its result.
    To recover it directly, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py reap --session-dir <run>`.
@@ -81,6 +81,7 @@ Codex review prompts also include section 3's command block.
    Send questions by message. Record decisions on the board. State each source when passing information.
    Label the user's words only when the unit director relays them.
    Include each worker address and its concrete contact command under <CoordinationBoard/>.
+   With a contact command, include verbatim: "Apply <TurnTraffic/> in `~/.claude/commands/message.md` before each message you send."
    If a member has no message route, require it to read the board.
    For repairs, list the file set, other workers' files as read-only, and the token prohibition under <FixDispatch/>.
 5. `## Project Context`: include the current context. Omit plan **Style** metadata.
@@ -161,8 +162,8 @@ Keep those copies independent of the director's movable checkout until their com
 Every phase's implementation dispatch assigns **two workers at once**; a
 repair assigns one per disjoint file set under <FixDispatch/>. They share
 `${SESSION_DIR}` and `${WORKING_DIR}`, and each occupies a fixed **slot** that
-names its artifacts and board identity. Under <LongLivedWorkers/>, later phases reuse each retained worker and native conversation.
-A replacement receives an opening prompt. The **default
+names its artifacts and board identity. Under <LongLivedWorkers/>, later phases reuse each worker, and each phase starts an empty conversation.
+The first prompt of each phase is an opening prompt: the worker knows nothing of the earlier phase. The **default
 assignment**:
 
 | Slot | Opens as | Owns |
@@ -187,7 +188,7 @@ A slot is an identity and never changes. What a slot is *doing* is its **role**,
 and roles move during a phase per <RoleReassignment/>. Everything downstream —
 the board, the progress table, every artifact name — reads the slot for identity
 and the role for activity, so keep the two distinct: `test` doing
-implementation work is still slot `test`. Keep its native conversation across phase boundaries.
+implementation work is still slot `test`. Its native conversation continues only in the same phase.
 Keep its role when the next Work Order fits; otherwise apply <RoleReassignment/>.
 Open another worker only when no retained worker can take the assignment.
 Name its slot for its work (`review`, `fix2`) and keep it for reuse.
@@ -211,7 +212,7 @@ Apply <DispatchContract/> once for the team.
 See <LaunchImplementation/> for the command format.
 
 Complete the phase only when every dispatch has a terminal status at its returned path.
-Completion ends the turns and retains the worker conversations.
+Completion ends the turns. The conversations stay available for repairs in the same phase.
 </PhaseTeam>
 
 <CoordinationBoard>
@@ -320,6 +321,6 @@ abandon unwritten tests: assign them to an open worker or open one.
 A writer with no remaining task posts `done` and ends its turn.
 Apply <ReviewPromptContract/> to a reviewer's completion.
 Never poll while idle.
-Keep the native conversation for the director's next assignment under <LongLivedWorkers/>.
+The native conversation stays available for repairs in this phase under <LongLivedWorkers/>.
 Use <PhaseCleanup/> for permanent removal.
 </RoleReassignment>

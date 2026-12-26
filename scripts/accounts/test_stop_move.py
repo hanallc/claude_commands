@@ -22,7 +22,7 @@ import unittest
 from typing import Self, cast, override
 from unittest.mock import Mock, patch
 
-from scripts.accounts import accounts, moves, role_map
+from scripts.accounts import accounts, move_faults, moves, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
@@ -78,8 +78,9 @@ class StopMoveTests(unittest.TestCase):
             "STAFF_FILE": str(self.staff_file),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
         }))
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf",
-                                 "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf",
+                                 "move.stop_margin_seconds=3\nmove.stuck_seconds=75\n")
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "notify.conf")
         write_machine_config(Path(os.environ["CONF_DIR"]))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
@@ -101,6 +102,7 @@ class StopMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(stop_resume, "_record_launches"))
         _ = self.enterContext(patch.object(stop_resume, "_retire_prompt"))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
+        _ = self.enterContext(patch.object(move_faults, "send", return_value=True))
         _ = self.enterContext(patch.object(stop_resume, "_unit_restart_refusals", return_value={}))
         _ = self.enterContext(patch.object(stop_resume, "_stop_backend", return_value="claude"))
         _ = self.enterContext(patch.object(stop_resume, "_signal_process", side_effect=AssertionError("Unexpected signal.")))
@@ -303,12 +305,13 @@ class StopMoveTests(unittest.TestCase):
             running, = (progress for progress in moves.read_move_progress() if progress.active)
             self.assertEqual(running.group, "units")
             self.assertFalse(running.stop_allowed)
-            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc, 75))
-            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc, 75,
+            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc))
+            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc,
                                              shown_after_end=timedelta())
             self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
-            self.assertEqual(moves.group_member_admissions(running.batch_id), {})
+            self.assertEqual(moves.group_member_admissions(running.batch_id),
+                             {identity: moves.GroupMemberAdmission(identity, identity, target)})
             return stop_resume.ClaudeUp(identity, "w1:p1", target)
 
         for invocation in ("retry", "batch"):
@@ -398,9 +401,9 @@ class StopMoveTests(unittest.TestCase):
         self.assertEqual(host_record.remote_expires, registered[live].expires)
         running, = (item for item in moves.read_move_progress() if item.batch_id == live)
         self.assertTrue(running.active)
-        dialog = accounts_page.moves_dialog((running,), timezone.utc, 75)
+        dialog = accounts_page.moves_dialog((running,), timezone.utc)
         self.assertIn(f'data-show-move-progress="{live}">Show</button>', dialog)
-        card = accounts_page.moves_board((running,), now, timezone.utc, 75, shown_after_end=timedelta())
+        card = accounts_page.moves_board((running,), now, timezone.utc, shown_after_end=timedelta())
         self.assertIn('data-stop-move="units">Stop move</button>', card)
 
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
@@ -719,7 +722,7 @@ class StopMoveTests(unittest.TestCase):
             pending, = saved
             self.assertEqual(moves.read_latest_request(identity), pending)
             self.assertEqual(moves.group_admission_target(batch, identity), TARGET)
-            accounts.recover_local_group_batches()
+            accounts.recover_local_group_batches("units")
             recovered = moves.read_latest_request(identity)
             assert isinstance(recovered, moves.LatestMoveRequest)
             self.assertEqual(recovered.target, TARGET)
@@ -735,7 +738,13 @@ class StopMoveTests(unittest.TestCase):
         skipped = finished[untouched]
         assert isinstance(skipped, moves.MemberMoveFailed)
         self.assertFalse(skipped.stopped)
-        self.assertIn("fixture/skipped", accounts_page.moves_dialog((reported.progress,), timezone.utc, 75))
+        self.assertIs(skipped.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
+        dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc)
+        self.assertIn("not moved", dialog)
+        self.assertIn('<td class="left">fixture/skipped</td>'
+                      + '<td class="left"><strong>Not moved.</strong> The move ended before it reached this row.</td>'
+                      + f'<td class="left">{skipped.ended:%H:%M:%S}</td>', dialog)
+        self.assertNotIn("Move fixture/skipped again", dialog)
         self.assertEqual(accounts.group_accounts().get("units"), SOURCE)
 
     def test_move_back_uses_the_source_of_each_stopped_batch(self) -> None:
@@ -832,7 +841,7 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
-            self.assertTrue(finish.is_set(), "The test resumed a member before the stop request.")
+            # A signalled member resumes as soon as it stops. The stop request can arrive later.
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 

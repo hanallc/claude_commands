@@ -19,8 +19,20 @@ from scripts.production import staff
 SECTION = "producer_creations"
 
 
+def cast_path(name: str) -> Path:
+    return pane_record.record_directory() / f".producer-cast-{quote(name, safe='')}"
+
+
+def unit_cast_path(parent: str, name: str) -> Path:
+    return pane_record.record_directory() / f".unit-cast-{quote(parent, safe='')}+{quote(name, safe='')}"
+
+
 def record_path(name: str) -> Path:
     return pane_record.record_directory() / f".producer-add-{quote(name, safe='')}"
+
+
+def clone_path(name: str) -> Path:
+    return pane_record.record_directory() / f".clone-{quote(name.casefold(), safe='')}"
 
 
 def read_record(path: Path) -> dict[str, object]:
@@ -57,8 +69,6 @@ def retry(name: str) -> str:
 
 
 def check_name(name: str) -> None:
-    if name.casefold() == "morty":
-        raise ValueError("morty: reserved producer name")
     staff.validate_name("producer", name)
     if name in {".", ".."} or any(mark in name for mark in "#[]="):
         raise ValueError(f"{name!r}: invalid producer name")

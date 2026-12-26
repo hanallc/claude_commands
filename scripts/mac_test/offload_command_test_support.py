@@ -25,6 +25,7 @@ from scripts.mac_test import claim_state, eligibility, floor_claims, offload
 from scripts.build_queue import admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib import build_folders
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib.build_copies_test_support import (
     FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration,
 )
@@ -71,6 +72,8 @@ class MacCommandFixture(OffloadCommandFixture):
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
         home = Path(self.environment["HOME"])
         self.use_build_root(self.root / "build_folders.conf", home / "build")
+        with mock.patch.dict(os.environ, self.environment):
+            _ = activate_fixture_receive(self.root)
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
         template = Path("config/build_folders.conf")
@@ -276,7 +279,7 @@ else:
         self.assertFalse((self.stub_directory / "rsync-started").exists(), result.stdout)
         self.assertEqual(fixed_registration_snapshot(self.build_root, source, records, smoke, attempt), before)
 
-    def install_fixed_folder_ssh(self, *, drop_clearance: bool) -> tuple[Path, Path]:
+    def install_fixed_folder_ssh(self, *, drop_clearance: bool, cut_link: bool = False) -> tuple[Path, Path]:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
         checkout = self.root / "remote build/hana/mac"
@@ -301,6 +304,9 @@ if sys.stdin.read(1) != "\\n":
 if not Path({str(self.claim_file)!r}).exists():
     sys.exit("the provider claim disappeared before clearance")
 Path({str(holder)!r}).write_text("clearance lost" if {drop_clearance!r} else "released")
+if {cut_link!r}:
+    print("client_loop: send disconnect: Broken pipe", file=sys.stderr, flush=True)
+    sys.exit(255)
 if not {drop_clearance!r}:
     print("build_folder_cleared", flush=True)
 """)

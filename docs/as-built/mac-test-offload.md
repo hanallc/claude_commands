@@ -2,7 +2,7 @@
 
 ## What it is
 
-`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and blocks other sessions' new claims. It disables hana's Mac CI and reports skipped runs when the hold ends. A failed CI restore keeps the hold active. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
+`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and the claims of runs that already started. It blocks new claims of other work. It disables hana's Mac CI and reports skipped runs when the hold ends. The queue can use the Mac even if CI stays off after release. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
 
 Converted verify steps execute only at the destination assigned by the queue.
 The queue preserves configured target order.
@@ -32,7 +32,9 @@ The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
 A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
-A `macos` fact request keeps its refusal and holds no place.
+A step with the `macos` fact holds the Mac place in the same way while the Mac must answer after a lost run.
+For a blocked, backoff or unreachable result, such a step keeps its refusal and holds no place.
+A blocked reading that is older than the end of the block gives no refusal: the queue asks for a new reading.
 On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
 A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
@@ -108,11 +110,16 @@ The hand-made command stream combines output and diagnostics and uses one stream
 `mac_queue_run.py` checks the Mac block for each kind (`shot`, `install`, `probe` and `run`) before placement, before remote preparation, and before the remote command.
 Each kind uses the holding unit's session for the block check, so workers of that unit can start a run during its block.
 A `run` also uses that session for the placement request; a `shot`, `install` or `probe` uses its own session (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`).
-A run that waits for another session's block prints one line with the holder and reason.
+A run that waits for another session's block prints `waiting for mac: the Mac is blocked` one time.
+It checks each `waiting_pass_seconds` with shell builtins only, and reads the block again when the block record changes or the block expires.
 A run whose block record cannot be read waits, and prints one line with the record path.
-The run returns any placement before it waits for the block to clear.
+A call keeps one queue episode from its start to its end.
+The run returns any granted place with `claim-failed` before it waits for the block to clear, so its request stays in the queue.
+This failed claim also ends a producer's machine permission that is past its end time.
+While the queue answers busy, the run prints each changed answer one time.
+It asks again when its episode line changes, or after half of `estimate_refresh_seconds`.
 The wait can lift an expired block through the Mac block expiry procedure.
-A failed CI restore keeps the block in place.
+The watcher retries a failed CI restore without blocking queue work.
 `--no-wait` reports the block or the unreadable record and exits with status 78.
 `mac_run.sh` exits with status 9 for a foreign block or unreadable coordination state.
 It also exits with status 9 when the queue reports that the Mac is busy or blocked.
@@ -123,6 +130,8 @@ Other queue runs retry a busy reply unless they use `--no-wait`.
 Doc uses a snapshot of the staged tree.
 After success, verify writes a doc pass record if the staged tree still matches the snapshot.
 The Mac runner uses the original repository identity and copies the snapshot from `--source-root`.
+A `source_changed` decline of a doc step refreshes and asks again, like every other step.
+A doc step whose staged tree changed stops with exit 77 before its copy.
 Default routing excludes the Mac for `doc` from the `.claude` repository through `offload_exclude..claude=doc`.
 An explicit Mac pin permits doc for that repository.
 
@@ -132,9 +141,11 @@ An idle alert marker does not control admission.
 Blocks, live repository claims, and retry delays still apply.
 Tree repair steps remain local.
 
-Lint during a hold keeps local `cargo fmt` and `taplo fmt`. It then runs `mend-check` (`mend --fail-on-warn`) and clippy judgment (`--workspace --all-targets --all-features -- -D warnings`) on the Mac. A lint can use this sequence when its first `mend --fix` waits for memory and a Mac becomes free. A clean judgment ends the call without local repairs. A busy Mac keeps the lint on natedev. Local formatting uses the protected `local_noncompiling` record state, including when a hold starts during formatting.
+Lint during a hold keeps local `cargo fmt` and `taplo fmt`. It then runs `mend-check` (`mend --fail-on-warn`) and clippy judgment (`--workspace --all-targets --all-features -- -D warnings`) on the Mac. A lint can use this sequence when its first `mend --fix` waits for memory and a Mac becomes free. A clean judgment ends the call without local repairs. A busy Mac keeps the lint on natedev. When the Mac or the queue refuses a held judgment, `verify.sh` prints the reason in one line, and the usual lint then waits for natedev. Local formatting uses the protected `local_noncompiling` record state, including when a hold starts during formatting.
 
-A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. clippy then judges the fixed copy with `--all-targets --all-features`. On a pass, `return_fix` lists the mirror files that differ from the worktree in content, under the run's claim. It skips the mirror mark, `/.git`, `/target` and git-ignored paths. It writes the changed files and removes the deleted files only when the worktree tree key still equals the sent key. The return is all or nothing, with a roll-forward record in the worktree git folder (`mac-fix.json`, held under `mac-fix.lock`). `fix_return.py` writes each fixed file to a temporary sibling under a `staging` record. It then writes a `commit` record that lists the renames and removals, and fsyncs it. It runs the renames and removals and then deletes the record. At its start, `verify.sh` finishes a left record before any step reads the tree. A `staging` record is rolled back, so the tree is unchanged. A `commit` record is rolled forward. So a stop or SIGKILL at any point leaves the old tree or the fixed tree after the next run. natedev then runs `cargo fmt` and records the verdict key on the fixed tree. The result file adds `fix=applied|none|withheld|refused|failed|not_run`. A fixed path that the worktree's reservations do not hold is not written, so its findings stay in the worktree. `withheld` names each such path with its holder and its fix diff, and the lint fails. The local fix pass on a private copy (`return-copy`) applies the same rule. A failed fix pass, a refused or failed return, or any decline other than busy or blocked returns the lint to the natedev queue for `mend --fix`, as before. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
+A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. Clippy then checks the fixed copy with `--all-targets --all-features`. On success, `return_fix` compares the mirror and worktree files under the run's claim. It skips the mirror mark, `/.git`, `/target` and files that Git ignores. `fix_return.py` reads the reservation board and excludes withheld paths. It reads the content digest of each remaining destination or notes its absence. It then checks the worktree key against the key sent to the Mac, even if no destination remains. Under `mac-fix.lock`, it refuses a new write if the worktree Git folder already contains `mac-fix.json`. It saves the digests in that file and writes temporary siblings under a `staging` record. It checks the remaining destinations again after staging. If any destination changed, it removes the siblings and the staging record without changing the worktree files. It then saves and syncs a `commit` record before it renames or removes files. It deletes the record after completion. If the write stops after a change, the report gives the count, total, paths and cause. It marks removals with `(removed)`. Only the local report says the next `verify.sh` run completes the write.
+
+At startup and before local repair after a failed Mac return, `verify.sh` checks for a pending record. Lint does this check after it records its start commit. In a list that starts at a commit and has lint, each other command leaves the record for lint. A request for admission also leaves it. `verify.sh` removes temporary siblings for a `staging` record. For a `commit` record, it completes pending renames and removals only when the original digest or absence still matches. It keeps newer files and lists them in the report. It also keeps files without a recorded digest without reading their contents. It removes the temporary siblings of these files only after all renames and removals finish. The counts include earlier completed operations and exclude files it kept. If recovery fails, `verify.sh` exits with status 2 before local repair. After a successful return, natedev runs `cargo fmt` and sets the verdict key for the fixed tree. If there was no change in a tracked file at the start, a fix to a tracked file fails lint, and lint saves no result. The result file adds `fix=applied|none|withheld|refused|failed|not_run`. A fixed path that the worktree's reservations do not hold is not written, so its findings stay in the worktree. `withheld` names each such path with its holder and its fix diff, and the lint fails. The local fix pass on a private copy (`return-copy`) applies the same rule. After recovery, natedev can retry `mend --fix` for a failed pass, a refused or failed return, or a decline other than busy or blocked. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
 
 ## Mac Linux guest folders
 
@@ -259,6 +270,10 @@ Lost claim retirement also checks the saved owner's start time and the mirror fe
 A claim writer can finish a saved retirement under `state.lock` after the saved owner exits.
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
+While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
+It also saves the unit and the reason in plain words in `lost-claim-reasons.json`.
+While the lost claim holds the Mac, a waiting run shows `Mac held by a lost run of <unit> since <HH:MM>: <reason>` in place of the busy text.
+A run without a unit shows its step. A live claim keeps the busy text.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
@@ -271,13 +286,50 @@ The watcher clears it after it confirms the exact run ended on the saved Mac.
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
   `verify.sh` passes its repository root with `--repo-root`.
-- `block --holder KEY --for TEXT [--hours N] [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`. The build-hold command supplies the fixed staff ID. A block admits its recorded session’s claims; a block without a session refuses every caller. The block uses `block_hours`, with a limit of `block_max_hours`. It warns the holder `block_warn_minutes` before expiry. A repeat block keeps `since`. `unblock --holder KEY` matches only the stored key. Status lines show the current staff name when the key resolves.
-- **CI switch.** `block` turns the repository variable `ci_variable` (hana's `MACOS_CI`) off through `gh` and records a `ci` word: `off_by_this_block`, `off_before`, `not_configured`, `still_on`, `off_unconfirmed`. Unblock and expiry turn it back on only for `off_by_this_block` and `off_unconfirmed`, and list per branch the CI runs that skipped macOS meanwhile, with the `gh workflow run` line to rerun them. The report uses one paged REST list and one GraphQL request for the newest 200 runs; missing or partial job data produces a report error. A lift that cannot turn the switch back on keeps the block, messages the holder hourly and keeps trying. Expiry records that failure as `ExpiredBlockLiftFailed(gh_error_line)` on `SettleOutcome.expired_block_lift_failure` (otherwise `NO_EXPIRED_BLOCK_LIFT_FAILURE`), apart from `ci_problem`; while it lasts `status` prints `The block is past its time limit but could not lift: CI's Mac switch could not be turned back on (<gh line>). Run github-warmup, then unblock.`, and `block` names the same `gh` line. A new `ci` word goes into `CiSwitch`, `decoded_ci`, `ci_needs_restore` and `ci_may_still_be_on`.
-- **Pending until idle.** A block is pending while any claim is live (it waits on the oldest one's `what`), or while `ci_activity` reads busy: a queued or in-progress run of `ci_workflow` is busy until it lists a job named `ci_job` with status `completed`. A pending block says `a CI run may still use the Mac`; the stored `waiting_on` kind is `ci_job`.
+Only nate can order a clear of running work on the Mac or its guest.
+Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+
+The holder, a producer, or nate at a user terminal can end the block.
+`--holder` selects the block. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
+
+- `block --holder KEY --for TEXT --hours N [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`.
+  The build hold command supplies the fixed staff ID.
+  A block admits its session and runs that already started on the Mac or its Linux guest.
+  Give a positive duration of at most 2 hours, including the time for started runs to finish.
+  Repeat the command before expiry to renew without a gap.
+  A renewal keeps `since` and the kept runs and sets a new end from the renewal time.
+  The watcher warns the holder `block_warn_minutes` before expiry.
+  `unblock --holder KEY` matches the stored key. Status shows the current staff name when available.
+- **CI switch.** The block disables `ci_variable` with `gh`.
+  The record stores `off_by_this_block`, `off_before`, `not_configured`, `still_on` or `off_unconfirmed`.
+  Unblock and expiry restore only `off_by_this_block` and `off_unconfirmed`.
+  The report groups skipped runs by branch and gives the `gh workflow run` command for each.
+  It uses a paged REST list and one GraphQL request for the newest 200 runs.
+  Missing or partial job data causes a report error.
+  A failed restore writes `block-lift-failure.json` before the block ends.
+  The Mac accepts queue work while Hana CI stays off. Status shows the error and suggests `github-warmup`.
+  The watcher retries every 60 minutes and notifies the holder and the named showrunner after each failure.
+  On success it removes the record and sends one recovery message.
+  A new block takes responsibility for the switch until that block ends.
+- **Pending until idle.** The block waits for each kept run, including the time between steps.
+  It also waits for live claims from other sessions and for CI.
+  A queued or active run of `ci_workflow` can use the Mac until `ci_job` has status `completed`.
+  The block records `ci_job` in `waiting_on` while a CI run may still use the Mac.
+  Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+  Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+  Neither command stops a direct claim without a queue assignment.
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.
-- `/build:mac` accepts `block <why>`, `unblock`, `status`, and `audit`.
-  `/build:status [--probe]` reads coordination state and checks reach only when requested.
+- `/build:mac` accepts `block <why> hours N`, `unblock`, `status`, and `audit`.
+  `/build:status [--probe]` reads coordination state and, on natedev, the live build queue, and checks reach only when requested.
   `mac_test.py status` calls `full_settle`, which can lift expiry, restore CI, and send pending messages.
 
 ### The claim watcher (`mac_test.py watch-claim`)
@@ -309,7 +361,9 @@ It releases the lock when no live claim remains.
   The original boot and unavailable boot evidence use the existing release rules.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
-  A complete zero count with a missing fence uses the idle rule.
+  A complete zero count with a missing fence releases the claim at once, also while other runs use the Mac.
+  The owner ended and a start without its fence exits, so no build of the claim can come.
+  The rule is the same for each Mac.
   A held fence, a nonzero count, or a failed or partial check keeps the claim.
 - `MacActive` clears `idle_since`. The first `MacIdle` records `idle_since`.
   The idle rule permits release after `claim_idle_minutes` (15) minutes with no Mac activity.
@@ -387,7 +441,30 @@ It lists the waiting steps and their wait evidence.
 The views place the same `MAC IDLE` alert first.
 `MAC UNREACHABLE` shows the deadline of the current retry backoff or failed probe.
 The failed probe stops contributing to this alert at its deadline.
-Running Mac CI counts as work after the connection backoff when eligible steps wait.
+Running Mac CI makes the reading busy after the connection backoff when eligible steps wait.
+A GitHub job does not end an idle outage.
+A lost connection does not end the outage of the idle watch while a step waits.
+During a GitHub job or a lost connection, `alert.json` keeps the outage in `continuing_outage`.
+The machine watch starts a new outage when a step has waited for `alert_seconds` during the loss, because the notice kind changes.
+It can thus send a second message for the same idle Mac.
+While the job runs, the watches send no message about an idle Mac.
+After the job, the outage continues with its start time and its message mark.
+An idle outage ends when a queue step works on the Mac, when no step waits, or when the Mac switch is off.
+`all_waiting` counts each step that waits, also a step that has not waited for `alert_seconds`.
+An active mirror busy backoff also ends the outage.
+The next idle outage sends a new message.
+While an install hold with a sent alert stays on the Mac, the watches send no message about an idle Mac.
+This includes the outage message, the message for each waiting call, and the idle block message.
+The install alert of the queue is the one alert for that cause.
+`mac_install_hold.alerted_install_holds_mac` reads the hold from the queue file `admission/mac-berth-pending`.
+The silence continues through a lost connection, a new install attempt and a service restart, until the hold ends.
+A hold with no sent alert does not stop the usual idle messages.
+During the silence, the watch also writes no `missing_leave_hook` row and does not query the admission service.
+If the queue service stops, the hold file stays and alert 15 (Queue service down) reports the stop.
+`alert.json` keeps the last silent pass in `silent_at`.
+A pass with a lost connection and no waiting step also sets `silent_at`, so the next idle outage has its own message.
+After the silence, each watch counts its full wait again.
+The views still show the `MAC IDLE` line during the hold.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
 The outage clock starts when the watch first reads an unreachable or unreadable state.
@@ -403,6 +480,7 @@ The Mac Linux guest keeps its outage notice until a probe answers.
 A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone push.
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
+A GitHub job on the Mac does not restart that time.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
 With `enabled.mac=off`, only alert 76 can send a message about the Mac.
@@ -516,12 +594,24 @@ The runner uses `rsync -rlp --safe-links` and publishes the completed copy throu
 Files return to `~/.local/state/mac-test/fetched/<call id>/<folder>`. Existing destinations are refused. A failure or signal removes the partial copy.
 A fetch result adds `fetch=fetched|missing|too_large|failed|not_run` to the result file.
 
+A forwarded variable can name a folder or a file outside the work folder. The Mac has no such path.
+`named_paths.py` gives the Mac run its own copy, except in a `--copy` run:
+
+1. A value counts when it is an absolute path that exists, or that the caller can create. A value with `:` and a path in `/dev`, `/proc` or `/sys` do not count. `/dev/shm` counts.
+2. The source copy also sends the content to `.mac-named-paths` at the top of the mirror. The variable gets that path on the Mac.
+3. The content of all paths together has the limit `fetch_limit_mib`. The runner stops the count at the limit. It then sends no content of that path and prints this before the test. The same applies to file names that the Mac disk cannot store or keep apart. The new content that comes back has the same limit.
+4. After the test, the fetch code brings `.mac-named-paths` back. Each new or changed file goes to its own name in the named folder.
+5. A file that the test did not change is not touched. No file is deleted on the calling machine. Links to folders are not followed. An absolute link that the test makes does not come back.
+6. When the files do not come back, the run prints the reason. The test result and the result file stay the same.
+7. The cleanup after the fetch removes `.mac-named-paths` on the Mac. After a failed fetch, the next source copy removes it.
+
 Linux cleanup reads the real UID from `/proc/<pid>/status` before it reads process ownership evidence.
 It excludes processes from other users.
-Cleanup excludes processes that started before the recorded run and ancestors of the checking process.
+Cleanup excludes ancestors of the checking process.
 It also excludes direct children of another user, except children of PID 1.
-Slot processes keep their user, but an orphan can acquire PID 1 as its parent.
-Other same-user processes with unreadable evidence keep the slot busy.
+Checkout processes keep their user, but an orphan can acquire PID 1 as its parent.
+The scan skips and counts a process that it has no permission to read.
+Other processes with an incomplete file inventory keep the checkout busy.
 
 A missing completion marker reports the runner exit status when available.
 It does not prove a link failure.
@@ -554,8 +644,8 @@ A busy result adds `holder`: its known job, `leftovers`, or `unreadable`.
 Verify checks the exact launch permission when a routed Mac command gives no usable result.
 The check uses the admission query timeout.
 Verify exits with status 2 if the queue consumed launch permission or cannot confirm it.
-One exception applies: the runner reported a settled refusal before any test started.
-Then no test started and no Mac cleanup is open, and Verify treats the result as a runner decline.
+One exception applies: the runner reported a settled refusal before any command started.
+Then Verify treats the result as a runner decline. The Mac claim can stay until a check proves that the Mac is clear.
 The same exit applies when the runner loses the verdict and cannot confirm Mac cleanup.
 The local Verify place becomes free when Verify exits.
 The remote claim stays available for recovery until the runner confirms cleanup.
@@ -577,6 +667,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner prints `mac_test: running on the Mac (macOS, host <host>); tree copied in <N> s`.
   Nextest exit 4 becomes `NoTestMatchedOnMac` and runner exit 75.
   The runner prints `mac_test: no test matched on the Mac; running on natedev instead`.
+- **Deletion switch.** `delete_build_output=off` in the settings file of a Mac target stops the next two deletions and the floor sweep there.
+  A run then reports `mac_cleanup=kept`. Below `free_floor_gib`, the Mac gets no run.
+  A file with no key keeps the deletions on. A value other than `on` stops them.
 - **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
@@ -608,8 +701,10 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   If the trim gave no detail, the new status has the detail `output above budget after trim`.
 - **Nextest output.** The Mac saves both output streams in a private file under `~/.local/state/mac-test/logs`.
   After success, the runner sends the full output and deletes the file.
-  After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
-  It also sends the last nextest Summary line, up to `nextest_failure_summary_bytes` bytes (1,024 by default).
+  After failure, it reports the saved path and sends the failure details.
+  If no test supplies details, it sends the last `nextest_failure_tail_bytes` bytes (65,536 by default).
+  If the tail lacks the last summary, the Mac sends the summary and complete final rows separately.
+  The summary and these rows share the `nextest_failure_summary_bytes` limit (1,024 bytes by default).
   `tmp_sweep.py`, run by hand on the Mac, lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
   It measures age from the failure time or, for an interrupted run, the last write time.
   On the Mac, read a saved log with `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/nextest_log.py read PATH`.
@@ -617,6 +712,35 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The sweep checks for open files with `lsof`.
   It takes an exclusive lock before it lists a log.
   If the log writer cannot start nextest, the runner reports a setup failure with a keyed and a legacy `mac_nextest_setup=failed` marker.
+- **Cargo gate without an answer.** The runner gives the Mac cargo gate a file name in `MAC_GATE_REPORT`, one name for each attempt.
+  The gate removes the name before it starts the real program, so a program of the run cannot write the file.
+  `invoke.sh` takes the name out of its environment and writes `ready`. Only `with_gate_report` gives the name back, to a Cargo command of the step.
+  The build log calls of the step do not get the name, so they cannot change the answer.
+  The gate writes `started` before it starts the program. When the program ends, `with_gate_report` changes this word to `passed` or `failed`.
+  The gate writes `refused` when it refuses because of the placement. The words `failed` and `refused` stay for the rest of the step.
+  A failed link is one of three results of the placement check: no answer in the time limit, status 255 of ssh, or status 2 with the record `unreachable`.
+  The status client prints this record only when the admission service gives no answer: no socket, a refused connection, or the time limit.
+  Each other result of the check is a refusal. An invalid status answer and an unusable memory configuration are refusals.
+  After a failed link, the gate writes `link_failed` when no command of the step started.
+  It writes `link_failed_after_start` when each earlier command ended with success.
+  In every other case it writes `refused`: a command failed, its end is not known, or the file is missing.
+  The reporter reads the file only after a nonzero status, and adds `mac_gate=<answer>` to the keyed verdict for the two lost link answers.
+  The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and no files come back from the Mac.
+  It reports that nothing of the step runs. The queue closes the attempt at once and places the step again from its start.
+  A kept claim holds only the Mac, so a step that permits another machine moves there. A Mac-only step waits for `remote_decline_wait_seconds` and for a new Mac reading. Then the queue places it on the Mac, and it takes over the claim and cleans it.
+  Text or an exit status of a program cannot make this result.
+  An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
+- **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
+  When the holder gives no reply to the clear order because the link failed, the reasons `state` and `copy` become `unreachable`.
+  A link that fails before the folder confirmation, or a time limit there, also gives `unreachable`, because the runner sends a command only after it.
+  Each other missing or wrong confirmation is a lost run.
+  When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
+  The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over. The queue can place the step before the claim goes.
+  - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
+  - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
+  When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`
+  After a restart of the Mac during the cleanup, the run prints none of the three sentences.
+- A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.
   The reader gives a valid verdict priority, followed by a malformed verdict, a local SSH error, and transport loss.
@@ -626,6 +750,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - A cleanup timeout preserves the verdict and records unconfirmed cleanup.
   This applies to each routed Mac command and to the cleanup stream after a fetch.
   A timeout retains the claim for recovery.
+  A release of the claim without proof also keeps a passed or failed verdict (List 6146).
+  The run prints the reason once, and the claim watcher releases the claim after it proves that the Mac is clear.
   If a stream ends without a usable cleanup marker, `claimed_run` checks for leftovers.
   In that case, it releases the claim only after `LeftoversEnded`.
 - When launch authorization has no confirmed reply, one deadline covers the exact release.
@@ -652,8 +778,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
-  On the Mac, the mirror command and working-directory selectors supply PIDs only to the count.
-  On a Linux target, they also supply PIDs to TERM and KILL.
+  The mirror command and working-directory selectors supply PIDs only to the count.
   Release and the watcher keep the claim while the fence is held.
   They report each holder's PID and command.
   If the holder check gives no answer, they report that result.
@@ -709,26 +834,28 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
-`test [<package>] --run-ignored only` runs only ignored tests on the selected target.
+`test [<package>[,<package>...]] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
 Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
 Use `--gpu-tests none` for ignored tests outside those groups.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-A producer's Mac permission makes `test [<package>]` run only on the Mac. The permission's words appear only in the first routing line.
+A producer's Mac permission makes `test [<package>[,<package>...]]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
-Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
+Each poll reads the runner result again. A Mac that does not answer also waits. All other declines refuse the call with exit 2 and name the cause.
+Before the grant, the queue keeps the step while the Mac is absent or blocked. The log says `waiting for mac: the Mac does not answer` or `waiting for mac: the Mac is blocked`, one time for each cause.
+In that wait the episode line is `waiting mac`, so the run asks the queue again only when the line changes or after half of `estimate_refresh_seconds`.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
 A successful probe clears failures that predate the probe.
-A failed probe refuses the call as unreachable.
+After a failed probe, the call waits and asks again.
 For queued steps, the queue uses the normal Mac probe to check recovery during an active backoff.
 Each target gets at most one recovery probe per waiting pass interval.
 A Mac-only call never runs on natedev, takes a local build token, enters memory admission, or starts a copy watcher.
 TERM, INT and HUP end the wait and record the caller's signal.
 
-`--env NAME` and `--fetch <folder>` require `--mac`. These flags can appear anywhere after the verb.
+`--env NAME` and `--fetch <folder>` need a run that a producer pinned to the Mac. These flags can appear anywhere after the verb.
 Verify removes these flags before constructing Cargo arguments and call records.
 Test verdict keys include each `--env` value. Build keys exclude these values.
 Variable names must be valid and exported by the caller. Empty values are allowed.
@@ -736,6 +863,9 @@ Verify saves the caller's values before assigning its own variables. A pipe tran
 The runner refuses `PATH`, `HOME`, `MACOSX_DEPLOYMENT_TARGET`, `RUSTFLAGS` and `RUSTDOCFLAGS` at the verify interface.
 It also refuses prefixes `BUILDLOG_`, `LINT_`, `CARGO_`, `RUSTC`, `NEXTEST_`, `DYLD_`, `MAC_TEST_` and `VERIFY_` there.
 The fetch folder must be git-ignored and relative to the mirror root. Empty, `.` and `..` path parts are refused.
+A worktree can have `target` as a symbolic link to its build output. For a folder below a link, Git must ignore the outermost link.
+An ignore line with an end slash, such as `target/`, matches no link. Hana and cargo-liner use `/target`.
+The fetch does not read or change the link: the source copy never sends it, and the files return to the runner's state folder.
 One trailing slash is removed. Tests must write to that root-relative folder, even when nextest runs them inside a package folder.
 Each test uses the terminal values from `verify_test_fixed_env` in `config/direct.conf`.
 The defaults are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=verify`, `COLUMNS=80`, and `LINES=24`.
@@ -762,14 +892,17 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - A producer's natedev pin runs the call on natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
   The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
+  At its start, each verify call asks the queue for its permission. It waits for the answer up to `size.fast.seconds` of `waits.conf`.
+  It asks again when the connection closes. With no answer, the call prints "no answer from the build queue" and continues without saved results.
+  The queue applies a permission when it places a step. A call with `--env`, `--fetch` or `--outside-daily-limit` needs the answer, so it stops with exit 2.
   A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
-  The refusal points to `/build:mac block <why>` for a reservation.
+  The refusal points to `/build:mac block <why> hours N` for a reservation.
   The reason does not enter the tree key or Cargo arguments.
   `compose_nextest_args` constructs nextest arguments for `try_mac_test`.
   `VERIFY_MAC_RUNNER` supplies a runner stand-in in tests.
 
-- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A natedev-pinned call does not reuse a `host=mac` record; its natedev pass replaces it. `failed` records the call and exits with the runner's status.
+- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A pass on another remote target has that target's name in the same line, for example `host=hana-gpu`. A lint pass has the name of the remote target where its clippy judgment passed. A natedev-pinned call reuses no remote pass; its natedev pass replaces the record. A Mac test call reuses only a `host=mac` record; a Mac lint call reuses no record. `failed` records the call and exits with the runner's status.
 - `verify.sh` and `invoke.sh` create a missing `$TMPDIR` before temp files are made. The lint CLI gets the same setup when it sources `invoke.sh`.
 - A signal is forwarded to the runner by `forward_mac_runner_signal()` and waited for; the exit is 128 plus the signal, and the interrupted call writes its last Mac result to the call record. INT goes to the runner as TERM. The handler and `cancel_tree_run` find the runner through `find_mac_runner_pid`, which also sees a runner started before `MAC_RUNNER_PID` is set.
   `find_mac_runner_pid` runs in the calling shell.
@@ -781,7 +914,7 @@ An interrupted run stops and reaps both log readers after recording its result. 
   Each remote runner opens its log on descriptor 9 before either tee starts.
   Both tees append through `/dev/fd/9`.
   Removal closes descriptor 9 before unlinking the log, so a late tee cannot recreate the name.
-  `record_mac_pass` closes the descriptor before reading, moving, or removing the log.
+  `record_remote_pass` closes the descriptor before reading, moving, or removing the log.
 
 - Routing reads configured targets through `targets.py`. `verify.sh` waits on held natedev, or tries the Mac while natedev is held; it never falls back to a held target. While both are unavailable it prints `verify.sh: natedev is held by <holder> for <reason>.` and `verify.sh: waiting for the Mac (<reason>) or natedev's release.`, once and again only on change. A local run prints `verify.sh: running on natedev`. Calls carry `mac`, `mac_reason`, `local_reason`, `mac_s`, `mac_holder`, `target` and `hold_wait_s`; `BUILDLOG_MAC_HOLDER` carries the busy holder, is never exported, and is cleared when a later answer is no longer busy. An interrupted retry keeps the earlier decline and holder.
 
@@ -791,6 +924,8 @@ When a later queue run finds an ended run, it calls the installed natedev lifecy
 The saved script name identifies the callback.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
+It compares the folder identity before the removal, so a folder that replaced the run stays.
+A removal error prints `mac queue: kept <folder>` and does not stop the queue.
 
 ### The showrunner's Mac build — `scripts/production/mac_run.sh`
 
@@ -850,7 +985,7 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 
 `holds.py` reads current coordination records separately from the `holds` view. Both reports show `Now: Mac blocked by ...`, `Now: natedev held by ...`, a natedev `releasing` line, or state unreadable. The Mac report unions recorded intervals into `Blocked` and `natedev held` for each user's-zone day. `open` requires this machine's matching coordination key and no later row; a releasing holder file still counts until removed. Missing ends read `end not recorded`, bounded by the key's next event when present; missing beginnings read `began not recorded`, affecting every possible day since the key's prior event or target's first event. Unrecorded time adds nothing, and affected days say `at least`. Earlier Mac days use decline lower bounds; earlier natedev days say `not recorded`. Each target closes with its recording start and interval counts, or `holds: no event recorded yet`.
 
-`offload.py` reads `treekey.tree_key` immediately before and after a successful copy. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
+`offload.py` reads the tree key immediately before and after a successful copy. `treekey.read_source_key` reads it a second time when the first read fails, for example when `git status` passes its time limit on a busy disk. The build queue uses the same function. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. A `source_changed` decline names the assignment key and the copy key, or why the copy key is unavailable: a read failure before or after the copy, or a key change during the copy. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
 
 ## Config — `config/mac_test.conf`
 
@@ -862,22 +997,24 @@ Both values use the existing configuration reader.
 
 Each repository needs a `linux_only.<repo>` key to use the Mac. An empty value sends all supported packages to the Mac. `linux_only.hana=hana_video,hana_clerestory` names two Linux-only packages. `mac_skip.hana=test(world_panel_words_match_drawn_pixels)` skips one test on the Mac.
 
-The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, and `ci_job=macOS: Compile and Test`. The hold settings include `gh_timeout_s`, `block_hours`, `block_max_hours`, and `block_warn_minutes`. The claim watcher uses `claim_idle_minutes=15` and `claim_poll_seconds=60`. The leftover check uses 10 seconds when `leftover_timeout_s` is absent. `MAC_TEST_CONFIG` selects another file.
+The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, and `ci_job=macOS: Compile and Test`. The hold settings include `gh_timeout_s`, `block_max_hours=2`, and `block_warn_minutes`. The claim watcher uses `claim_idle_minutes=15` and `claim_poll_seconds=60`. The leftover check uses 10 seconds when `leftover_timeout_s` is absent. `MAC_TEST_CONFIG` selects another file.
 
 ## Invariants
 
 - Mac trouble other than the tests' own result permits local fallback only when natedev is eligible and not held; otherwise routing waits. The reach and resource probes are bounded by their timeout.
-- Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which every call but `--local` reuses.
+- Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which a test call with no pin and a Mac call reuse, unless they have `--no-cache`.
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
-  The floor sweep can remove Cargo output from the checkout.
+  The floor sweep lists the `target` folder of the checkout and removes nothing of its repository.
+  A checkout with no `target` folder also keeps its repository.
+  The list line ends `waits for nate's approval`. The trim after a run can remove Cargo groups from that folder.
   The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
 - One live claim can hold a repository. A whole-Mac claim in `run.json` excludes all other claims.
-  A block refuses claims from other sessions.
+  A block admits claims from kept runs and the recorded session only.
 - A copy never replaces a copy, and a Mac-only (non-copy) run never gives way; only a live copy claim gives way, and only to a non-copy claim.
 - A copy win stops natedev only through a live group leader whose start time matches; a step that already ended keeps its result.
 
@@ -928,15 +1065,25 @@ It also carries the repository scope.
 Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
+The holder keeps the fixed build folder until the coordinator sends the clear order on its open input.
+A lost network does not close that input.
+So the coordinator sends one byte at each SSH keepalive interval, and its command names `unreachable_wait_seconds`.
+A holder that gets no byte for that time ends, as it does for a closed input.
+Its record and its dispatch fence stay, so the next step first proves that the remote work ended.
+The holder confirms with `build_folder_confirmed caller_wait` when it reads these bytes.
+A caller or a holder of an older version works without them.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
+`scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
+The holder imports `offload.py` only to recover a busy checkout.
+The Mac selector in `offload_folder_record.py` checks commands and open files.
+The Linux selector uses `scripts/mac_test/checkout_processes.py` to check working folders and open files.
 
-Remove the four historical Mac mirrors once from natedev.
-Start removal after this change is live on natedev and the Mac.
-Wait until all coordinators that started before this change have ended.
-A Part 2 coordinator can still copy hand-made and probe recovery source to the old root.
+No run copies source to the historical mirrors below `mirror_root`.
+Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
+Remove them once from natedev with these steps.
 
 1. Select the exact `RemoteMirror` registrations from `copies.remote_mirrors()`.
-   Match the Mac host and the paths for `bevy_brp`, `cargo-liner`, `hana`, and `.claude` below `mirror_root`.
+   Match the Mac host and the three paths below `mirror_root`.
 2. Enter `copies.remote_lease(mirror)` for each selected registration.
 3. Read `copies.read_remote_registration(copies.remote_record_path(mirror))` again while you hold the lease.
 4. Skip the mirror if the registration is missing or changed.
@@ -977,14 +1124,14 @@ The scan accepts lsof output only with exit status 0 or 1.
 
 ## Documentation copies
 
-`verify.sh doc` calls `copies.py hold` without a staged-tree argument.
-`hold` computes the staged tree and passes it to `copies.standing` through `StagedSource(tree)`.
-It prints the tree identity and checkout path on separate lines.
-`verify.sh` reads both lines.
+For a remote machine, `verify.sh doc` calls `copies.py hold --scratch` with the staged tree.
+`hold` uses the `HEAD` commit when its tree is the staged tree. Otherwise it makes a private commit of the staged tree.
+A step that already runs in a numbered copy and goes to a Linux SSH machine uses `copies.remote_step_source`, which always makes the private commit.
+Each route prints the checkout path, and `verify.sh` reads that line.
 The private index folder uses the configured `prefixes.copies-index` name through `build_folders.temporary_build_folder`.
 The copy owner holds the lease until the verify shell closes its input descriptor.
 Both routes use the staged snapshot.
-Local rustdoc keeps the original target directory. Remote rustdoc uses its mirror's build output.
+Local rustdoc uses the Cargo target of its numbered copy. Remote rustdoc uses its mirror's build output.
 The source index remains unchanged.
 A pass record still requires the original staged tree identity after the step.
 The token boundary, local repair rule, and step records remain in verify.sh.
@@ -997,11 +1144,11 @@ Old `failed` records expire at their `unreachable_until` deadline.
 A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
 
-While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+While the switch of a macOS target is off, admission on natedev runs the shared host probe of that Mac every `unreachable_backoff_s` seconds.
 Each completed probe sets the next probe time.
 The alert probe uses no claim and writes no queue backoff or failed-probe record.
-The admission state keeps the last off-switch result for the physical Mac.
-A change from no answer to answer sends alert 76 once.
+The admission state keeps the last off-switch result of each Mac.
+A change from no answer to answer sends alert 76 once for that Mac. The message names the switch.
 The guest has no separate return alert.
 An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
@@ -1106,8 +1253,12 @@ The replacement process ends the old threads at `os.execv`.
 An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
-It builds the reply under the lock and prints after the lock closes.
+It holds the lock of one target at a time and prints after the last lock closes.
 It exits without reading stdin.
+`--host` names the reading machine. A Mac gets the claims of its own target (`sync.hosts.<target>`), so a run on one Mac stops no cleanup on the other Mac.
+Each other reader gets the claims of `mac` and of every target with `platform.<target>=macos`, also when `targets` does not name it.
+The host name `Mac` identifies no Mac, because macOS gives it to each Mac with no name of its own. Such a reader gets the claims of every Mac.
+The reply leaves out the mirror leases of the other Mac.
 `read_claims()` closes both reader processes before it returns a `ClaimSnapshot`.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.

@@ -156,18 +156,24 @@ def terminate_owned_process_group() -> None:
     _send_checked_group(pid, signal.SIGTERM)
 
 
-def run_process_group(command: Sequence[str], *, timeout: float,
-                      env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_process_group(command: Sequence[str], *, timeout: float, cwd: str | None = None,
+                      env: Mapping[str, str] | None = None,
+                      pass_fds: Sequence[int] = ()) -> subprocess.CompletedProcess[str]:
     """Run a command in its own group and stop the whole group when it exits, fails or times out.
 
     A browser leaves helper processes after its own exit or a timeout.
     Output goes to files, so a helper that keeps a pipe open cannot delay the result.
+    In a `deferred_stops` region, a stop ends the wait but cannot interrupt the start or the end of the group.
     """
+    # The guest loads this module before its checkout exists.
+    from scripts.lib.cancellation import interruptible
+
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         # No context manager: its exit waits for the leader with no time limit.
-        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, cwd=cwd, env=env,
+                                   start_new_session=True, pass_fds=pass_fds)
         try:
-            wait_for_group_leader_exit(process, timeout)
+            interruptible(lambda: wait_for_group_leader_exit(process, timeout))
             timed_out = False
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -264,8 +270,14 @@ def _signal_unreaped_leader(process: subprocess.Popen[str] | subprocess.Popen[by
         raise ChildProcessError
     if hasattr(os, "waitid"):
         _ = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-    with suppress(ProcessLookupError):
+    try:
         send_process_group(process.pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS gives this error for a group that holds only its exited leader.
+        if sys.platform != "darwin" or not group_leader_has_exited(process):
+            raise
 
 
 def stop_process_group(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:

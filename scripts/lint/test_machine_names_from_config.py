@@ -19,6 +19,7 @@ import tempfile
 import tokenize
 import unittest
 from contextlib import nullcontext
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -52,6 +53,7 @@ OPEN_FILES = frozenset((
     "scripts/agents/inventory.py",
     "scripts/agents/shutdown.py",
     "scripts/agents/staff_record.py",  # The staff authority constant moved from staff.py.
+    "scripts/agents/unit_retirement.py",  # unit_machine_is_local moved from shutdown.py.
     "scripts/aws_target/aws_page.py",
     "scripts/aws_target/aws_prices.html",
     "scripts/aws_target/aws_target.py",
@@ -142,7 +144,6 @@ OPEN_FILES = frozenset((
     "scripts/production/hand_made_guest.py",
     "scripts/production/hand_made_mac.py",
     "scripts/production/log_backup.py",
-    "scripts/production/the_list.py",
     "scripts/rebuild/need.py",
     "scripts/review_links/branch_page.py",
     "scripts/review_links/for_you.py",
@@ -156,7 +157,6 @@ OPEN_FILES = frozenset((
     "scripts/usage/context_economy.py",
     "scripts/usage/outcomes.py",
     "scripts/usage/usage_report.py",
-    "scripts/usage/waste_watch.py",
     "scripts/validate_and_push/validate_ci.sh",
     "scripts/whoami/hana_runner_token.py",
     "scripts/whoami/quota_alert.py",
@@ -200,7 +200,11 @@ def _holds(text: str, names: Sequence[str]) -> bool:
 
 def python_places(path: str, source: str, names: Sequence[str]) -> list[Place]:
     """Find name and string tokens that hold a refused name; comments and docstrings pass."""
-    tokens = [token for token in tokenize.generate_tokens(io.StringIO(source).readline)]
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+    if not _holds(source, names):
+        # Preserve tokenizer errors without storing tokens that cannot match.
+        _ = deque(tokens, maxlen=0)
+        return []
     significant = [token for token in tokens if token.type not in SKIPPED_TOKENS]
     found: list[Place] = []
     for index, token in enumerate(significant):
@@ -387,21 +391,20 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         ])
 
     def test_no_new_file_holds_a_literal_machine_name(self) -> None:
-        # Main uses this exact text for current and saved AWS-first reasons.
-        aws_first_text = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
-        aws_first_reasons = {("scripts/build_targets/gate_targets.py", f'{name} = "{aws_first_text}"')
-                             for name in ("AWS_FIRST_REASON", "KEPT_AWS_FIRST_REASON")}
         no_handoff_reason = ("scripts/build_targets/gate_targets.py",
             'NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"')
-        reason_text = aws_first_reasons | {no_handoff_reason}
         new = [place for place in repository_places()
-               if place.path not in OPEN_FILES and (place.path, place.text) not in reason_text]
+               if place.path not in OPEN_FILES and (place.path, place.text) != no_handoff_reason]
         self.assertEqual([], [f"{place.path}:{place.line}: {place.text}" for place in new],
                          "read the machine name with scripts.lib.machines")
 
     def test_each_open_file_still_holds_a_literal_machine_name(self) -> None:
         holding = {place.path for place in repository_places()}
         self.assertEqual([], sorted(OPEN_FILES - holding), "remove these files from OPEN_FILES in this test")
+
+    def test_incomplete_python_without_a_machine_name_raises(self) -> None:
+        with self.assertRaises(tokenize.TokenError):
+            _ = python_places("scripts/fixture.py", "x = (", ("home-box",))
 
     def test_python_names_and_strings_fail_and_comments_and_docstrings_pass(self) -> None:
         names = ("home-box",)
@@ -473,7 +476,7 @@ class GateRegistryContractTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-home\nkind.fixture-home=local\nplatform.fixture-home=linux\nenabled.fixture-home=on\n")
-            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"), 1)
+            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"))
             assignment = placement.PlacementAssignment("episode", "attempt", destination,
                 execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
             result = gate.GateRun((), 0, 0, tests_reused=True)
@@ -487,7 +490,7 @@ class GateRegistryContractTests(unittest.TestCase):
             self.assertEqual(guest.call_args.kwargs["assignment"], assignment)
 
     def test_gate_refuses_an_ssh_assignment_outside_the_guest_scope(self) -> None:
-        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"), 1)
+        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"))
         assignment = placement.PlacementAssignment("episode", "attempt", destination,
             execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
         with self.assertRaisesRegex(gate.GateAssignmentRefused, "does not support the assigned provider ssh"):

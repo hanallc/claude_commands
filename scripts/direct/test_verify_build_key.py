@@ -13,6 +13,7 @@ from io import StringIO
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.direct.verify_doc_test_support import use_private_lint_verify
 from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -112,6 +113,7 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
                 self.assertEqual(build, same_build)
 
     def test_gpu_test_selection_has_separate_saved_result_keys(self) -> None:
+        use_private_lint_verify(self)
         config = self.config.with_name("build_targets.conf")
         with config.open("a") as settings:
             _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
@@ -204,7 +206,7 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
         hold_wrapper = "# A build hold stops every natedev build," + source.split(
             "# A build hold stops every natedev build,", 1)[1].split(
                 "# Again before the first step:", 1)[0]
-        key_setup = source.split('TOKEN_WAIT_FILE="$(mktemp)"\n', 1)[1].split(
+        key_setup = source.split('TOKEN_WAIT_FILE="$(mktemp "$HOLD_WAIT_DIR/token-waits.XXXXXX")"\n', 1)[1].split(
             'if [[ -n "${CACHE_DIR}" ]]', 1)[0]
         metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
         packages = cast(list[dict[str, object]], metadata["packages"])
@@ -236,7 +238,7 @@ Path('admission.json').write_text(json.dumps({{'fresh': fresh,
             f'VERIFY={shlex.quote(str(support.VERIFY))}',
             f'TREE_WATCH_SCRIPT={shlex.quote(str(support.VERIFY.with_name("tree_watch.py")))}',
             r'''CMD=test
-HOLD_WAIT_DIR="$PWD/tmp"
+HOLD_WAIT_DIR="$PWD/tmp" LINT_RUN_DIR="$PWD/tmp"
 tree_key() {
   VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$CONF_DIR/lint.conf" -- test sample --filter native_rate <<< "$TEST_METADATA"
 }
@@ -269,7 +271,7 @@ run_once cargo nextest run -E "package(sample) & test(native_rate)"
         result = subprocess.run(
             ["bash", str(harness)], cwd=self.root,
             env={**self.environment, "TEST_METADATA": json.dumps(metadata),
-                 "BUILDLOG_OFF": "0", "BUILDLOG_SYNC": "1"},
+                 "BUILDLOG_OFF": "0"},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

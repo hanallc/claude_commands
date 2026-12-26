@@ -32,14 +32,17 @@ if not _proof_package:
     sys.dont_write_bytecode = True
 try:
     from . import runtime_test_proof
+    checkout_root = runtime_test_proof.checkout_root
+    gate_parent = runtime_test_proof.gate_parent
+    UnverifiedGateParent = runtime_test_proof.UnverifiedGateParent
+    GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
+except Exception as error:
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        raise SystemExit(f"Test startup failed: {error}") from error
+    raise
 finally:
     __package__, __spec__ = _proof_package, _proof_spec
     sys.dont_write_bytecode = _proof_bytecode
-
-checkout_root = runtime_test_proof.checkout_root
-gate_parent = runtime_test_proof.gate_parent
-UnverifiedGateParent = runtime_test_proof.UnverifiedGateParent
-GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
 
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
@@ -48,6 +51,11 @@ if TYPE_CHECKING:
     from typing import Literal, Protocol, overload
     from unittest import TestCase
     from unittest.suite import BaseTestSuite
+
+    class _MessageGuard(Protocol):
+        def install(self) -> None: ...
+        def share_report(self) -> None: ...
+        def check_failures(self) -> None: ...
 
     class _CheckoutStartupAttributes(Protocol):
         def __contains__(self, key: Literal["ready"], /) -> bool: ...
@@ -61,8 +69,10 @@ if TYPE_CHECKING:
 
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
-                 "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py")
-TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
+                 "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py",
+                 "scripts/lib/python_startup/message_paths.py")
+TEST_STARTUP_FILES = (*STARTUP_FILES, "scripts/lib/python_startup/message_guard_test_support.py")
+TEST_RUNNER_FILES = (*TEST_STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
                      "scripts/lib/build_folder_names.py",
@@ -81,7 +91,6 @@ _SESSION_STARTUP = "session_python_startup"
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # Each cgroup memory file and the scope property that keeps its limit.
 _MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
-_DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _DIRECT_TEST_MAX_CASES = 1
 MULTI_TEST_REFUSAL = (
     "More than one test. Run the affected gate.\n"
@@ -89,6 +98,9 @@ MULTI_TEST_REFUSAL = (
     + "--commit <sha> --item <item> -- ./scripts/lib/py scripts/production/gate.py --affected"
 )
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+_LIVE_SESSIONS_ENV = "DEVTOOLS_TEST_LIVE_SESSIONS"
+_DIRECT_LOCK_FOLDER = "direct-test"
+_CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55\n"
 _WATCHDOG_READY = b"ready\n"
 DATACLASS_CODE_FILENAME = "<string>"
 # dataclasses.py has no __future__ import, so its exec compiles with no flags.
@@ -110,7 +122,10 @@ def startup_pythonpath(inherited: str) -> str:
     # Older copies skip paths that end in lib/python_startup.
     library = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     other_paths = (entry for entry in inherited_paths(inherited) if not _session_startup(entry))
-    return os.pathsep.join((os.path.join(library, _SESSION_STARTUP), *other_paths))
+    hook = os.path.join(library, _SESSION_STARTUP)
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and not os.path.isdir(hook):
+        hook = os.path.dirname(os.path.realpath(__file__))
+    return os.pathsep.join((hook, *other_paths))
 
 
 def startup_environment(base: Mapping[str, str] | None = None, *, inherit: bool = True) -> dict[str, str]:
@@ -156,8 +171,10 @@ def select_checkout(arguments: list[str]) -> str:
             selected = selected or checkout_root(os.getcwd())
         selected = selected or shim_root
         state.__path__ = [selected]
-    paths = inherited_paths(os.environ.get("PYTHONPATH", ""))
-    if paths:
+    inherited = os.environ.get("PYTHONPATH", "")
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
+    elif paths := inherited_paths(inherited):
         os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     else:
         _ = os.environ.pop("PYTHONPATH", None)
@@ -185,7 +202,11 @@ def dataclass_code_root() -> str:
 
 
 def dataclass_code_usable(root: str, uid: int) -> bool:
-    """Whether root is a folder that uid owns and that no other user can open."""
+    return _private_directory(root, uid)
+
+
+def _private_directory(root: str, uid: int) -> bool:
+    """Check that only this user can open the directory."""
     try:
         status = os.lstat(root)
     except OSError:
@@ -199,7 +220,7 @@ def dataclass_code_folder(root: str) -> str:
         os.mkdir(root, 0o700)
     except OSError:
         pass
-    if not dataclass_code_usable(root, os.getuid()):
+    if not _private_directory(root, os.getuid()):
         return ""
     folder = os.path.join(root, sys.implementation.cache_tag)
     try:
@@ -299,16 +320,15 @@ def start_process(arguments: list[str]) -> str:
             and "dataclasses" not in sys.modules
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        _message_guard().install()
     _install_unittest_boundary()
     return selected
 
 
-def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
+def _gate_cases(test: TestCase | BaseTestSuite) -> Iterator[TestCase]:
     from pathlib import Path
     from unittest import FunctionTestCase, TestCase
-
-    if test.countTestCases() <= _DIRECT_TEST_MAX_CASES:
-        return False
 
     def cases(selection: TestCase | BaseTestSuite | None) -> Iterator[TestCase]:
         if isinstance(selection, TestCase):
@@ -318,21 +338,132 @@ def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
                 yield from cases(child)
 
     repo = Path(sys.modules["_devtools_checkout"].__path__[0]).resolve()
-    selected: list[Path] = []
+    discovered: set[Path] | None = None
     for case in cases(test):
         owner = vars(case).get("_testFunc") if isinstance(case, FunctionTestCase) else type(case)
-        module_name = getattr(owner, "__module__", None)
-        module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+        name = getattr(owner, "__module__", None)
+        module = sys.modules.get(name) if isinstance(name, str) else None
         filename = getattr(module, "__file__", None)
-        if isinstance(filename, str):
-            selected.append(Path(filename).resolve())
-    if len(selected) <= _DIRECT_TEST_MAX_CASES:
-        return False
+        if not isinstance(filename, str):
+            continue
+        source = Path(filename).resolve()
+        if not source.name.startswith("test_") or not source.is_relative_to(repo / "scripts"):
+            continue
+        if discovered is None:
+            from scripts.production.gate_modules import discover_test_modules
 
-    from scripts.production.gate_modules import discover_test_modules
+            discovered = {path.resolve() for _, path in discover_test_modules(repo)}
+        if source in discovered:
+            yield case
 
-    discovered = {path.resolve() for _, path in discover_test_modules(repo)}
-    return sum(path in discovered for path in selected) > _DIRECT_TEST_MAX_CASES
+
+def _refuse_tests() -> None:
+    print(MULTI_TEST_REFUSAL, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def _is_agent(pid: int) -> bool:
+    with open(f"/proc/{pid}/comm", "rb") as source:
+        return source.read().rstrip() in {b"codex", b"claude"}
+
+
+def _agent_command() -> str | None:
+    """Identify the child that the agent started for this command."""
+    if sys.platform != "linux":
+        return None
+    from scripts.lib.boot_identity import boot_identity
+    from scripts.lib.process_start import read_process_parent
+
+    pid = os.getpid()
+    while pid > 1:
+        link = read_process_parent(pid)
+        if link.parent <= 1:
+            break
+        if _is_agent(link.parent):
+            return f"{boot_identity()} {pid} {link.start_ticks}"
+        pid = link.parent
+    return None
+
+
+def _record_command(descriptor: int, command: str) -> None:
+    """Keep all live commands because two shells can alternate tests."""
+    from scripts.lib.process_start import read_process_parent
+
+    records = os.pread(descriptor, os.fstat(descriptor).st_size, 0).decode("ascii").splitlines()
+    if command in records:
+        _refuse_tests()
+    active = [command]
+    for record in records:
+        boot, pid, start = record.split()
+        if command.startswith(boot + " "):
+            try:
+                if read_process_parent(int(pid)).start_ticks == int(start):
+                    active.append(record)
+            except ProcessLookupError:
+                continue
+    data = ("\n".join(active) + "\n").encode("ascii")
+    if os.pwrite(descriptor, data, 0) != len(data):
+        raise OSError("could not record the direct test command")
+    os.ftruncate(descriptor, len(data))
+
+
+def _direct_lock_folder() -> str:
+    """The lock folder in the folder of the calling session, else in the TMPDIR of the caller.
+
+    The cleanup of ended session folders removes the lock with the session folder.
+    """
+    caller = _calling_agent()
+    root, session = os.environ.get(_LIVE_SESSIONS_ENV, ""), caller.partition(":")[2]
+    if root and session:
+        from pathlib import Path
+
+        try:
+            from scripts.lib.session_folder import folder_for
+        except ImportError:
+            # A test fixture can hold only the startup files.
+            pass
+        else:
+            folder = folder_for(Path(root), session)
+            if folder is not None:
+                return str(folder / _DIRECT_LOCK_FOLDER)
+    name = "-".join(filter(None, (_DIRECT_LOCK_FOLDER, caller.replace(":", "-"))))
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", name)
+
+
+def _mark_lock_folder(root: str) -> None:
+    """Write the cache tag. Without it, the cleanup keeps the session folder because of the lock file."""
+    descriptor = os.open(os.path.join(root, "CACHEDIR.TAG"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        _ = os.write(descriptor, _CACHE_TAG)
+    finally:
+        os.close(descriptor)
+
+
+def _claim_direct_test(root: str) -> int:
+    """Hold the one lock of the calling session until this process ends."""
+    import fcntl
+
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    if not _private_directory(root, os.getuid()):
+        raise ValueError(f"{root} is not a private directory")
+    path = os.path.join(root, "lock")
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError(f"{path} is not a private lock file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _refuse_tests()
+        _mark_lock_folder(root)
+        command = _agent_command()
+        if command is not None:
+            _record_command(descriptor, command)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def _unittest_boundary(module: ModuleType) -> None:
@@ -350,9 +481,17 @@ def _unittest_boundary(module: ModuleType) -> None:
     started = False
     enforce_case_count = False
     direct_folder: str | None = None
+    lock_folder = ""
+    caller_lock: int | None = None
+    ran_case = False
 
     def reset_after_fork() -> None:
         nonlocal lock, started, enforce_case_count, direct_folder
+        nonlocal caller_lock, ran_case
+        if caller_lock is not None:
+            os.close(caller_lock)
+            caller_lock = None
+        ran_case = False
         lock = allocate_lock()
         started = False
         enforce_case_count = False
@@ -362,23 +501,39 @@ def _unittest_boundary(module: ModuleType) -> None:
         os.register_at_fork(after_in_child=reset_after_fork)
 
     def begin() -> None:
-        nonlocal started, enforce_case_count, direct_folder
+        nonlocal started, enforce_case_count, direct_folder, lock_folder
         if not started:
             with lock:
                 if not started:
                     _prepare_test_process()
                     has_runtime_limit = runtime_test_proof.within_test_limit()
                     enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
+                    if enforce_case_count:
+                        # The test run gets its own TMPDIR below.
+                        lock_folder = _direct_lock_folder()
                     if not has_runtime_limit:
                         direct_folder = _begin_direct_test()
+                    _message_guard().share_report()
                     started = True
 
-    def check(test: TestCase | BaseTestSuite) -> None:
-        nonlocal direct_folder
+    def check(test: TestCase | BaseTestSuite, *, entering: bool = False) -> None:
+        nonlocal direct_folder, caller_lock, ran_case
         begin()
-        if enforce_case_count and _has_multiple_gate_tests(test):
-            print(MULTI_TEST_REFUSAL, file=sys.stderr, flush=True)
-            raise SystemExit(1)
+        if enforce_case_count:
+            with lock:
+                if caller_lock is None:
+                    try:
+                        caller_lock = _claim_direct_test(lock_folder)
+                    except (ImportError, OSError, ValueError) as error:
+                        print(f"direct test: {error}", file=sys.stderr, flush=True)
+                        raise SystemExit(1) from None
+                if entering or ran_case or test.countTestCases() > _DIRECT_TEST_MAX_CASES:
+                    cases = _gate_cases(test)
+                    if next(cases, None) is not None:
+                        if ran_case or next(cases, None) is not None:
+                            _refuse_tests()
+                        if entering:
+                            ran_case = True
         folder = direct_folder
         if folder is not None:
             os.environ[_TEST_RUN_FOLDER_ENV] = folder
@@ -416,8 +571,16 @@ def _unittest_boundary(module: ModuleType) -> None:
     def wrap(owner: type[object], method: Callable[..., object]) -> None:
         @wraps(method)
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
-            check(test)
-            return method(test, *args, **kwargs)
+            check(test, entering=owner is TestCase)
+            guard = _message_guard()
+            guard.share_report()
+            if owner is TestCase and isinstance(test, TestCase):
+                test.addCleanup(guard.check_failures)
+            result = method(test, *args, **kwargs)
+            if isinstance(test, BaseTestSuite):
+                # The last class and module cleanups run after the last case cleanup.
+                guard.check_failures()
+            return result
 
         setattr(owner, method.__name__, run)
 
@@ -473,15 +636,69 @@ def _has_inherited_test_folder() -> bool:
     if not path.is_absolute() or path.parent.name != "test-runs":
         return False
     try:
-        from scripts.lib import build_folder_lock
+        from scripts.lib.build_folders import inherited_test_run_folder
 
-        return path.is_dir() and build_folder_lock.probe(
-            path, path.parent, lambda: build_folder_lock.ProbeTiming(0.0, 0.0)) == "held"
+        return inherited_test_run_folder(path)
     except (ImportError, OSError, ValueError):
         return False
 
 
+def _message_guard() -> _MessageGuard:
+    # A child can select a partial checkout. Load the guard beside this hook.
+    from importlib import import_module
+
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        module = sys.modules.get("_devtools_active_guard")
+        if module is None:
+            try:
+                module = import_module("scripts.lib.python_startup.message_guard_test_support")
+            except ModuleNotFoundError:
+                module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
+        if TYPE_CHECKING:
+            from typing import cast
+
+            return cast("_MessageGuard", cast(object, module))
+        else:
+            return module
+    finally:
+        sys.dont_write_bytecode = previous
+
+
+def _name_live_sessions() -> None:
+    """Give the write guard the session root of the configuration, before a test selects a private root."""
+    if _LIVE_SESSIONS_ENV in os.environ:
+        return
+    try:
+        from scripts.lib import conf
+    except ModuleNotFoundError:
+        # A test fixture can hold only the startup files.
+        return
+    from contextlib import nullcontext
+    from pathlib import Path
+    from pwd import getpwuid
+
+    recorder = sys.modules.get("scripts.lib.conf_reads")
+    settings = Path(__file__).resolve().parents[3] / "config/build_folders.conf"
+    if not settings.is_file():
+        return
+    try:
+        with getattr(recorder, "without_recording", nullcontext)():
+            root = conf.read(settings).text("roots.session")
+    except (OSError, conf.Unusable, ValueError) as error:
+        print(f"test write guard: {error}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+    if root.startswith("~/"):
+        root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
+    os.environ[_LIVE_SESSIONS_ENV] = os.path.realpath(root)
+
+
 def _prepare_test_process() -> None:
+    _name_live_sessions()
+    _message_guard().install()
+    os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
+    os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
     # Clear the inherited registry pin so tests can select their own configuration.
     _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
@@ -520,15 +737,18 @@ def _begin_direct_test() -> str | None:
         with without_recording():
             if linux:
                 settings = conf.read("test_times")
-                limit = settings.origin(_DIRECT_TEST_LIMIT_KEY, conf.positive_whole)
-                if isinstance(limit, conf.UnavailableValue):
+
+                def direct_limit(key: str) -> int:
+                    limit = settings.origin(key, conf.positive_whole)
+                    if not isinstance(limit, conf.UnavailableValue):
+                        return limit.value
                     # The enforcing hook can come from a newer checkout than the test.
                     template = Path(__file__).resolve().parents[3] / "config/test_times.conf"
-                    seconds = conf.read(template).value(_DIRECT_TEST_LIMIT_KEY, conf.positive_whole)
-                else:
-                    seconds = limit.value
+                    return conf.read(template).value(key, conf.positive_whole)
+
+                seconds = direct_limit("direct_test.time_limit_seconds")
                 if _user_test_manager_available():
-                    _adopt_direct_test_scope(seconds)
+                    _adopt_direct_test_scope(seconds, direct_limit("direct_test.memory_limit_mib") * 1_048_576)
                 else:
                     _start_direct_test_watchdog(seconds)
             if has_test_folder:
@@ -639,7 +859,16 @@ def _start_transient_unit(unit: str, properties: Sequence[Sequence[str]], descri
         raise ValueError(f"systemd could not start {unit}")
 
 
-def _adopt_direct_test_scope(seconds: int) -> None:
+def _calling_agent() -> str:
+    """Address the agent session that started this process."""
+    if thread := os.environ.get("CODEX_THREAD_ID"):
+        return f"codex:{thread}"
+    if session := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return f"session:{session}"
+    return ""
+
+
+def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     """Move this process into a deadline scope at the first unittest call.
 
     Known limit: a child that started before this call stays outside the scope.
@@ -649,8 +878,9 @@ def _adopt_direct_test_scope(seconds: int) -> None:
     from secrets import token_hex
 
     pid = os.getpid()
-    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds)]
-    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}"
+    token = token_hex(16)
+    unit = runtime_test_proof.direct_test_scope(token, _calling_agent())
+    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes), unit]
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
         _ = close.callback(os.close, writer)
@@ -658,7 +888,7 @@ def _adopt_direct_test_scope(seconds: int) -> None:
         _ = close.callback(os.close, descriptor)
         errors = os.dup(2)
         _ = close.callback(os.close, errors)
-        _start_transient_unit(unit + ".service", (
+        _start_transient_unit(f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token}.service", (
             ("Type", "s", "exec"),
             ("CollectMode", "s", "inactive-or-failed"),
             ("ExecStartEx", "a(sasas)", "1", sys.executable, str(len(arguments)), *arguments, "1", "no-env-expand"),
@@ -673,29 +903,31 @@ def _adopt_direct_test_scope(seconds: int) -> None:
 
 
 def _settle_direct_test_scope(unit: str) -> bool:
-    """Stop any descendants and read the result before systemd removes the scope."""
+    """Stop any descendants, read the result and clear a failed scope.
+
+    The stop comes first: a scope that systemd still kills at its limit becomes failed only at the end of that stop.
+    """
     import subprocess
 
+    _ = subprocess.run(["systemctl", "--user", "stop", "--", unit],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     show = subprocess.run(["systemctl", "--user", "show", "--property=Result,ActiveState", "--", unit],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
     state = show.stdout.splitlines()
     if "ActiveState=failed" in state:
         _ = subprocess.run(["systemctl", "--user", "reset-failed", "--", unit],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    elif "ActiveState=active" in state or "ActiveState=deactivating" in state:
-        _ = subprocess.run(["systemctl", "--user", "stop", "--", unit],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return "Result=timeout" in state
 
 
-def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
-    """Return the lowest memory limits of the cgroups between the test and its nearest slice.
+def _scope_memory_limits(cgroup: str, memory_max_bytes: int) -> list[tuple[str, str, str]]:
+    """Apply the configured maximum and keep stricter limits below the nearest slice.
 
     The test scope leaves those cgroups, so it takes their limits. The slice and its parents stay above the scope.
     """
     parts = [part for part in cgroup.split("/") if part]
     below = next((index + 1 for index in range(len(parts) - 1, -1, -1) if parts[index].endswith(".slice")), 0)
-    lowest: dict[str, int] = {}
+    lowest = {"memory.max": memory_max_bytes}
     for depth in range(below + 1, len(parts) + 1):
         folder = os.path.join(_CGROUP_ROOT, *parts[:depth])
         for name, _ in _MEMORY_LIMITS:
@@ -709,14 +941,12 @@ def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
     return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
 
 
-def _observe_direct_test(pid: int, seconds: int) -> None:
+def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int, unit: str) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
     import signal
     import subprocess
-    from secrets import token_hex
 
-    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}.scope"
     cgroup = runtime_test_proof.process_cgroup(pid)
     slice_name = next((part for part in reversed(cgroup.split("/")) if part.endswith(".slice")), "app.slice")
     # The manager passes the main process pidfd as the observer's standard input.
@@ -727,7 +957,7 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
             ("Slice", "s", slice_name),
             ("RuntimeMaxUSec", "t", str(seconds * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
-            *_caller_memory_limits(cgroup),
+            *_scope_memory_limits(cgroup, memory_max_bytes),
         ), (descriptor,))
         _ = subprocess.run(["systemctl", "--user", "start", "--", unit], check=True)
         print(unit, flush=True)
@@ -818,7 +1048,14 @@ if __name__ == "sitecustomize":
     following = _startup_search()
     if following is None:
         following = sys.path[:]
-    _ = start_process(sys.argv)
+    try:
+        _ = start_process(sys.argv)
+    except Exception as error:
+        # Python normally prints the error and continues without the hook.
+        if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+            raise SystemExit(f"Test startup failed: {error}") from error
+        raise
+    # Python diagnoses an ordinary secondary hook failure and continues.
     next_sitecustomize(__file__, following)
     finish_startup(__file__, sys.argv)
 
@@ -827,4 +1064,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "watchdog":
         _watch_direct_test(int(sys.argv[2]))
     else:
-        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]))
+        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])

@@ -17,7 +17,7 @@ from scripts.production import staff
 from scripts.message.recipient_test_support import staff_child_command
 from unittest.mock import patch
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 
 from scripts.message.codex_test_support import FakeDaemon, loaded_session_daemon, write_codex_account
 from scripts.message.relay_identity import relay_session_name
@@ -35,7 +35,7 @@ class SendMessageMissTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.members = {}
-        self.root = Path(self.enterContext(short_socket_directory()))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.home = self.root / ".codex2"
         write_codex_account(self.root / ".codex", self.root / "agents", "codex1")
         write_codex_account(self.home, self.root / "agents", "codex2")
@@ -52,8 +52,7 @@ class SendMessageMissTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(self.root / "agents"),
             "PROCESS_TABLE_PS": str(binaries / "ps"), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "ROSTER_RUN_ROOT": str(self.root / "runs"),
-            "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }
         self.peer_snapshot()

@@ -31,6 +31,8 @@ RECORD = ".review-link-image.json"
 REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+VIDEO_SUFFIXES = frozenset((".mp4", ".webm"))
+VIDEO_RULE = "Use a video only as a single Mockups file with --image."
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
 _PAGE_ANSWERS_PREFIX = ".review-link-image-page-answers-"
@@ -87,6 +89,7 @@ class ImageRecord(ImageReference, ImageHeading):
     # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
+    question_pictures: NotRequired[dict[str, dict[str, str]]]
 
 
 class AnswerDeliveryProgress(TypedDict):
@@ -99,6 +102,8 @@ class AnswerDeliveryProgress(TypedDict):
 
 class ImageAnswer(AnswerDeliveryProgress):
     message: str
+    # The recipients that got the message before the picture line joined it.
+    picture_recipients: NotRequired[dict[str, list[str]]]
     words: NotRequired[str]
     pending: NotRequired[bool]
     redirected: NotRequired[dict[str, str]]
@@ -190,7 +195,7 @@ def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
         keeper = fields["list_keeper"]
         if (not isinstance(keeper, str) or not keeper or keeper in (".", "..")
                 or Path(keeper).name != keeper or "list_item" not in fields):
-            raise ValueError(f"{identity}: invalid List keeper id")
+            raise ValueError(f"{identity}: invalid List producer id")
         reference["list_keeper"] = keeper
     return reference
 
@@ -285,6 +290,8 @@ def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
         if not isinstance(message := attempt.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
         saved: ImageAnswer = {**_delivery_progress(attempt, identity), "message": message}
+        if "picture_recipients" in attempt:
+            saved["picture_recipients"] = cast(dict[str, list[str]], attempt["picture_recipients"])
         if "words" in attempt:
             if not isinstance(words := attempt["words"], str):
                 raise ValueError(f"{identity}: invalid image answer words")
@@ -381,6 +388,9 @@ class InvalidMockupsIndex:
     reason: str
 
 
+_INDEX_BEHIND = InvalidMockupsIndex("The index describes an older answer revision.")
+
+
 def _available_revision(path: Path) -> AnswerFileRevision | AnswerFileUnavailable:
     try:
         return _answer_file_revision(path)
@@ -394,19 +404,38 @@ def mockups_feedback_revisions(directory: Path) -> tuple[MockupsFeedbackRevision
                  for identity in saved_answer_ids(directory))
 
 
+class _IndexBehindAnswers(ValueError):
+    """The index does not describe the current answer file yet."""
+
+
 def read_page_answers(directory: Path, identity: str) -> MockupsFeedback:
-    """Read the index only when it matches the current answer file."""
+    """Read the index only when it matches the current answer file.
+
+    `write_answers` publishes the answer file and then its index under the image lock. A read between the two
+    finds the index behind, so it reads again after the writer releases the lock. Do not call it under that lock.
+    """
+    try:
+        return _read_current_page_answers(directory, identity)
+    except _IndexBehindAnswers:
+        with file_lock.exclusive(directory / LOCK):
+            return _read_current_page_answers(directory, identity)
+
+
+def _read_current_page_answers(directory: Path, identity: str) -> MockupsFeedback:
     path = _answers_path(directory, identity)
     revision = _answer_file_revision(path)
     try:
         index_revision = _answer_file_revision(_page_answers_path(directory, identity))
         index = _read_page_answers(directory, identity, revision, index_revision)
+    except FileNotFoundError as error:
+        raise _IndexBehindAnswers(f"{identity}: the Mockups answer index is unavailable: {error}") from error
     except (OSError, ValueError) as error:
         raise ValueError(f"{identity}: the Mockups answer index is unavailable: {error}") from error
     if isinstance(index, InvalidMockupsIndex):
-        raise ValueError(f"{identity}: the Mockups answer index is unavailable: {index.reason}")
+        failure = _IndexBehindAnswers if index is _INDEX_BEHIND else ValueError
+        raise failure(f"{identity}: the Mockups answer index is unavailable: {index.reason}")
     if _answer_file_revision(path) != revision:
-        raise ValueError(f"{identity}: the answer file changed during the index read")
+        raise _IndexBehindAnswers(f"{identity}: the answer file changed during the index read")
     return index
 
 
@@ -456,7 +485,7 @@ def _read_page_answers(directory: Path, identity: str, revision: AnswerFileRevis
             return InvalidMockupsIndex("The index metadata is invalid.")
         fields = cast(dict[str, object], fields)
         if fields.get("revision") != list(revision):
-            return InvalidMockupsIndex("The index describes an older answer revision.")
+            return _INDEX_BEHIND
         return _mockups_feedback(fields, identity, path, index_revision, _FEEDBACK_HEADER_SIZE + size)
     except (ValueError, RecursionError) as error:
         return InvalidMockupsIndex(str(error))
@@ -695,6 +724,7 @@ class AnswerInspection:
 class AnswerRetryScan:
     saved_ids: frozenset[str]
     retry_keys: dict[str, tuple[str, ...]]
+    complete: bool
 
 
 @lru_cache(maxsize=2048)
@@ -714,11 +744,13 @@ class AnswerMaintenance:
         for identity in self.inspected.keys() - identities:
             del self.inspected[identity]
         retry_keys: dict[str, tuple[str, ...]] = {}
+        complete = True
         for identity in sorted(identities):
             if stopping():
+                complete = False
                 break
             try:
-                self._inspect(directory, identity)
+                complete = self._inspect(directory, identity) and complete
                 inspection = self.inspected[identity]
                 if isinstance(inspection.retry_keys, tuple):
                     retry_keys[identity] = inspection.retry_keys
@@ -726,9 +758,11 @@ class AnswerMaintenance:
                 continue
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups answer for {identity}: {error}", file=sys.stderr)
-        return AnswerRetryScan(identities, retry_keys)
+                complete = False
+        return AnswerRetryScan(identities, retry_keys, complete)
 
-    def _inspect(self, directory: Path, identity: str) -> None:
+    def _inspect(self, directory: Path, identity: str) -> bool:
+        """Return False when the page files still need a repair."""
         source = _answers_path(directory, identity)
         revision = _answer_file_revision(source)
         previous = self.inspected.get(identity)
@@ -736,12 +770,12 @@ class AnswerMaintenance:
             del self.inspected[identity]
             previous = None
         if previous is not None and previous.retry_keys is InvalidAnswerRevision.INVALID:
-            return
+            return True
 
         repair_index = not _feedback_index_valid(directory, identity)
         repair_replacement = not _replacement_data_valid(directory, identity, revision)
         if previous is not None and not repair_index and not repair_replacement:
-            return
+            return True
         try:
             saved = read_answers(directory, identity)
         except (ValueError, RecursionError) as error:
@@ -758,6 +792,8 @@ class AnswerMaintenance:
                 self._repair(directory, saved, revision, repair_index, repair_replacement)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+                return False
+        return True
 
     @staticmethod
     def _repair(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision,
@@ -830,6 +866,8 @@ def read_record(folder: Path) -> ImageRecord:
         record["sequence"] = _sequence(fields["sequence"], record)
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
+    if "question_pictures" in fields:
+        record["question_pictures"] = cast(dict[str, dict[str, str]], fields["question_pictures"])
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):
@@ -881,8 +919,8 @@ class ImageQuestionStore:
             write_record(folder, record)
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        with file_lock.exclusive(self.root / LOCK):
-            folder = self.folder(item)
+        folder = self.folder(item)
+        with file_lock.exclusive(question_record.lock_path(folder / RECORD, question_id)), file_lock.exclusive(self.root / LOCK):
             record = read_record(folder)
             questions = [question_record.read(saved) for saved in record.get('questions', [])]
             current = next((question for question in questions if question.question_id == question_id), None)
@@ -897,7 +935,7 @@ class ImageQuestionStore:
 
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
-                  private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
+                  private: bool = False, allow_video: bool = False, list_item: str | None = None, list_keeper: str | None = None,
                   sequence: tuple[tuple[Path, str], ...] = (),
                   review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
@@ -915,7 +953,10 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     else:
         sources = (("image", image),)
     for _, source in sources:
-        if source.suffix.casefold() not in SUFFIXES:
+        if source.suffix.casefold() in VIDEO_SUFFIXES:
+            if not allow_video or before is not None or sequence:
+                raise ValueError(VIDEO_RULE)
+        elif source.suffix.casefold() not in SUFFIXES:
             raise ValueError(f"{source}: use one of {', '.join(sorted(SUFFIXES))}")
         if not source.is_file():
             raise ValueError(f"{source}: no such image file")
@@ -923,7 +964,7 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     if not IDENTITY.fullmatch(identity):
         raise ValueError("Invalid image ID.")
     folder.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
-    draft = folder / (DRAFT_PREFIX + identity)
+    draft = folder / (DRAFT_PREFIX + identity + "-" + secrets.token_hex(8))
     draft.mkdir(mode=0o700 if private else 0o755)
     try:
         files = {stem: stem + source.suffix.casefold() for stem, source in sources}
@@ -1059,14 +1100,43 @@ def images_root(root: Path) -> Path:
     return root / IMAGES_FOLDER
 
 
+@lru_cache(maxsize=None)
+def _kept_reference(folder: Path) -> ImageReference:
+    """Keep the item link of a picture. The link does not change after registration."""
+    return image_reference(delivery_state.read_fields(folder / RECORD), folder.name)
+
+
+def _picture_folders(directory: Path) -> list[Path]:
+    with os.scandir(directory) as listing:
+        return [Path(entry.path) for entry in sorted(listing, key=lambda entry: entry.name)
+                if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
+
+
+def linked_pictures(directory: Path) -> dict[str, list[ImageReference]]:
+    """Group the pictures by the List item in their record, oldest first. Skip unreadable records."""
+    try:
+        folders = _picture_folders(directory)
+    except OSError:
+        return {}
+    references: list[ImageReference] = []
+    for folder in folders:
+        try:
+            references.append(_kept_reference(folder))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            continue
+    linked: dict[str, list[ImageReference]] = {}
+    for reference in sorted(references, key=lambda reference: reference["registered_at"]):
+        if "list_item" in reference:
+            linked.setdefault(reference["list_item"], []).append(reference)
+    return linked
+
+
 def records(root: Path, *, include_removed: bool = False,
             unavailable: set[str] | None = None, unreadable: set[str] | None = None) -> list[ImageRecord]:
     """Read registered images in order. Report unreadable records and skip them."""
-    folder = images_root(root)
     found: list[ImageRecord] = []
     try:
-        with os.scandir(folder) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
+        folders = _picture_folders(images_root(root))
     except FileNotFoundError:
         return found
     except OSError:
@@ -1074,17 +1144,15 @@ def records(root: Path, *, include_removed: bool = False,
             raise
         unavailable.add('image records')
         return found
-    for entry in entries:
+    for picture in folders:
         try:
-            if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                picture = Path(entry.path)
-                if include_removed or not is_removed(picture):
-                    found.append(read_record(picture))
+            if include_removed or not is_removed(picture):
+                found.append(read_record(picture))
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             print(f"review-links images: {error}", file=sys.stderr)
             if unreadable is not None and not isinstance(error, FileNotFoundError):
-                unreadable.add(entry.name)
+                unreadable.add(picture.name)
             if unavailable is not None:
-                unavailable.add(f'image {entry.name}')
+                unavailable.add(f'image {picture.name}')
     # A new image goes to the end, so the cards above it keep their places.
     return sorted(found, key=lambda record: record["registered_at"])

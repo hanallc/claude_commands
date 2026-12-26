@@ -9,8 +9,8 @@ except FileNotFoundError:
 
 import argparse
 import json
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, chdir, nullcontext
+from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack, chdir, contextmanager, nullcontext
 import os
 import shlex
 import subprocess
@@ -20,20 +20,21 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast, override
 from uuid import uuid4
 
 from scripts.production import development_roles, production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import pane_reader, herdr
-from scripts.agents import member_launch, pane_record, remote
-from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, git_files, models_registry, registry_rows
+from scripts.agents import code_mode, member_launch, pane_record, producer_creation, remote
+from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, land_main, main_publish, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 from scripts.message import sessions
 from scripts.production import unit_names
+from scripts.production.production_admission import pilot_intent_locator, unit_git_dir
 from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, Production, ProductionPathsError, Refusal,
     read_production, resolve_production_paths,
@@ -142,6 +143,30 @@ class ExistingUnitRow(NamedTuple):
     branch: str
 
 
+class OrdinaryLaunch(NamedTuple):
+    """Launch through the add_unit command."""
+
+
+class UnitCast(NamedTuple):
+    tab: str
+    pane: str
+    account: str
+    settings: models_registry.LaunchSettings
+    model_row: Callable[[str], registry_rows.RowChange]
+    save_profile: Callable[[models_registry.ConditionalProfileRows], models_registry.LaunchModelConfiguration]
+    launch: herdr.ForegroundLaunch | herdr.StoppedConversation
+    dry_run: bool
+    path: Path
+    saved: dict[str, object]
+    home: Path
+    terminal: str
+    close_source: Callable[[str], None]
+
+
+type LaunchSource = OrdinaryLaunch | UnitCast
+ORDINARY_LAUNCH = OrdinaryLaunch()
+
+
 class UnitIdentity(NamedTuple):
     unit: str
     # The name the session is launched under. It is not recorded: the user may rename the session.
@@ -160,7 +185,13 @@ class UnitLaunchConfiguration:
     responsibilities: tuple[str, ...] = ()
     unit_type: staff.UnitType = "direct"
     allow_namesakes: bool = False
+    source: LaunchSource = ORDINARY_LAUNCH
+    unit_kind: staff.Kind | None = None
     code_mode: staff.CodeMode | staff.NoCodeMode = field(default_factory=staff.NoCodeMode)
+
+    @property
+    def opening(self) -> Path:
+        return opening_record(self.production, self.unit_id, unit_kind=self.unit_kind)
 
     @property
     def plan_path(self) -> Path:
@@ -258,10 +289,13 @@ def require_merge_branch(production: Production) -> None:
 def relative_plan(production: Production, raw: str) -> Path:
     path = Path(raw).expanduser()
     resolved = (path if path.is_absolute() else production.checkout / path).resolve()
-    try:
+    if resolved.is_relative_to(production.checkout):
         return resolved.relative_to(production.checkout)
-    except ValueError as error:
-        raise Refusal("the plan must be inside the production checkout") from error
+    if not path.is_absolute():
+        raise Refusal("the plan must be inside the production checkout")
+    if not path.is_file():
+        raise Refusal(f"Missing plan file: {path}")
+    return path
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -319,6 +353,38 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     return staff.admission_kind("unit", name, parent_kind=production.owner.kind)
 
 
+def is_plan_path(remit: str) -> bool:
+    """A remit with no space that contains a slash or ends in .md is a plan path. Other words are a brief."""
+    return not any(character.isspace() for character in remit) and ("/" in remit or remit.endswith(".md"))
+
+
+def recorded_plan(production: Production, name: str, record: staff.StaffSnapshot, session: str | None, *,
+                  allow_namesakes: bool) -> PlanGiven | Standby:
+    """Read the launch mode from the unit record. A unit with no record waits on standby."""
+    member = checked_unit_member(production, name, record,
+                                 identity=session_staff.LiveSession(session) if session is not None
+                                 else session_staff.NO_SESSION,
+                                 allow_namesakes=allow_namesakes)
+    folder = default_worktree(production, name)
+    if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
+        if session is not None and member.row.worktree.machine != remote.local_machine():
+            raise Refusal(f"unit {name}: resume worktree is on {member.row.worktree.machine}")
+        folder = member.row.worktree.path
+    try:
+        saved = unit_config.read(folder, cleanup=False)
+    except unit_config.ConfigRefused as error:
+        raise Refusal(str(error)) from error
+    if isinstance(saved, unit_config.ConfigMissing):
+        return Standby()
+    match saved.plan:
+        case unit_config.PlanFile(path):
+            return PlanGiven(relative_plan(production, str(path)))
+        case unit_config.StandbyPlan():
+            return Standby()
+        case unit_config.PermanentPlan():
+            return Standby(permanent=True)
+
+
 def launch_request(args: argparse.Namespace, *,
                    record: staff.StaffSnapshot | None = None, allow_namesakes: bool = False,
                    profile_snapshot: models_registry.RegistryEditBase | None = None) -> RequestedUnitLaunch:
@@ -332,67 +398,29 @@ def launch_request(args: argparse.Namespace, *,
         raise Refusal(f"unit name {name!r} is reserved")
     resumed = cast(str | None, args.resume)
     attached = cast(str | None, getattr(args, "attach", None))
-    if not development_roles.is_test_kind(_unit_admission_kind(production, name, record, resumed or attached or "")):
+    unit_kind = _unit_admission_kind(production, name, record, resumed or attached or "")
+    if not development_roles.is_test_kind(unit_kind):
         allow_namesakes = False
     elif profile_snapshot is not None:
         allow_namesakes = (bool(cast(str, args.profile))
                            or has_unit_launch_profile(production, name, record, profile_snapshot)
                            or unit_intent_path(production, name).exists())
-    given_plan = cast(str | None, args.plan)
-    given_brief = cast(str | None, args.brief)
-    standby = cast(bool, args.standby)
-    permanent = cast(bool, args.permanent)
-    if (not any((given_plan is not None, given_brief is not None, standby, permanent))
-            and (resumed is not None or attached is not None)):
-        member = checked_unit_member(production, name, record,
-                                     identity=session_staff.LiveSession(resumed or attached or ""),
-                                     allow_namesakes=allow_namesakes)
-        if not isinstance(member, staff_sources.MemberFound) or not isinstance(member.row.worktree, staff.PresentWorktree):
-            raise Refusal(f"unit {name}: resume needs a filled present worktree")
-        if member.row.worktree.machine != remote.local_machine():
-            raise Refusal(f"unit {name}: resume worktree is on {member.row.worktree.machine}")
-        saved = unit_config.read(member.row.worktree.path, cleanup=False)
-        if isinstance(saved, unit_config.ConfigMissing):
-            raise Refusal(saved.reason)
-        if isinstance(saved.plan, unit_config.PlanFile):
-            given_plan = str(saved.plan.path)
-        else:
-            standby = isinstance(saved.plan, unit_config.StandbyPlan)
-            permanent = isinstance(saved.plan, unit_config.PermanentPlan)
-    if not any((given_plan is not None, given_brief is not None, standby, permanent)):
-        member = checked_unit_member(production, name, record, allow_namesakes=allow_namesakes)
-        folder = (member.row.worktree.path if isinstance(member, staff_sources.MemberFound)
-                  and isinstance(member.row.worktree, staff.PresentWorktree)
-                  else default_worktree(production, name))
-        try:
-            saved = unit_config.read(folder, cleanup=False)
-        except unit_config.ConfigRefused as error:
-            raise Refusal(str(error)) from error
-        if isinstance(saved, unit_config.ConfigMissing):
-            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
-        saved_plan = saved.plan
-        if isinstance(saved_plan, unit_config.PlanFile):
-            given_plan = str(saved_plan.path)
-        else:
-            standby = isinstance(saved_plan, unit_config.StandbyPlan)
-            permanent = isinstance(saved_plan, unit_config.PermanentPlan)
-    if sum((given_plan is not None, given_brief is not None, standby, permanent)) != 1:
-        raise Refusal("give exactly one of --plan, --brief, --standby, or --permanent")
+    remit = cast(str | Path | None, args.remit)
     plan: PlanGiven | BriefGiven | Standby
-    if given_plan is not None:
-        plan = PlanGiven(relative_plan(production, given_plan))
-    elif given_brief is not None:
-        assert given_brief is not None
-        plan = BriefGiven(given_brief, stub_plan(production, name))
+    if isinstance(remit, Path):
+        plan = PlanGiven(relative_plan(production, str(remit)))
+    elif remit is not None and remit.strip():
+        plan = (PlanGiven(relative_plan(production, remit)) if is_plan_path(remit)
+                else BriefGiven(remit, stub_plan(production, name)))
     else:
-        plan = Standby(permanent)
+        plan = recorded_plan(production, name, record, resumed or attached, allow_namesakes=allow_namesakes)
     identity = attached if attached is not None else resumed
     session_flag = "--attach" if attached is not None else "--resume"
     cwd = cast(str | None, args.cwd)
     if (identity is None) != (cwd is None):
         raise Refusal(f"{session_flag} and --cwd must be given together")
     if identity is not None and isinstance(plan, BriefGiven):
-        raise Refusal(f"{session_flag} requires --plan, --standby, or --permanent")
+        raise Refusal(f"{session_flag} cannot take a brief; give a plan path or no remit")
     session: NewSession | ResumedSession = (
         ResumedSession(identity, Path(cwd).expanduser().resolve(),
                        AttachRunningSession() if attached is not None else ResumeStoppedSession())
@@ -405,7 +433,7 @@ def launch_request(args: argparse.Namespace, *,
     if timeout < 0:
         raise Refusal("--timeout must be nonnegative")
     requested_type = cast(staff.UnitType | None, getattr(args, "unit_type", None))
-    pending = opening_record(production, name)
+    pending = opening_record(production, name, unit_kind=unit_kind)
     # An opening from a retired pilot cannot set the new unit type.
     if pending.exists() and not (allow_namesakes and _retired_pilot_opening(production, name, record) == pending):
         fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
@@ -447,6 +475,7 @@ def launch_request(args: argparse.Namespace, *,
     return RequestedUnitLaunch(
         production=production,
         allow_namesakes=allow_namesakes,
+        unit_kind=unit_kind,
         requested_name=name,
         unit=name,
         branch=branch,
@@ -535,6 +564,34 @@ def worktree_on_branch(request: UnitLaunch) -> bool:
     return True
 
 
+def _first_error_line(error: Exception) -> str:
+    return str(error).partition("\n")[0].removeprefix("ERROR: ")
+
+
+@contextmanager
+def model_errors(role: Literal["units", "showrunners"]) -> Generator[None]:
+    """Name the command that sets the role model when the role has no usable model."""
+    try:
+        yield
+    except models_registry.ProfileChangePending:
+        raise
+    except ValueError as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}. "
+                      + f"Run agents set-model {role} <model> <effort> to set the model.") from error
+
+
+def _claude_unit_settings(request: UnitLaunchConfiguration,
+                          configuration: models_registry.LaunchModelConfiguration) -> models_registry.LaunchSettings:
+    """Read the model of a Claude unit. Its role can name Codex."""
+    record = staff.initial_snapshot()
+    member = _unit_member(request.production, request.unit_id, record,
+                          request.session.session_id if isinstance(request.session, ResumedSession) else "")
+    if member is not None and development_roles.base_kind(member.kind) == "unit":
+        return member_launch.staff_launch_settings(member, record, configuration, resume_family="claude")
+    owner = unit_profile_owner(request.production, request.unit_id, record, "program")
+    return models_registry.resolve_owned_profile(owner, configuration, requested_family="claude").settings
+
+
 def director_agent(request: UnitLaunchConfiguration, *,
                    intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent =
                    member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
@@ -542,14 +599,11 @@ def director_agent(request: UnitLaunchConfiguration, *,
     if isinstance(intent, member_launch.UnitLaunchIntent):
         return verify_unit_profile(request, intent, check_capacity=True)
     try:
-        with chdir(request.production.checkout):
+        with chdir(request.production.checkout), model_errors("units"):
             configuration = models_registry.current_launch_snapshot()
-            settings = models_registry.launch_settings("production", "director", configuration=configuration)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        first_line = str(error).partition("\n")[0]
-        raise Refusal("ERROR: " + first_line.removeprefix("ERROR: ")) from error
-    if settings.kind != "claude":
-        raise Refusal(f"unit directors launch only on claude; production.director resolves to {settings.kind} ({settings.model})")
+            settings = _claude_unit_settings(request, configuration)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}") from error
     return DirectorAgent(settings.model, Effort(settings.effort), configuration)
 
 
@@ -636,24 +690,278 @@ def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: Saved
     return json.dumps(fields, sort_keys=True) + "\n"
 
 
-def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
+def unit_profile_owner(production: Production, unit: str, record: staff.StaffSnapshot,
                        intent_id: str) -> models_registry.EnrolledProfileOwner | models_registry.ProspectiveUnitOwner:
-    parent_id = request.production.owner.id
-    kind = _unit_admission_kind(request.production, request.unit_id, record)
+    parent_id = production.owner.id
+    kind = _unit_admission_kind(production, unit, record)
     member = next((row for row in staff.active(record, kind)
-                   if row.name == request.unit_id and row.parent == staff.ReportsTo(parent_id)), None)
+                   if row.name == unit and row.parent == staff.ReportsTo(parent_id)), None)
     if member is not None:
         owner = models_registry.resolve_profile_owner("unit", member.id, record)
         if isinstance(owner, models_registry.EnrolledProfileOwner):
             return owner
-    return models_registry.prospective_unit_owner(request.unit_id, parent_id, intent_id, record)
+    return models_registry.prospective_unit_owner(unit, parent_id, intent_id, record)
+
+
+def _unit_member(production: Production, unit: str, record: staff.StaffSnapshot, native: str) -> staff.StaffRow | None:
+    """Find the staff row of a resumed conversation or of an enrolled unit."""
+    if native:
+        return record.by_current_session(native)
+    owner = unit_profile_owner(production, unit, record, "program")
+    return record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
+
+
+def has_conversation(session_id: str) -> bool:
+    """Search the folder of each Claude account. Claude writes startup lines before the first message."""
+    return any(_holds_message(path) for path in sessions.transcript_locations(session_id))
+
+
+def _holds_message(transcript: Path) -> bool:
+    with transcript.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            try:
+                fields = cast(object, json.loads(line))
+            except ValueError:
+                # Claude can stop while it writes a line.
+                continue
+            if isinstance(fields, dict) and cast(dict[str, object], fields).get("type") in ("user", "assistant"):
+                return True
+    return False
+
+
+def _has_no_conversation(row: staff.StaffRow) -> bool:
+    """Tell whether an interrupted Claude start enrolled this live unit and then made no conversation."""
+    if (development_roles.is_test_kind(row.kind)
+            or models_registry.conversation_family(row) != "claude" or not isinstance(row.worktree, staff.PresentWorktree)
+            or row.worktree.machine != remote.local_machine()
+            or not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)):
+        return False
+    return not has_conversation(row.current_session)
+
+
+def _replaced_brief_record(request: UnitLaunch) -> Path:
+    """Name the file with the brief conversation that the start of the plan replaces. It lets a retry replace it."""
+    return _unit_state_folder(request.production, "add-unit-replaced-briefs", request.unit_kind) / f"{request.unit_id}.session"
+
+
+def _holds_replaced_brief(request: UnitLaunch, row: staff.StaffRow) -> bool:
+    """Tell whether this staff row still names the brief conversation that the plan replaced."""
+    record = _replaced_brief_record(request)
+    return record.exists() and record.read_text(encoding="utf-8").strip() == row.current_session
+
+
+def _gives_row_to_start(request: UnitLaunch, row: staff.StaffRow) -> bool:
+    """Tell whether a new start takes this staff row: its session has no conversation, or its brief became a plan."""
+    return _holds_replaced_brief(request, row) or _has_no_conversation(row)
+
+
+def _running_brief(unit: str) -> Refusal:
+    return Refusal(f"{unit} still runs its brief. Run {shlex.join(['agents', 'stop', unit])}, then repeat this start.")
+
+
+def _require_stopped_brief(row: staff.StaffRow) -> None:
+    """Refuse to replace a brief conversation that can still run."""
+    if models_registry.conversation_family(row) == "codex":
+        observed = herdr.read_conversation(row.current_session, "codex")
+        running = isinstance(observed, herdr.LiveConversation) and len(observed.pids) == 1
+        if not running:
+            require_stopped_codex_unit(row.name, row)
+    else:
+        running = not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+    if running:
+        raise _running_brief(row.name)
+
+
+def require_no_stopped_conversation(row: staff.StaffRow) -> None:
+    """Refuse a new session for a stopped unit. Its staff row keeps the earlier conversation."""
+    if models_registry.conversation_family(row) == "codex":
+        stopped = isinstance(herdr.read_conversation(row.current_session, "codex"), herdr.StoppedConversation)
+    else:
+        stopped = (isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+                   and has_conversation(row.current_session))
+    if stopped:
+        raise Refusal(f"{row.name} is stopped and keeps its conversation. Run {shlex.join(['agents', 'resume', row.name])}.")
+
+
+def replace_start_session(row: staff.StaffRow, native: staff.StaffId, family: member_launch.Family, home: Path) -> staff.StaffRow:
+    """Give the staff row of a start without a conversation the session of the new start."""
+    if not isinstance(row.ownership, staff.RecordedOwnership):
+        return staff.update_current_session(row.current_session, native, home=staff.SessionHome(home))
+    start = staff.NativeOwnerStart(family, remote.local_machine(), datetime.now(UTC))
+    return staff.update_current_session(row.current_session, native, home=staff.SessionHome(home),
+                                        expected_owner=row, owner_start=start)
+
+
+class KeptClaudeStart(NamedTuple):
+    """The saved Claude start of a live unit that has a conversation or a process."""
+
+    session_id: str
+    home: Path
+    settings: models_registry.LaunchSettings | None
+    runs: bool
+
+    def launch(self, label: str) -> member_launch.ConfiguredLaunch | None:
+        """Return the saved settings. An older opening has none."""
+        from scripts.accounts import accounts
+
+        return None if self.settings is None else member_launch.ConfiguredLaunch(
+            accounts.numbered_account_label(label, "claude"), member_launch.ModelId(self.settings.model),
+            member_launch.Effort(self.settings.effort), self.home, self.settings.service_tier)
+
+
+def kept_claude_start(pending: Path) -> KeptClaudeStart | None:
+    """Read a saved Claude start. Return None when it has no conversation and no process."""
+    observed = _observe_opening(pending)
+    if isinstance(observed, NoOpeningRecord):
+        return None
+    fields = read_opening(pending)
+    session_id = str(staff.native_id(fields["session_id"]))
+    home = Path(fields["config_dir"]) if fields.get("config_dir") else _opening_home(fields)
+    runs = isinstance(observed, LivePendingOpening)
+    if not runs and not has_conversation(session_id):
+        return None
+    settings = (models_registry.LaunchSettings("claude", fields["model"], fields.get("effort", ""), fields.get("service_tier", ""))
+                if fields.get("model") else None)
+    return KeptClaudeStart(session_id, home, settings, runs)
+
+
+def saved_claude_account(home: Path, *, starts: bool, resume: bool) -> ClaudeLaunchAccount:
+    """Read the account of a saved Claude start from its home."""
+    from scripts.accounts import accounts
+    from scripts.whoami import agent_accounts
+
+    identity = accounts.account_identity(agent_accounts.ClaudeConfigHome(home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
+    if not isinstance(identity, agent_accounts.NumberedAccount):
+        raise Refusal(f"{home}: the saved start has no numbered Claude account")
+    if starts:
+        _ = accounts.prepare_claude_launch(identity.label, resume=resume)
+    return accounts.NamedAccount(identity.label, home)
+
+
+def live_codex_start(production: Production, unit: str, record: staff.StaffSnapshot, native: str) -> bool:
+    """Tell whether this start of a live unit uses Codex. The role selects the program only for a new unit."""
+    member = _unit_member(production, unit, record, native)
+    if member is not None and models_registry.conversation_family(member) == "codex":
+        return True
+    pending = opening_record(production, unit, unit_kind=_unit_admission_kind(production, unit, record, native))
+    opening = read_opening(pending)
+    codex_opening = "terminal" in opening or "launch_marker" in opening
+    if native:
+        return codex_opening and native in (opening.get("session_id"), opening.get("resume"))
+    intent = member_launch.read_unit_launch_intent(unit_intent_path(production, unit))
+    codex_intent = isinstance(intent, member_launch.UnitLaunchIntent) and intent.account.tool == "codex"
+    claude_opening = bool(opening.get("session_id")) and not codex_opening and "resume" not in opening
+    if codex_intent and claude_opening and isinstance(intent, member_launch.UnitLaunchIntent) and not intent.cast_worktree:
+        # The Claude start is newer than this intent of an earlier Codex start.
+        _clear_unit_intent(production, unit)
+        codex_intent = False
+    if codex_opening or codex_intent:
+        # Continue a start that has a conversation or a process. Drop each other start.
+        if (opening.get("session_id") or opening.get("resume")
+                or isinstance(intent, member_launch.UnitLaunchIntent) and intent.cast_worktree):
+            return True
+        # Without a process mark, no record can prove that the start stopped.
+        if codex_opening and not (opening.get("launch_marker") or opening.get("first_turn_pid")):
+            return True
+        pane = codex_start_pane(opening)
+        if pane.runs:
+            return True
+        codex_role = (member is None or _has_no_conversation(member)) and _role_selects_codex(production, unit, record)
+        _clear_unit_intent(production, unit)
+        close_codex_start_pane(unit, pane)
+        pending.unlink(missing_ok=True)
+        print(dropped_start(unit))
+        return codex_role
+    if opening.get("session_id") and kept_claude_start(pending) is None:
+        pending.unlink()
+        print(dropped_start(unit))
+        opening = {}
+    if opening or member is not None and not _has_no_conversation(member):
+        return False
+    return _role_selects_codex(production, unit, record)
+
+
+def dropped_start(name: str) -> str:
+    return (f"{name}: dropped the saved start. It has no saved conversation and no process. "
+            + "This start uses the current role and account.")
+
+
+def _role_selects_codex(production: Production, unit: str, record: staff.StaffSnapshot) -> bool:
+    owner = unit_profile_owner(production, unit, record, "program")
+    try:
+        with model_errors("units"):
+            return models_registry.resolve_owned_profile(owner, models_registry.current_launch_snapshot()).settings.kind == "codex"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}") from error
+
+
+class CodexStartPane(NamedTuple):
+    """The present pane of a saved Codex start. No place means that the pane is gone.
+
+    `owned` means that the pane has the saved terminal. A pane ID alone can name a pane of another session.
+    """
+
+    place: herdr.HerdrPlace | None
+    runs: bool
+    owned: bool
+
+
+def close_codex_start_pane(name: str, pane: CodexStartPane) -> None:
+    """Close the pane of a dropped start only when the saved terminal proves it."""
+    if pane.place is None:
+        return
+    if pane.owned:
+        herdr.close_agent(pane.place.session, pane.place.pane)
+    else:
+        print(f"{name}: pane {pane.place.pane} stays open. The saved start has no terminal ID for it.")
+
+
+def codex_start_pane(fields: Mapping[str, str]) -> CodexStartPane:
+    """Find the claimed terminal. Refuse a process of this start that runs outside it."""
+    place, owned = None, False
+    if fields.get("herdr_session") and fields.get("pane"):
+        client, terminal = herdr.Herdr(fields["herdr_session"]), fields.get("terminal", "")
+        row = next((row for row in client.panes()
+                    if (row.get("terminal_id") == terminal if terminal else row["pane_id"] == fields["pane"])), None)
+        if row is not None:
+            place, owned = herdr.HerdrPlace(client.session, row["pane_id"]), bool(terminal)
+            if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
+                return CodexStartPane(place, runs=True, owned=owned)
+    require_no_codex_start_process(fields.get("launch_marker", ""), saved_first_turn(fields))
+    return CodexStartPane(place, runs=False, owned=owned)
+
+
+def require_no_codex_start_process(marker: str, saved: herdr.AgentProcessIdentity | None) -> None:
+    """Refuse while a process of the saved start runs outside the claimed terminal."""
+    if marker and (processes := herdr.codex_processes_for_launch(marker)):
+        raise Refusal(" ".join(stop_first_turn(process, "the Codex start still runs outside the claimed terminal")
+                               for process in processes))
+    if saved is None or (current := herdr.agent_process_identity(saved.pid)) is None:
+        return
+    if isinstance(current.start_ticks, herdr.ProcessGenerationUnavailable):
+        raise Refusal(current.start_ticks.reason)
+    if current == saved:
+        if marker:
+            raise Refusal(f"pid {saved.pid}: the saved launch marker is unproved. "
+                          + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
+        raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
+
+
+def enrolled_unit_profile(owner: models_registry.EnrolledProfileOwner, record: staff.StaffSnapshot,
+                          snapshot: models_registry.RegistryEditBase, family: models_registry.ProfileFamily,
+                          ) -> models_registry.ResolvedProfile:
+    """Keep the settings of the saved launch when the role has no model for the program."""
+    return member_launch.profile_or_saved_launch(
+        lambda: models_registry.resolve_owned_profile(owner, snapshot, requested_family=family),
+        record.by_id(staff.StaffId(owner.staff_id)), family, owner.key, snapshot.revision)
 
 
 def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                          snapshot: models_registry.RegistryEditBase | None, intent_id: str,
                          candidate: str, prior: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
-                         pilot: PilotLaunch | NoPilotLaunch) -> UnitProfilePreparation:
-    owner = unit_profile_owner(request, record, intent_id)
+                         pilot: PilotLaunch | NoPilotLaunch, *,
+                         family: models_registry.ProfileFamily = "assigned") -> UnitProfilePreparation:
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent_id)
     if not isinstance(pilot, NoPilotLaunch):
         if (not isinstance(request.session, NewSession)
                 or not (development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
@@ -672,18 +980,16 @@ def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSn
         change = models_registry.prepare_pilot_profile_edit(owner, snapshot, triple)
         return UnitProfilePreparation(owner, change.result, change)
     assert snapshot is not None
-    if isinstance(owner, models_registry.ProspectiveUnitOwner):
-        rekey = models_registry.prepare_unit_rekey(owner, snapshot)
-        return UnitProfilePreparation(owner, rekey.result, rekey)
-    return UnitProfilePreparation(owner, models_registry.resolve_owned_profile(owner, snapshot), NoUnitProfileEdit())
-
-
-def _pilot_intent_locator(parent: staff.StaffId, unit: str) -> Path:
-    return staff.record_path().with_name("pilot-launch-intents") / parent / f"{unit}.json"
+    with model_errors("units"):
+        if isinstance(owner, models_registry.ProspectiveUnitOwner):
+            rekey = models_registry.prepare_unit_rekey(owner, snapshot, requested_family=family)
+            return UnitProfilePreparation(owner, rekey.result, rekey)
+        profile = enrolled_unit_profile(owner, record, snapshot, family)
+    return UnitProfilePreparation(owner, profile, NoUnitProfileEdit())
 
 
 def _located_pilot_intent(parent: staff.StaffId, unit: str) -> Path | None:
-    locator = _pilot_intent_locator(parent, unit)
+    locator = pilot_intent_locator(parent, unit)
     try:
         location = Path(locator.read_text(encoding="utf-8").removesuffix("\n"))
     except FileNotFoundError:
@@ -702,8 +1008,7 @@ def unit_intent_path(production: Production, unit: str) -> Path:
     if development_roles.is_test_kind(production.owner.kind):
         if (located := _located_pilot_intent(production.owner.id, unit)) is not None:
             return located
-    path = opening_record(production, unit)
-    return path.parent.parent / "add-unit-intents" / production.owner.id / path.name
+    return unit_git_dir(production) / "add-unit-intents" / production.owner.id / f"{unit}.json"
 
 
 def launch_intent_path(request: UnitLaunchConfiguration) -> Path:
@@ -713,10 +1018,48 @@ def launch_intent_path(request: UnitLaunchConfiguration) -> Path:
 def _clear_unit_intent(production: Production, unit: str) -> None:
     unit_intent_path(production, unit).unlink(missing_ok=True)
     if development_roles.is_test_kind(production.owner.kind):
-        _pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
+        pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
 
 
-def _retired_pilot_opening(production: Production, unit: str, record: staff.StaffSnapshot) -> Path | None:
+def _interrupted_pilot_retired(fields: dict[str, object], record: staff.StaffSnapshot,
+                               parent: staff.StaffRow, unit: str) -> bool:
+    """Require a new retirement of this parent's unit after the enrollment attempt."""
+    key = fields.get("pilot_retirement_key")
+    owner = fields.get("pilot_pending_owner")
+    return (record.completeness is staff.StaffCompleteness.COMPLETE
+            and fields.get("parent_id") == parent.id and fields.get("name") == unit
+            and isinstance(key, str) and key in record.retired_test_model_keys
+            and any(key == registry_rows.RoleKey("unit", (name, unit), "model").encoded()
+                    for name in parent.current_and_former_names)
+            and isinstance(owner, str) and bool(owner) and record.by_member_reference(owner) is None
+            and not any(row.parent == staff.ReportsTo(parent.id) and unit in row.current_and_former_names
+                        for row in record.all_rows))
+
+
+def _legacy_codex_receipt(path: Path, owner: str, opening: dict[str, str], native: str) -> bool:
+    """Match the old opening to the original owner's exact Codex turn."""
+    from scripts.agents.stop_resume import CodexProducerPromptCursor
+
+    if (any(key.startswith("handoff_") for key in opening)
+            or opening.get("session_id") != native or opening.get("resume") != native
+            or not opening.get("prompt") or not opening.get("prompt_confirmed_at")):
+        return False
+    try:
+        intent = member_launch.read_unit_launch_intent(path)
+        if not isinstance(intent, member_launch.UnitLaunchIntent) or intent.account.tool != "codex":
+            return False
+        start = datetime.fromisoformat(opening.get("launched_at", ""))
+        if start.tzinfo is None:
+            return False
+        transcript = herdr.SessionTranscript(intent.home, staff.native_id(owner))
+        receipt = CodexProducerPromptCursor(transcript, start).submitted_prompt(opening["prompt"], exact=True)
+        return isinstance(receipt, herdr.PromptSubmitted) and receipt.at.isoformat() == opening["prompt_confirmed_at"]
+    except (ValueError, staff.StaffRefused, OSError):
+        return False
+
+
+def _retired_pilot_opening(production: Production, unit: str, record: staff.StaffSnapshot, *,
+                           legacy_identity: str | None = None) -> Path | None:
     """Find the opening for an admitted pilot that the authority removed."""
     if (record.completeness is not staff.StaffCompleteness.COMPLETE
             or not development_roles.is_test_kind(production.owner.kind)
@@ -729,12 +1072,25 @@ def _retired_pilot_opening(production: Production, unit: str, record: staff.Staf
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None
+    owner = fields.get("pilot_admitted_owner")
     if fields.get("pilot_admitted") is not True:
-        return None
-    opening = path.parents[2] / "add-unit-openings" / path.name
+        if not _interrupted_pilot_retired(fields, record, production.owner, unit):
+            return None
+        owner = fields["pilot_pending_owner"]
+    opening = path.parents[2] / "add-unit-openings" / production.owner.id / path.name
     pending = read_opening(opening)
     native = pending.get("session_id") or pending.get("resume")
-    owner = fields.get("pilot_admitted_owner")
+    if legacy_identity is not None:
+        if not legacy_identity or fields.get("parent_id") != production.owner.id or fields.get("name") != unit:
+            return None
+        if owner != legacy_identity:
+            legacy = read_opening(opening.parent.parent / opening.name)
+            if not isinstance(owner, str) or not owner or not fields.get("intent_id"):
+                return None
+            linked = (legacy.get("handoff_owner") == owner and legacy.get("handoff_session") == legacy_identity
+                      and legacy.get("handoff_intent") == fields["intent_id"])
+            if not linked and not _legacy_codex_receipt(path, owner, legacy, legacy_identity):
+                return None
     if any((owner == row.id or native == row.current_session
             or (owner is None and unit in row.current_and_former_names
                 and row.parent == staff.ReportsTo(production.owner.id)))
@@ -783,6 +1139,18 @@ def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows
             if isinstance(read_pilot_approval(path, reservation=True), NoPilotLaunch):
                 continue
             intent = member_launch.read_unit_launch_intent(path)
+            # Pruning can remove the retirement key. Keep the proof for the next Add Unit.
+            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            if _interrupted_pilot_retired(fields, record, parent, name):
+                try:
+                    with staff.slot_operation(sha256(name.encode()).hexdigest(), name):
+                        if json.loads(path.read_text(encoding="utf-8")) != fields:
+                            return True
+                        fields.update(pilot_admitted=True, pilot_admitted_owner=fields["pilot_pending_owner"])
+                        write_text_atomic(path, json.dumps(fields, sort_keys=True) + "\n")
+                except staff.StaffSlotBusy:
+                    return True
+                continue
         except Refusal as error:
             raise ValueError(str(error)) from error
         if (isinstance(intent, member_launch.UnitLaunchIntent)
@@ -901,7 +1269,7 @@ def _pilot_worker_result(run: Path, source: Path, members: PilotAssignmentStaff,
             or isinstance(open_run, staff.OpenRun) and run == open_run.path.resolve()):
         raise Refusal("--run must identify the test unit run")
     state = unit_runs.read_run_fields(run, strict=True)
-    if state.get(unit_runs.OWNER_FIELD) != members.unit.id or not source.is_relative_to(run):
+    if state.get(unit_runs.OWNER_FIELD) != members.unit.id or not source.is_relative_to(unit_runs.work_root(run)):
         raise Refusal("the worker reply must be inside the test unit run")
     matches: list[tuple[str, str]] = []
     for passed in pass_record.pass_slots(state).values():
@@ -1013,11 +1381,17 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
 
     pilot = read_pilot_approval(launch_intent_path(request))
     if isinstance(pilot, NoPilotLaunch):
-        accounts.validate_unit_launch_account(intent)
+        _ = accounts.validate_unit_launch_account(intent)
     record = staff.authority_snapshot()
+    test_unit = development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
+    if not test_unit:
+        # A live start keeps its saved settings when the role or the enrollment changes.
+        settings = intent.profile.settings
+        return DirectorAgent(settings.model, Effort(settings.effort),
+                             models_registry.LaunchModelConfiguration(*unit_profile_snapshot()))
     if not isinstance(pilot, NoPilotLaunch) and record.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise Refusal(f"{request.unit_id}: the staff authority is unverified")
-    owner = unit_profile_owner(request, record, intent.intent_id)
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent.intent_id)
     if owner.enrollment_revision != intent.enrollment_revision:
         if not (isinstance(owner, models_registry.EnrolledProfileOwner)
                 and (row := record.by_id(staff.StaffId(owner.staff_id))) is not None
@@ -1037,7 +1411,7 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
             intent.profile.key, intent.profile.triple, intent.profile.settings, intent.profile.expanded_model):
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
     if not isinstance(pilot, NoPilotLaunch):
-        accounts.validate_unit_launch_account(intent)
+        _ = accounts.validate_unit_launch_account(intent)
         if check_capacity and intent.account.tool == "codex":
             _check_pilot_codex_capacity(intent.account.label)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
@@ -1096,21 +1470,24 @@ def save_director_intent(request: RequestedUnitLaunch, registry: Path,
     home = selected.home if isinstance(selected, accounts.CodexWorkersAccount) else selected.dir
     intent = member_launch.UnitLaunchIntent(
         intent_id, request.production.owner.id, request.unit_id, request.plan_cell,
-        request.session_cwd.resolve(), prepared.owner.enrollment_revision, label, home.resolve(), prepared.profile, login)
+        request.session_cwd.resolve(), prepared.owner.enrollment_revision, label, home.resolve(), prepared.profile, login,
+        cast_worktree=request.worktree.resolve() if isinstance(request.source, UnitCast) else "")
     if isinstance(previous, member_launch.UnitLaunchIntent):
         # The saved revision identifies the settings of the first attempt.
         intent = replace(intent, profile=intent.profile._replace(revision=previous.profile.revision))
-        if isinstance(prepared.owner, models_registry.EnrolledProfileOwner):
-            record = staff.authority_snapshot()
+        record = staff.authority_snapshot()
+        if not development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record)):
+            intent = replace(intent, enrollment_revision=previous.enrollment_revision)
+        elif isinstance(prepared.owner, models_registry.EnrolledProfileOwner):
             row = record.by_id(staff.StaffId(prepared.owner.staff_id))
             if row is not None and pending_owner_opening(request, row, family):
                 intent = replace(intent, enrollment_revision=previous.enrollment_revision)
-    accounts.validate_unit_launch_account(intent)
+    _ = accounts.validate_unit_launch_account(intent)
     if isinstance(previous, member_launch.UnitLaunchIntent) and previous != intent:
         raise Refusal(f"{request.unit_id}: the saved unit launch binding changed; use --drop-launch-intent to clear it")
     path = launch_intent_path(request)
     if not isinstance(pilot, NoPilotLaunch):
-        locator = _pilot_intent_locator(request.production.owner.id, request.unit_id)
+        locator = pilot_intent_locator(request.production.owner.id, request.unit_id)
         locator.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(locator, str(path) + "\n")
         if isinstance(pilot, NewPilotLaunch):
@@ -1164,20 +1541,33 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
 
     handoff: NoSessionHandoff | RunningSessionHandoff = NoSessionHandoff()
     resuming_opening = False
+    source = request.source
+    recovering_source = (isinstance(source, UnitCast) and bool(source.saved) and isinstance(request.session, ResumedSession)
+                         and isinstance(request.session.handoff, ResumeStoppedSession) and record is not None
+                         and record.by_current_session(request.session.session_id) is None)
     if isinstance(request.session, ResumedSession) and isinstance(selected, accounts.CodexWorkersAccount):
         session_id = request.session.session_id
         observed_codex = herdr.read_conversation(session_id, "codex")
         if isinstance(observed_codex, herdr.UnknownConversation):
             raise Refusal(observed_codex.reason)
+        if recovering_source and isinstance(observed_codex, herdr.LiveConversation):
+            raise Refusal(f"Session {session_id} now runs. Repeat the cast command.")
         resuming_opening = (isinstance(observed_codex, herdr.LiveConversation)
-                            and pending_opening(request.production, request.unit, session_id))
-        if isinstance(observed_codex, herdr.LiveConversation) and not resuming_opening:
+                            and pending_opening(request.production, request.unit, session_id, unit_kind=request.unit_kind))
+        if isinstance(source, UnitCast) and isinstance(request.session.handoff, AttachRunningSession):
+            if (not isinstance(source.launch, herdr.ForegroundLaunch) or not isinstance(observed_codex, herdr.LiveConversation)
+                    or observed_codex.pids != (source.launch.pid,)):
+                raise Refusal(f"{session_id}: cannot prove one live Codex source")
+            handoff = RunningSessionHandoff(session_id, source.launch.pid, source.launch.process.started, source.account)
+        elif isinstance(observed_codex, herdr.LiveConversation) and not resuming_opening:
             raise Refusal(f"session {session_id} already runs")
     elif isinstance(request.session, ResumedSession):
         session_id = request.session.session_id
         observed = sessions.session_liveness(session_id)
+        if recovering_source and isinstance(observed, sessions.LiveSessionProcess):
+            raise Refusal(f"Session {session_id} now runs. Repeat the cast command.")
         resuming_opening = (isinstance(observed, sessions.LiveSessionProcess)
-                            and pending_opening(request.production, request.unit, session_id))
+                            and pending_opening(request.production, request.unit, session_id, unit_kind=request.unit_kind))
         if isinstance(observed, sessions.SessionLivenessUnknown):
             raise Refusal(f"cannot tell whether session {session_id} runs: {observed.reason}")
         if isinstance(request.session.handoff, AttachRunningSession):
@@ -1186,8 +1576,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
             handoff = attach_source(session_id, observed.pid)
         elif (isinstance(observed, sessions.LiveSessionProcess)
               and not resuming_opening):
-            raise Refusal(f"session {session_id} already runs as pid {observed.pid}; "
-                          + f"to make it this unit, run add_unit with --attach {session_id}")
+            command = shlex.join(["agents", "cast", session_id, "unit", request.unit, "--showrunner", request.production.name])
+            raise Refusal(f"session {session_id} already runs as pid {observed.pid}. Run {command}.")
     production = request.production
     record = staff.initial_snapshot() if record is None else record
     member = checked_unit_member(production, request.unit, record,
@@ -1195,7 +1585,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION),
                                  allow_namesakes=request.allow_namesakes)
     if (isinstance(request.session, ResumedSession) and isinstance(selected, accounts.CodexWorkersAccount)
-            and not isinstance(member, staff_sources.MemberFound)):
+            and not isinstance(member, staff_sources.MemberFound) and not isinstance(source, UnitCast)):
         raise Refusal(f"{request.unit}: the Codex session has no unit binding")
     paths = document_paths(production)
     if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
@@ -1212,12 +1602,14 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
             and request.plan_cell == existing.plan):
         plan_context = ExistingConversationPlan()
     if isinstance(request.session, ResumedSession) and isinstance(existing, ExistingUnitRow):
-        if request.session.cwd != existing.worktree.resolve() and not resuming_opening:
+        if (request.session.cwd != existing.worktree.resolve() and not resuming_opening
+                and not (isinstance(source, UnitCast) and source.saved)):
             raise Refusal(f"unit {request.unit} resumes in {request.session.cwd}; its staff row names {existing.worktree}")
         request = replace(request, worktree=existing.worktree, branch=existing.branch)
         pending = worktrees.pending_checkout(request.worktree, production.checkout, request.branch)
     launch = UnitLaunch(
-        production=request.production,
+        source=request.source, production=request.production,
+        unit_kind=request.unit_kind,
         identity=UnitIdentity(request.unit, request.requested_name),
         branch=request.branch,
         worktree=request.worktree,
@@ -1236,7 +1628,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
     if isinstance(existing, ExistingUnitRow):
         mode = recorded_mode(launch, existing.plan)
         if mode != launch.mode_name and not (mode == "brief" and isinstance(launch.plan, PlanGiven)):
-            retry = ["add_unit.py", "--production", production.name, launch.identity.unit, f"--{mode}"]
+            # A standby or permanent unit takes no remit; it reads its mode from its record.
+            retry = ["add_unit.py", "--production", production.name, launch.identity.unit]
             if mode == "plan":
                 retry.append(existing.plan)
             elif mode == "brief":
@@ -1256,7 +1649,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
                        f"refs/heads/{request.branch}", check=False).returncode == 0
     if not has_worktree and ((local_branch and not pending) or remote_head(production, request.branch)):
         raise Refusal(f"branch {request.branch} already exists")
-    if isinstance(launch.plan, PlanGiven) and isinstance(plan_context, ProductionPlanRequired):
+    if (isinstance(launch.plan, PlanGiven) and not launch.plan.path.is_absolute()
+            and isinstance(plan_context, ProductionPlanRequired)):
         result = git(production, "show", f"{production.merge_branch}:{launch.plan.path.as_posix()}", check=False)
         valid_plan = result.returncode == 0 or _is_excluded_standing_plan(production, launch.plan.path)
         if not valid_plan:
@@ -1264,8 +1658,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
     elif isinstance(launch.plan, BriefGiven) and (production.checkout / launch.plan.stub).exists():
         stub = production.checkout / launch.plan.stub
         content = stub.read_text(encoding="utf-8")
-        source = content.split("## Source\n\n", 1)
-        saved_words = source[1].split("\n\n", 1) if len(source) == 2 else []
+        sections = content.split("## Source\n\n", 1)
+        saved_words = sections[1].split("\n\n", 1) if len(sections) == 2 else []
         if len(saved_words) != 2 or saved_words[1] != launch.plan.words + "\n":
             raise Refusal(f"stub plan {launch.plan.stub} already exists with different content")
     return ReadyToLaunch(launch, existing, director_agent(launch) if director is None else director, handoff, plan_transition)
@@ -1353,14 +1747,15 @@ def remote_head(production: Production, branch: str) -> str:
 
 
 def commit_paths(production: Production, paths: list[Path], message: str, *, allow_empty: bool = False) -> bool:
-    """Commit `paths` on the merge branch and push nothing of it.
-
-    The commit goes out with the showrunner's next merge push: a push here would carry every
-    unpushed merge with it and start CI where pushes to the merge branch do (user, 2026-10-08).
-    """
+    """Publish on main. A separate merge branch keeps the commit until its next merge."""
     relative_paths = [str(path.relative_to(production.checkout) if path.is_absolute() else path)
                       for path in paths]
-    status = git(production, "status", "--porcelain", "--", *relative_paths).stdout
+    if production.merge_branch == "main":
+        try:
+            return main_publish.publish_paths(production.checkout, relative_paths, message, allow_empty=allow_empty)
+        except (land_main.LandError, OSError) as error:
+            raise main_publish.Refusal(str(error)) from error
+    status = git(production, "status", "--porcelain", "--", *relative_paths).stdout if relative_paths else ""
     if status:
         _ = git(production, "add", "--", *relative_paths)
         _ = git(production, "commit", "--only", "-m", message, "--", *relative_paths)
@@ -1378,7 +1773,12 @@ def commit_unit(request: UnitLaunch,
     if isinstance(request.plan, BriefGiven):
         _ = commit_paths(request.production, [request.production.checkout / request.plan.stub], message)
     elif isinstance(plan_transition, BriefToPlanTransition):
-        _ = git(request.production, "commit", "--allow-empty", "--only", "-m", message)
+        _ = commit_paths(request.production, [], message, allow_empty=True)
+
+
+def admission_ref(production: Production) -> str:
+    """Keep unpublished settings commits out of unit branches."""
+    return "origin/main" if production.merge_branch == "main" else production.merge_branch
 
 
 def ensure_worktree(request: UnitLaunch) -> None:
@@ -1394,12 +1794,12 @@ def ensure_worktree(request: UnitLaunch) -> None:
     layout = worktrees.unit_checkout_output(worktree, word, request.identity.unit)
     try:
         _ = worktrees.create_checkout(
-            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
+            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, admission_ref(production)),
             layout, owner=request.identity.unit, merge_branch=production.merge_branch,
             allow_existing=True, record_adoption=True)
     except (worktree_records.Refused, worktrees.UnknownRepoWord) as error:
         raise Refusal(str(error)) from error
-    if isinstance(request.plan, PlanGiven):
+    if isinstance(request.plan, PlanGiven) and not request.plan.path.is_absolute():
         destination = worktree / request.plan.path
         if not destination.exists():
             if _is_excluded_standing_plan(production, request.plan.path):
@@ -1487,6 +1887,7 @@ class UnitAdmissionOptions(TypedDict, total=False):
 class UnitLaunchOptions(TypedDict, total=False):
     test_role: bool
     retained_owner: staff.StaffRow
+    kept: KeptClaudeStart
 
 
 def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
@@ -1551,8 +1952,7 @@ def codex_opening_receipt(transcript: herdr.SessionTranscript, text: str, at: da
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
                             settings: models_registry.LaunchSettings) -> None:
     """Require the Claude bridge and native profile before publishing the owner."""
-    bridge = (isinstance(request.code_mode, staff.NoCodeMode)
-              and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    bridge = isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)
     prove_claude_director(transcript, settings, request.timeout, bridge=bridge)
 
 
@@ -1588,25 +1988,67 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings)
     admission: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
-    if check_process is not None:
-        check_process()
     if unit_process is not None:
         admission["unit_process"] = unit_process
+    if (isinstance(intent, member_launch.UnitLaunchIntent) and request.unit_kind is not None
+            and development_roles.is_test_kind(request.unit_kind) and development_roles.is_test_kind(request.production.owner.kind)):
+        path = launch_intent_path(request)
+        pilot = read_pilot_approval(path, reservation=True)
+        if isinstance(pilot, ConfirmedPilotPublication):
+            record = staff.authority_snapshot()
+            key = registry_rows.RoleKey("unit", (request.production.owner.name, request.unit_id), "model").encoded()
+            enrolled = record.by_current_session(transcript.session_id)
+            if (enrolled is not None and enrolled.kind == request.unit_kind and enrolled.name == request.unit_id
+                    and enrolled.parent == staff.ReportsTo(request.production.owner.id)):
+                write_text_atomic(path, pilot_intent_text(intent, pilot, admitted_owner=enrolled.id))
+            elif (enrolled is None and record.completeness is staff.StaffCompleteness.COMPLETE
+                  and key not in record.retired_test_model_keys):
+                fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                fields.update(pilot_pending_owner=transcript.session_id, pilot_retirement_key=key)
+                write_text_atomic(path, json.dumps(fields, sort_keys=True) + "\n")
+    if check_process is not None:
+        check_process()
+    started = staff.native_id(transcript.session_id)
+    member = _unit_member(request.production, request.unit_id, staff.initial_snapshot(), "")
+    if member is not None and member.current_session != started and _gives_row_to_start(request, member):
+        family = intent.account.tool if isinstance(intent, member_launch.UnitLaunchIntent) else "claude"
+        _ = replace_start_session(member, started, family, transcript.config_dir)
+    _replaced_brief_record(request).unlink(missing_ok=True)
     row = ensure_staff_unit(request.production, request.unit_id,
         worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
         runtime_id=transcript.session_id, unit_type=unit_type, **admission)
     if isinstance(intent, member_launch.UnitLaunchIntent):
+        # Staff already holds the unit. Save its ID before publication can lose its reply.
+        path = launch_intent_path(request)
+        pilot = read_pilot_approval(path, reservation=True)
+        if isinstance(pilot, ConfirmedPilotPublication):
+            write_text_atomic(path, pilot_intent_text(intent, pilot, admitted_owner=row.id))
         row = staff.set_home(row.id, staff.SessionHome(intent.home))
         if check_process is not None:
             check_process()
         row = staff.publish_owner(row, row.current_session, intent.account.tool, remote.local_machine(), started_at=at,
                                   unit_process=unit_process)
-        path = launch_intent_path(request)
-        pilot = read_pilot_approval(path, reservation=True)
-        if isinstance(pilot, ConfirmedPilotPublication):
-            write_text_atomic(path, pilot_intent_text(intent, pilot, admitted_owner=row.id))
     if isinstance(request.code_mode, staff.CodeMode):
         _ = staff.set_code_mode(row.id)
+
+
+def codex_director_arguments(settings: models_registry.LaunchSettings, folder: Path, resume: str,
+                             fields: dict[str, str]) -> list[str]:
+    """Bind the first turn to the new process through its launch arguments."""
+    options = member_launch.codex_command(settings=settings, trust_folder=folder, operation="start").arguments
+    marker = f"profiles.unit_launch_{uuid4().hex}.model={json.dumps(settings.model)}"
+    fields["launch_marker"] = marker
+    options.extend(("-c", marker))
+    if resume:
+        options.extend(("resume", resume))
+    else:
+        fields["first_turn_prompt"] = conf.read("direct").text("worker_first_turn_text")
+        options.extend(("--", fields["first_turn_prompt"]))
+    return options
+
+
+# A start can read a private model configuration. The new session and the sessions that it starts read the live one.
+CODEX_LAUNCH_REMOVALS = frozenset({"MODELS_CONFIG_FILE"})
 
 
 def launch_codex_director(space: str, name: str, agent: str, folder: Path, prompt: str, home: Path,
@@ -1614,7 +2056,7 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
                           configured: member_launch.ConfiguredLaunch, timeout_ms: int,
                           publish: Callable[[herdr.SessionTranscript], object], *,
                           resume: str = "",
-                          remember_pending: Callable[[herdr.HerdrPlace, datetime], None] | None = None,
+                          remember_pending: Callable[[herdr.HerdrPlace, datetime, dict[str, str]], None] | None = None,
                           bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
                           before_type: Callable[[], None] | None = None,
                           opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
@@ -1622,23 +2064,30 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     host = herdr.shared_session()
     at = datetime.now(UTC)
     _ = herdr.start_server(host, timeout_ms)
-    options = member_launch.codex_command(settings=settings, trust_folder=folder).arguments
+    fields = {"resume": resume}
     if resume:
+        options = member_launch.codex_command(settings=settings, trust_folder=folder, operation="start").arguments
         options.extend(("resume", resume))
+    else:
+        options = codex_director_arguments(settings, folder, resume, fields)
     launched = herdr.launch_agent(host, space, name, str(folder), environment, kind="codex", agent=agent,
         agent_arguments=options, opening=herdr.NoOpeningPrompt(),
-        timeout_ms=timeout_ms, configured=configured)
+        timeout_ms=timeout_ms, unset_environment=CODEX_LAUNCH_REMOVALS, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
     if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
-        remember_pending(place, at)
+        remember_pending(place, at, fields)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
         return launched.outcome
     terminal = herdr.Herdr(place.session).command_terminal(place.pane)
-    pane = verify_codex_director(place, home, folder, settings)
-    if resume and pane.transcript.session_id != resume:
-        raise Refusal(f"{resume}: the Codex pane resumed another session")
+    if resume:
+        pane = verify_codex_director(place, home, folder, settings)
+        if pane.transcript.session_id != resume:
+            raise Refusal(f"{resume}: the Codex pane resumed another session")
+    else:
+        fields.update(pane=place.pane, terminal=terminal)
+        pane, _ = complete_codex_first_turn(herdr.Herdr(host), fields, home, folder, settings, timeout_ms / 1000, name)
     recipient = codex_opening_recipient(pane, terminal)
     if bind_recipient is not None:
         bind_recipient(recipient)
@@ -1660,7 +2109,7 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
     _ = herdr.start_server(host, timeout_ms)
     client = herdr.Herdr(host)
     prepared = herdr.prepare_session_environment(resume, str(request.session_cwd), environment,
-                                                herdr.NO_ENVIRONMENT_REMOVALS)
+                                                CODEX_LAUNCH_REMOVALS)
     if isinstance(prepared, herdr.nix_env.Refused):
         raise Refusal(prepared.reason)
     if not fields.get("pane"):
@@ -1673,18 +2122,8 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
         fields["launched_at"] = launched_at.isoformat()
         _ = fields.pop("first_turn_pid", None)
         _ = fields.pop("first_turn_start", None)
-    if not resume:
-        fields["first_turn_prompt"] = conf.read("direct").text("worker_first_turn_text")
-    marker = f"profiles.unit_launch_{uuid4().hex}.model={json.dumps(intent.profile.settings.model)}"
-    fields["launch_marker"] = marker
+    options = codex_director_arguments(intent.profile.settings, prepared.directory, resume, fields)
     write_text_atomic(pending, json.dumps(fields) + "\n")
-    options = member_launch.codex_command(settings=intent.profile.settings, trust_folder=prepared.directory).arguments
-    options.extend(("-c", marker))
-    if resume:
-        options.extend(("resume", resume))
-    else:
-        # Bind the prompt to the new process through its launch arguments.
-        options.extend(("--", fields["first_turn_prompt"]))
     launched = herdr.launch_prepared_agent(host, herdr.ExistingPane(fields["pane"], fields["terminal"]),
         prepared, "codex", options, herdr.NoOpeningPrompt(), timeout_ms,
         agent=host_session_name(request), client=client, configured=intent.launch())
@@ -1711,6 +2150,7 @@ def launch_session(
     intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT,
     retained_owner: staff.StaffRow | None = None,
     test_role: bool = False,
+    kept: KeptClaudeStart | None = None,
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
@@ -1736,7 +2176,7 @@ def launch_session(
 
     if isinstance(selected, accounts.CodexWorkersAccount):
         assert isinstance(intent, member_launch.UnitLaunchIntent) and launched_at is not None
-        pending = opening_record(request.production, request.unit_id)
+        pending = request.opening
         pending.parent.mkdir(parents=True, exist_ok=True)
         return launch_codex_unit(request, intent, prompt, environment, pending, launched_at)
 
@@ -1752,40 +2192,46 @@ def launch_session(
     else:
         environment.update(named_account_environment(selected.dir))
     if owner is None:
-        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+        record = staff.initial_snapshot()
+        owner = record.by_id(staff.StaffId(request.unit_id))
+        if owner is None and isinstance(request.session, ResumedSession) and not test_role:
+            owner = record.by_current_session(request.session.session_id)
+    kept_launch = kept.launch(selected.label) if kept is not None else None
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
-                  else member_launch.director_launch("unit", test_role=test_role))
+                  kept_launch if kept_launch is not None else
+                  member_launch.configured_launch(owner.id, resume_family="claude")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "unit"
+                  else member_launch.director_launch("unit", test_role=test_role, settings=_claude_unit_settings(
+                      request, models_registry.current_launch_snapshot())))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
               + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
     arguments = configured.arguments()
-    if isinstance(request.session, ResumedSession):
-        session_id = request.session.session_id
+    session_id = (request.session.session_id if isinstance(request.session, ResumedSession)
+                  else kept.session_id if kept is not None else "")
+    if session_id:
         arguments.extend(["--resume", session_id])
-    else:
-        session_id = ""
-    window_owner = unit_profile_owner(request, staff.initial_snapshot(), "compact-window")
+    window_owner = unit_profile_owner(request.production, request.unit_id, staff.initial_snapshot(), "compact-window")
     arguments.extend(models_registry.compact_window_arguments(
         "unit", configuration=configuration, unit_window=autocompact_window, profile_owner=window_owner))
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
     if isinstance(request.code_mode, staff.CodeMode):
-        # Code Mode has no remote control, so the session keeps only its name.
-        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
-    elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
-          or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
-        arguments.extend(["--remote-control", session_name])
-    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
+        environment = code_mode.launch_environment(request.code_mode, environment)
+        code_mode.ensure_launch(environment)
+    remote_control = (isinstance(intent, member_launch.NoUnitLaunchIntent)
+                      or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    arguments.extend([*code_mode.launch_form(request.code_mode, session_name, remote_control=remote_control), "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
-    pending = opening_record(request.production, request.unit_id)
+    pending = request.opening
     pending.parent.mkdir(parents=True, exist_ok=True)
 
     def published(transcript: herdr.SessionTranscript) -> None:
         at = launched_at or datetime.now(UTC)
         fields = {
             "session_id": transcript.session_id, "unit_type": request.unit_type,
-            "prompt": prompt, "launched_at": at.isoformat(),
+            "prompt": prompt, "launched_at": at.isoformat(), "config_dir": str(transcript.config_dir),
+            "model": configured.model, "effort": configured.effort, "service_tier": configured.service_tier,
         }
         write_text_atomic(pending, json.dumps(fields) + "\n")
         publish_unit_director(request, transcript, request.unit_type, at, intent)
@@ -1793,39 +2239,79 @@ def launch_session(
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
-    launched = herdr.launch_agent(host, production.name,
-        session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
-        agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published),
-        timeout_ms=timeout_ms, configured=configured)
+    transcript = herdr.SessionTranscript(selected.dir, session_id)
+    confirmed = read_opening(pending).get("prompt_confirmed_at") if isinstance(request.source, UnitCast) else ""
+    with member_launch.bind_kept_launch(kept_launch) as binding:
+        launched = herdr.launch_agent(host, production.name,
+            session_name, str(request.session_cwd), {**environment, **binding}, kind="claude", agent=host_session_name(request),
+            agent_arguments=arguments, opening=herdr.NoOpeningPrompt() if confirmed else herdr.OpeningPrompt(prompt, transcript, published),
+            timeout_ms=timeout_ms, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     outcome = launched.outcome
+    if confirmed and isinstance(outcome, herdr.PromptSubmissionNotRequired):
+        publish_unit_director(request, transcript, request.unit_type, launched_at or datetime.now(UTC), intent)
+        outcome = herdr.PromptSubmitted(datetime.fromisoformat(confirmed))
     if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
-        pending.unlink(missing_ok=True)
+        _complete_opening(request, launched.pane)
     return outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted)) else herdr.PromptNotSubmitted("launcher returned no submit proof")
 
 
-def opening_record(production: Production, unit: str) -> Path:
-    """Keep pending prompt work in the checkout's Git directory, outside tracked files."""
-    try:
-        git_dir = git_files.at(production.checkout).git_dir
-    except git_files.NotACheckout:
-        git_dir = production.checkout / ".git"
-    except git_files.UnreadableGitFiles as error:
-        raise Refusal(f"invalid Git directory: {error}") from error
-    return git_dir / "add-unit-openings" / f"{unit}.json"
+def _unit_state_folder(production: Production, directory: str, unit_kind: staff.Kind | None) -> Path:
+    """Use the parent kind only when the caller has no unit record."""
+    folder = unit_git_dir(production) / directory
+    if development_roles.is_test_kind(unit_kind if unit_kind is not None else production.owner.kind):
+        folder /= production.owner.id
+    return folder
 
 
-def pending_opening(production: Production, unit: str, session_id: str) -> bool:
+def opening_record(production: Production, unit: str, *, unit_kind: staff.Kind | None = None) -> Path:
+    return _unit_state_folder(production, "add-unit-openings", unit_kind) / f"{unit}.json"
+
+
+def _move_legacy_opening(production: Production, unit: str, record: staff.StaffSnapshot, unit_kind: staff.Kind) -> None:
+    """Move an older opening only when Staff confirms its session and production."""
+    target = opening_record(production, unit, unit_kind=unit_kind)
+    legacy = target.parent.parent / target.name
+    if target.exists() or not legacy.exists():
+        return
+    fields = read_opening(legacy)
+    native = fields.get("session_id") or fields.get("resume")
+    member = record.by_member_reference(native) if native else None
+    clear = shlex.join(["rm", "--", str(legacy)])
+    recovery = ("Confirm that the original launch stopped and no production needs this opening. "
+                + f"Then run {clear} and repeat Add Unit.")
+    if member is None:
+        if not native or _retired_pilot_opening(production, unit, record, legacy_identity=native) != target:
+            raise Refusal(f"{legacy}: cannot verify the production for the pending opening. "
+                          + f"Staff cannot identify the original owner. {recovery}")
+    else:
+        family = member.ownership.family if isinstance(member.ownership, staff.RecordedOwnership) else ""
+        if not _opening_matches_owner(native, member, family):
+            raise Refusal(f"{legacy}: cannot verify the production for the pending opening. "
+                          + f"The saved session does not match the Staff owner. {recovery}")
+        if (not development_roles.is_test_kind(member.kind) or development_roles.base_kind(member.kind) != "unit"
+                or member.parent != staff.ReportsTo(production.owner.id) or unit not in member.current_and_former_names):
+            return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _ = legacy.rename(target)
+
+
+def pending_opening(production: Production, unit: str, session_id: str, *,
+                    unit_kind: staff.Kind | None = None) -> bool:
     """Whether this unit still owes an opening to the named conversation."""
-    fields = read_opening(opening_record(production, unit))
+    fields = read_opening(opening_record(production, unit, unit_kind=unit_kind))
     return (fields.get("session_id") or fields.get("resume")) == session_id
 
 
 def pending_owner_opening(request: UnitLaunchConfiguration, row: staff.StaffRow, family: str) -> bool:
     """Match a pending opening to its admitted owner after a Codex session handoff."""
-    fields = read_opening(opening_record(request.production, request.unit_id))
+    fields = read_opening(request.opening)
     identity = fields.get("session_id") or fields.get("resume")
+    return _opening_matches_owner(identity, row, family)
+
+
+def _opening_matches_owner(identity: str | None, row: staff.StaffRow, family: str) -> bool:
     return identity == row.current_session or (family == "codex" and identity == row.id)
 
 
@@ -1854,19 +2340,26 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
     detail = f"{unit}: the enrolled Codex conversation still runs as {identity}."
     if len(observed.pids) > 1:
         raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
-    if enrolled.kind != "test_unit":
-        raise EnrolledCodexConversationRunning(detail)
     if not observed.pids:
         raise EnrolledCodexConversationRunning(
             f"{unit}: the Codex account daemon still holds conversation {identity}. "
-            + "Repeat Add Unit after the daemon releases it.")
+            + "A connection may still have it open. "
+            + "Repeat Add Unit after the last session that uses it ends.")
     command = shlex.join(["agents", "stop", enrolled.id])
     raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
 
 
+def _forget_start_process(fields: dict[str, str], *, pane: bool) -> None:
+    """Remove the process marks of a stopped Codex start. Remove its pane when the pane is gone."""
+    for key in ("first_turn_pid", "first_turn_start", "launch_marker", "first_turn_prompt",
+                *(("pane", "terminal", "original_pane") if pane else ())):
+        _ = fields.pop(key, None)
+
+
 def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLaunchIntent, pending: Path,
-                              fields: dict[str, str], retained: str) -> herdr.PromptSubmitOutcome | NoPendingOpening:
+                              fields: dict[str, str], enrolled: staff.StaffRow) -> herdr.PromptSubmitOutcome | NoPendingOpening:
     """Keep the saved opening and resume the stopped Staff session in a new pane."""
+    retained = enrolled.current_session
     claimed = fields.get("session_id") or fields.get("resume")
     if claimed and claimed != retained:
         observed = herdr.read_conversation(claimed, "codex")
@@ -1877,17 +2370,23 @@ def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLa
     if fields.get("prompt_attempted") == "yes" and "prompt_confirmed_at" not in fields:
         transcript = herdr.SessionTranscript(intent.home, claimed or retained)
         receipt = codex_opening_receipt(transcript, fields["prompt"], datetime.fromisoformat(fields["launched_at"]))
-        if not isinstance(receipt, herdr.PromptSubmitted):
+        if isinstance(receipt, herdr.PromptSubmitted):
+            fields["prompt_confirmed_at"] = receipt.at.isoformat()
+        elif isinstance(request.source, UnitCast):
+            del fields["prompt_attempted"]
+        else:
             return receipt
-        fields["prompt_confirmed_at"] = receipt.at.isoformat()
     _ = fields.setdefault("unit_type", request.unit_type)
     _ = fields.setdefault("launched_at", datetime.now(UTC).isoformat())
     if "prompt" not in fields:
         fields["prompt"] = prompt_for(request)
     if not claimed and fields.get("prompt_attempted") != "yes":
         fields["prompt"] = codex_unit_opening_prompt(fields)
-    for key in ("pane", "terminal", "original_pane", "first_turn_pid", "first_turn_start", "launch_marker", "first_turn_prompt"):
-        _ = fields.pop(key, None)
+    _forget_start_process(fields, pane=True)
+    if (development_roles.is_test_kind(enrolled.kind) and enrolled.id != retained
+            and enrolled.parent == staff.ReportsTo(request.production.owner.id) and enrolled.name == request.unit_id
+            and isinstance(enrolled.ownership, staff.RecordedOwnership) and enrolled.ownership.family == "codex"):
+        fields.update(handoff_owner=enrolled.id, handoff_session=retained, handoff_intent=intent.intent_id)
     fields.update(session_id=retained, resume=retained)
     write_text_atomic(pending, json.dumps(fields) + "\n")
     return NoPendingOpening()
@@ -1906,12 +2405,53 @@ def codex_unit_opening_prompt(fields: Mapping[str, str]) -> str:
     return f"Read ~/.claude/commands/{command_file}.md in full.\n\n{fields['prompt']}"
 
 
+def _require_empty_input(place: herdr.HerdrPlace, *, codex: bool) -> None:
+    client = herdr.Herdr(place.session)
+    activity = client.readiness(place.pane)
+    composer = client.composer(place.pane, codex=codex)
+    if (not activity["agent_status"].idle or not activity["interactive_ready"]
+            or isinstance(composer, herdr.NoComposer) or composer.text.strip()):
+        raise Refusal(f"Wait until {place.pane} is idle and its input is empty.")
+
+
+def _complete_opening(request: UnitLaunch, pane: str) -> None:
+    if isinstance(request.source, UnitCast):
+        saved = producer_creation.read_record(request.source.path)
+        producer_creation.write_record(request.source.path, {**saved, "completed_pane": pane})
+    request.opening.unlink(missing_ok=True)
+
+
+def _finish_cast(request: UnitLaunchConfiguration, source: UnitCast) -> int:
+    pane = producer_creation.read_record(source.path).get("completed_pane")
+    if not isinstance(pane, str):
+        raise Refusal(f"{request.unit_id}: the cast opening is not confirmed")
+    assert isinstance(request.session, ResumedSession)
+    request.opening.unlink(missing_ok=True)
+    record(request)
+    _clear_unit_intent(request.production, request.unit_id)
+    source.close_source(pane)
+    source.path.unlink()
+    print(f"Unit {request.unit_id} under {request.production.name}, tab {request.unit_id}, pane {pane}")
+    print(f"Same conversation {request.session.session_id}, folder {request.session_cwd}, worktree {request.worktree}")
+    return 0
+
+
+def _opening_home(fields: Mapping[str, str]) -> Path:
+    home = pane_launch.config_home(fields)
+    if isinstance(home, staff.SessionHome):
+        return home.path
+    from scripts.accounts import accounts
+
+    print(f"anomaly: {fields['session_id']}: session home is unknown; select the normal account", file=sys.stderr)
+    return accounts.role_account("unit").dir
+
+
 def finish_opening(request: UnitLaunch, marked: LabeledSessionFound, *,
                    intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT
                    ) -> herdr.PromptSubmitOutcome | NoPendingOpening:
     """Finish the opening for this live session, without starting a second session."""
 
-    pending = opening_record(request.production, request.unit_id)
+    pending = request.opening
     if not pending.exists():
         return NoPendingOpening()
     fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
@@ -1924,34 +2464,37 @@ def finish_opening(request: UnitLaunch, marked: LabeledSessionFound, *,
         if isinstance(observed, sessions.SessionLivenessUnknown):
             raise Refusal(f"cannot tell whether pending session {fields['session_id']} runs: {observed.reason}")
         raise Refusal("pending opening does not name the session that carries the unit's session label")
-    home = staff.SessionHome(intent.home) if isinstance(intent, member_launch.UnitLaunchIntent) else pane_launch.config_home(fields)
-    if isinstance(home, staff.HomeUnknown):
-        from scripts.accounts import accounts
-
-        print(f"anomaly: {fields['session_id']}: session home is unknown; select the normal account", file=sys.stderr)
-        selected = accounts.role_account("unit")
-        home = staff.SessionHome(selected.dir)
-    transcript = herdr.SessionTranscript(home.path, fields["session_id"])
+    home = intent.home if isinstance(intent, member_launch.UnitLaunchIntent) else _opening_home(fields)
+    transcript = herdr.SessionTranscript(home, fields["session_id"])
     at = datetime.fromisoformat(fields["launched_at"])
     publish_unit_director(request, transcript, saved_unit_type(fields), at, intent)
-    outcome = herdr.submitted_prompt(transcript, fields["prompt"], at)
+    outcome = (herdr.PromptSubmitted(datetime.fromisoformat(fields["prompt_confirmed_at"]))
+               if isinstance(request.source, UnitCast) and "prompt_confirmed_at" in fields
+               else herdr.submitted_prompt(transcript, fields["prompt"], at))
     if outcome.state != "confirmed":
         place = marked.unit.place
-        opening = herdr.OpeningPrompt(fields["prompt"], transcript, may_type=False)
+        retry = isinstance(request.source, UnitCast)
+        if retry:
+            _require_empty_input(place, codex=False)
+        opening = herdr.OpeningPrompt(fields["prompt"], transcript, may_type=retry)
         outcome = herdr.Herdr(place.session).submit_opening_prompt(place.pane, opening, at, int(request.timeout * 1000))
     if outcome.state == "confirmed" and outcome.publication_error is None:
-        pending.unlink(missing_ok=True)
+        _complete_opening(request, marked.unit.place.pane)
     return outcome
 
 
 def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchIntent
                       ) -> herdr.PromptSubmitOutcome | NoPendingOpening:
     """Recover the same native pane or prove that no pending opening runs."""
-    pending = opening_record(request.production, request.unit_id)
+    pending = request.opening
     fields = read_opening(pending)
     record = staff.authority_snapshot()
-    owner = unit_profile_owner(request, record, intent.intent_id)
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent.intent_id)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
+    if enrolled is not None and _gives_row_to_start(request, enrolled):
+        enrolled = None
+    live = not development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
+    pane_gone = True
     identity = fields.get("session_id", "")
     if (enrolled is not None and not fields.get("pane")
             and identity == fields.get("resume") == enrolled.current_session):
@@ -1988,25 +2531,12 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         missing_pane_owner = enrolled if isinstance(row, pane_reader.NoPane) else None
         if missing_pane_owner is not None:
             require_stopped_codex_unit(request.unit_id, missing_pane_owner)
-        if marker:
-            processes = herdr.codex_processes_for_launch(marker)
-            if processes:
-                raise Refusal(" ".join(stop_first_turn(process, "the Codex start still runs outside the claimed terminal")
-                                       for process in processes))
-        if saved is not None:
-            current = herdr.agent_process_identity(saved.pid)
-            if current is not None:
-                if isinstance(current.start_ticks, herdr.ProcessGenerationUnavailable):
-                    raise Refusal(current.start_ticks.reason)
-                if current == saved:
-                    if marker:
-                        raise Refusal(f"pid {saved.pid}: the saved launch marker is unproved. "
-                                      + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
-                    raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
+        require_no_codex_start_process(marker, saved)
         if missing_pane_owner is not None:
-            return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner.current_session)
-        if isinstance(row, pane_reader.NoPane) and not identity and saved is None and not marker:
+            return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner)
+        if not identity and (live or isinstance(row, pane_reader.NoPane) and saved is None and not marker):
             identity = fields.get("resume", "")
+        pane_gone = isinstance(row, pane_reader.NoPane)
         if not identity:
             if not terminal and not isinstance(row, pane_reader.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
@@ -2026,16 +2556,25 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     if isinstance(observed, herdr.UnknownConversation):
         raise Refusal(f"{identity}: {observed.reason}")
     if isinstance(observed, herdr.StoppedConversation):
+        if isinstance(request.source, UnitCast) and enrolled is not None and fields:
+            return reopen_stopped_codex_claim(request, intent, pending, fields, enrolled)
         receipt = None
         if fields.get("prompt_attempted") == "yes":
             transcript = herdr.SessionTranscript(intent.home, identity)
             receipt = codex_opening_receipt(transcript, fields["prompt"], datetime.fromisoformat(fields["launched_at"]))
             if isinstance(receipt, herdr.PromptNotSubmitted):
                 return receipt
+        if live and fields and (isinstance(request.session, NewSession) or request.session.session_id == identity):
+            # The saved start made this conversation. Resume it in the claimed pane.
+            _forget_start_process(fields, pane=pane_gone)
+            if receipt is not None:
+                fields["prompt_confirmed_at"] = receipt.at.isoformat()
+            fields.update(session_id=identity, resume=identity)
+            write_text_atomic(pending, json.dumps(fields) + "\n")
+            return NoPendingOpening()
         if isinstance(request.session, ResumedSession) and request.session.session_id == identity:
             if receipt is not None:
-                for key in ("pane", "terminal", "original_pane", "first_turn_pid", "first_turn_start", "launch_marker"):
-                    _ = fields.pop(key, None)
+                _forget_start_process(fields, pane=True)
                 fields["resume"] = identity
                 write_text_atomic(pending, json.dumps(fields) + "\n")
             else:
@@ -2053,6 +2592,9 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     place = pane_reader.process_placement(observed.pids[0])
     if not isinstance(place, herdr.HerdrPlace):
         raise Refusal(f"{identity}: the Codex pane is unavailable")
+    if live and not fields:
+        # This start is complete. A later change of the role or the account does not apply to it.
+        return herdr.PromptSubmitted(datetime.now(UTC))
     client = herdr.Herdr(place.session)
     process = None
     terminal = ""
@@ -2114,6 +2656,15 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
                                 client: herdr.Herdr, pending: Path, fields: dict[str, str]
                                 ) -> herdr.PromptSubmitOutcome:
     """Prove the claimed Codex process before sending the unit opening."""
+    pane, process = complete_codex_first_turn(client, fields, intent.home, request.session_cwd, intent.profile.settings,
+                                               request.timeout, host_session_name(request), pending)
+    return finish_codex_unit_opening(request, intent, pane, pending, fields, fields["terminal"], process)
+
+
+def complete_codex_first_turn(client: herdr.Herdr, fields: dict[str, str], home: Path, folder: Path,
+                              settings: models_registry.LaunchSettings, timeout: float, name: str,
+                              pending: Path | None = None) -> tuple[VerifiedCodexLaunch, herdr.AgentProcessIdentity]:
+    """Wait for the claimed process to report its conversation before the opening."""
     from scripts.herdr import worker_panes
 
     pane_id, terminal = fields["pane"], fields["terminal"]
@@ -2127,8 +2678,8 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
     def verify() -> VerifiedCodexLaunch:
         try:
             if moved_from is not None:
-                return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings, moved_from=moved_from)
-            return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+                return verify_codex_director(place, home, folder, settings, moved_from=moved_from)
+            return verify_codex_director(place, home, folder, settings)
         except (pane_reader.CodexPaneStarting, pane_reader.CodexSessionPending):
             raise
         except (Refusal, OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2143,13 +2694,19 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
         if fields.get("session_id") or fields.get("resume"):
             raise Refusal(error.reason) from error
         first_pid = error.state.pid
+        starting_reason = error.reason
         pane = None
     except pane_reader.CodexSessionPending as error:
         raise Refusal(str(error)) from error
     else:
         first_pid = pane.launch.get("pid")
+        starting_reason = ""
+    if pending is None and pane is not None and (not startup or pane.arguments[-2:] != ["--", startup]):
+        return pane, client.pane_agent_process(pane_id, terminal)
     claimed = claimed_codex_process(client, pane_id, terminal, saved, marker)
     if claimed is None or claimed.pid != first_pid:
+        if pending is None and starting_reason:
+            raise Refusal(starting_reason)
         raise inspect_codex_pane(client, pane_id, "the Codex process does not match the saved launch")
     startup_arguments = ["--", startup] if startup else []
     started_with_prompt = pane is not None and bool(startup_arguments) and pane.arguments[-2:] == startup_arguments
@@ -2159,10 +2716,11 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
             raise inspect_codex_pane(client, pane_id, "the first Codex process is unproved")
         fields["first_turn_pid"] = str(process.pid)
         fields["first_turn_start"] = str(process.start_ticks)
-        write_text_atomic(pending, json.dumps(fields) + "\n")
+        if pending is not None:
+            write_text_atomic(pending, json.dumps(fields) + "\n")
         if pane is None and (not startup_arguments or pane_record.process_arguments(process.pid)[-2:] != startup_arguments):
             raise Refusal(stop_first_turn(process, "the launch did not include the first prompt"))
-        seconds = min(request.timeout, conf.read("direct").number("worker_first_turn_seconds"))
+        seconds = min(timeout, conf.read("direct").number("worker_first_turn_seconds"))
         try:
             native = worker_panes.wait_first_turn(client, pane_id, time.monotonic() + seconds,
                                                   session=pane.transcript.session_id if pane is not None else "")
@@ -2172,12 +2730,13 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
         if (pane.launch.get("pid") != process.pid or pane.transcript.session_id != native
                 or client.pane_agent_process(pane_id, terminal) != process):
             raise Refusal(f"{pane_id}: the Codex process changed after its first turn")
-        pane_record.write(client.session, {**pane.launch, "name": host_session_name(request)})
+        if pending is not None:
+            pane_record.write(client.session, {**pane.launch, "name": name})
     assert pane is not None
     process = client.pane_agent_process(pane_id, terminal)
     if process.pid != pane.launch.get("pid") or process != claimed:
         raise inspect_codex_pane(client, pane_id, "the Codex process changed")
-    return finish_codex_unit_opening(request, intent, pane, pending, fields, terminal, process)
+    return pane, process
 
 
 def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLaunchIntent,
@@ -2218,14 +2777,20 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     publish_unit_director(request, pane.transcript, saved_unit_type(fields), at, intent,
                           check_process=check_process, unit_process=unit_process)
     if confirmed := fields.get("prompt_confirmed_at"):
-        pending.unlink(missing_ok=True)
+        _complete_opening(request, pane.place.pane)
         return herdr.PromptSubmitted(datetime.fromisoformat(confirmed))
 
     def remember_attempt() -> None:
         fields["prompt_attempted"] = "yes"
         write_text_atomic(pending, json.dumps(fields) + "\n")
 
-    may_type = fields.get("prompt_attempted") != "yes"
+    retry = isinstance(request.source, UnitCast) and bool(request.source.saved)
+    if retry and isinstance(receipt := codex_opening_receipt(pane.transcript, fields["prompt"], at), herdr.PromptSubmitted):
+        _complete_opening(request, pane.place.pane)
+        return receipt
+    if retry:
+        _require_empty_input(pane.place, codex=True)
+    may_type = retry or fields.get("prompt_attempted") != "yes"
     recipient = herdr.ClaimedPromptRecipient(terminal, herdr.PromptRecipientProcess(process.pid, started), process)
     try:
         outcome = submit_codex_director(pane, fields["prompt"], at, int(request.timeout * 1000), may_type=may_type,
@@ -2233,7 +2798,7 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         raise Refusal(stop_first_turn(process, str(error))) from error
     if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
-        pending.unlink(missing_ok=True)
+        _complete_opening(request, pane.place.pane)
     elif isinstance(outcome, herdr.PromptNotSubmitted):
         if may_type and outcome.state == "not_sent" and fields.pop("prompt_attempted", None):
             write_text_atomic(pending, json.dumps(fields) + "\n")
@@ -2279,9 +2844,11 @@ class LivePendingOpening(NamedTuple):
 
 
 def _pending_launch(request: UnitLaunch | RequestedUnitLaunch) -> NoOpeningRecord | DeadPendingOpening | LivePendingOpening:
+    return _observe_opening(request.opening)
+
+
+def _observe_opening(pending: Path) -> NoOpeningRecord | DeadPendingOpening | LivePendingOpening:
     """Observe pending launch liveness without changing its recovery evidence."""
-    name = request.unit if isinstance(request, RequestedUnitLaunch) else request.identity.unit
-    pending = opening_record(request.production, name)
     if not pending.exists():
         return NoOpeningRecord()
     fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
@@ -2358,9 +2925,9 @@ def wait_for_remote_control(request: UnitLaunch) -> unit_lookup.LabeledSession:
         time.sleep(min(0.5, remaining))
 
 
-def record(request: UnitLaunch) -> None:
+def record(request: UnitLaunchConfiguration) -> None:
     production = request.production
-    log_line = f"added {request.identity.unit} ({request.mode_name}), worktree {request.worktree}"
+    log_line = f"added {request.unit_id} ({request.mode_name}), worktree {request.worktree}"
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
@@ -2570,23 +3137,49 @@ def reserve_admission(request: UnitLaunch, record: staff.StaffSnapshot,
     return reservation
 
 
+def _recover_admission_base(request: UnitLaunch, pending: Path) -> None:
+    """Match the old base to the admission commit for this production and unit."""
+    legacy = pending.parent.parent / pending.name
+    if pending.exists() or not legacy.is_file() or not request.worktree.is_dir():
+        return
+    base = legacy.read_text(encoding="utf-8").strip()
+    if not base or base != git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip():
+        return
+    tip = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
+    unit = f": add unit {request.unit_id} ("
+    subjects = git(request.production, "log", "--first-parent", "--format=%s", "--fixed-strings",
+                   f"--grep={unit}", f"{base}..{tip}").stdout.splitlines()
+    if subjects != [f"production({request.production.name}){unit}{request.mode_name})"]:
+        return
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    _ = legacy.rename(pending)
+
+
 def publish_unit(ready: ReadyToLaunch, *,
                  record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Admit the actual worktree before committing its stub plan."""
     request = ready.launch
-    before = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
-    pending = opening_record(request.production, request.unit_id).parent.parent / "add-unit-admissions" / f"{request.unit_id}.base"
+    ref = admission_ref(request.production)
+    before = git(request.production, "rev-parse", ref).stdout.strip()
+    pending = _unit_state_folder(request.production, "add-unit-admissions", request.unit_kind) / f"{request.unit_id}.base"
     publication = admit_unit(request, record=record)
     if (not pending.exists()
             and (isinstance(ready.row, NoUnitRow) or isinstance(ready.plan_transition, BriefToPlanTransition))
             and git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip() == before):
         write_text_atomic(pending, before + "\n")
     write_stub(request)
+    if isinstance(ready.plan_transition, BriefToPlanTransition):
+        brief = _unit_member(request.production, request.unit_id, staff.initial_snapshot(), "")
+        if brief is not None:
+            write_text_atomic(_replaced_brief_record(request), brief.current_session + "\n")
     commit_unit(request, ready.plan_transition)
+    # A retry can create the first commit that identifies the owner of the old base.
+    if request.unit_kind is not None and development_roles.is_test_kind(request.unit_kind):
+        _recover_admission_base(request, pending)
     # Keep the original base until the worktree includes its admission commit.
     if pending.exists():
         base = pending.read_text(encoding="utf-8").strip()
-        target = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
+        target = git(request.production, "rev-parse", ref).stdout.strip()
         head = git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip()
         if head == base:
             _ = git(request.production, "-C", str(request.worktree), "merge", "--ff-only", target)
@@ -2687,20 +3280,39 @@ def _retry_without_profile(argv: list[str]) -> str:
     return shlex.join(retry)
 
 
-def _retry_drop_intent(production: str) -> str:
-    return shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
-                       "--production", production, "TEST_UNIT", "--drop-launch-intent"])
+def _retry_command(script: Path, argv: list[str]) -> str:
+    return shlex.join([str(SCRIPTS / "lib/py"), str(script.resolve()), *argv])
 
 
-def _main(argv: list[str]) -> int:
+def publication_refusal(script: Path, argv: list[str], error: main_publish.Refusal) -> Refusal:
+    retry = _retry_command(script, argv)
+    detail = " ".join(str(error).splitlines())
+    return Refusal(f"Cannot publish to origin/main: {detail}. Run {retry} to retry.")
+
+
+def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
+    preview = isinstance(source_cast, UnitCast) and source_cast.dry_run
+
+    def publish(ready: ReadyToLaunch, record: staff.StaffSnapshot) -> None:
+        try:
+            _ = publish_unit(ready, record=record)
+        except main_publish.Refusal as error:
+            if isinstance(source_cast, UnitCast):
+                raise Refusal(str(error)) from error
+            retry = argv
+            if isinstance(handoff, StoppedSessionHandoff):
+                retry = ["--resume" if arg == "--attach" else
+                         f"--resume={handoff.session_id}" if arg == f"--attach={handoff.session_id}" else arg
+                         for arg in argv]
+            raise publication_refusal(Path(__file__), retry, error) from error
+
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     _ = parser.add_argument("name")
-    _ = parser.add_argument("--plan")
-    _ = parser.add_argument("--brief")
-    _ = parser.add_argument("--standby", action="store_true")
-    _ = parser.add_argument("--permanent", action="store_true")
+    _ = parser.add_argument("remit", nargs="?",
+                            help="a plan path (no space, with a slash or .md) or brief words; none uses the unit record")
+    _ = parser.add_argument("--plan", type=Path, help=argparse.SUPPRESS)
     _ = parser.add_argument("--port", type=int)
     _ = parser.add_argument("--responsibility", action="append", default=[], metavar="NAME")
     _ = parser.add_argument("--timeout", type=float, default=90.0)
@@ -2710,15 +3322,21 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--account", default="")
     _ = parser.add_argument("--profile", default="", metavar="FAMILY:MODEL:EFFORT")
     _ = parser.add_argument("--drop-launch-intent", action="store_true",
-                            help="clear a failed test unit launch intent and exit")
+                            help="clear a failed unit launch intent and exit")
     _ = parser.add_argument("--source-fallback", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--model", default="")
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
     _ = parser.add_argument("--code-mode", action="store_true",
-                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
+                            help="start in Code Mode with Remote Control; each restart keeps both")
     args = parser.parse_args(argv)
+    casting = isinstance(source_cast, UnitCast)
+    explicit_plan = cast(Path | None, args.plan)
+    if explicit_plan is not None:
+        if cast(str | None, args.remit) is not None:
+            parser.error("give a plan or a positional remit")
+        args.remit = explicit_plan
     unit = cast(str, args.name)
     staff.validate_unit_name_for_write(unit)
     try:
@@ -2730,31 +3348,20 @@ def _main(argv: list[str]) -> int:
         test_role = development_roles.is_test_kind(_unit_admission_kind(production, unit, initial, native))
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
-        if not test_role and (candidate or drop_intent):
+        if not test_role and candidate:
             live_parent = not development_roles.is_test_kind(production.owner.kind)
             reason = (f"The production {production.owner.name} is live." if live_parent
                       else f"The staff record classifies {unit} as a live unit.")
-            if drop_intent:
-                target = "TEST_PRODUCTION" if live_parent else cast(str, args.production)
-                retry = _retry_drop_intent(target)
-                names = ("a test production and unit for TEST_PRODUCTION and TEST_UNIT"
-                         if live_parent else "a test unit name for TEST_UNIT")
-                raise Refusal(f"{reason} Substitute {names} and run {retry}.")
             raise Refusal(f"{reason} Run {_retry_without_profile(argv)}.")
         if candidate and (cast(str | None, args.resume) is not None or cast(str | None, args.attach) is not None):
             raise Refusal("--profile requires a new unit")
-        claim = sha256(unit.encode()).hexdigest() if test_role else ""
+        claim = sha256(unit.encode()).hexdigest()
         if drop_intent:
             try:
                 _ = unit_names.name(unit)
             except unit_names.BadName as error:
                 raise Refusal(str(error)) from error
             with staff.slot_operation(claim, unit):
-                locked_record = staff.authority_snapshot()
-                if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
-                    retry = _retry_drop_intent(cast(str, args.production))
-                    raise Refusal(f"The staff record classifies {unit} as a live unit. "
-                                  + f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -2762,6 +3369,7 @@ def _main(argv: list[str]) -> int:
             print(f"{unit}: launch intent cleared")
             return 0
         snapshot = None
+        codex_start = False
         if test_role:
             pilot_retry = not isinstance(read_pilot_approval(unit_intent_path(production, unit)), NoPilotLaunch)
             if not pilot_retry:
@@ -2769,32 +3377,40 @@ def _main(argv: list[str]) -> int:
             request = launch_request(args, record=initial, allow_namesakes=pilot_retry, profile_snapshot=snapshot)
         else:
             request = launch_request(args, record=initial)
-        named_launch = request.allow_namesakes
+            if not casting:
+                with staff.slot_operation(claim, unit):
+                    codex_start = live_codex_start(production, unit, initial, native)
+        # These starts save their profile in an intent and hold the claim of the unit name.
+        saves_intent = casting or codex_start
+        named_launch = request.allow_namesakes or saves_intent
         session = request.session
         names = admission_names(request, initial, preflight=True)
-        with (build_folders.hold_publication_names(names, wait=True), ExitStack() as publication_scope,
-              (staff.slot_operation(claim, unit) if named_launch and isinstance(session, ResumedSession)
+        with (nullcontext() if preview else build_folders.hold_publication_names(names, wait=True),
+              ExitStack() as publication_scope,
+              (staff.slot_operation(claim, unit) if not preview and named_launch and isinstance(session, ResumedSession)
                else nullcontext()),
-              (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
+              (nullcontext(initial) if preview else staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
                if isinstance(session, ResumedSession) else staff.slot_operation(claim, request.unit_id)
                if named_launch else staff.row_operation(request.unit_id)) as locked):
             identity_record = (locked if isinstance(locked, staff.StaffSnapshot) else
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
-            test_role = development_roles.is_test_kind(
-                _unit_admission_kind(request.production, request.unit_id, identity_record, native))
+            unit_kind = _unit_admission_kind(request.production, request.unit_id, identity_record, native)
+            test_role = development_roles.is_test_kind(unit_kind)
             if candidate and not test_role:
                 raise Refusal(f"The staff record classifies {request.unit_id} as a live unit. "
                               + f"Run {_retry_without_profile(argv)}.")
             named_launch = named_launch and test_role
-            if named_launch:
+            if test_role and not preview:
+                _move_legacy_opening(request.production, request.unit_id, identity_record, unit_kind)
+            if named_launch and not preview:
                 _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
-            request = launch_request(args, record=identity_record, allow_namesakes=named_launch)
-            named_launch = request.allow_namesakes
+            request = replace(launch_request(args, record=identity_record, allow_namesakes=named_launch), source=source_cast)
+            named_launch = request.allow_namesakes or saves_intent
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)
                     and registered_unit(request, identity_record)
-                    and not pending_opening(request.production, request.unit, request.session.session_id)):
+                    and not pending_opening(request.production, request.unit, request.session.session_id, unit_kind=request.unit_kind)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
                 set_autocompact(request, request.session.session_id, explicit_autocompact)
                 return 0
@@ -2803,6 +3419,11 @@ def _main(argv: list[str]) -> int:
 
             prior_intent = (member_launch.read_unit_launch_intent(launch_intent_path(request))
                             if named_launch else member_launch.NO_UNIT_LAUNCH_INTENT)
+            if (codex_start and native and not request.opening.exists()
+                    and isinstance(prior_intent, member_launch.UnitLaunchIntent) and not prior_intent.cast_worktree):
+                # The earlier start is complete. This resume uses the current role and account.
+                _clear_unit_intent(production, unit)
+                prior_intent = member_launch.NO_UNIT_LAUNCH_INTENT
             pilot = read_pilot_approval(launch_intent_path(request)) if named_launch else NoPilotLaunch()
             if candidate and isinstance(pilot, NoPilotLaunch):
                 if isinstance(prior_intent, member_launch.UnitLaunchIntent):
@@ -2811,11 +3432,53 @@ def _main(argv: list[str]) -> int:
             if named_launch and snapshot is None and isinstance(pilot, (NewPilotLaunch, NoPilotLaunch)):
                 snapshot = unit_profile_snapshot()
             intent_id = prior_intent.intent_id if isinstance(prior_intent, member_launch.UnitLaunchIntent) else uuid4().hex
-            preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot)
-                           if named_launch else None)
+            cast_edit = None
+            if isinstance(source_cast, UnitCast):
+                saved = source_cast.saved
+                if producer_creation.read_record(source_cast.path) != saved:
+                    raise Refusal(f"{unit}: the cast changed. Repeat the command.")
+                if (not isinstance(pilot, NoPilotLaunch) or (isinstance(prior_intent, member_launch.UnitLaunchIntent)
+                        and saved.get("intent_id") != prior_intent.intent_id)):
+                    raise Refusal(f"{unit}: finish the pending unit launch before a new cast")
+                if request.opening.exists() and not (saved and pending_opening(production, unit, native, unit_kind=unit_kind)):
+                    raise Refusal(f"{unit}: finish the pending unit launch before a new cast")
+                enrolled = identity_record.by_current_session(native)
+                if saved and enrolled is not None and isinstance(saved.get("completed_pane"), str):
+                    return _finish_cast(request, source_cast)
+                if saved:
+                    intent_id = uuid4().hex
+                assert snapshot is not None
+                if test_role and enrolled is None:
+                    staff.require_test_name(unit, identity_record.rows)
+                key = registry_rows.RoleKey("unit", (unit,), "model").encoded()
+                qualified = registry_rows.RoleKey("unit", (production.name, unit), "model").encoded()
+                namesake = any(row.name == unit and row.parent != staff.ReportsTo(production.owner.id)
+                               for kind in ("unit", "test_unit") for row in staff.active(identity_record, kind))
+                if namesake or any(row.section == "roles" and row.key == qualified for row in snapshot.rows):
+                    key = qualified
+                change = source_cast.model_row(key)
+                cast_edit = models_registry.prepare_cast_profile(models_registry.LaunchModelConfiguration(*snapshot), change)
+                snapshot = models_registry.ReadOnlyProfileSnapshot(*models_registry.proposed_profile_configuration(cast_edit))
+            continued = prior_intent if codex_start else member_launch.NO_UNIT_LAUNCH_INTENT
+            if isinstance(continued, member_launch.UnitLaunchIntent):
+                preparation = UnitProfilePreparation(
+                    unit_profile_owner(production, request.unit_id, identity_record, intent_id),
+                    continued.profile, NoUnitProfileEdit())
+            else:
+                preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot,
+                                                    family="codex" if codex_start else "assigned")
+                               if named_launch else None)
             director = None
             if preparation is not None:
                 settings = preparation.profile.settings
+                if isinstance(source_cast, UnitCast):
+                    live = source_cast.settings
+                    if (settings.kind, settings.model, settings.effort) != (live.kind, live.model, live.effort):
+                        command = (f"agents set-model units {live.model} {live.effort} --member {preparation.owner.staff_id}"
+                                   if isinstance(preparation.owner, models_registry.EnrolledProfileOwner) else
+                                   f"agents cast {native} unit NEW_NAME --showrunner {production.name}")
+                        raise Refusal(f"{unit} would start with {settings.model} {settings.effort}, but its session uses "
+                                      + f"{live.model} {live.effort}. Run {command}.")
                 configuration = (models_registry.LaunchModelConfiguration(*snapshot) if snapshot is not None else
                                  models_registry.FreshLaunchConfiguration())
                 director = DirectorAgent(settings.model, Effort(settings.effort), configuration)
@@ -2825,13 +3488,24 @@ def _main(argv: list[str]) -> int:
             target_dir = cast(str, args.config_dir)
             source_fallback = cast(bool, args.source_fallback)
             login = ""
+            kept = None
+            if (not test_role and not saves_intent and not target_dir and not source_fallback and cast(str | None, args.attach) is None
+                    and native in ("", read_opening(request.opening).get("session_id"))):
+                kept = kept_claude_start(request.opening)
+            if kept is not None and kept.settings is not None:
+                director = DirectorAgent(kept.settings.model, Effort(kept.settings.effort))
             if preparation is not None and preparation.profile.settings.kind == "codex":
-                if target_dir or source_fallback:
+                if (target_dir or source_fallback) and not isinstance(continued, member_launch.UnitLaunchIntent):
                     raise Refusal("a Codex unit uses the numbered workers account")
-                if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
+                if not casting and isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                     raise Refusal("a Codex unit uses --resume")
-                codex_account = (accounts.select_unit_codex_account(target_account, test_role=True) if test_role
-                                 else accounts.select_unit_codex_account(target_account))
+                if isinstance(continued, member_launch.UnitLaunchIntent):
+                    if target_account != continued.account.label or target_dir:
+                        print(f"{unit}: the saved start continues on {continued.account.label}")
+                    codex_account = accounts.checked_codex_account(continued.account.label)
+                else:
+                    codex_account = (accounts.select_unit_codex_account(target_account, test_role=True) if test_role
+                                     else accounts.select_unit_codex_account(target_account))
                 if not isinstance(pilot, NoPilotLaunch):
                     check_pilot_codex_account(codex_account, preparation.profile.settings)
                 unit_account = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
@@ -2847,32 +3521,99 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
                 login = accounts.claude_login(unit_account.dir)
             else:
-                unit_account = account_for_launch(request, target_account, target_dir,
-                                                  source_fallback=source_fallback, test_role=test_role)
+                if preview:
+                    unit_account = accounts.account_for_group_launch("unit", resume=True, target=target_account,
+                                                                     prepare=False, test_role=test_role)
+                    prepared = accounts.prepared_account_preview(unit_account.label, resume=True)
+                    if isinstance(prepared, accounts.AccountRefused):
+                        raise Refusal(prepared.reason)
+                elif kept is not None:
+                    unit_account = saved_claude_account(kept.home, starts=not kept.runs, resume=True)
+                    if target_account not in ("", unit_account.label):
+                        print(f"{unit}: the saved start continues on {unit_account.label}")
+                else:
+                    unit_account = account_for_launch(request, target_account, target_dir,
+                                                      source_fallback=source_fallback, test_role=test_role)
                 problems = accounts.check(unit_account.label)
-                if problems:
+                if problems and not (preview and unit_account in accounts.checked_named_accounts()):
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
                 if preparation is not None:
                     login = accounts.claude_login(unit_account.dir)
+            if isinstance(source_cast, UnitCast) and not preview:
+                assert preparation is not None
+                label = accounts.numbered_account_label(unit_account.label, preparation.profile.settings.kind)
+                home = unit_account.home if isinstance(unit_account, accounts.CodexWorkersAccount) else unit_account.dir
+                _ = accounts.validate_unit_launch_account(member_launch.UnitLaunchIntent(
+                    intent_id, production.owner.id, unit, request.plan_cell, request.session_cwd.resolve(),
+                    preparation.owner.enrollment_revision, label, home.resolve(), preparation.profile, login))
             explicit_model = cast(str, args.model)
             if explicit_model and isinstance(request.session, NewSession):
                 raise Refusal("--model requires --resume")
             resume_autocompact = autocompact_for_resume(request, cast(str, args.autocompact))
 
             handoff: NoSessionHandoff | StoppedSessionHandoff = NoSessionHandoff()
-            attach_director = None
+            ready = preflight(request, unit_account, record=identity_record, director=director)
+            if isinstance(source_cast, UnitCast):
+                assert preparation is not None and cast_edit is not None
+                launch = ready.launch
+                model, effort = preparation.profile.settings.model, preparation.profile.settings.effort
+                if source_cast.dry_run:
+                    print(cast_edit.changes[0].replacement)
+                    print(f"Session {native}, tab {source_cast.tab}, pane {source_cast.pane}, folder {launch.session_cwd}")
+                    print(f"Unit {launch.unit_id}, showrunner {production.name}, type {launch.unit_type}, plan {launch.plan_cell}")
+                    print(f"Branch {launch.branch}, worktree {launch.worktree}")
+                    print(f"Account {source_cast.account} -> {unit_account.label}, model {model}, effort {effort}")
+                    return 0
+                retry = [native, "unit", unit, "--showrunner", production.name,
+                         "--unit-type", launch.unit_type]
+                if explicit_plan is not None:
+                    retry.extend(["--plan", str(explicit_plan)])
+                print(f"If the cast stops, run agents cast {shlex.join(retry)}", flush=True)
+                if isinstance(prior_intent, member_launch.UnitLaunchIntent):
+                    _clear_unit_intent(production, unit)
+                    prior_intent = member_launch.NO_UNIT_LAUNCH_INTENT
+                producer_creation.write_record(source_cast.path, {
+                    "identity": native, "folder": str(launch.session_cwd), "showrunner": production.name,
+                    "unit": unit, "unit_type": launch.unit_type, "plan": str(explicit_plan or ""),
+                    "kind": source_cast.settings.kind, "model": model, "effort": effort,
+                    "tab": source_cast.tab, "pane": source_cast.pane, "terminal": source_cast.terminal,
+                    "home": str(source_cast.home),
+                    "account": source_cast.account, "intent_id": intent_id})
+                _ = source_cast.save_profile(cast_edit)
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
-                attach_ready = preflight(request, unit_account, record=identity_record, director=director)
-                attach_director = attach_ready.director
-                source = attach_ready.handoff
+                source = ready.handoff
                 assert isinstance(source, RunningSessionHandoff)
-                stop_for_attach(source)
-                require_stopped_session(source)
+                if isinstance(unit_account, accounts.CodexWorkersAccount):
+                    from scripts.agents import stop_resume
+
+                    def check_source(generation: staff.SessionProcessGeneration) -> None:
+                        if generation != staff.SessionProcessGeneration(source.pid, source.proc_start):
+                            raise Refusal(f"{source.session_id}: the Codex client changed before the stop")
+
+                    stopped = stop_resume.stop(source.session_id, "codex", exact_native=True, on_target=check_source)
+                    if not isinstance(stopped, stop_resume.Stopped):
+                        raise Refusal(f"{source.session_id}: the Codex client did not stop")
+                else:
+                    stop_for_attach(source)
+                    require_stopped_session(source)
                 handoff = StoppedSessionHandoff(source)
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
+                ready = preflight(request, unit_account, record=identity_record, director=ready.director)
+            # A saved Codex start continues in recover_codex_unit.
+            continues = (bool(read_opening(request.opening)) if isinstance(unit_account, accounts.CodexWorkersAccount)
+                         else kept is not None or isinstance(_pending_launch(request), LivePendingOpening))
+            member = _unit_member(production, unit, identity_record, "") if isinstance(request.session, NewSession) else None
+            replaced = (member if member is not None and not continues
+                        and (isinstance(ready.plan_transition, BriefToPlanTransition) or _holds_replaced_brief(ready.launch, member)) else None)
+            if member is not None and not continues and replaced is None:
+                require_no_stopped_conversation(member)
+            if replaced is not None and isinstance(unit_account, accounts.CodexWorkersAccount):
+                _require_stopped_brief(replaced)
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
-            ready = preflight(request, unit_account, record=identity_record, director=attach_director or director)
+            if isinstance(source_cast, UnitCast) and source_cast.saved:
+                if identity_record.by_current_session(native) is None:
+                    request.opening.unlink(missing_ok=True)
             intent = member_launch.NO_UNIT_LAUNCH_INTENT
             if preparation is not None:
                 registry = snapshot.path if snapshot is not None else models_registry.registry_path()
@@ -2890,10 +3631,17 @@ def _main(argv: list[str]) -> int:
             if isinstance(unit_account, accounts.CodexWorkersAccount):
                 assert isinstance(intent, member_launch.UnitLaunchIntent)
                 reservation = reserve_admission(request, identity_record, publication_scope)
-                _ = publish_unit(ready, record=identity_record)
+                publish(ready, identity_record)
                 try:
                     recovered_codex = recover_codex_unit(request, intent)
-                    outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
+                    prompt = prompt_for(request)
+                    if casting:
+                        from scripts.claude_to_codex.sync import command_for_family
+
+                        command = staff.unit_command(request.unit_type)
+                        skill = command_for_family(command, "codex")
+                        prompt = prompt.replace(command, skill) if command in prompt else f"{skill} {prompt}"
+                    outcome = (launch_session(request, ready.director, prompt, unit_account, intent=intent,
                                               **launch_options)
                                if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
                     if isinstance(outcome, herdr.PromptNotSubmitted):
@@ -2903,22 +3651,45 @@ def _main(argv: list[str]) -> int:
                 except EnrolledCodexConversationRunning:
                     raise
                 except (Refusal, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+                    if casting:
+                        raise
                     retry = shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()), *argv])
                     detail = " ".join(str(error).splitlines())
                     raise Refusal(f"{request.unit_id}: {detail} Run {retry} to retry.") from error
                 if reservation is not None:
                     confirm_admission(request, reservation)
+                if isinstance(source_cast, UnitCast):
+                    return _finish_cast(request, source_cast)
                 record(request)
                 _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
+            if isinstance(request.code_mode, staff.NoCodeMode):
+                configuration = ready.director.configuration
+                if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+                    configuration = models_registry.optional_launch_snapshot()
+                    ready = ready._replace(director=ready.director._replace(configuration=configuration))
+                # A kept conversation keeps its mode. It changes at its next restart or account move.
+                conversation = (request.session.session_id if isinstance(request.session, ResumedSession)
+                                else kept.session_id if kept is not None else "")
+                request = replace(request, code_mode=code_mode.resume_mode(None, conversation, {})
+                                  if conversation else code_mode.start_mode("unit", configuration))
+                ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
-                pending.record.unlink()
+                fields = read_opening(pending.record) if isinstance(source_cast, UnitCast) else {}
+                if fields and "prompt_confirmed_at" not in fields and isinstance(intent, member_launch.UnitLaunchIntent):
+                    transcript = herdr.SessionTranscript(intent.home, fields["session_id"])
+                    receipt = herdr.submitted_prompt(transcript, fields["prompt"], datetime.fromisoformat(fields["launched_at"]))
+                    if isinstance(receipt, herdr.PromptSubmitted):
+                        fields["prompt_confirmed_at"] = receipt.at.isoformat()
+                        write_text_atomic(pending.record, json.dumps(fields) + "\n")
+                if "prompt_confirmed_at" not in fields and kept is None:
+                    pending.record.unlink()
             labeled_session = launched_unit(request)
             stopped_tab: LabeledSessionFound | NoLabeledSession = NoLabeledSession()
             if (
-                isinstance(request.session, ResumedSession)
+                (isinstance(request.session, ResumedSession) or kept is not None or replaced is not None)
                 and isinstance(labeled_session, LabeledSessionFound)
             ):
                 unit = labeled_session.unit
@@ -2938,10 +3709,11 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"unit {request.identity.unit} already runs in session {labeled_session.unit.place.session} "
                                   + f"but has no .unit.toml; end that session, then run {retry}")
                 if isinstance(ready.plan_transition, BriefToPlanTransition):
-                    raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
-                                  + f"end that session, then run {retry}")
+                    raise _running_brief(request.identity.unit)
+            if replaced is not None:
+                _require_stopped_brief(replaced)
             reservation = reserve_admission(request, identity_record, publication_scope)
-            _ = publish_unit(ready, record=identity_record)
+            publish(ready, identity_record)
             if isinstance(stopped_tab, LabeledSessionFound):
                 place = stopped_tab.unit.place
                 try:
@@ -2957,9 +3729,11 @@ def _main(argv: list[str]) -> int:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
                         model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **launch_options)
                 else:
+                    if kept is not None:
+                        launch_options["kept"] = kept
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
                         model=explicit_model, autocompact_window=resume_autocompact, **launch_options)
-            elif opening_record(request.production, request.unit_id).exists():
+            elif request.opening.exists():
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):
                     outcome = recovered
@@ -2976,6 +3750,11 @@ def _main(argv: list[str]) -> int:
                                    + close_unsent_session(request, outcome))
             if reservation is not None:
                 confirm_admission(request, reservation)
+            if isinstance(source_cast, UnitCast):
+                if isinstance(handoff, StoppedSessionHandoff):
+                    assert isinstance(unit_account, accounts.NamedAccount)
+                    _ = finish_attach(handoff, unit_account, outcome, request.timeout)
+                return _finish_cast(request, source_cast)
             if isinstance(handoff, StoppedSessionHandoff):
                 assert isinstance(unit_account, accounts.NamedAccount)
                 pid = finish_attach(handoff, unit_account, outcome, request.timeout)
@@ -2984,7 +3763,7 @@ def _main(argv: list[str]) -> int:
                     _clear_unit_intent(request.production, request.unit_id)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            if isinstance(intent, member_launch.NoUnitLaunchIntent) and isinstance(request.code_mode, staff.NoCodeMode):
+            if isinstance(intent, member_launch.NoUnitLaunchIntent):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):
@@ -3005,12 +3784,12 @@ def _main(argv: list[str]) -> int:
         return 1
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, source: LaunchSource = ORDINARY_LAUNCH) -> int:
     def run() -> int:
-        with staff.operation():
+        with nullcontext() if isinstance(source, UnitCast) and source.dry_run else staff.operation():
             if argv[:1] == ["--pilot-assignment"]:
                 return _pilot_assignment_command(argv[1:])
-            return _main(argv)
+            return _main(argv, source)
     return staff.cli_result(run)
 
 

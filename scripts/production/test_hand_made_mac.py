@@ -25,6 +25,7 @@ from scripts.copies import remote_copy_records
 from scripts.build_queue.placement import PlacementAssignment
 from scripts.build_targets.target_config import SshTarget
 from scripts.copies import copies
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib import build_folders, process_supervisor
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment, write_config_fixture
@@ -45,6 +46,9 @@ NATEDEV_RAN = b"hand made ran\n"
 MIRROR = "mirror/repo"
 PLACEMENT = MacPlacement("mac-host", "fixture-episode", "attempt-mac")
 ZSH = shutil.which("zsh")
+# The real folders, read before a test puts fixture folders in their place.
+REAL_SYSTEM_FOLDERS = hand_made_mac.MAC_SYSTEM_FOLDERS
+REAL_PROGRAM_FOLDERS = hand_made_mac.MAC_PROGRAM_FOLDERS
 
 
 @dataclass
@@ -136,6 +140,16 @@ class MacAttemptTests(AttemptCase):
                          ("mac", ["mac"], 0, None, []))
         self.assertGreaterEqual(str(row["run_started_at"]), str(row["placed_at"]))
         self.assertEqual((self.root / "place" / "output.log").read_bytes(), b"mac ran\n")
+
+    def test_a_run_that_the_mac_check_refused_never_runs_on_the_mac(self) -> None:
+        # The queue makes the candidates from its own reading, so it can still give the run to the Mac (L5798).
+        status, errors = self.mac_attempt(remote(), argv=(sys.executable, str(self.repo / "check.py")))
+        self.assertEqual(status, hand_made.REFUSED_EXIT, errors)
+        self.assertIn("names the natedev checkout", self.line.requests[0].local_reason)
+        self.assertEqual(self.line.requests[0].machines, ("natedev",))
+        self.assertEqual((self.mac.copies, self.mac.commands), ([], []))
+        self.assertEqual(self.line.closed, [("mac", None, "hand made: mac cannot take the run")])
+        self.assertIn("the queue gave the run to mac, which cannot take it", str(self.only_row()["refusal"]))
 
     def test_the_mac_program_status_is_the_attempt_status(self) -> None:
         self.mac.exit = 3
@@ -420,6 +434,42 @@ class StartScriptTests(unittest.TestCase):
         return subprocess.run([str(ZSH), "-c", script], env=environment, cwd=self.home, capture_output=True,
                               text=True, check=False)
 
+    def use_real_folder_order(self) -> dict[str, Path]:
+        """Put a fixture folder in the position of each real program folder, and give the fixture folders."""
+        fixtures = {folder: self.home / folder.lstrip("~/") for folder in REAL_PROGRAM_FOLDERS}
+        for path in fixtures.values():
+            path.mkdir(parents=True)
+        for name, real in (("MAC_SYSTEM_FOLDERS", REAL_SYSTEM_FOLDERS), ("MAC_PROGRAM_FOLDERS", REAL_PROGRAM_FOLDERS)):
+            folders = tuple(str(fixtures[folder]) for folder in real)
+            _ = self.enterContext(mock.patch.object(hand_made_mac, name, folders))
+        return fixtures
+
+    def test_a_started_program_finds_cargo_nextest_in_the_cargo_folder_before_the_nix_folders(self) -> None:
+        folders = self.use_real_folder_order()
+        for folder in ("~/.cargo/bin", "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin"):
+            write_shell(folders[folder] / "cargo-nextest", f"echo '{folder}'\n")
+        # The starter finds cargo-nextest on its PATH, as cargo does; cargo-nextest is no word of the command.
+        write_shell(folders["/usr/bin"] / "starter", "exec cargo-nextest\n")
+        result = self.run_script(("starter",))
+        self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n~/.cargo/bin\n"), result.stderr)
+
+    def test_a_file_in_the_cargo_folder_with_the_name_of_a_macos_program_does_not_start(self) -> None:
+        folders = self.use_real_folder_order()
+        for folder in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            name = "program" + folder.replace("/", "-")
+            write_shell(folders[folder] / name, f"echo '{folder}'\n")
+            write_shell(folders[folder] / f"start-{name}", f"exec {name}\n")
+            replacement = folders["~/.cargo/bin"] / name
+            with self.subTest(folder=folder, start="a program that the started program finds on PATH"):
+                write_shell(replacement, "echo replaced\n")
+                result = self.run_script((f"start-{name}",))
+                self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n{folder}\n"), result.stderr)
+            with self.subTest(folder=folder, start="the first word"):
+                # A Mach-O 64 bit start passes the check of the word, so only the folder order selects the program.
+                _ = replacement.write_bytes(bytes.fromhex("cffaedfe") + bytes(12))
+                result = self.run_script((name,))
+                self.assertEqual((result.returncode, result.stdout), (0, f"{START}\n{folder}\n"), result.stderr)
+
     def test_the_program_environment_holds_only_allowed_names(self) -> None:
         result = self.run_script(("env",))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -578,7 +628,9 @@ class CopiedCheckoutTests(unittest.TestCase):
         home = root / "home"
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        mirror = home / MIRROR
+        config = home / "config"
+        mirror = config / "build/repo/mac"
+        mirror.mkdir(parents=True)
         lease = floor_claims.mirror_lock_path(mirror)
         group = lease.with_name(lease.name + build_folders.MacFloorLeaseFile.GROUP.value)
         receiver = root / "receiver.py"
@@ -594,19 +646,28 @@ class CopiedCheckoutTests(unittest.TestCase):
             + "        raise SystemExit('receiver has no shared lease')\n")
         started = root / "received"
         python = shlex.quote(sys.executable)
+        # The receiver now takes the floor lease. Only replace the rsync payload.
+        write_shell(home / "rsync", "exec " + shlex.join([sys.executable, str(receiver), str(group), str(started)]) + "\n")
+        receipt = floor_claims.FIXED_RECEIVE_RECEIPT
         write_shell(shim, f'if [ "$1" = -B ]; then exec {python} "$@"; fi\n'
-                    + "exec " + shlex.join([sys.executable, str(receiver), str(group), str(started)]) + "\n")
-        config = root / "config"
-        # The mirror sits below the configured root, so the copy takes the floor lease of its folder.
+                    + f'folder="${receipt}"\n'
+                    + 'mkdir -p "$(dirname "$folder")"\n'
+                    + 'printf "%s\\n" "$4" > "$folder"\n'
+                    + 'exec 8>"${folder%.folder}.lock"\n'
+                    + f'{python} -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX)" || exit 1\n'
+                    + f'shift\nexec {python} {shlex.quote(copies.__file__)} "$@"\n')
+        _ = write_config_fixture(config / "build_folders.conf", "forms.build.mac=per-repository\n")
         _ = write_config_fixture(config / "mac_test.conf",
-                                 f"floor_sweep_timeout_s=5\nmirror_root=~/{Path(MIRROR).parent}\n")
+                                 "floor_sweep_timeout_s=5\nmirror_root=~/config/build/repo\n")
         checkout = Path(__file__).resolve().parents[2]
 
         def rsync(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             command = next(word.removeprefix("--rsync-path=") for word in argv if word.startswith("--rsync-path="))
             with ExitStack() as floor:
                 self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
-                environment = {**os.environ, "HOME": str(home), "PYTHONPATH": str(checkout)}
+                _ = activate_fixture_receive(root)
+                environment = {**os.environ, "HOME": str(home), "PYTHONPATH": str(checkout),
+                               "PATH": f"{home}:{os.environ['PATH']}"}
                 with subprocess.Popen(["/bin/sh", "-c", command], cwd=home, env=environment,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                     assert process.stderr is not None

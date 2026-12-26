@@ -69,7 +69,6 @@ MAC_BLOCK = held("research", "mac-session", reason="Mac CI restore",
                  end=targets.AwaitingBlockRemoval(LATER))
 NATEDEV_HOLDS = (held("report", "first-session", end=targets.ReleaseEstimated(LATER), reason="disk walk"),
                  held("unnamed", "other-session", since=targets.StartNotRecorded(), reason="cargo sweep"))
-LEGACY_WORDS_SUFFIX = " | nate's words: not recorded"
 
 
 class AvailabilityRowTests(unittest.TestCase):
@@ -93,20 +92,20 @@ class AvailabilityRowTests(unittest.TestCase):
         self.assertEqual(targets.kept_claim_text(replace(kept, since=SINCE), "", UTC),
                          "kept for cleanup: cargo-liner doc workspace since 13:50 UTC")
         # The date form uses the zone it compares in, not the user zone setting.
-        self.assertEqual(targets.kept_since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
+        self.assertEqual(targets.since_text(kept.since, ZoneInfo("America/Los_Angeles")), "Nov 12, 2026, 05:50 PST")
 
     def test_mac_block_and_two_natedev_holds_name_owner_reason_and_times(self) -> None:
         snapshots = (snapshot(MAC, MAC_BLOCK), snapshot(NATEDEV, *NATEDEV_HOLDS))
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual(rows, [
-            {"target": "mac", "state": "Blocked", "reason": "Mac CI restore" + LEGACY_WORDS_SUFFIX,
+            {"target": "mac", "state": "Blocked", "reason": "Mac CI restore",
              "holder": "research", "unit": "research",
              "showrunner": "hana", "since": "since 13:50 UTC",
              "until": "awaiting unblock; requested expiry was 15:10 UTC"},
-            {"target": "natedev", "state": "Held", "reason": "disk walk" + LEGACY_WORDS_SUFFIX,
+            {"target": "natedev", "state": "Held", "reason": "disk walk",
              "holder": "report", "unit": "report",
              "showrunner": "builds", "since": "since 13:50 UTC", "until": "expected release 15:10 UTC"},
-            {"target": "natedev", "state": "Held", "reason": "cargo sweep" + LEGACY_WORDS_SUFFIX,
+            {"target": "natedev", "state": "Held", "reason": "cargo sweep",
              "holder": "unnamed", "unit": "—",
              "showrunner": "—", "since": "start not recorded", "until": "until released"},
         ])
@@ -144,7 +143,7 @@ class AvailabilityRowTests(unittest.TestCase):
         snapshots = (snapshot(self.mac, replace(MAC_BLOCK, kept_claims=(kept,))),)
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual([(row["state"], row["reason"], row["holder"], row["since"]) for row in rows], [
-            ("Blocked", "Mac CI restore" + LEGACY_WORDS_SUFFIX, "research", "since 13:50 UTC"),
+            ("Blocked", "Mac CI restore", "research", "since 13:50 UTC"),
             ("Kept", 'Leftover files of the Mac run "doc workspace" hold one cargo-liner place on the Mac. '
              + "The next cargo-liner run there removes them, or they go after 15 minutes with no run on the Mac.",
              "report-director", "since 15:10 UTC")])
@@ -191,10 +190,9 @@ class MacRouteTests(unittest.TestCase):
 
     def test_holds_names_each_mac_state_and_a_free_mac_gives_nothing(self) -> None:
         cases: tuple[tuple[targets.TargetState, str], ...] = (
-            (MAC_BLOCK, "build hold by research (hana) awaiting unblock; requested expiry was 15:10 UTC — Mac CI restore"
-             + LEGACY_WORDS_SUFFIX),
+            (MAC_BLOCK, "build hold by research (hana) awaiting unblock; requested expiry was 15:10 UTC — Mac CI restore"),
             (held("solo", "unknown-session", end=targets.ExpiresAt(LATER), reason=""),
-             "build hold by solo until 15:10 UTC" + LEGACY_WORDS_SUFFIX),
+             "build hold by solo until 15:10 UTC"),
             (targets.Unreachable("probe failed"), "unreachable, probe failed"),
             (targets.StateUnreadable("block.json: bad"), "state unreadable, block.json: bad"),
             (targets.Free(), ""),
@@ -205,6 +203,13 @@ class MacRouteTests(unittest.TestCase):
         unreadable = target_availability.MacRoutes(target_availability.SnapshotsUnreadable("targets.conf: missing"), {}, UTC)
         self.assertEqual(unreadable.holds("/r"), "state unreadable, targets.conf: missing")
         self.assertEqual(target_availability.MacRoutes((snapshot(NATEDEV, targets.Free()),), {}, UTC).holds("/r"), "")
+
+    def test_a_second_mac_first_in_the_order_does_not_take_the_place_of_the_mac(self) -> None:
+        second = replace(MAC, name="second")
+        snapshots = (snapshot(second, targets.Unreachable("away")), snapshot(MAC, targets.Free()))
+        self.assertEqual(target_availability.MacRoutes(snapshots, {}, UTC).holds("/r"), "")
+        self.assertEqual(target_availability.macos_snapshot(snapshots), snapshots[1])
+        self.assertEqual(target_availability.macos_snapshot(snapshots[:1]), snapshots[0])
 
     def test_a_busy_mac_holds_a_repository_only_with_its_own_claims(self) -> None:
         self.use_target_config()
@@ -370,10 +375,9 @@ class MacRouteTests(unittest.TestCase):
         # test_a_running_mac_names_its_mirror_job_and_its_guest_step covers a running Mac, which needs its claims.
         Allowed, Unreadable = target_availability.Allowed, target_availability.FitUnreadable
         cases: tuple[tuple[targets.TargetState, target_availability.TargetFit], ...] = (
-            (MAC_BLOCK, Allowed("blocked by research (hana) awaiting unblock; requested expiry was 15:10 UTC"
-                                + LEGACY_WORDS_SUFFIX)),
+            (MAC_BLOCK, Allowed("blocked by research (hana) awaiting unblock; requested expiry was 15:10 UTC")),
             (held("solo", "unknown-session", end=targets.ExpiresAt(LATER)),
-             Allowed("blocked by solo until 15:10 UTC" + LEGACY_WORDS_SUFFIX)),
+             Allowed("blocked by solo until 15:10 UTC")),
             (targets.Unreachable("probe failed"), Allowed("unreachable, probe failed")),
             (targets.StateUnreadable("block.json: bad"), Unreadable("Mac state unreadable, block.json: bad")),
             (targets.Free(), Allowed("no block or claim recorded")),

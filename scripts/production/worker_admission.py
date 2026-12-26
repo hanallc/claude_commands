@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import io
@@ -19,7 +19,10 @@ from typing import BinaryIO, cast
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
-from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
+from scripts.lib.transcripts import (
+    claude_transcript_candidates, codex_rollouts, discover_claude_config_dirs, open_transcript, uncompressed_path,
+)
+from scripts.lib.transcripts import transcript_source as transcript_file
 from scripts.production import staff, session_staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
@@ -86,7 +89,6 @@ class WorkerStartAllowed:
     parent: staff.StaffId
     run: Path
     slot: NewWorkerSlot | ExistingWorkerSlot
-    design_claim: staff.DesignWorkerClaim | staff.NoDesignWorkerClaim = staff.NO_DESIGN_WORKER_CLAIM
 
     @property
     def lock_reference(self) -> staff.StaffId:
@@ -102,6 +104,15 @@ class SwitchState(StrEnum):
 
 class DispatchOwner(StrEnum):
     TURN_SUBMISSION = "turn_submission"
+
+
+class SourceConversation(Enum):
+    """Choose what a new native session receives from the earlier one."""
+
+    HAND_OFF = "a family change gives the new session an extract"
+    KEEP_HANDOFF = "a session with no prompt gives its place to a new session and keeps the saved extract"
+    FROM_REPLACED = "a repair gets an extract of the session that a stopped start replaced"
+    LEAVE = "new work starts an empty session"
 
 
 @dataclass(frozen=True)
@@ -218,17 +229,17 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
 
 def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
     """Check the continuing worker and its run before stopping its source."""
-    if expected.kind != "test_worker":
-        raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
+    if base_kind(expected.kind) != "worker":
+        raise AdmissionRefused(f"{expected.id}: the member is not a worker")
     try:
         record = staff.authority_snapshot()
         row = record.by_id(expected.id)
         if (row is None or row.kind != expected.kind
-                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.paused, row.exited)
                 != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
-                    expected.design_claim, expected.paused, expected.exited)):
+                    expected.paused, expected.exited)):
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
-        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
+        if (isinstance(row.job_binding, staff.DocumentJobBinding)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
             raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
                                    "The saved launch and document access rules use that family.")
@@ -266,8 +277,8 @@ def member(run: Path, name: str, record: staff.StaffSnapshot | None = None) -> s
 
 def codex_transcript_source(thread_id: str, home: Path) -> Path:
     """Find the newest transcript for the named Codex thread and account."""
-    paths = [path for folder in ("sessions", "archived_sessions")
-             for path in transcript_paths(home / folder, f"**/*{thread_id}.jsonl")]
+    roots = (home / "sessions", home / "archived_sessions")
+    paths = [path for root in roots for path in codex_rollouts(root, thread_id)]
     if not paths:
         raise ValueError("no source transcript found")
     return max(paths, key=lambda path: path.stat().st_mtime)
@@ -283,6 +294,35 @@ def transcript_source(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.
     return max(paths, key=lambda path: path.stat().st_mtime)
 
 
+def has_transcript(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> bool:
+    """A session that got no prompt can have no transcript. An unreadable Claude home raises OSError."""
+    if not isinstance(backend, staff.BackendUnavailable):
+        try:
+            return transcript_source(row, backend).is_file()
+        except ValueError:
+            if isinstance(backend, staff.CodexBackend):
+                return False
+    elif isinstance(row.home, staff.SessionHome):
+        home = row.home.path
+        if any(True for folder in ("sessions", "archived_sessions") for _ in codex_rollouts(home / folder, row.current_session)):
+            return True
+    directories, unreadable = discover_claude_config_dirs()
+    if unreadable is not None:
+        raise OSError(str(unreadable)) from unreadable
+    for directory in directories:
+        try:
+            candidates = tuple(claude_transcript_candidates(directory, row.current_session))
+        except FileNotFoundError:
+            continue
+        for candidate in candidates:
+            try:
+                _ = transcript_file(candidate).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            return True
+    return False
+
+
 def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:
     """Accept a final DONE line with at most one period after the dispatch id."""
     lines = reply.rstrip().splitlines()
@@ -290,7 +330,7 @@ def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:
     return bool(lines and lines[-1] in (marker, marker + "."))
 
 
-def transcript_entry(fields: dict[str, object], changed: set[str], *, include_meta_user: bool = False) -> str:
+def transcript_entry(fields: dict[str, object], changed: set[str] | None, *, include_meta_user: bool = False) -> str:
     if fields.get("isMeta") is True and not (include_meta_user and fields.get("type") == "user"):
         return ""
     if isinstance(fields.get("message"), dict) and fields.get("type") not in ("user", "assistant"):
@@ -314,8 +354,10 @@ def transcript_entry(fields: dict[str, object], changed: set[str], *, include_me
             block = cast(dict[str, object], part)
             if block.get("type") in ("text", "input_text", "output_text") and isinstance(block.get("text"), str):
                 text.append(str(block["text"]))
-            _changed_files(block, changed)
-    _changed_files(message, changed)
+            if changed is not None:
+                _changed_files(block, changed)
+    if changed is not None:
+        _changed_files(message, changed)
     final = message.get("stop_reason") not in ("tool_use", "max_tokens") and message.get("phase") != "commentary"
     return f"{role}:\n" + "\n".join(text) if role in ("user", "assistant") and text and (role == "user" or final) else ""
 
@@ -363,20 +405,49 @@ def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
             if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
                 yield IncompleteTranscriptTail()
             break
-        try:
-            fields = cast(object, json.loads(line))
-        except (ValueError, RecursionError):
-            yield TornTranscriptRecord()
-            continue
-        if isinstance(fields, dict):
-            yield cast(dict[str, object], fields)
+        record = transcript_record(line)
+        if record is not None:
+            yield record
     if checkpoint is not None:
         checkpoint(offset)
+
+
+def transcript_record(line: bytes) -> dict[str, object] | TornTranscriptRecord | None:
+    """Decode one line and ignore JSON values that are not records."""
+    try:
+        fields = cast(object, json.loads(line))
+    except (ValueError, RecursionError):
+        return TornTranscriptRecord()
+    return cast(dict[str, object], fields) if isinstance(fields, dict) else None
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
     for fields in transcript_records(source):
         yield fields if isinstance(fields, TornTranscriptRecord) else transcript_entry(fields, changed)
+
+
+def _normal_turn_end(fields: dict[str, object]) -> bool:
+    if fields.get("type") == "system" and fields.get("subtype") == "turn_duration":
+        return True
+    payload = fields.get("payload")
+    return (fields.get("type") == "event_msg" and isinstance(payload, dict)
+            and cast(dict[str, object], payload).get("type") == "task_complete")
+
+
+def turn_ended_with_reply(source: Path) -> bool:
+    """The last input got a final reply and a normal turn end; a stopped or aborted turn gives False."""
+    replied = ended = False
+    for fields in transcript_records(source):
+        if isinstance(fields, TornTranscriptRecord):
+            raise ValueError("the transcript has unreadable records")
+        entry = transcript_entry(fields, None)
+        if entry.startswith("user:\n"):
+            replied = ended = False
+        elif entry.startswith("assistant:\n"):
+            replied = True
+        elif _normal_turn_end(fields):
+            ended = replied
+    return ended
 
 
 def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
@@ -448,30 +519,36 @@ def catch_up_context(row: staff.StaffRow) -> bytes:
     return "\n".join(catch_up.render(block, chars, tool_chars, zone) for block in blocks).encode()
 
 
-def extract_transcript(row: staff.StaffRow, run: Path, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> FamilyHandoff:
+def _write_extract(row: staff.StaffRow, run: Path, backend: staff.ClaudeBackend | staff.CodexBackend) -> TranscriptHandoff:
     """Extract assignments, final replies, and changed paths without tool bodies."""
+    from scripts.lib.atomic_file import write_text_atomic
+
     messages: list[str] = []
     changed: set[str] = set()
     malformed = False
+    source = transcript_source(row, backend)
+    for entry in transcript_entries(source, changed):
+        if isinstance(entry, TornTranscriptRecord):
+            malformed = True
+        elif entry and (not messages or messages[-1] != entry):
+            messages.append(entry)
+    if not messages:
+        raise ValueError("source transcript has no assignments or final replies")
+    source = uncompressed_path(source)
+    run.mkdir(parents=True, exist_ok=True)
+    extract = handoff_path(run, row)
+    write_text_atomic(extract, f"{HANDOFF_SOURCE_PREFIX}{source}\n\n" + "\n\n".join(messages) + "\n\nChanged files:\n" + "\n".join(sorted(changed)) + "\n")
+    if malformed:
+        print(f"anomaly: {row.name}: malformed transcript record", file=sys.stderr)
+    return TranscriptHandoff(extract, source)
+
+
+def extract_transcript(row: staff.StaffRow, run: Path, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> FamilyHandoff:
+    """Write the extract, or report why the transcript gives none."""
     try:
         if isinstance(backend, staff.BackendUnavailable):
             raise ValueError("backend unavailable")
-        source = transcript_source(row, backend)
-        for entry in transcript_entries(source, changed):
-            if isinstance(entry, TornTranscriptRecord):
-                malformed = True
-            elif entry and (not messages or messages[-1] != entry):
-                messages.append(entry)
-        if not messages:
-            raise ValueError("source transcript has no assignments or final replies")
-        source = uncompressed_path(source)
-        run.mkdir(parents=True, exist_ok=True)
-        extract = handoff_path(run, row)
-        from scripts.lib.atomic_file import write_text_atomic
-        write_text_atomic(extract, f"{HANDOFF_SOURCE_PREFIX}{source}\n\n" + "\n\n".join(messages) + "\n\nChanged files:\n" + "\n".join(sorted(changed)) + "\n")
-        if malformed:
-            print(f"anomaly: {row.name}: malformed transcript record", file=sys.stderr)
-        return TranscriptHandoff(extract, source)
+        return _write_extract(row, run, backend)
     except (OSError, ValueError) as error:
         reason = str(error).replace("\n", " ")
         print(f"anomaly: {row.name}: transcript extract: {reason}", file=sys.stderr)
@@ -561,6 +638,94 @@ def record_dispatch(allowed: WorkerStartAllowed, request: str, state: SwitchStat
         handle.publish(json.dumps(entry, indent=2, sort_keys=True))
 
 
+@dataclass(frozen=True)
+class ReplacedSession:
+    """The staff row with the session that ran the last pass, and the backend of that session."""
+
+    row: staff.StaffRow
+    backend: staff.ClaudeBackend | staff.CodexBackend
+
+
+def _prompted_backend(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable
+                      ) -> staff.ClaudeBackend | staff.CodexBackend | None:
+    """Find the backend of a session that got a prompt. A transcript that is unreadable counts as prompted."""
+    candidates: tuple[staff.ClaudeBackend | staff.CodexBackend, ...]
+    if isinstance(backend, staff.BackendUnavailable):
+        homes = (staff.CodexBackend(row.home.path),) if isinstance(row.home, staff.SessionHome) else ()
+        candidates = (*homes, staff.ClaudeBackend())
+    else:
+        candidates = (backend,)
+    for candidate in candidates:
+        try:
+            source = transcript_source(row, candidate)
+        except ValueError:
+            continue
+        except OSError:
+            return candidate
+        try:
+            if any(isinstance(entry, str) and entry for entry in transcript_entries(source, set())):
+                return candidate
+        except (OSError, ValueError):
+            return candidate
+    return None
+
+
+def _save_replaced_session(run: Path, row: staff.StaffRow,
+                           backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> None:
+    """Keep the session of the last pass until the next pass begins. A later empty session does not replace it."""
+    prompted = _prompted_backend(row, backend)
+    if prompted is None:
+        return
+    with worker_lifecycle.locked_state(switch_record_path(run, row.name)) as handle:
+        entry = handle.read_object()
+        if entry.get("replaced_session") and entry.get("replaced_staff_id") == row.id:
+            return
+        entry.update(replaced_staff_id=row.id, replaced_session=row.current_session,
+                     replaced_codex_home=str(prompted.codex_home) if isinstance(prompted, staff.CodexBackend) else "")
+        handle.publish(json.dumps(entry, indent=2, sort_keys=True))
+
+
+def forget_replaced_session(run: Path, name: str) -> None:
+    """Remove the saved session when a pass begins, because the current session runs that pass."""
+    path = switch_record_path(run, name)
+    if "replaced_session" not in worker_lifecycle.read_worker_state(path):
+        return
+    with worker_lifecycle.locked_state(path) as handle:
+        entry = handle.read_object()
+        for key in ("replaced_session", "replaced_staff_id", "replaced_codex_home"):
+            _ = entry.pop(key, None)
+        handle.publish(json.dumps(entry, indent=2, sort_keys=True))
+
+
+def replaced_session(run: Path, row: staff.StaffRow) -> ReplacedSession | None:
+    """Read the session that a repair continues when a stopped start replaced it and no saved extract applies."""
+    try:
+        fields = worker_lifecycle.read_worker_state(switch_record_path(run, row.name))
+        session = fields.get("replaced_session")
+        if (not isinstance(session, str) or not session or session == row.current_session or fields.get("replaced_staff_id") != row.id
+                or dispatch_record(run, row.name, report_anomaly=False).state is not SwitchState.NO_RECORD):
+            return None
+        home = fields.get("replaced_codex_home")
+        backend = staff.CodexBackend(Path(home)) if isinstance(home, str) and home else staff.ClaudeBackend()
+        replaced = ReplacedSession(replace(row, current_session=staff.native_id(session)), backend)
+        _ = transcript_source(replaced.row, backend)
+        return replaced
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        reason = " ".join(str(error).splitlines())
+        raise AdmissionRefused(f"{row.name}: cannot read the conversation of the last pass: {reason}") from error
+
+
+def _extract_replaced(run: Path, row: staff.StaffRow) -> TranscriptHandoff:
+    replaced = replaced_session(run, row)
+    if replaced is None:
+        raise AdmissionRefused(f"{row.name}: the replaced session changed before startup")
+    try:
+        return _write_extract(replaced.row, run, replaced.backend)
+    except (OSError, ValueError) as error:
+        reason = " ".join(str(error).splitlines())
+        raise AdmissionRefused(f"{row.name}: cannot read the conversation of the last pass: {reason}") from error
+
+
 def publish_created(allowed: WorkerStartAllowed, identity: str,
                     cleanup: Callable[[str], CleanupOutcome], *, family: staff.NativeFamily,
                     launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME
@@ -607,8 +772,13 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                   start: Callable[[FamilyHandoff], str],
                   dispatch: Callable[[PublishedWorker], SwitchState] | DispatchOwner,
                   cleanup: Callable[[str], CleanupOutcome], request: str = "",
-                  launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
-    """Hold the row through publication and dispatch acceptance, then release it."""
+                  launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME,
+                  conversation: SourceConversation = SourceConversation.HAND_OFF,
+                  last_run: Path | None = None) -> PublishedWorker:
+    """Hold the row through publication and dispatch acceptance, then release it.
+
+    last_run is the run of the worker's last pass, if it is not the run of this start.
+    """
     with worker_operation(allowed):
         handoff: FamilyHandoff = NoFamilyHandoff()
         record = staff.local_snapshot()
@@ -619,11 +789,13 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         if isinstance(allowed.slot, ExistingWorkerSlot) and row is None:
             raise AdmissionRefused(f"{allowed.slot.row.id}: source staff row is missing")
         backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
-        same = not isinstance(backend, staff.BackendUnavailable) and backend.family == family
+        hand_off = conversation is SourceConversation.HAND_OFF
+        same = hand_off and not isinstance(backend, staff.BackendUnavailable) and backend.family == family
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id)
+                    if conversation is not SourceConversation.LEAVE and row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored
@@ -645,14 +817,29 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         else:
             if row is not None and not same:
                 if restored is NoRestoredAssignment.NONE:
-                    handoff = extract_transcript(row, allowed.run, backend)
+                    if conversation is SourceConversation.FROM_REPLACED:
+                        handoff = _extract_replaced(allowed.run, row)
+                    elif hand_off:
+                        handoff = extract_transcript(row, allowed.run, backend)
+                if isinstance(dispatch, DispatchOwner):
+                    _save_replaced_session(last_run or allowed.run, row, backend)
                 release_source = cast(ReleaseSource, import_module("scripts.agents.stop_resume").release_source)
                 released = release_source(row, backend)
                 if not isinstance(released, SourceReleased):
                     raise AdmissionRefused(released.reason)
                 retry = True
-            if retry and prior.assignment_id != request:
-                record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
+            match conversation:
+                case SourceConversation.HAND_OFF | SourceConversation.FROM_REPLACED:
+                    # Failed new work can leave the same request with no record.
+                    if retry and (prior.assignment_id != request or prior.state is SwitchState.NO_RECORD):
+                        record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
+                case SourceConversation.KEEP_HANDOFF:
+                    # The record of the stopped start tells the dispatch if the saved extract applies.
+                    pass
+                case SourceConversation.LEAVE:
+                    # An earlier family change in this run must not add its extract to the new work.
+                    for run in dict.fromkeys((allowed.run, last_run or allowed.run)):
+                        record_dispatch(replace(allowed, run=run), request, SwitchState.NO_RECORD)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)
             row = publish_created(allowed, identity, cleanup, family=family, launch_home=launch_home).row
@@ -685,8 +872,6 @@ def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
                                                        expected_owner=source, owner_start=owner_start)
                 else:
                     row = staff.update_current_session(source.current_session, identity)
-            elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
-                row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent)
             if isinstance(launch_home, staff.SessionHome):

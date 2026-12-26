@@ -46,14 +46,14 @@
 8. **Change and approval.** Get the user's approval for each value change.
    Run `/tune` with the user's words.
    Send each key change, rename, or deletion to the showrunner for Nate's approval before merge.
-   Merge a new key with the working name that Bob gives through the showrunner.
-   Bob asks Nate about the name after the merge.
+   Merge a new key with the working name that the producer gives through the showrunner.
+   The producer asks Nate about the name after the merge.
    A later name change is a rename.
    You can delete a key without approval if no code reads it.
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook alone fails tests that write to the live config folder or read a file through its path.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.
@@ -128,6 +128,11 @@ Each row states its reason and its lifetime. The test fails on a stale row.
 `scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
 It refuses a branch that removes a key that the same source on main still reads.
 
+## workflow.conf
+
+`scripts/production/workflow.py` reads the shown words for List states, marks and types.
+No page or tool uses the reader yet.
+
 ## accounts.conf
 
 `trust.folders` lists the folders to trust in Claude homes.
@@ -153,7 +158,6 @@ Only the safety reminder can name more than one account.
 `job.interval_seconds` records the job interval. The systemd timer sets the schedule.
 `job.timeout_seconds` limits each job pass.
 The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
-The `mac_usage` keys set the Mac usage intervals.
 The `vault` and `watchdog` keys control the work inside those parts.
 The job reads the current settings on each pass.
 
@@ -166,20 +170,54 @@ The job reads the current settings on each pass.
 ## waits.conf
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Do not add a wait limit to another config file. `scripts/lib/test_new_waits.py` fails if you do.
+`scripts/lib/old_time_keys.txt` names the older settings that this test permits. Add no line to it.
+When an old wait limit moves to `waits.conf`, remove its line from the list.
 Choose a kind or a size from the file.
 Use a key in the `# own` group only when its comment explains the separate limit.
 `wait_memory_limit_kb` is the most memory of one wait process, Pss plus swap.
 A tool that only waits for another process to end replaces itself with `scripts/lib/wait.sh` (exec).
 `scripts/lib/test_wait_shell.py` fails when the wait file uses more than this limit or starts python.
 
-## design_roles.conf
+## Document jobs in production.conf
 
-`host` selects the authority for design identities and checkout mappings.
-Both the request router and the local authority check ignore host overrides for this key.
-In `config/design_roles.conf`, `new_open=true` permits new held roles and adoptions.
-Set `new_open=false` on both hosts to block new held roles and adoptions.
-This setting also starts a fresh document job for each live caller on either host.
-A `new_open.<host>` value overrides the setting on that host.
+`document_job_idle_limit_minutes` sets the idle limit for designer and reviewer jobs.
+
+## disks.conf
+
+Only hosts with a `tonnage_file` setting read a version 2 cargo-tonnage report.
+The setting `tonnage_file.natedev=/run/cargo-tonnage/sizes.json` applies only to natedev.
+A missing or unreadable report triggers an immediate fault and alert.
+Hosts without a report path show only capacity for the mounts in `drives`.
+
+The page checks the report every `page.poll_seconds` seconds.
+`cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
+`measure.timeout_seconds` limits the time the page waits for a walk.
+
+## list_copy.conf
+
+`scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
+Each `store.<name>` row selects a file or folder at the same path in the box.
+`shared_copy.stores` lists folder stores that share a read-only base. Each run writes to its own layer.
+`shared_copy.folder` names the private base folder on the system disk. Keep it outside the build root.
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+Use `--new-base` only for the last sealed proof before a live stop.
+`cutover_start_seconds` limits how long the cutover waits for the page server and both pages after each restart.
+A store with no row is missing in the box. Add the row in the change that adds the store.
+`leave_out.<name>` lists the patterns that the copy of a store leaves out.
+Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
+`library_address` is the one address that the box browser answers, from a file.
+The `proof_` rows set time limits and name the places that the box must not reach.
+
+## list_stop.conf
+
+`scripts/list_stop/list_stop.py` reads this file. `docs/as-built/list-stop.md` describes the List stop.
+Each `store.<name>` row names one file or folder that the backup of a stop holds and a restore gives back.
+`only.<name>` lists the patterns of the paths that the backup holds from that folder. Without it, the backup holds the whole folder.
+`leave_out.<name>` lists the patterns that the backup leaves out. A restore does not change these paths.
+`backup_folder` must be outside each store.
+A stop ends with no change when an operation in flight runs longer than `drain_limit_seconds`.
 
 ## machines.conf
 
@@ -228,6 +266,9 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+Each unit and showrunner on Claude runs in Code Mode. Set `unit` or `showrunner` to `false` in `[code_mode]` to turn it off for new sessions of the role.
+Each start and restart in Code Mode also turns Remote Control on.
+An ordinary session of the role changes to Code Mode at its next restart or account move. A session in Code Mode stays in it.
 Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
 Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
 A named row inherits the role default when the named row is absent.
@@ -257,12 +298,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` enables the gate's nightly pushes.
-The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
-The push title is `Nightly check failed: no fix assigned`.
-The check must run in `claude-nightly.service` with `--nightly-report`.
-The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
-The gate reads the setting before it sends either push. Use `off` to disable both.
+`nightly_result_push=on` enables `nightly.not_run` when a nightly run on `main` ends without a result.
+The gate assigns failed scheduled checks to a unit.
+It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+Use `off` to disable both pushes.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
@@ -278,6 +317,7 @@ The alert names the missing duty.
 | Duty | Alerts |
 | --- | --- |
 | `account-launch-warnings` | Accounts page launch warnings. |
+| `move-faults` | Account moves that cannot run, do not start or do not finish, and sessions that do not start after a move. |
 | `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
 | `gate-alerts` | Gate memory stops. |
 | `template-fix-notices` | Push templates that need a fix after failed review. |
@@ -367,19 +407,12 @@ call `lint_config_enabled <op>` (plus `lint_config_skip_notice <op> <what>` for
 the SKIPPED line), or run it as the `/lint_config` CLI.
 
 
-The folder audit and build sweep also read these settings through `scripts/lib/conf.py`.
-The `folder_*` keys control the folder audit. The `sweep_*` keys control the build sweep.
+The build sweep and the temporary sweep also read these settings through `scripts/lib/conf.py`.
+The `sweep_*` keys control the build sweep.
 
 | Key | Meaning |
 | --- | --- |
-| `folder_min_age_seconds` | Minimum idle time before the audit names a loose folder. |
-| `folder_remove_after_seconds` | Shared idle time for loose folders and ordinary temporary folders. |
-| `folder_idle_depth` | Maximum folder depth for the idle scan. |
-| `folder_idle_entry_limit` | Maximum entries in one idle scan. |
-| `folder_rg_files_per_call` | Maximum transcript files in one search. |
-| `folder_start_lines` | Maximum transcript lines for the session start time. |
-| `folder_start_bytes` | Maximum bytes in one transcript start line. |
-| `folder_state_dir` | State folder for the daily folder audit. |
+| `folder_remove_after_seconds` | Idle time before the temporary sweep lists these entries: an empty folder directly in `/tmp`, a copy whose task starts with `landed:`, and an entry of a temporary or run root with no end record. |
 | `sweep_doc_index_mib` | Maximum size of the rustdoc merge index in MiB. |
 | `sweep_proc_locks_reads` | Number of process lock reads before a lock is absent. |
 | `sweep_dep_info_head_bytes` | Maximum bytes read from a dependency file header. |
@@ -422,7 +455,6 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `test_max_hours` | Maximum age of a labelled test Hana. |
 | `unlabelled_max_minutes` | Maximum age of a test Hana without labels. |
 | `stop_grace_seconds` | Time between TERM and KILL. |
-| `clone_max_hours` | Maximum idle age of a test clone. |
 
 
 ## scratch.conf
@@ -434,10 +466,19 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | --- | --- |
 | `holds_file` | File that records scratch holds. |
 | `default_life_seconds` | Lifetime of a scratch folder without an explicit task. |
-| `repo_depth` | Maximum folder depth for the repository scan. |
+| `repo_depth` | Limits `repos()` scans, including searches for Cargo output and recovery state. Removal checks read every folder level. |
 | `suffix_length` | Number of random characters in a scratch folder name. |
-| `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
+| `repo_skip` | Folder names excluded from repository scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
+
+
+## work_folder.conf
+
+`scripts/lint/ended_work.py` reads this setting through `scripts/lib/conf.py` for each cleanup list.
+
+| Key | Meaning |
+| --- | --- |
+| `keep_days` | Days that the cleanup keeps a work folder after its work ended. |
 
 
 ## hana_shot.conf
@@ -498,6 +539,10 @@ the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture fo
 
 `abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
+`delete_build_output=off` in the settings file of a Mac target stops each deletion of build output that natedev starts there:
+the trim after a run, the removal of abandoned compiler sessions, and the floor sweep. A file with no key keeps them on.
+A floor sweep that a person starts on that Mac obeys the key too: it only lists.
+
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
 `sweep_floor_roots` names `/tmp`, `~/rust`, and `~/.local/state/mac-test/mirror`.
@@ -547,6 +592,7 @@ Each machine entry gives its instance type, kind and vCPUs.
 Add `off` as the fourth word to exclude the type from new launches.
 The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+Cargo-liner unit and merge tests use enabled.cargo-aws, lanes.cargo-aws.cargo-liner, needs.cargo-aws.cargo-liner and cap.cargo-aws.cargo-liner.
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
@@ -560,6 +606,7 @@ It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+The source pack upload uses the time left until the gate deadline, with `api_timeout_s` as the minimum.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and 8 more vCPUs.
 The gate records its own bid and allowance in each reservation.
@@ -660,7 +707,7 @@ Reports read local evidence without an AWS call or a coordination file.
 `gate_type_window_days=14` sets the matrix and trend window; the trend ends with totals and median times for all shown days.
 Each active peer report shows its last successful exchange and latest failure.
 The report gives `buildlog sync` and `buildlog sync resume` actions when needed.
-Target status separates confirmed results from slots retained for cleanup.
+Target status separates confirmed results from claims retained for cleanup.
 
 Positive numeric settings use the readable lower bound `# range: 0.001..`.
 Zero-permitted settings retain `# range: 0..`. Whole-number settings retain their existing limits.
@@ -746,7 +793,7 @@ Confirmed delivery prevents further attempts.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
-The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
+The controller reads only the saved admission snapshot and excludes rows that left for a local start.
 `permission_ttl_s=90` bounds remote spending permission.
 The controller transfers admission evidence through Tailscale SSH, separately from buildlog synchronization.
 `remote_state_directory` stores the admission envelope, boot binding, idle evidence, and interruption record on the target.
@@ -758,7 +805,6 @@ The remote agent records interruption before it signals active process groups.
 The runner reports `aws_interrupted=<generation>` after interruption. The sender retains this evidence and the original queue time.
 `idle_stop_minutes` controls the remote idle stop. `drain_max_minutes` bounds a controlled drain without resetting its deadline.
 Confirmed stopping, stopped, or terminated evidence releases only unchanged claims captured for that target and generation.
-A retained `.linux-run.json` marker includes boot identity. Recovery preserves new processes that reuse an earlier PID.
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.
@@ -785,19 +831,21 @@ The configured platform selects the mirror layout.
 ## build_targets.conf
 
 `repositories` lists the repositories we build or test ourselves. Separate the repository names with spaces.
-The Build limits table shows one row for each repository in this list.
 
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
 Each lane is 0 or a positive whole number.
-The native Mac and Mac Linux lanes accept zero or one.
+The native Mac lanes, for each macOS target, and the Mac Linux lane accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
-`lanes.exempt_unit` permits one unit to exceed a positive local run limit.
+`lanes.exempt_unit` holds the staff ID, the current session ID or the unique name of one unit that can exceed a positive local run limit.
+A gate counts as a landing test only when a land of this unit started it.
+A value that matches no staff row, a name that matches more than one row, or a staff file that exists and is unreadable gives no exempt unit and one configuration warning. The warning names the file, the key, the value, the cause and the command that shows the rows. Builds and gates continue. A machine with no staff file, such as an AWS gate host, has no exempt unit and no warning.
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
+With two macOS targets, this order places only the runs that can use either Mac. A step that needs macOS uses `mac`, else the first macOS target.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
 
@@ -841,7 +889,7 @@ An exhausted retry returns the `vault_locked` cause.
 The outage state saves the error text in `vault_pull.json` as `outage.detail`.
 
 Each peer retains its own status in `sync-peers/<encoded-peer>.json`.
-`sync.json` retains the Mac status for existing readers.
+`sync.json` retains the status of one Mac for existing readers: `mac`, else the first macOS target.
 A failed peer does not prevent another peer's exchange.
 The pause setting prevents exchanges with every peer.
 Transfers exclude admission and pending state directories.
@@ -876,6 +924,9 @@ The service retains the last successful reading when the admission service does 
 
 `recording.max_bytes` sets the ffmpeg file cap and the size that marks a clip as capped.
 `retention.max_directory_bytes` sets the size limit for stored clips before recording.
+`scan.dark_level` sets the exclusive upper bound for a dark pixel.
+`scan.min_drop` sets the minimum decrease in gray value from each adjacent frame.
+`scan.min_lost_pixels` sets the minimum number of lost pixels in one row that marks a frame for replacement.
 
 ## shot_report.conf
 
@@ -892,7 +943,7 @@ The scan runs in series if the setting is unusable.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
 `slowest.claude_commands.runs` limits the runs used to rank each gate module.
-`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.showrunner` holds the staff ID or the name of the showrunner whose checkout supplies the gate history.
 `slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
 `slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
@@ -970,18 +1021,22 @@ file named.
 The zone reader ignores a production document's old `User zone` line.
 A time stored without an offset keeps its original zone.
 
+## watcher_logs.conf
+
+`events_log_max_mib` sets the maximum size of the `events.log` files of `hanadocs-prioritize` and `claude-to-codex-sync`.
+`scripts/lib/trim_log.py` reads the key at the start of each locked run.
+It keeps the newest whole lines of a larger file, at most half of the limit.
+
 ## statusline.conf
 
 Colors for each role and account in the status line, plus usage-level colors
 and thresholds for context tokens used and quota percentages left. Role keys are
-`role.showrunner` (purple), `role.unit-director` (yellow), `role.producer` (pink),
-`role.astra-designer` (mauve) and `role.astra-reviewer` (bright-green). Workers and
-unassigned sessions have no key and show as plain text. `counts.<type>`
-colors each part of the `For you:` row: `questions`, `changes`, `efficiency`,
-`proposals` and `projects`.
+`role.showrunner`, `role.unit-director`, `role.producer` and `role.worker`.
+Unassigned sessions have no key and show as plain text.
+`counts.adhoc_items` sets the color of the adhoc count and label in the Review row.
 `scripts/statusline/statusline.sh` passes it to `statusline.jq` on each refresh;
 an edit applies on the next refresh. A missing or bad entry leaves that piece
-uncolored. Colors use ANSI names (`cyan`, `bright-magenta`, and so on) or the
+uncolored. Colors use a hex value (`#a379fd`), ANSI names (`cyan`, `bright-magenta`, and so on) or the
 named 256-color entries `orange`, `purple`, `pink`, `teal`, `brown` and `mauve`.
 `/new_account` adds the new Claude account's `account.` line.
 
@@ -997,6 +1052,12 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 
 `corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
 The command reads this setting at the start of each scan.
+
+## transcript_guard.conf
+
+`enabled` turns the conversation file guard hook (List 922, `scripts/hooks/transcript_guard.py`) on or off. The default is `on`.
+The hook reads it only when it refuses a call. A value other than `off` keeps the guard on.
+The two `settings.json` deny rules for Write and Edit on conversation files are outside this switch.
 
 ## orphans_expected.json
 
@@ -1066,6 +1127,10 @@ The folder uses task `gate:aws-routing-proof`.
 The next `up` removes a folder left by a dead run.
 Its `default` development shell uses the host tools.
 
+Only the Cargo test box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0` for nextest.
+Set `on` to keep the project profile.
+
 Paired trials use the installed scaler service and the existing `cloud_gate.conf` settings.
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.
 Both refs must exist in pushed public history for `~/.claude`.
@@ -1100,8 +1165,9 @@ The command edits no tracked file.
 
 `enabled.claude-aws` in `build_targets.conf` controls cloud gates.
 With the scaler off, eligible gate jobs and targeted tests can use natedev.
-`enabled.hana-gpu` controls the pinned Hana GPU route.
-`hana_gpu_repository` sets the repository whose tests a producer's hana-gpu permission can pin to `hana-gpu`.
+`enabled.hana-gpu` controls the Hana GPU route for pinned runs and for runs with no pin.
+`hana_gpu_repository` sets the repository that can use `hana-gpu`.
+A pinned run can send any step kind there. A run with no pin can send its check steps (List 132).
 The route accepts workspace tests and tests selected by package, target, or name.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The first region must match the home region in `aws_target.conf`.
@@ -1123,6 +1189,7 @@ A GPU test counts in both lanes.
 The cap and kind use the `cap` and `needs` keys beside each lane.
 `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` set caps for individual types.
 When a map is present, the lane uses only types in the map and applies the lower cap.
+If no enabled type is in the map, the lane refuses the run. Without a map, the lane cap applies to all types.
 The config retains `hana_gpu_instance_types` with the previous route settings. The lane reads `test_machines`.
 
 `deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
@@ -1147,3 +1214,9 @@ It runs the affected modules in that copy.
 `build_steps.conf` defines `names.gate`, `names.test-affected`, and `prose.gate`.
 `build_admission.conf` defines `program_first_peak_gib.gate` and `program_first_peak_gib.test-affected`.
 It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
+
+## AWS Python gates
+
+`style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
+The style unit changes the key in the same commit as its Python part.
+Commit a change of the key before you start a test run directly. `copies.py run` makes that commit itself.

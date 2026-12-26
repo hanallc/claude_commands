@@ -125,6 +125,23 @@ always=quota-notices
         _ = self.enterContext(patch.object(quota_alert, "tell_user", side_effect=self.push))
         _ = self.enterContext(patch.object(accounts, "_codex_live", side_effect=self.live_for_swap))
 
+    def test_a_worker_family_change_keeps_unit_and_showrunner_roles(self) -> None:
+        roles = """\
+unit=claude:opus:high, codex:gpt-6-sol:high
+unit.fixture=codex:gpt-6-sol:high, claude:opus:high
+showrunner=codex:gpt-6-sol:high, claude:opus:high
+showrunner.fixture=claude:opus:high, codex:gpt-6-sol:high
+"""
+        reset_registry(APPROVED_WORKER_REGISTRY.replace("[roles]\n", "[roles]\n" + roles))
+        start = registry_view()
+        for family in ("claude", "codex"):
+            with self.subTest(family=family):
+                before = registry_view().splitlines()
+                self.assertIsNone(quota_alert._set_worker_family(family))  # pyright: ignore[reportPrivateUsage]
+                after = registry_view().splitlines()
+                self.assertEqual({line.partition("=")[0] for line in set(before) ^ set(after)}, {"worker"})
+        self.assertEqual(registry_view(), start)
+
     def live_for_swap(self, home: Path) -> Report:
         identity = agent_accounts.codex_account(home)
         assert isinstance(identity, agent_accounts.KnownCodexAccount)
@@ -458,7 +475,7 @@ always=quota-notices
         with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
             quota_alert.move_workers_now("claude", "nate")
         route.assert_not_called()
-        self.assertIn("# kept [roles] worker on codex: no claude pair for direct.impl", output.getvalue())
+        self.assertIn("# kept [roles] worker on codex: no claude pair for worker.implement", output.getvalue())
         self.assertEqual(registry_view(), before)
         self.assertEqual(role_map.read_role_map(), before_route)
         self.assertEqual(moves.read_moves(), [])
@@ -473,7 +490,7 @@ always=quota-notices
         with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
             quota_alert.move_workers_now("codex2", "nate")
         route.assert_not_called()
-        self.assertIn("# kept [roles] worker on claude: no codex pair for direct.impl", output.getvalue())
+        self.assertIn("# kept [roles] worker on claude: no codex pair for worker.implement", output.getvalue())
         self.assertEqual(registry_view(), before)
         self.assertEqual(role_map.read_role_map(), before_route)
         self.assertEqual(moves.read_moves(), [])

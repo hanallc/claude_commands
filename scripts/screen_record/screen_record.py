@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -15,13 +16,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 from scripts.lib import conf
 from scripts.lib.sizes import GIB
 
 
+GROUP_WIDTH = 32
+# Convert each FFmpeg area average to a count, including a fully dark group.
+LOST_COUNTS = bytes(round(value * GROUP_WIDTH / 255) for value in range(256))
+FPS = 60
 MAX_SECONDS = 60
 MAX_AGE_SECONDS = 604_800
 WINDOW_IDS: re.Pattern[str] = re.compile(r"0x[0-9a-fA-F]+")
@@ -227,51 +233,146 @@ def clip_path(directory: Path, label: str) -> Path:
         return path
 
 
-def record(window_id: str, title: str, seconds: int, display: str, path: Path, *, max_bytes: int) -> int:
-    duration = seconds + 15
+class ScanSettings(NamedTuple):
+    dark_level: int
+    min_drop: int
+    min_lost_pixels: int
+
+    @classmethod
+    def from_config(cls, settings: conf.ConfigRead) -> ScanSettings:
+        return cls(settings.whole("scan.dark_level"), settings.whole("scan.min_drop"),
+                   settings.whole("scan.min_lost_pixels"))
+
+
+def torn_frames(frames: Iterable[bytes], columns: int, min_lost_pixels: int) -> tuple[int, list[int]]:
+    """Count masks and retain only the indices of frames with a band."""
+    count = 0
+    torn: list[int] = []
+    for frame in frames:
+        losses = frame.translate(LOST_COUNTS)
+        if any(sum(losses[start:start + columns]) >= min_lost_pixels
+               for start in range(0, len(losses), columns)):
+            torn.append(count)
+        count += 1
+    return count, torn if count > 1 else []
+
+
+def ffmpeg(limit: int, *options: str) -> list[str]:
+    return ["timeout", "--kill-after=5", str(limit), "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-nostdin", "-y", *options]
+
+
+class RepairFailure(Exception):
+    """The scan or encode failed."""
+
+
+def masks(stream: IO[bytes], header: bytes, size: int) -> Iterator[bytes]:
+    while True:
+        frame = stream.read(size)
+        if len(frame) != size:
+            raise RepairFailure("scan: incomplete mask data")
+        yield frame
+        next_header = stream.read(len(header))
+        if not next_header:
+            return
+        if next_header != header:
+            raise RepairFailure("scan: inconsistent mask header")
+
+
+def scan(source: Path, seconds: int, settings: ScanSettings) -> tuple[int, list[int]]:
+    # White stands in for a missing neighbor. The darker neighbor then determines the drop.
+    # Use at least four groups for accurate area scaling.
+    filters = (
+        f"fps={FPS},format=gray,split=3[now][prev][next];"
+        + "[prev]tpad=start=1:color=white[a];"
+        + "[next]tpad=stop=1:color=white,trim=start_frame=1,setpts=PTS-STARTPTS[b];"
+        + "[a][b]blend=all_mode=darken:shortest=1[min];"
+        + f"[now][min]lut2=c0='255*lt(x,{settings.dark_level})*gte(y-x,{settings.min_drop})':shortest=1,"
+        + f"pad='max(4,ceil(iw/{GROUP_WIDTH}))*{GROUP_WIDTH}':ih,scale=iw/{GROUP_WIDTH}:ih:flags=area"
+    )
+    command = ffmpeg(seconds + 15, "-i", str(source), "-vf", filters, "-fps_mode", "passthrough",
+                     "-c:v", "pgm", "-f", "image2pipe", "-")
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=False) as process:
+        stream: IO[bytes] | None = process.stdout
+        if stream is None:
+            raise RepairFailure("scan: no output stream")
+        header = stream.readline() + stream.readline() + stream.readline()
+        match = re.fullmatch(rb"P5\n([1-9][0-9]*) ([1-9][0-9]*)\n255\n", header)
+        result = None
+        if match:
+            columns, rows = int(match[1]), int(match[2])
+            result = torn_frames(masks(stream, header, columns * rows), columns, settings.min_lost_pixels)
+    if process.returncode:
+        raise RepairFailure(f"scan: ffmpeg exited {process.returncode}")
+    if result is None:
+        raise RepairFailure("scan: no mask data")
+    return result
+
+
+def encode(source: Path, path: Path, seconds: int, max_bytes: int, count: int, torn: list[int]) -> None:
+    if len(torn) == count:
+        raise RepairFailure("encode: no intact frame")
+    # Give every frame its exact time before selection. Extend the last kept frame if necessary.
     # libx264 needs even dimensions for yuv420p, so the crop drops an odd last row or column.
     # zerolatency stops x264 from queueing frames for lookahead and frame threads (dozens on
-    # a 32-thread machine); on a loaded machine encoding that queue after -t outlasted the
-    # outer timeout.
-    # draw_mouse 0: the desktop cursor is not part of the app, so it stays out of the clip.
-    command = [
-        "timeout", "--kill-after=5", str(duration),
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-f", "x11grab", "-framerate", "60", "-draw_mouse", "0", "-window_id", str(int(window_id, 16)),
-        "-i", display, "-t", str(seconds), "-fs", str(max_bytes),
-        "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "18",
-        "-pix_fmt", "yuv420p", str(path),
-    ]
+    # a 32-thread machine); on a loaded machine encoding that queue outlasted the timeout.
+    filters = [f"fps={FPS}", "crop=trunc(iw/2)*2:trunc(ih/2)*2"]
+    if torn:
+        reject = "+".join(f"eq(n,{index})" for index in torn)
+        filters.extend([f"select='not({reject})'", f"fps={FPS}:start_time=0",
+                        f"tpad=stop_mode=clone:stop={len(torn)}"])
+    command = ffmpeg(2 * seconds + 15, "-i", str(source), "-fs", str(max_bytes), "-frames:v", str(count),
+                     "-vf", ",".join(filters), "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                     "-crf", "18", "-pix_fmt", "yuv420p", str(path))
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=False)
+    if result.returncode:
+        raise RepairFailure(f"encode: ffmpeg exited {result.returncode}")
+
+
+def record(window_id: str, title: str, seconds: int, display: str, path: Path, *,
+           max_bytes: int, scan_settings: ScanSettings) -> int:
+    duration = seconds + 15
+    keep = False
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=False)
-    except OSError:
-        path.unlink(missing_ok=True)
-        raise
-    if result.returncode in (124, 137, -9):
-        path.unlink(missing_ok=True)
-        return error(
-            f"stopped by the outer timeout at {duration} s ({seconds} s + 15 s): "
-            + "ffmpeg did not stop at -t; partial clip deleted",
-            3,
-        )
-    if result.returncode != 0:
-        path.unlink(missing_ok=True)
-        return error(f"ffmpeg exited {result.returncode}; partial clip deleted", 1)
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        path.unlink(missing_ok=True)
-        return error(f"ffmpeg produced no readable clip: {exc}", 1)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".capture-", suffix=".mkv") as capture:
+            source = Path(capture.name)
+            # draw_mouse 0: the desktop cursor is not part of the app, so it stays out of the clip.
+            # x11grab reads the Xwayland window with no sync to the GPU copy, so a frame can hold
+            # 8-row tiles that are not written yet; scan() finds them and encode() replaces them.
+            command = ffmpeg(duration, "-f", "x11grab", "-framerate", str(FPS), "-draw_mouse", "0",
+                             "-window_id", str(int(window_id, 16)), "-i", display, "-t", str(seconds),
+                             "-c:v", "ffv1", "-pix_fmt", "bgr0", str(source))
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=False)
+            if result.returncode in (124, 137, -9):
+                return error(
+                    f"stopped by the outer timeout at {duration} s ({seconds} s + 15 s): "
+                    + "ffmpeg did not stop at -t; partial clip deleted", 3)
+            if result.returncode:
+                return error(f"ffmpeg exited {result.returncode}; partial clip deleted", 1)
+            count, torn = scan(source, seconds, scan_settings)
+            encode(source, path, seconds, max_bytes, count, torn)
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            return error(f"ffmpeg produced no readable clip: {exc}", 1)
+        keep = True
+    except RepairFailure as exc:
+        return error(f"{exc}; partial clip deleted", 1)
+    finally:
+        if not keep:
+            path.unlink(missing_ok=True)
+    count_text = "1 torn frame" if len(torn) == 1 else f"{len(torn)} torn frames"
+    numbers = ": " + ", ".join(map(str, torn)) if torn else ""
     if size >= max_bytes:
         cap = f"{max_bytes // 1_000_000} MB" if max_bytes % 1_000_000 == 0 else f"{max_bytes:,} bytes"
         print(path)
         return error(
-            f"stopped at the {cap} file cap (ffmpeg -fs); the clip is shorter than {seconds} s",
+            f"stopped at the {cap} file cap (ffmpeg -fs); the clip is shorter than {seconds} s"
+            + f" ({count_text} detected in the capture{numbers})",
             3,
         )
     print(path)
-    print(f"screen_record: recorded {seconds} s of '{title}' ({round(size / 1_000)} KB)", file=sys.stderr)
+    print(f"screen_record: recorded {seconds} s of '{title}' ({round(size / 1_000)} KB, {count_text} replaced{numbers})", file=sys.stderr)
     return 0
 
 
@@ -319,10 +420,12 @@ def main() -> int:
         settings = conf.read("screen_record")
         max_bytes = settings.whole("recording.max_bytes")
         max_directory_bytes = settings.whole("retention.max_directory_bytes")
+        scan_settings = ScanSettings.from_config(settings)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         prune(directory, max_directory_bytes)
         found = find_window(args.window)
-        return record(found.window_id, found.title, seconds, display, clip_path(directory, args.name), max_bytes=max_bytes)
+        return record(found.window_id, found.title, seconds, display, clip_path(directory, args.name),
+                      max_bytes=max_bytes, scan_settings=scan_settings)
     except conf.Unusable as exc:
         return error(str(exc), 1)
     except WindowLookupFailure as exc:

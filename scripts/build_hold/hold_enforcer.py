@@ -11,6 +11,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -31,7 +32,7 @@ from scripts.build_queue import admission_state as saved_admission
 from scripts.agents import detached_run_process
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_protocol, admission_service, placement
+from scripts.build_queue import admission_protocol, admission_records, admission_service, placement
 from scripts.build_targets import target_config
 from scripts.mac_test import claim_state
 from scripts.build_hold import override_guard
@@ -154,21 +155,84 @@ def step_runs_again(process: build_hold.AuditProcess, processes: Mapping[int, bu
             and any(verify_arguments(parent.argv) for parent in build_hold.audit_ancestors(process, processes)))
 
 
-def kept_remote_runs(target: str, processes: Mapping[int, build_hold.AuditProcess]) -> tuple[build_hold.ProcessIdentity, ...]:
-    """Keep the run of each started step on the target, as natedev does.
+def kept_remote_runs(
+    target: str, processes: Mapping[int, build_hold.AuditProcess], *,
+    claims: Sequence[claim_state.HeldClaim] = (), include_guest: bool = False,
+    exempt_session: str = "", before: float = math.inf,
+) -> tuple[build_hold.ProcessIdentity, ...]:
+    """Keep live runs with launch permission, including retained steps that ended."""
+    kept: set[build_hold.ProcessIdentity] = set()
 
-    BUILDLOG_RUN names the run. A step with no recorded run keeps its outermost gate, or its runner.
-    """
-    kept: list[build_hold.ProcessIdentity] = []
-    for runner in sorted(remote_runners(target), key=lambda identity: identity.pid):
-        process = processes.get(runner.pid)
-        if process is None or process.identity != runner:
-            continue
+    def live(identity: build_hold.ProcessIdentity) -> bool:
+        process = processes.get(identity.pid)
+        return process is not None and process.identity == identity
+
+    def keep_owner(owner: build_hold.ProcessIdentity, *, fallback: tuple[build_hold.ProcessIdentity, ...] = ()) -> None:
+        if not live(owner):
+            return
+        process = processes[owner.pid]
         lineage = (process, *build_hold.audit_ancestors(process, processes))
-        runs = recorded_runs({runner}, processes)
         gates = [item.identity for item in lineage if is_outermost_gate(item, build_hold.audit_ancestors(item, processes))]
-        kept.extend(runs or gates or (runner,))
-    return tuple(dict.fromkeys(kept))
+        kept.update(recorded_runs({owner}, processes) or gates or fallback or (owner,))
+
+    if target not in ("mac", "mac-linux"):
+        for runner in remote_runners(target):
+            keep_owner(runner)
+        return tuple(sorted(kept, key=lambda run: run.pid))
+
+    try:
+        state = saved_admission.read_state(store.root() / "admission")
+    except FileNotFoundError:
+        state = saved_admission.ServiceState({}, {}, {}, admission_records.ReadyToStart())
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, OverflowError) as error:
+        raise claim_state.StateReadError(f"cannot read the queue state at {store.root() / 'admission/state.json'}") from error
+    host = store.host_name()
+    guest_owners: set[build_hold.ProcessIdentity] = set()
+    attempts: set[tuple[str, str]] = set()
+    for saved in state.assignments.values():
+        step = saved.assignment
+        if step.destination.target != target and not (include_guest and saved_admission.is_mac_linux_guest(step.destination)):
+            continue
+        attempts.add((step.episode, step.attempt))
+        if (step.owner.host == host and isinstance(saved.state, placement.CurrentAssignment)
+                and saved_admission.is_mac_linux_guest(step.destination)):
+            guest_owners.add(build_hold.ProcessIdentity(step.owner.pid, step.owner.start_time))
+        if (step.owner.host != host or not isinstance(saved.permission, placement.PermissionConsumed)
+                or saved.permission.consumed_at >= before
+                or (exempt_session and isinstance(step.session, OwningSession) and step.session.session_id == exempt_session)):
+            continue
+        request = state.placement_requests.get(step.episode)
+        if request is not None and request.owner == step.owner and isinstance(request.run, admission_protocol.RunIdentity):
+            run = build_hold.ProcessIdentity(request.run.pid, request.run.start_time)
+            if live(run):
+                kept.add(run)
+                continue
+        owner = build_hold.ProcessIdentity(step.owner.pid, step.owner.start_time)
+        runner = saved.holder
+        if (isinstance(saved.state, placement.CurrentAssignment)
+                and isinstance(saved.terminal_report, placement.NoTerminalReport)
+                and isinstance(runner, placement.ClaimHolderIdentity) and runner.host == host):
+            identity = build_hold.ProcessIdentity(runner.pid, runner.start_time)
+            if live(identity):
+                keep_owner(identity, fallback=(owner,) if live(owner) else ())
+                continue
+        keep_owner(owner)
+
+    for claim in claims:
+        record = claim.record
+        if ((record["episode"], record["attempt"]) in attempts or "wait_released" in record
+                or "replaced_reservation" in record
+                or (exempt_session and record.get("holder_session") == exempt_session)):
+            continue
+        identity = build_hold.ProcessIdentity(record["pid"], record["proc_start"])
+        # A guest gate takes its claim, with its own ids, before its launch permission.
+        # The assignment of its owner tells if it started.
+        if record["claim_id"].startswith(claim_state.MAC_LINUX_CLAIM_ID_PREFIX) and live(identity):
+            process = processes[identity.pid]
+            if any(item.identity in guest_owners for item in (process, *build_hold.audit_ancestors(process, processes))):
+                continue
+        keep_owner(identity)
+    return tuple(sorted(kept, key=lambda run: run.pid))
 
 
 def stop_step_runner(identity: build_hold.ProcessIdentity, proc_root: Path, *,
@@ -416,6 +480,13 @@ def drain_identities(
     processes = build_hold.read_audit_processes(proc_root, build_hold.DRAIN_BUILD_AUDIT)
     if target := hold_target():
         # Keep the run, not only its step runner: each later verify.sh call of a kept run passes the hold.
+        if target in ("mac", "mac-linux"):
+            from scripts.mac_test import mac_test
+
+            guest = target == "mac-linux"
+            direct = tuple(claim for claim in claim_state.read_claims(claim_state.state_paths())
+                           if (mac_test.claim_kind(claim.record) is mac_test.MacClaimKind.GUEST) == guest)
+            return kept_remote_runs(target, processes, claims=direct)
         return kept_remote_runs(target, processes)
     admission: saved_admission.ServiceState | AdmissionUnreadable
     try:
@@ -690,7 +761,7 @@ def stop_waiting_run(
         if isinstance(detached, DetachedRun):
             supervised = detached
             return detached_runs.stop_command(
-                supervised.path, reason, check=lambda: verify_gate(supervised), stop_pass=False,
+                supervised.path, reason, check=lambda: verify_gate(supervised), verify_waiter=False,
                 signal_group=signal_group, hold_request_id=request_id)
         if not gate_is_current():
             return False
@@ -743,6 +814,14 @@ def stop_queued_runs(
         selected = remote_runners(target) if target else None
     except (OSError, ValueError) as error:
         print(f"{target} work is unreadable; clear waits: {error}", file=sys.stderr)
+        return
+    # Skip the judgment when nothing can stop. A direct clear (None) stops gates of any age.
+    # A drain has the cutoff 0, so nothing can stop.
+    latest_cutoff = math.inf if before is None else max(before.values(), default=0)
+    if not any(process.uid == uid and int(process.identity.start_time) < latest_cutoff
+               and (stopped is None or process.identity not in stopped)
+               and (is_waiting_gate(process) if selected is None else process.identity in selected)
+               for process in processes.values()):
         return
     for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed, drain=True, selected=selected):
         if (not isinstance(decision, WouldStopBuild)
@@ -1076,12 +1155,10 @@ def protected_reason(
         return "" if drain else "verify.sh or a suite runner waits at its own hold gate"
     if any(is_sccache_server(item) for item in (process, *ancestors)):
         return "sccache server compiles for the holder too"
-    lineage = (process, *ancestors)
-    markers = {"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR", "UNIT_SESSION_DIR",
-               "PLAN_DELEGATE_BOARD_DIR", "PLAN_DELEGATE_SESSION_DIR"}
-    if (not any(build_hold.audit_command(item) in {"claude", "codex"} for item in lineage)
-            and not any(item.environment.get(marker) for item in lineage for marker in markers)
-            and any(item.tty_nr != 0 or item.desktop_app for item in lineage)):
+    from scripts.build_queue.named_machines import user_terminal
+
+    if user_terminal((build_hold.audit_command(item), item.environment, item.tty_nr != 0 or item.desktop_app)
+                     for item in (process, *ancestors)):
         return "user terminal or desktop app, with no agent ancestor or session marker"
     return ""
 
@@ -1106,10 +1183,9 @@ def decide_builds(
         enforcer = processes[enforcer_pid]
         protected = frozenset(item.identity for item in (enforcer, *build_hold.audit_ancestors(enforcer, processes)))
     decisions: list[BuildDecision] = []
-    for process in sorted(processes.values(), key=lambda item: (len(build_hold.audit_ancestors(item, processes)), item.identity.pid)):
-        matches = is_build_like(process) if selected is None else process.identity in selected
-        if process.uid != uid or not matches:
-            continue
+    matching = [process for process in processes.values() if process.uid == uid
+                and (is_build_like(process) if selected is None else process.identity in selected)]
+    for process in sorted(matching, key=lambda item: (len(build_hold.audit_ancestors(item, processes)), item.identity.pid)):
         ancestors = build_hold.audit_ancestors(process, processes)
         owner = build_hold.audit_owner(process, ancestors)
         names = {process.executable, Path(process.argv[0]).name if process.argv else process.command}

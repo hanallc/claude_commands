@@ -13,19 +13,24 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
 from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_send
+from scripts.message import send_budget, session_send
 from scripts.agents import remote
-from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production import duty_alert, staff
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
+
+
+NOTICE_SESSION = fixture_runtime_id("main-sync-notice")
+NOTICE_ADDRESS = f"session:{NOTICE_SESSION}"
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -75,6 +80,58 @@ class MainSyncTests(unittest.TestCase):
         _ = git(self.writer, "commit", "-q", "-m", name)
         _ = git(self.writer, "push", "-q", "origin", "HEAD:main")
         return git(self.writer, "rev-parse", "HEAD")
+
+    def update_settings(self, base: object, live: object, new: object, name: str = "settings.json",
+                        *, staged: bool = False) -> None:
+        source = self.writer / name
+        source.parent.mkdir(exist_ok=True)
+        _ = source.write_text(json.dumps(base))
+        _ = git(self.writer, "add", name)
+        _ = self.commit("before")
+        self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+        _ = (self.checkout / name).write_text(json.dumps(live))
+        if staged:
+            _ = git(self.checkout, "add", name)
+        _ = source.write_text(json.dumps(new))
+        _ = git(self.writer, "add", name)
+        tip = self.commit("after")
+        self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 0)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
+
+    def test_sync_logs_the_live_value_once(self) -> None:
+        self.update_settings({"permissions": {"defaultMode": "base"}}, {"permissions": {"defaultMode": "live"}},
+                             {"permissions": {"defaultMode": "new"}})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"permissions": {"defaultMode": "live"}})
+        lines = (main_sync.state_dir() / main_sync.SYNC_LOG).read_text().splitlines()
+        self.assertEqual([json.loads(line)["detail"] for line in lines if "settings: kept" in line],
+                         ["settings: kept the live value of settings.json permissions.defaultMode; the update value differs"])
+
+    def test_sync_appends_a_live_list_entry(self) -> None:
+        self.update_settings({"deny": ["A", "B"]}, {"deny": ["A", "B", "X"]}, {"deny": ["A", "C"]})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"deny": ["A", "C", "X"]})
+
+    def test_sync_removes_a_deleted_list_entry(self) -> None:
+        self.update_settings({"deny": ["A", "B"]}, {"deny": ["A"]}, {"deny": ["A", "B", "C"]})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"deny": ["A", "C"]})
+
+    def test_sync_keeps_a_live_edit_on_an_unrelated_update(self) -> None:
+        self.update_settings({"tui": "a"}, {"tui": "b"}, {"tui": "a"})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"tui": "b"})
+
+    def test_sync_takes_an_update_only_edit(self) -> None:
+        self.update_settings({"tui": "a"}, {"tui": "a"}, {"tui": "b"})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"tui": "b"})
+
+    def test_sync_merges_staged_settings(self) -> None:
+        self.update_settings({"a": 1}, {"a": 2}, {"a": 3, "b": 4}, staged=True)
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"a": 2, "b": 4})
+        self.assertEqual(json.loads(git(self.checkout, "show", ":settings.json")), {"a": 2, "b": 4})
+
+    def test_sync_merges_local_settings_and_compares_whole_hook_groups(self) -> None:
+        name = ".claude/settings.local.json"
+        self.update_settings({"hooks": [{"cmd": "old"}]}, {"hooks": [{"cmd": "live"}]},
+                             {"hooks": [{"cmd": "new"}]}, name)
+        self.assertEqual(json.loads((self.checkout / name).read_text()), {"hooks": [{"cmd": "new"}, {"cmd": "live"}]})
 
     def test_it_fast_forwards_and_leaves_untracked_files(self) -> None:
         self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
@@ -438,6 +495,40 @@ class MainSyncTests(unittest.TestCase):
         self.assertEqual(main_sync.sync(self.checkout).state, "fetch-failed")
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), before)
 
+    def test_a_blocked_run_delivers_the_notice_to_the_staff_session(self) -> None:
+        from scripts.message import failed_lookup, repeat_guard, send, test_send
+        from scripts.message.send_test_support import local_options
+        from scripts.message.repeat_guard_test_support import guard_worker_in_process
+
+        _ = self.commit("b")
+        _ = (self.checkout / "a").write_text("local edit")
+        recipient = fixture_member("showrunner", name="linus", runtime_id=NOTICE_SESSION)
+        address = f"session:{recipient.current_session}"
+        sender = set_up_fixture(self.addCleanup, test_send.SendTests())
+        sender.session(str(recipient.current_session), recipient.name)
+        sender.staff_rows[str(recipient.current_session)] = recipient
+        run_subprocess = cast(Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]],
+                              subprocess.run)
+        results: list[send.Result] = []
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+            if command[:2] != [sys.executable, str(session_send.SEND_SCRIPT)]:
+                return run_subprocess(command, **options)
+            result = send.send(local_options(command[2:]))
+            results.append(result)
+            return subprocess.CompletedProcess(command, send.EXIT[result.outcome], b"", result.detail.encode())
+
+        with (unittest.mock.patch.object(subprocess, "run", run),
+              unittest.mock.patch.object(repeat_guard, "isolated", guard_worker_in_process),
+              unittest.mock.patch.object(failed_lookup, "send_notice") as notify_failure):
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", address]), 1)
+        notify_failure.assert_not_called()
+        self.assertEqual([result.outcome for result in results], ["sent"], results)
+        notice, = sender.relayed
+        self.assertEqual(notice.to, f"uds:{sender.root / (str(recipient.current_session) + '.sock')}")
+        self.assertEqual(notice.sender, "main-sync")
+        self.assertIn(f"{self.checkout} has local changes that block the update (a)", notice.text)
+
     def test_a_good_run_between_blocked_runs_writes_only_the_log(self) -> None:
         sent: list[str] = []
 
@@ -447,33 +538,95 @@ class MainSyncTests(unittest.TestCase):
         with unittest.mock.patch.object(main_sync, "notify", notify):
             _ = self.commit("b")
             _ = (self.checkout / "a").write_text("local edit")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
             self.assertEqual(sent, ["dirty", "dirty"])
             _ = git(self.checkout, "checkout", "-q", "a")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 0)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 0)
             self.assertEqual(list((self.root / "state").iterdir()), [self.root / "state" / main_sync.SYNC_LOG])
             _ = self.commit("c")
             _ = (self.checkout / "b").write_text("edit again")
-            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
         self.assertEqual(sent, ["dirty", "dirty", "dirty"])
         self.assertEqual(list((self.root / "state").iterdir()), [self.root / "state" / main_sync.SYNC_LOG])
         log = (self.root / "state" / main_sync.SYNC_LOG).read_text().splitlines()
         self.assertEqual(len(log), 4)
 
     def test_each_blocked_run_uses_the_host_state_key_and_current_config_window(self) -> None:
-        with (unittest.mock.patch.object(main_sync, "sync", return_value=main_sync.Outcome("dirty", "local edit")),
+        with (unittest.mock.patch.object(sys, "platform", "linux"),
+              unittest.mock.patch.object(main_sync, "sync", return_value=main_sync.Outcome("dirty", "local edit")),
               unittest.mock.patch.object(socket, "gethostname", return_value="fixture-host"),
               unittest.mock.patch.object(subprocess, "run") as send):
             for minutes in (17, 23):
                 _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
-                self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
+                self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", NOTICE_ADDRESS]), 1)
                 send.assert_called_with(
-                    [sys.executable, str(session_send.SEND_SCRIPT), "--to", "natedev", "--from", "main-sync",
+                    [sys.executable, str(session_send.SEND_SCRIPT), "--to", NOTICE_ADDRESS, "--from", "main-sync",
                      "--text", "main sync on fixture-host: local edit. Commands there stay old until this is "
                      + "cleared; the job retries every 15 minutes.", "--key", "main-sync-fixture-host-dirty",
                      "--repeat-minutes", str(minutes)], check=False, capture_output=True)
             self.assertEqual(send.call_count, 2)
+
+    def test_mac_sync_checks_warm_github_sign_in_once_per_refusal(self) -> None:
+        from scripts.agents.test_support import write_machine_config
+
+        write_machine_config(self.root / "config")
+        binaries = self.root / "bin"
+        status = binaries / "github-warm-status"
+        _ = status.write_text('#!/bin/sh\nexit "$WARM_STATUS"\n')
+        gh = binaries / "gh"
+        _ = gh.write_text(
+            '#!/bin/sh\necho "$*" >> "$HOME/requests"\n'
+            + 'case "$GH_RESULT" in\n'
+            + '  accepted) echo "{}" ;;\n'
+            + '  refused) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;\n'
+            + '  network) echo "gh: network unreachable" >&2; exit 1 ;;\n'
+            + 'esac\n')
+        gh.chmod(0o755)
+        sender = self.root / "send.py"
+        _ = sender.write_text(
+            'import sys\nfrom pathlib import Path\n'
+            + 'with (Path.home() / "alerts").open("a") as output:\n'
+            + '    print(sys.argv[sys.argv.index("--text") + 1], file=output)\n'
+            + 'print("SENT: fixture")\n')
+        _ = git(self.writer, "checkout", "-q", "-b", "other")
+        requests = self.root / "requests"
+        alerts = self.root / "alerts"
+        requests.touch()
+        alerts.touch()
+        recipient = duty_alert.Recipient(staff.StaffId("fixture-alerts"))
+        with (unittest.mock.patch.object(session_send, "SEND_SCRIPT", sender),
+              unittest.mock.patch.object(send_budget, "seconds", return_value=10.0),
+              unittest.mock.patch.object(duty_alert, "recipient", return_value=recipient),
+              unittest.mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog")})):
+            if "GH_TOKEN" in os.environ:
+                del os.environ["GH_TOKEN"]
+            for platform, warm, response, blocked, calls, notices in (
+                    ("linux", True, "refused", False, 0, 0),
+                    ("darwin", False, "refused", False, 0, 0),
+                    ("darwin", True, "network", False, 1, 0),
+                    ("darwin", True, "refused", False, 2, 1),
+                    ("darwin", True, "refused", False, 3, 1),
+                    ("darwin", True, "network", True, 4, 1),
+                    ("darwin", True, "refused", True, 5, 1),
+                    ("darwin", True, "accepted", True, 6, 1),
+                    ("darwin", True, "refused", True, 7, 2)):
+                checkout = self.writer if blocked else self.checkout
+                with (self.subTest(platform=platform, warm=warm, response=response, calls=calls),
+                      unittest.mock.patch.object(sys, "platform", platform)):
+                    os.environ.update(WARM_STATUS="0" if warm else "1", GH_RESULT=response)
+                    self.assertEqual(main_sync.main(["--checkout", str(checkout)]), int(blocked))
+                    self.assertEqual(requests.read_text().splitlines(), ["api -X GET rate_limit"] * calls)
+                    self.assertEqual(alerts.read_text().splitlines(), [
+                        "GitHub sign-in on mac is refused (HTTP 401): the stored gh token no longer works."
+                    ] * notices)
+
+    def test_mac_sync_keeps_its_result_when_the_ci_module_is_missing(self) -> None:
+        with (unittest.mock.patch.object(sys, "platform", "darwin"),
+              unittest.mock.patch.dict(sys.modules, {"scripts.buildlog.ci": None})):
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 0)
+            _ = git(self.checkout, "checkout", "-q", "-b", "other")
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 1)
 
     def test_fetch_failure_advice_uses_the_credential_status(self) -> None:
         _ = git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing.git"))

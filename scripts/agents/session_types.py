@@ -166,6 +166,7 @@ class SessionFields(TypedDict):
     cwd: str | UnknownFolder
     # Records from before account-directory capture use the default directory.
     config_dir: NotRequired[str]
+    codex_account: NotRequired[str]
     probe: bool
     status: str
     updated_at: int
@@ -183,6 +184,7 @@ class ShowrunnerSession(SessionFields):
 
 
 class UnitSession(SessionFields):
+    production: NotRequired[str]
     kind: Literal["unit", "test_unit"]
     host: Host
 
@@ -514,6 +516,8 @@ def parse_session(value: object, place: str) -> Session:
         parsed["doc"] = wire_string(
             wire_required(data, "doc", place), f"{place}.doc"
         )
+    elif role == "unit" and "production" in data:
+        parsed["production"] = wire_string(data["production"], f"{place}.production")
     elif role == "worker":
         parsed["owner"] = _parse_owner(
             wire_required(data, "owner", place), f"{place}.owner"

@@ -1,7 +1,7 @@
 """Judge real Git trees with fake Cargo, without changing the caller's index."""
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import LeftOutFiles, TRAP_ROOT, VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import placement
@@ -26,10 +26,14 @@ import unittest
 
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.direct import verify_lint_scope_test_support as lint_support
 from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
+# The programs that these tests start by path or by module name. The fixture also copies the files that they import.
+# A test that uses another helper file fails with its name.
+HELPER_FILES = Path(__file__).with_name("verify_doc_helper_files.txt")
 
 
 class DocPassRecord(TypedDict):
@@ -69,6 +73,19 @@ elif arguments[:1] == ["doc"]:
                                  "sources": {name: Path(name).read_text(encoding="utf-8")
                                              for name in ("alpha/src/lib.rs", "beta/src/lib.rs")},
                                  "notes_present": Path("notes.md").exists()}) + "\n")
+    if "TEST_DOC_SEARCH" in os.environ:
+        import signal
+        doc = Path(os.environ["CARGO_TARGET_DIR"]) / "doc"
+        index = doc / "search.index"
+        if os.environ["TEST_DOC_SEARCH"] == "stop":
+            index.mkdir(parents=True)
+            (index / "broken").write_text("missing column")
+            (doc / "other.html").write_text("other crate")
+            os.kill(os.getpid(), signal.SIGTERM)
+        if (index / "broken").is_file():
+            sys.exit("failed to read column from disk")
+        index.mkdir(exist_ok=True)
+        (index / "entry").write_text("new column")
     if os.environ.get("TEST_EDIT_DURING_DOC"):
         with Path(os.environ["TEST_EDIT_DURING_DOC"]).open("a", encoding="utf-8") as source:
             source.write("// edited during rustdoc\n")
@@ -83,13 +100,31 @@ else:
 '''
 
 
+def install_verify_answers(home: Path, answers: str = "") -> None:
+    """Answer the unpinned query in the private shim. Send explicit pins to the queue."""
+    shim = home / ".claude/scripts/lib/py"
+    first, rest = shim.read_text().split("\n", 1)
+    unpinned = 'if [[ ${1:-} == */build_queue/machine_pin_client.py && -z ${FIXTURE_MACHINE_PIN:-} ]]; then exit 0; fi\n'
+    _ = shim.write_text(first + "\n" + unpinned + answers + rest)
+
+
+def use_private_lint_verify(fixture: lint_support.VerifyLintScopeFixture) -> None:
+    """Use the scripts in this case's home until the fixture cleans the case."""
+    home = Path(fixture.environment["HOME"])
+    install_verify_answers(home)
+    script = home / ".claude/scripts/direct/verify.sh"
+    _ = fixture.enterContext(mock.patch.object(lint_support, "VERIFY", script))
+
+
 class VerifyDocFixture(unittest.TestCase):
+    verify_script: Path = VERIFY
     root: Path = Path()
     repo: Path = Path()
     records: Path = Path()
     events: Path = Path()
     config: Path = Path()
     environment: dict[str, str] = {}
+    left_out: LeftOutFiles = LeftOutFiles(HELPER_FILES, Path())
 
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
@@ -103,6 +138,9 @@ class VerifyDocFixture(unittest.TestCase):
         cls.fixture_root = Path(temporary.name) / "case"
         cls.fixture_seed = Path(temporary.name) / "seed"
         cls.fixture_root.mkdir()
+        traps = tempfile.TemporaryDirectory(prefix="verify-doc-traps-", dir=TRAP_ROOT)
+        cls.addClassCleanup(traps.cleanup)
+        cls.left_out = LeftOutFiles(HELPER_FILES, Path(traps.name))
         builder = cls()
         builder.root = cls.fixture_root
         builder.build_fixture()
@@ -116,6 +154,9 @@ class VerifyDocFixture(unittest.TestCase):
         # Dev-feature tests also instantiate this fixture without setUpClass.
         if "fixture_seed" not in type(self).__dict__ or not self.fixture_seed.exists():
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-test-")))
+            traps = self.enterContext(tempfile.TemporaryDirectory(prefix="verify-doc-traps-", dir=TRAP_ROOT))
+            self.left_out = LeftOutFiles(HELPER_FILES, Path(traps))
+            self.left_out.watch(self)
             self.build_fixture()
             self.start_admission()
             return
@@ -127,6 +168,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.environment = self.fixture_environment.copy()
+        self.left_out.watch(self)
         self.start_admission()
 
     def start_admission(self) -> None:
@@ -139,7 +181,7 @@ class VerifyDocFixture(unittest.TestCase):
         self.repo = self.root / "workspace"
         self.repo.mkdir()
         home = self.root / "home"
-        _ = copy_helpers(home, *VERIFY_HELPERS)
+        _ = copy_helpers(home, *VERIFY_HELPERS, left_out=self.left_out)
         self.records = home / ".local/state/verify/doc_pass"
         self.events = self.root / "cargo-events.jsonl"
         self.config = self.root / "lint.conf"
@@ -229,7 +271,7 @@ class VerifyDocFixture(unittest.TestCase):
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         arguments, pin = machine_pin(arguments)
-        return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
+        return subprocess.run(["bash", str(self.verify_script), "doc", *arguments], cwd=self.repo,
                               env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
@@ -284,3 +326,18 @@ Path(words[words.index("--result") + 1]).write_text("mac=" + result + "\\nsecond
         fixture_cleanup_confirmed = True
     raise SystemExit(int(os.environ.get("TEST_DOC_STATUS", "0")))'''))
         self.environment["VERIFY_MAC_RUNNER"] = str(runner)
+
+
+class PrivateVerifyDocFixture(VerifyDocFixture):
+    """Run Verify from the private home that each case restores from the class seed."""
+
+    @override
+    def build_fixture(self) -> None:
+        super().build_fixture()
+        self.environment["IN_NIX_SHELL"] = "pure"
+        install_verify_answers(self.root / "home")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.verify_script: Path = self.root / "home/.claude/scripts/direct/verify.sh"

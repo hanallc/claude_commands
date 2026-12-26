@@ -465,7 +465,13 @@ class SnapshotCodecTests(unittest.TestCase):
         for revision in (*OLDER_CLIENTS, CI_CLIENT):
             with self.subTest(revision=revision), pinned_snapshot_reader(revision) as (_parse, _schema, pinned):
                 older = cast(Callable[[str], object], getattr(pinned, "parse_reply"))(line)
-                view = cast(object, getattr(cast(object, getattr(older, "reading")), "view"))
+                older_reading = cast(object, getattr(older, "reading"))
+                explanation = cast(object, getattr(older_reading, "explanation"))
+                head = cast(object, getattr(explanation, "head"))
+                self.assertIs(cast(object, getattr(head, "has_priority")), False)
+                ordered = cast(list[tuple[Path, dict[str, object]]], getattr(older_reading, "ordered"))
+                self.assertEqual(type(ordered[0][1]["order"]).__name__, "NormalOrder")
+                view = cast(object, getattr(older_reading, "view"))
                 waiting = cast(tuple[object, ...], getattr(view, "waiting"))
                 reason = cast(object, getattr(waiting[0], "reason"))
                 self.assertEqual(type(reason).__name__, "BehindHead")
@@ -634,6 +640,15 @@ class SnapshotCodecTests(unittest.TestCase):
                              {"state": "waiting", "value": record, "detail": "fixture"})
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({"state": "ready", "value": {"kind": "Other"}}, Reading)
+
+    def test_a_saved_destination_with_a_slot_reads_as_the_destination_without_one(self) -> None:
+        # Older rows and older clients hold slot 0 or 1. The queue compares whole assignments.
+        destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
+        saved = cast(dict[str, object], codec.snapshot_value(destination))
+        self.assertNotIn("slot", saved)
+        for row in (saved, {**saved, "slot": 0}, {**saved, "slot": 1}):
+            with self.subTest(row=row):
+                self.assertEqual(codec.parse_snapshot_value(row, placement.PlacementDestination), destination)
 
     def test_scalar_unions_keep_strict_types_and_finite_numbers(self) -> None:
         schema = list[int | str | float]

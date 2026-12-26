@@ -106,8 +106,7 @@ def switch_color_probe(documents: list[tuple[str, str]]) -> list[list[str]]:
 def cost_limit(value: str, live: str) -> str:
     return setting_controls.slider("limit", "Cost limit for gate jobs",
                                    minimum=Decimal("1.00"), maximum=Decimal("3.00"), step=Decimal("0.05"),
-                                   value=Decimal(value), live=Decimal(live), decimals=2,
-                                   live_note="off" if Decimal(live) == 1 else "")
+                                   value=Decimal(value), live=Decimal(live), decimals=2)
 
 
 def unlock_days(value: str, live: str) -> str:
@@ -122,7 +121,7 @@ def budget() -> str:
 
 def go() -> str:
     return setting_controls.go_button("limit-go", "Set the limit to 1.50 for gate jobs",
-                                      page="aws_machines", key="faster_box_max_cost_ratio")
+                                      page="settings", key="github_unlock_days")
 
 
 GO_PROBE = r"""<script>
@@ -132,7 +131,6 @@ GO_PROBE = r"""<script>
  const realFetch=window.fetch;
  try{
   const root=document.getElementById('limit-go'),limit=document.getElementById('limit');
-  const amount=document.getElementById('budget');
   const slider=pageSettingControls.connectSlider(limit);
   const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
   const cancel=root.querySelector('[data-setting-cancel]'),line=root.querySelector('[data-setting-confirm]');
@@ -147,9 +145,7 @@ GO_PROBE = r"""<script>
    check(options.method==='POST','Confirm sends a POST.');
    return new Promise(resolve=>{finish=resolve;reportPost();});
   };
-  pageSettingControls.connectGo(root,slider,amount,()=>({
-   newValue:slider.format(slider.value),monthlyChange:14.58
-  }));
+  pageSettingControls.connectGo(root,slider,()=>'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+'.');
 
   const luminance=rgb=>{
    const channels=rgb.match(/\d+/g).map(value=>Number(value)/255);
@@ -176,20 +172,21 @@ GO_PROBE = r"""<script>
     'The live mark reaches '+percent+'%.');
   }
   slider.setValue(1.50);
-  slider.setLive(1,'off');
+  slider.setLive(1);
   send.click();
-  check(!line.hidden && summary.textContent==='Change from 1.00 to 1.50. The estimate changes by +$14.58 a month.',
-   'Go shows one confirmation with both values and the monthly change.');
+  check(!line.hidden && summary.textContent==='Change from 1.00 to 1.50.',
+   'Go shows one confirmation with both values.');
   cancel.click();
   check(line.hidden && calls===0 && document.activeElement===send,'Cancel closes the line and returns focus.');
   send.click();
   const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
   let post=nextPost();
   confirm.click();
-  const controls=[send,confirm,cancel,slider.input,amount];
-  check(controls.every(control=>control.disabled),'All controls are disabled during the post.');
+  const controls=[send,confirm,cancel,slider.input];
+  check(line.hidden && controls.every(control=>!control.disabled) && now.textContent==='Now 1.50',
+   'Confirm moves the live mark at the press and keeps the controls on during the post.');
   await post;
-  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws_machines' && posted.get('key')==='faster_box_max_cost_ratio'
+  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='settings' && posted.get('key')==='github_unlock_days'
    && posted.get('value')==='1.5','Confirm sends the current choice once.');
   finish({ok:true,json:async()=>({state:'saved',live_value:'1.50'})});
   await saved;
@@ -197,15 +194,12 @@ GO_PROBE = r"""<script>
   check(now.textContent==='Now 1.50' && limit.style.getPropertyValue('--setting-live')==='25%',
    'Success moves the live mark to the saved value.');
 
-  let changes=0;
-  amount.addEventListener('change',()=>{changes++;slider.setValue(amount.valueAsNumber/10);});
-  amount.value='20.00';
-  amount.dispatchEvent(new Event('change',{bubbles:true}));
-  check(changes===1 && slider.value===2,'The amount change can set the slider.');
+  slider.setValue(2);
   send.click();
   post=nextPost();
   confirm.click();
   await post;
+  check(now.textContent==='Now 2.00','The live mark shows the choice during the post.');
   finish({ok:false,json:async()=>({reason:'The setting is held.',live_value:'1.50'})});
   await new Promise(resolve=>requestAnimationFrame(resolve));
   check(root.querySelector('[data-setting-error]').textContent==='The setting is held.',
@@ -224,7 +218,7 @@ GO_PROBE = r"""<script>
    && limit.style.getPropertyValue('--setting-live')==='50%','The live mark follows the server after a publish failure.');
   slider.setValue(2.25);
   send.click();
-  check(summary.textContent.startsWith('Change from 2.00 to 2.25.'),'The next confirmation uses the current live value.');
+  check(summary.textContent==='Change from 2.00 to 2.25.','The next confirmation uses the current live value.');
   const unlock=document.getElementById('unlock'),days=pageSettingControls.connectSlider(unlock);
   days.setValue(45);
   days.setLive(60);
@@ -247,20 +241,25 @@ DAYS_PROBE = r"""<script>
   const slider=pageSettingControls.connectSlider(days);
   const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
   const summary=root.querySelector('[data-setting-summary]');
-  let posted;
+  let posted,reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
   window.fetch=(path,options)=>{
+   if(String(path).startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;reading();});
    if(!options?.method) return Promise.resolve({ok:true,json:async()=>({token:'fixture-token'})});
    posted=new URLSearchParams(options.body);
-   return Promise.resolve({ok:true,json:async()=>({state:'saved',live_value:posted.get('value')})});
+   check(!new Headers(options.headers).has('X-Undo-Hold'),'The setting requests no Undo.');
+   return Promise.resolve(Response.json({hold:'a'.repeat(24),seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   };
-  pageSettingControls.connectGo(root,slider,null,()=>({
-   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
-  }));
+  pageSettingControls.connectGo(root,slider,()=>'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.');
   slider.setValue(30);
   send.click();
-  check(summary.textContent==='Change from 7 to 30 days.','Go without an Amount box shows the given summary.');
+  check(summary.textContent==='Change from 7 to 30 days.','Go shows the given summary.');
   const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
   confirm.click();
+  await pending;
+  check(Number(slider.value)===30 && slider.live===30,'The setting waits with the chosen value.');
+  check(!/Undo|Not saved/.test(document.body.innerText),'The setting shows no Undo or error.');
+  finish(Response.json({state:'saved',live_value:posted.get('value')},{headers:{'X-Send-Hold-Outcome':'result'}}));
   await saved;
   check(posted.get('value')==='30' && slider.live===30,'Confirm saves the days and moves the live mark.');
   check(!send.disabled && !slider.input.disabled,'Success restores the controls.');
@@ -273,17 +272,18 @@ DAYS_PROBE = r"""<script>
 class SettingControlsTests(unittest.TestCase):
     def test_all_console_pages_use_the_shared_switch(self) -> None:
         from scripts.accounts import accounts
-        from scripts.aws_target import aws_page, machines_page as aws_machines_page
+        from scripts.aws_target import aws_page
         from scripts.aws_target.ledger_test_support import CostFixture
         from scripts.build_queue import memory_feed, memory_files
         from scripts.disks import disks_page
         from scripts.disks.test_disks_page import SETTINGS as DISK_SETTINGS
         from scripts.lib import conf
         from scripts.lint.memory_test_support import write_config_fixture
-        from scripts.review_links import accounts_page, alerts_page, console, list_page
+        from scripts.review_links import accounts_page, alerts_page, console, list_page, machines_page
         from scripts.review_links import placement_disk, review_link, serve, settings_page
         from scripts.review_links.test_accounts_page import AccountsPageTests, sort_reading
         from scripts.review_links.test_alerts_page import AlertsPageTests
+        from scripts.review_links.test_machines_page import MachinesPageTests
         from scripts.review_links.test_serve import ReviewLinksServerTests
         from scripts.whoami import github_unlock
 
@@ -312,7 +312,7 @@ class SettingControlsTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("memory_feed"), f"output_folder={builds_folder}\n")
         _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
         _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
-        _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
+        _ = write_config_fixture(conf.path("workflow"))
 
         def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:
             with patch.object(setting_controls, "switch", wraps=setting_controls.switch) as shared:
@@ -341,6 +341,12 @@ class SettingControlsTests(unittest.TestCase):
                 case.setUp()
                 return aws_page.publish(case.state, 1_000_000, aws_folder, settings_path=case.settings).read_bytes()
 
+        def render_machines() -> bytes:
+            case = MachinesPageTests()
+            with ExitStack() as stack:
+                _ = stack.callback(case.doCleanups)
+                return machines_page.render(case.fixture())
+
         def console_document(path: str) -> bytes:
             response = fixture.request(path)
             self.assertEqual(response.status, 200, response.body[:500])
@@ -350,7 +356,7 @@ class SettingControlsTests(unittest.TestCase):
         fixture_markers = {
             "placement_disk": b"<h1>Placement disk</h1>",
             "jack_panel": b"<h1>Jack panel</h1>",
-            "aws_machines": b'<script type="application/json" id="machines-model">',
+            "machines": b'<h1 class="page-title">Machines</h1>',
         }
         documents: list[tuple[str, str]] = []
         with (patch.object(review_link, "review_root", return_value=root),
@@ -366,13 +372,24 @@ class SettingControlsTests(unittest.TestCase):
                 accounts_page.PAGE_PATH: render_accounts,
                 alerts_page.PAGE_PATH: render_alerts,
                 list_page.PAGE_PATH: lambda: list_page.render(root, include_counts=False),
+                machines_page.PAGE_PATH: render_machines,
             }
             published = {"aws": aws_switches, "builds": build_switches, "disks": disk_switches}
-            routes = {path: identity for path, identity in serve.CONSOLE_DOCUMENTS.items() if identity != "machines"}
+            routes = dict(serve.CONSOLE_DOCUMENTS)
             routes["/console/"] = "console"
-            for page in fixture.server.console_pages():
-                if page.identity == "machines":
-                    continue
+            pages = fixture.server.console_pages()
+            settings = conf.read("console")
+            self.assertIn(
+                (console.ConsolePage("machines", "Machines", "server", "Machines", console.AvailablePage("/machines")),
+                 "51505394-82db-43d3-a528-136f4ee38d7a"),
+                [(page, settings.value(f"page.{page.identity}.owner", str, default="")) for page in pages],
+            )
+            identities = [key.split(".")[1] for key in settings.values()
+                          if key.startswith("page.") and key.endswith(".label")]
+            self.assertEqual(identities[identities.index("builds") + 1], "machines")
+            labels = [page.label for page in pages]
+            self.assertEqual(labels, sorted(labels, key=str.casefold))
+            for page in pages:
                 with self.subTest(page=page.identity):
                     self.assertIsInstance(page.destination, console.AvailablePage)
                     routes[cast(console.AvailablePage, page.destination).path] = page.identity
@@ -404,7 +421,7 @@ class SettingControlsTests(unittest.TestCase):
                 self.assertIn(f'--setting-fill:{fill};--setting-live:{mark}', markup)
                 self.assertIn(f'min="1.00" max="3.00" step="0.05" value="{choice}"', markup)
                 self.assertIn(f'data-slider-value>{choice}</output>', markup)
-                self.assertIn(f'Now {live}' + (', off' if live == "1.00" else '') + '</span>', markup)
+                self.assertIn(f'Now {live}</span>', markup)
 
     def test_slider_shows_its_unit_after_each_value(self) -> None:
         markup = unlock_days("30", "7")
@@ -420,27 +437,28 @@ class SettingControlsTests(unittest.TestCase):
         self.assertIn('<span>$</span>', budget())
         self.assertIn('min="0" step="0.01" value="31.36"', budget())
         self.assertIn('more a month to go faster.', budget())
-        self.assertIn('data-page="aws_machines" data-key="faster_box_max_cost_ratio"', go())
+        self.assertIn('data-page="settings" data-key="github_unlock_days"', go())
         self.assertIn('Set the limit to 1.50 for gate jobs</button>', go())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
     def test_go_confirms_cancels_saves_and_reports_a_refusal(self) -> None:
         markup = page_frame.template(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
-            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + budget() + go()
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + go()
             + unlock_days("30", "30") + GO_PROBE + '</body></html>',
-            "AWS Machines", "aws_machines")
+            "AWS", "aws")
         self.assertEqual(markup.count(setting_controls.SCRIPT), 1)
         self.assertEqual(markup.count(setting_controls.STYLE), 1)
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
-    def test_go_without_an_amount_box_uses_the_given_summary(self) -> None:
+    def test_go_shows_the_given_summary_and_waits_for_the_held_save(self) -> None:
         days = setting_controls.slider("days", "Days", minimum=Decimal(1), maximum=Decimal(90), step=Decimal(1),
                                        value=Decimal(7), live=Decimal(7), decimals=0)
         go_days = setting_controls.go_button("days-go", "Go", page="settings", key="github_unlock_days")
         markup = page_frame.template(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
-            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days + DAYS_PROBE + '</body></html>',
-            "AWS Machines", "aws_machines")
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days
+            + '<script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + DAYS_PROBE + '</body></html>',
+            "AWS", "aws")
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

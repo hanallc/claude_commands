@@ -25,7 +25,9 @@ from typing import Literal, NamedTuple, TextIO, cast
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, git_files
-from scripts.lib.showrunner_state import state_root as state_root
+from scripts.lib.file_stamps import FileStamp as FileStamp, MISSING_STAMP as MISSING_STAMP
+from scripts.lib.file_stamps import file_stamp as file_stamp, read_stamp, stat_stamp as stat_stamp
+from scripts.lib.showrunner_state import record_scope, state_root as state_root
 from scripts.agents.remote import local_machine
 from scripts.production import issues, staff
 from scripts.production.development_roles import base_kind
@@ -35,7 +37,7 @@ from scripts.production.production_doc import (
     production_backup_checkout, production_field,
 )
 
-from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY
+from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 
 
 class SubmissionError(ValueError):
@@ -52,17 +54,26 @@ class ListWriteLockBusy(BlockingIOError):
     """The List write lock could not be acquired."""
 
 
+class QuestionOwnerLockBusy(BlockingIOError):
+    """A List writer cannot wait for the question owner."""
+
+
 class RecordText(NamedTuple):
     fields: dict[str, str]
     body: str
 
 
-class _ListDestinationLocks(local):
+class _ListLocks(local):
     def __init__(self) -> None:
         self.held: set[Path] = set()
 
 
-_list_destination_locks = _ListDestinationLocks()
+_list_locks = _ListLocks()
+
+
+def holds_list_lock() -> bool:
+    """A thread with a destination or List lock must never wait for a question owner."""
+    return bool(_list_locks.held)
 
 
 @contextmanager
@@ -70,7 +81,7 @@ def list_destination_lock() -> Generator[None]:
     """Hold the List lock across destination discovery and publication."""
     root = state_root()
     lock = root / ".list-allocation.lock"
-    held = _list_destination_locks.held
+    held = _list_locks.held
     if lock in held:
         yield
         return
@@ -108,11 +119,15 @@ class RecordKind(StrEnum):
 
 
 def configured_list_producer(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staff.StaffRow | None:
-    """Read the producer that owns the List."""
-    configured = settings.origin("page.list.owner", str)
-    if isinstance(configured, conf.UnavailableValue):
+    """Read the producer row that page.list.owner names, active or not; give None when no producer row has the ID.
+
+    list_keeper_row raises with the cause.
+    """
+    try:
+        keeper = staff.list_keeper_id(settings)
+    except staff.ListKeeperUnset:
         return None
-    row = members.by_id(staff.StaffId(configured.value))
+    row = members.by_id(keeper)
     return row if row is not None and row.kind in ("producer", "test_producer") else None
 
 
@@ -126,10 +141,50 @@ def list_keeper(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staf
     return row
 
 
+def list_keeper_row(settings: conf.ConfigRead, members: staff.StaffSnapshot,
+                    error_type: type[ValueError] = ValueError) -> staff.StaffRow:
+    """Give the row of list_keeper; raise error_type with the key, the staff ID, the cause and a check command."""
+    row = list_keeper(settings, members)
+    if row is None:
+        raise error_type(_list_keeper_unavailable(settings, members))
+    return row
+
+
+def _list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> str:
+    """Say why list_keeper gives no row: name the key, the staff ID and the cause."""
+    try:
+        keeper = staff.list_keeper_id(settings)
+    except staff.ListKeeperUnset as error:
+        return f"The List producer is unavailable: {error}"
+    row = members.by_id(keeper)
+    if row is None or row.id not in members.rows_by_id:
+        cause = "no staff row has this ID"
+    elif row.kind not in ("producer", "test_producer"):
+        cause = f"the row is a {row.kind}, not a producer"
+    elif row.id in members.pending_retire:
+        cause = "the row waits for retirement"
+    elif isinstance(row.exited, staff.Exited):
+        cause = "the row has an exit record"
+    elif isinstance(row.doc, staff.WrappedDoc):
+        cause = "the row has a wrapped document"
+    elif isinstance(row.worktree, staff.RemovedWorktree):
+        cause = "the row has a removed worktree"
+    else:
+        cause = "the row is active"
+    return (f"The List producer is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}. "
+            + f"Check the row with: {staff.row_check(keeper)}")
+
+
 def record_owner(kind: RecordKind, issue: Issue, legacy_owner: str) -> staff.StaffId:
     """Use the recorded owner when the record has one."""
     field = "owner" if kind is RecordKind.INVESTIGATION else "production_id"
     return staff.StaffId(issue.value(field) or legacy_owner)
+
+
+def in_record_scope(path: Path) -> bool:
+    """Resolve links before accepting a store from a document, registry or vault."""
+    scope = record_scope()
+    return scope is None or path.resolve().is_relative_to(scope)
 
 
 def _folder_registry(owner: str, kind: str) -> Path:
@@ -151,7 +206,8 @@ def _registered_folders(path: Path, *, review_scan: bool = False) -> tuple[Path,
 
 def review_folders(owner: staff.StaffId, kind: str) -> tuple[Path, ...]:
     """Read this owner's recorded native folders."""
-    return _registered_folders(_folder_registry(owner, kind))
+    registry = view_store_path(_folder_registry(owner, kind))
+    return tuple(view_store_path(path) for path in _registered_folders(registry) if in_record_scope(path))
 
 
 PROPOSALS_FIELD = "Proposals"
@@ -168,37 +224,46 @@ def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
         raise OSError(f"{doc}: {error}") from error
     folder = Path(field).expanduser()
     if folder.is_absolute():
-        return folder
+        return folder if in_record_scope(folder) else None
     try:
         root = git_files.locate(doc.parent).toplevel
     except git_files.NotACheckout:
         root = doc.parent.parent.parent
     except git_files.GitFilesError as error:
         raise OSError(f"{doc}: cannot find the repository: {error}") from error
-    return root / folder
+    return root / folder if in_record_scope(root / folder) else None
 
 
-FileStamp = tuple[int, int, int, int, int, int]
-MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
+def newest_revision[T](build: Callable[[Path, FileStamp], T]) -> Callable[[Path, FileStamp], T]:
+    """Keep one result for each path: the result for its last revision read.
+
+    A result keyed by every revision kept each old revision of a changed file, so the console grew (List 2921).
+    """
+    kept: dict[Path, tuple[FileStamp, T]] = {}
+    lock = Lock()
+
+    def read(path: Path, revision: FileStamp) -> T:
+        with lock:
+            saved = kept.get(path)
+        if saved is not None and saved[0] == revision:
+            return saved[1]
+        result = build(path, revision)
+        with lock:
+            kept[path] = revision, result
+        return result
+    return read
 
 
 class ReviewSourceRevisionChanged(OSError):
     """A prepared source changed before Review could publish it."""
 
 
-def file_stamp(path: Path) -> FileStamp:
-    """Stamp a file without its access time."""
+def read_again_after_change[T](read: Callable[[], T]) -> T:
+    """Read one more time when a source changes during the read."""
     try:
-        status = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return MISSING_STAMP
-    return stat_stamp(status)
-
-
-def stat_stamp(status: os.stat_result) -> FileStamp:
-    """Give the same revision for a path and its open file."""
-    return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
-            status.st_mtime_ns, status.st_ctime_ns)
+        return read()
+    except ReviewSourceRevisionChanged:
+        return read()
 
 
 class ReviewSourceIndex(StrEnum):
@@ -305,15 +370,66 @@ class HistoryScope(StrEnum):
     CHECKOUT = "HEAD"
 
 
+type _HistoryRefs = HistoryScope | tuple[str, ...]
+
+
+def _production_refs(doc: Path, sources: list[Path] | None) -> _HistoryRefs:
+    """Read the published and merge branches for live plans in the Claude repository."""
+    root = Path.home() / ".claude"
+    if doc.parent != root / "docs/plans" or not doc.name.endswith(LIVE_DOCUMENT_SUFFIX):
+        return HistoryScope.ALL
+    try:
+        if sources is not None:
+            sources.append(doc)
+        merge = Path(production_field(doc.read_text(encoding="utf-8").splitlines(), MERGE_CHECKOUT_FIELD))
+        if not merge.is_absolute():
+            return HistoryScope.ALL
+        if sources is not None:
+            sources.append(merge / ".git")
+        checkout = git_files.at(merge)
+        if checkout.common_dir != git_files.at(root).common_dir:
+            return HistoryScope.ALL
+        if sources is not None:
+            sources.append(checkout.git_dir / "HEAD")
+        head = git_files.head(checkout)
+        if isinstance(head, git_files.OnBranch):
+            return ("refs/heads/main", f"refs/heads/{head.name}")
+    except (Refusal, OSError, ValueError):
+        pass
+    return HistoryScope.ALL
+
+
 @dataclass(frozen=True)
 class _FolderHistory:
     query: Path
     environment: tuple[tuple[str, str], ...]
     stamps: dict[Path, FileStamp]
     folders: tuple[Path, ...]
+    tips: frozenset[str] | None
+    # Read from disk, thus without the stamps of the refs. Only still_true can accept it.
+    from_disk: bool = False
+
+    def current(self, sources: list[Path] | None) -> bool:
+        """Tell if no source changed. Add the sources, so the caller can see a later change."""
+        if self.from_disk or not _stamps_match(self.stamps):
+            return False
+        if sources is None:
+            return True
+        sources.extend(self.stamps)
+        return _stamps_match(self.stamps)
+
+    def still_true(self, stamps: dict[Path, FileStamp], tips: frozenset[str] | None,
+                   repository: Path, relative: str) -> bool:
+        """Tell if only refs moved and no added or dropped commit changes the document."""
+        if tips is None or self.tips is None:
+            return False
+        if not all(_is_ref_input(path) or self.stamps.get(path) == stamps.get(path)
+                   for path in self.stamps.keys() | stamps.keys()):
+            return False
+        return _same_document_commits(repository, relative, self.tips, tips)
 
 
-_history_cache: OrderedDict[tuple[Path, HistoryScope], _FolderHistory] = OrderedDict()
+_history_cache: OrderedDict[tuple[Path, _HistoryRefs], _FolderHistory] = OrderedDict()
 _history_lock = Lock()
 _INCLUDE_SECTION = re.compile(r"^\[\s*include(?:if)?(?=[.\s\]])", re.IGNORECASE)
 _INCLUDE_PATH = re.compile(r"^path\s*=\s*(.*)$", re.IGNORECASE)
@@ -344,8 +460,7 @@ def _config_includes(path: Path) -> Iterator[Path]:
             yield path.parent / Path(location).expanduser()
 
 
-def _checkout_ref_inputs(git_dir: Path, common: Path, track: Callable[[Path], FileStamp]) -> None:
-    path = git_dir / "HEAD"
+def _ref_inputs(path: Path, git_dir: Path, common: Path, track: Callable[[Path], FileStamp]) -> None:
     reftable = common / "reftable" / "tables.list"
     if track(reftable) != MISSING_STAMP:
         _ = track(path)
@@ -371,8 +486,23 @@ def _checkout_ref_inputs(git_dir: Path, common: Path, track: Callable[[Path], Fi
     raise ValueError("The Git symbolic ref has a cycle.")
 
 
+def _track_tree(path: Path, track: Callable[[Path], FileStamp]) -> None:
+    if not stat.S_ISDIR(track(path)[0]):
+        return
+    if path.is_symlink():
+        raise ValueError("Git must read the linked ref directory.")
+    for child in path.iterdir():
+        if not child.name.endswith(".lock"):
+            _track_tree(child, track)
+
+
+def _git_program() -> str:
+    """Return the real path of the Git program that PATH selects, or no text."""
+    return os.path.realpath(program) if (program := shutil.which("git")) else ""
+
+
 def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
-                    history_scope: HistoryScope) -> dict[Path, FileStamp]:
+                    history_scope: _HistoryRefs) -> dict[Path, FileStamp]:
     stamps: dict[Path, FileStamp] = {}
 
     def track(path: Path) -> FileStamp:
@@ -381,15 +511,6 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
                 sources.append(path)
             stamps[path] = file_stamp(path)
         return stamps[path]
-
-    def track_tree(path: Path) -> None:
-        if not stat.S_ISDIR(track(path)[0]):
-            return
-        if path.is_symlink():
-            raise ValueError("Git must read the linked ref directory.")
-        for child in path.iterdir():
-            if not child.name.endswith(".lock"):
-                track_tree(child)
 
     def track_link(path: Path) -> None:
         _ = track(path)
@@ -416,7 +537,11 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
         _ = track(common / name)
 
     if history_scope is HistoryScope.CHECKOUT:
-        _checkout_ref_inputs(git_dir, common, track)
+        _ref_inputs(git_dir / "HEAD", git_dir, common, track)
+    elif isinstance(history_scope, tuple):
+        for ref in history_scope:
+            _ref_inputs(common / ref, git_dir, common, track)
+        _track_tree(common / "refs/replace", track)
     else:
         _ = track(common / "packed-refs")
         worktrees = common / "worktrees"
@@ -427,7 +552,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
             for name in ("HEAD", "gitdir"):
                 _ = track(directory / name)
             for name in ("refs", "reftable"):
-                track_tree(directory / name)
+                _track_tree(directory / name, track)
 
     global_config = os.environ.get("GIT_CONFIG_GLOBAL")
     system_config = os.environ.get("GIT_CONFIG_SYSTEM")
@@ -439,8 +564,8 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
         configs.append(doc.parent / system_config)
     else:
         configs.append(Path("/etc/gitconfig"))
-        if executable := shutil.which("git"):
-            configs.append(Path(executable).resolve().parent.parent / "etc/gitconfig")
+        if program := _git_program():
+            configs.append(Path(program).parent.parent / "etc/gitconfig")
     seen: set[Path] = set()
     while configs:
         config = Path(os.path.abspath(configs.pop()))
@@ -459,7 +584,7 @@ def _stamps_match(stamps: Mapping[Path, FileStamp]) -> bool:
         return False
 
 
-def _read_folder_history(doc: Path, *, review_scan: bool, history_scope: HistoryScope) -> tuple[Path, ...] | None:
+def _read_folder_history(doc: Path, *, review_scan: bool, history_scope: _HistoryRefs) -> tuple[Path, ...] | None:
     return _read_folder_log(doc.parent, doc.name, doc, review_scan=review_scan, history_scope=history_scope)
 
 
@@ -474,18 +599,27 @@ class GitHistoryUnreadable(OSError):
 _BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
 
 
+def _git_timeout() -> int:
+    """Read the time limit for one Git history command. A fixture without the key uses the repository value."""
+    return conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
+
+
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
-                     history_scope: HistoryScope) -> tuple[Path, ...] | None:
+                     history_scope: _HistoryRefs) -> tuple[Path, ...] | None:
     git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
     excluded: list[str] = []
     with review_scan_input(repository, enabled=review_scan):
         while True:
-            revision = (["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT
-                        else [*(f"--exclude={ref}" for ref in excluded), "--all"])
+            if isinstance(history_scope, tuple):
+                revision = list(history_scope)
+            elif history_scope is HistoryScope.CHECKOUT:
+                revision = ["--ignore-missing", "HEAD"]
+            else:
+                revision = [*(f"--exclude={ref}" for ref in excluded), "--all"]
             try:
                 result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
                                          *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
-                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
+                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=_git_timeout())
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise GitHistoryUnreadable(doc, repository, str(error)) from error
             if result.returncode == 0:
@@ -494,7 +628,7 @@ def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan:
                 return None
             # A ref to a missing object, as in a Git cleanup, has no history to read, so the read skips it.
             bad = _BAD_REF.search(result.stderr)
-            if history_scope is HistoryScope.CHECKOUT or bad is None or bad[1] in excluded:
+            if history_scope is not HistoryScope.ALL or bad is None or bad[1] in excluded:
                 raise GitHistoryUnreadable(doc, repository, result.stderr.strip())
             excluded.append(bad[1])
     prefix = f"- **{PROPOSALS_FIELD}:**"
@@ -507,39 +641,58 @@ def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan:
     return tuple(folders)
 
 
-def _ref_tips(repository: Path) -> frozenset[str] | None:
-    """The commits that `git log --all` starts from, or None when Git cannot list them."""
-    result = subprocess.run(["git", "-C", str(repository), "rev-list", "--no-walk", "--all"],
-                            capture_output=True, text=True, timeout=5)
+def _ref_tips(repository: Path, history_scope: _HistoryRefs) -> frozenset[str] | None:
+    """Return the starting commits for the same refs as the log."""
+    refs = history_scope if isinstance(history_scope, tuple) else (history_scope.value,)
+    result = subprocess.run(["git", "-C", str(repository), "rev-list", "--no-walk", *refs],
+                            capture_output=True, text=True, timeout=_git_timeout())
     return frozenset(result.stdout.split()) if result.returncode == 0 else None
 
 
 def _touching_commits(repository: Path, relative: str, include: Iterable[str], exclude: Iterable[str]) -> bool:
-    """Tell if a commit reachable from `include` and not from `exclude` changes the document."""
+    """Tell if a commit reachable from `include` and not from `exclude` changes the document.
+
+    A merge commit does not count, because the log shows no diff for it.
+    """
     revisions = "".join(f"{tip}\n" for tip in include) + "".join(f"^{tip}\n" for tip in exclude)
     result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs", "rev-list", "--max-count=1",
-                             "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=5)
+                             "--full-history", "--no-merges", "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=_git_timeout())
     if result.returncode != 0:
         raise OSError(f"Cannot compare Git refs: {result.stderr.strip()}")
     return bool(result.stdout.strip())
 
 
+def _same_document_commits(repository: Path, relative: str, before: frozenset[str], after: frozenset[str]) -> bool:
+    """Tell if both sets of ref tips reach the same changes to the document. An unclear result is False."""
+    try:
+        return before == after or not (_touching_commits(repository, relative, after, before)
+                                       or _touching_commits(repository, relative, before, after))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _is_ref_input(path: Path) -> bool:
+    """Tell if a change of this path shows in the ref tips. A replacement changes commits and not the tips."""
+    if "/refs/replace/" in f"{path}/":
+        return False
+    if path.name == "gitdir" and path.parent.parent.name == "worktrees":
+        return True
     return path.name in ("HEAD", "packed-refs", "worktrees") or not {"refs", "reftable"}.isdisjoint(path.parts)
 
 
-def _history_tips(sources: list[Path] | None, repository: Path, history_scope: HistoryScope) -> frozenset[str] | None:
-    if not isinstance(sources, DerivedSources) or history_scope is not HistoryScope.ALL:
+def _history_tips(sources: list[Path] | None, repository: Path, history_scope: _HistoryRefs,
+                  *, cache: bool = False) -> frozenset[str] | None:
+    if history_scope is HistoryScope.CHECKOUT or not (cache or isinstance(sources, DerivedSources)):
         return None
     try:
-        return _ref_tips(repository)
+        return _ref_tips(repository, history_scope)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
 def _derive_history(sources: list[Path] | None, paths: Iterable[Path], folders: tuple[Path, ...] | None,
                     tips: frozenset[str] | None, repository: Path, relative: str,
-                    read: Callable[[], tuple[Path, ...] | None]) -> None:
+                    read: Callable[[], tuple[Path, ...] | None], history_scope: _HistoryRefs) -> None:
     """Keep a check that a moved Git input left the folder history the same."""
     if not isinstance(sources, DerivedSources):
         return
@@ -547,54 +700,144 @@ def _derive_history(sources: list[Path] | None, paths: Iterable[Path], folders: 
     def same(moved: frozenset[Path]) -> bool:
         # A ref move adds or drops commits; commits that do not change the document leave its log the same.
         if tips is not None and all(_is_ref_input(path) for path in moved):
-            now = _ref_tips(repository)
-            if now is not None and not (_touching_commits(repository, relative, now, tips)
-                                        or _touching_commits(repository, relative, tips, now)):
+            now = _ref_tips(repository, history_scope)
+            if now is not None and _same_document_commits(repository, relative, tips, now):
                 return True
         return read() == folders
 
     sources.derive(paths, same)
 
 
-def _history_again(doc: Path, review_scan: bool, history_scope: HistoryScope) -> tuple[Path, ...]:
+def _history_again(doc: Path, review_scan: bool, history_scope: _HistoryRefs) -> tuple[Path, ...]:
     return tuple(historical_issue_folders(doc, review_scan=review_scan, history_scope=history_scope))
 
 
+def _history_limit() -> int | None:
+    try:
+        return conf.read("production").whole("record_store.history_cache_entries")
+    except conf.Unusable:
+        return None
+
+
+# A log does not read these variables. They can differ between sessions.
+_GIT_TOOL_VARIABLES = ("GIT_EDITOR", "GIT_PAGER", "GIT_SEQUENCE_EDITOR")
+
+
+def _git_environment() -> tuple[tuple[str, str], ...]:
+    """Return the Git program and the variables that can change the result of a Git history command.
+
+    PATH counts only through the program that it selects, so sessions with another PATH share a history.
+    """
+    variables = sorted((key, value) for key, value in os.environ.items()
+                       if (key.startswith("GIT_") or key in ("HOME", "XDG_CONFIG_HOME")) and key not in _GIT_TOOL_VARIABLES)
+    return ("git", _git_program()), *variables
+
+
+# Change this version when the form of the file changes, or when the same log gives other folders.
+_SAVED_HISTORY_VERSION = 1
+_COMMIT_ID = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _history_file(key: tuple[Path, _HistoryRefs], query: Path, environment: tuple[tuple[str, str], ...]) -> Path:
+    """Name the file of one question. The name holds only a digest, because the environment can hold a secret."""
+    question = sha256(repr((key, query, environment)).encode()).hexdigest()
+    return state_root() / "counts" / "folder-history" / f"{question}.json"
+
+
+def _saved_texts(value: object) -> list[str]:
+    """Read a list of text from decoded JSON. A value of a different form raises ValueError."""
+    if not isinstance(value, list) or not all(isinstance(entry, str) for entry in cast(list[object], value)):
+        raise ValueError("The saved history needs a list of text.")
+    return cast(list[str], value)
+
+
+def _load_history(key: tuple[Path, _HistoryRefs], query: Path,
+                  environment: tuple[tuple[str, str], ...]) -> _FolderHistory | None:
+    """Read the history that an earlier process saved. A missing, damaged or old file gives None."""
+    try:
+        saved = cast(dict[str, object], json.loads(_history_file(key, query, environment).read_text(encoding="utf-8")))
+        stamps = {Path(path): read_stamp(stamp) for path, stamp in cast(dict[str, object], saved["stamps"]).items()}
+        folders = tuple(map(Path, _saved_texts(saved["folders"])))
+        tips = frozenset(_saved_texts(saved["tips"]))
+        if (saved["version"] != _SAVED_HISTORY_VERSION or not all(folder.is_absolute() for folder in folders)
+                or not tips or not all(map(_COMMIT_ID.fullmatch, tips))):
+            return None
+        return _FolderHistory(query, environment, stamps, folders, tips, from_disk=True)
+    except (OSError, AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        return None
+
+
+def _save_history(key: tuple[Path, _HistoryRefs], history: _FolderHistory, tips: frozenset[str], limit: int) -> None:
+    """Save a history for the next process. Remove the oldest files above the limit."""
+    path = _history_file(key, history.query, history.environment)
+    saved = {"version": _SAVED_HISTORY_VERSION,
+             "stamps": {str(source): stamp for source, stamp in history.stamps.items() if not _is_ref_input(source)},
+             "folders": list(map(str, history.folders)), "tips": sorted(tips)}
+    try:
+        write_text_atomic(path, json.dumps(saved) + "\n", new_file_mode=0o600)
+        files = sorted(path.parent.glob("*.json"), key=lambda file: file.stat().st_mtime_ns, reverse=True)
+        for old in files[limit:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        return  # The next process asks Git.
+
+
+def _kept_history(key: tuple[Path, _HistoryRefs], query: Path, environment: tuple[tuple[str, str], ...],
+                  limit: int | None) -> _FolderHistory | None:
+    """Return the history of the same question from memory or disk. The caller checks that its sources did not change."""
+    if limit is None:
+        return None
+    with _history_lock:
+        kept = _history_cache.get(key)
+        if kept is not None:
+            _history_cache.move_to_end(key)
+        while len(_history_cache) > limit:
+            _ = _history_cache.popitem(last=False)
+    if kept is not None and kept.query == query and kept.environment == environment:
+        return kept
+    return _load_history(key, query, environment) if limit else None
+
+
+def _keep_history(key: tuple[Path, _HistoryRefs], history: _FolderHistory, limit: int | None,
+                  *, log_read: bool) -> None:
+    """Keep a history whose sources stayed the same during the read. Remove the oldest one above the limit.
+
+    Save it only after a log read: the check of later commits also works with old ref tips.
+    """
+    if limit is None or not _stamps_match(history.stamps):
+        return
+    with _history_lock:
+        _history_cache[key] = history
+        _history_cache.move_to_end(key)
+        if len(_history_cache) > limit:
+            _ = _history_cache.popitem(last=False)
+    if limit and log_read and history.tips:
+        _save_history(key, history, history.tips, limit)
+
+
 def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
-                             review_scan: bool = False, history_scope: HistoryScope = HistoryScope.ALL) -> Iterator[Path]:
+                             review_scan: bool = False, history_scope: _HistoryRefs = HistoryScope.ALL) -> Iterator[Path]:
     """Reuse successful Git history until a repository input changes."""
+    if history_scope is HistoryScope.ALL and not os.environ.get("GIT_DIR"):
+        history_scope = _production_refs(doc, sources)
     doc = legacy_document_path(doc)
     if os.environ.get("GIT_DIR"):
         if sources is not None:
             raise OSError(f"Cannot track a Git directory override for {doc}.")
         yield from _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope) or ()
         return
-    try:
-        history_limit = conf.read("production").whole("record_store.history_cache_entries")
-    except conf.Unusable:
-        history_limit = None
+    history_limit = _history_limit()
     with review_scan_input(doc, enabled=review_scan):
         resolved = doc.parent.resolve() / doc.name
     query = doc.absolute()
     key = (resolved, history_scope)
-    environment = tuple(sorted((key, value) for key, value in os.environ.items()
-                               if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
-    if history_limit is not None:
-        with _history_lock:
-            cached = _history_cache.get(key)
-            if cached is not None:
-                _history_cache.move_to_end(key)
-            while len(_history_cache) > history_limit:
-                _ = _history_cache.popitem(last=False)
-        if (cached is not None and cached.query == query and cached.environment == environment
-                and _stamps_match(cached.stamps)):
-            if sources is not None:
-                sources.extend(cached.stamps)
-            if sources is None or _stamps_match(cached.stamps):
-                _derive_history(sources, cached.stamps, cached.folders, _history_tips(sources, doc.parent, history_scope),
-                                doc.parent, doc.name, lambda: _history_again(doc, review_scan, history_scope))
-                yield from cached.folders
-                return
+    environment = _git_environment()
+    cached = _kept_history(key, query, environment, history_limit)
+    if cached is not None and cached.current(sources):
+        _derive_history(sources, cached.stamps, cached.folders, cached.tips,
+                        doc.parent, doc.name, lambda: _history_again(doc, review_scan, history_scope), history_scope)
+        yield from cached.folders
+        return
 
     with review_scan_input(resolved.parent, enabled=review_scan):
         root = None
@@ -622,19 +865,18 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     elif sources is not None:
         raise OSError(f"Cannot track Git history with overrides for {doc}.")
     # Read the ref tips before the log, so a ref that moves during the log reads as a change.
-    tips = _history_tips(sources, doc.parent, history_scope)
-    folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
+    tips = _history_tips(sources, doc.parent, history_scope, cache=bool(history_limit and stamps))
+    # The log reads the full history, so a busy machine can stop it at the time limit. Most ref moves need no log.
+    reused = cached if cached is not None and stamps and cached.still_true(stamps, tips, doc.parent, doc.name) else None
+    folders = (reused.folders if reused is not None else
+               _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope))
     if folders is None:
         return
     if stamps:
         _derive_history(sources, stamps, folders, tips, doc.parent, doc.name,
-                        lambda: _history_again(doc, review_scan, history_scope))
-    if history_limit is not None and stamps and _stamps_match(stamps):
-        with _history_lock:
-            _history_cache[key] = _FolderHistory(query, environment, stamps, folders)
-            _history_cache.move_to_end(key)
-            if len(_history_cache) > history_limit:
-                _ = _history_cache.popitem(last=False)
+                        lambda: _history_again(doc, review_scan, history_scope), history_scope)
+        _keep_history(key, _FolderHistory(query, environment, stamps, folders, tips), history_limit,
+                      log_read=reused is None)
     yield from folders
 
 
@@ -661,20 +903,34 @@ def _backup_issue_folders(owner: staff.StaffId, doc: Path, sources: list[Path] |
     with review_scan_input(backup, enabled=review_scan):
         if not backup.is_dir():
             return ()
+        def read_again() -> tuple[Path, ...] | None:
+            return _read_folder_log(backup, relative, doc, review_scan=review_scan, history_scope=history_scope)
+
+        key, query, environment = (backup / relative, history_scope), doc.absolute(), _git_environment()
+        limit = None if os.environ.get("GIT_DIR") else _history_limit()
         try:
+            cached = _kept_history(key, query, environment, limit)
+            if cached is not None and cached.current(sources):
+                _derive_history(sources, (backup / ".git", *cached.stamps), cached.folders, cached.tips,
+                                backup, relative, read_again, history_scope)
+                return cached.folders
             stamps: dict[Path, FileStamp] = {}
             if sources is not None:
                 stamps = _history_inputs(backup, backup / relative, sources, history_scope)
-            tips = _history_tips(sources, backup, history_scope)
-            folders = _read_folder_log(backup, relative, doc, review_scan=review_scan, history_scope=history_scope)
+            tips = _history_tips(sources, backup, history_scope, cache=bool(limit and stamps))
+            # Most backup commits do not change this document, so the log is not necessary for them.
+            reused = cached if cached is not None and stamps and cached.still_true(stamps, tips, backup, relative) else None
+            folders = reused.folders if reused is not None else read_again()
             _derive_history(sources, (backup / ".git", *stamps), folders, tips, backup, relative,
-                            lambda: _read_folder_log(backup, relative, doc, review_scan=review_scan,
-                                                     history_scope=history_scope))
+                            read_again, history_scope)
             if folders is None:
                 skipped = _skipped_production_backups.get(None)
                 if skipped is not None:
                     skipped.add(backup)
                 return ()
+            if stamps:
+                _keep_history(key, _FolderHistory(query, environment, stamps, folders, tips), limit,
+                              log_read=reused is None)
             return folders
         except (git_files.GitFilesError, ValueError) as error:
             raise OSError(f"{doc}: cannot find backup history: {error}") from error
@@ -704,7 +960,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
     """Return current and former store roots. Use stored_paths to include their archives."""
     configured_roots = tuple(current)
     roots = list(configured_roots)
-    registry = _folder_registry(owner, kind)
+    registry = view_store_path(_folder_registry(owner, kind))
     if sources is not None:
         sources.append(registry)
     try:
@@ -716,7 +972,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
         roots.append(default_question_folder(owner))
     if kind is RecordKind.INVESTIGATION and owner:
         roots.append(state_root() / owner / "investigations")
-    if document is not None and kind is not RecordKind.INVESTIGATION:
+    if document is not None and kind is not RecordKind.INVESTIGATION and in_record_scope(document):
         if sources is not None:
             sources.append(document)
         require_existing = strict and require_existing_document
@@ -758,12 +1014,15 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                     if review_scan or strict and require_document:
                         raise
     resolved: dict[Path, None] = {}
+    scope = record_scope()
     for path in roots:
         if sources is not None:
             sources.append(path)
         try:
             with review_scan_input(path, enabled=review_scan):
-                resolved[path.resolve()] = None
+                target = path.resolve()
+                if scope is None or target.is_relative_to(scope):
+                    resolved[view_store_path(target)] = None
         except (OSError, RuntimeError):
             if strict or review_scan:
                 raise
@@ -790,7 +1049,8 @@ def _strict_paths(folder: Path, *, recursive: bool) -> Iterator[Path]:
 
 
 def archive_folders(folders: Iterable[Path]) -> tuple[Path, ...]:
-    return tuple(dict.fromkeys(archive for folder in folders for archive in (folder / "archive", folder.parent / "archive")))
+    return tuple(dict.fromkeys(archive for folder in folders
+                               for archive in (folder / "archive", live_list_folder(folder.parent) / "archive")))
 
 
 def stored_paths(folders: Iterable[Path], *, strict: bool = False,
@@ -802,6 +1062,8 @@ def stored_paths(folders: Iterable[Path], *, strict: bool = False,
         sources.extend((*roots, *archives))
     seen: set[Path] = set()
     for folder, recursive in chain(((root, False) for root in roots), ((archive, True) for archive in archives)):
+        if not in_record_scope(folder):
+            continue
         try:
             paths = _strict_paths(folder, recursive=recursive) if strict else folder.glob("**/*.md" if recursive else "*.md")
             for path in paths:
@@ -833,7 +1095,10 @@ def _configured_vault(stem: str, key: str) -> Iterator[Path]:
         if not value:
             raise ValueError("Expected a vault path.")
         vault = Path(value).expanduser()
-    yield _resolve_review_root(vault)
+    target = _resolve_review_root(vault)
+    scope = record_scope()
+    if scope is None or target.is_relative_to(scope):
+        yield target
 
 
 @dataclass(frozen=True)
@@ -892,6 +1157,8 @@ def configured_review_vaults() -> tuple[Path, ...]:
 def local_review_staff() -> staff.StaffSnapshot:
     """Read the local staff record for Review discovery."""
     members = staff.StaffSnapshot(())
+    if not in_record_scope(staff.record_path()):
+        return members
     with review_scan_input(staff.record_path(), missing_ok=True):
         members = staff.local_snapshot()
     return members
@@ -924,7 +1191,7 @@ def local_review_paths(extra_roots: Iterable[Path] = ()) -> Iterator[Path]:
     notes: set[Path] = set()
     while pending:
         folder = pending.pop()
-        if folder in visited:
+        if folder in visited or not in_record_scope(folder.path):
             continue
         visited.add(folder)
         entries: tuple[os.DirEntry[str], ...] = ()
@@ -1002,10 +1269,11 @@ def _decoded_saved_header(value: object) -> _SavedHeader | None:
     if not isinstance(value, list) or len(parts := cast(list[object], value)) != 4:
         return None
     stamp, whole_file, closing, fields = parts
-    if not isinstance(stamp, list) or not isinstance(whole_file, bool) or not isinstance(closing, bool):
+    if not isinstance(whole_file, bool) or not isinstance(closing, bool) or not isinstance(fields, dict):
         return None
-    numbers = [number for number in cast(list[object], stamp) if isinstance(number, int)]
-    if len(numbers) != 6 or len(numbers) != len(cast(list[object], stamp)) or not isinstance(fields, dict):
+    try:
+        revision = read_stamp(stamp)
+    except ValueError:
         return None
     decoded: dict[str, list[str]] = {}
     for key, values in cast(dict[str, object], fields).items():
@@ -1015,8 +1283,7 @@ def _decoded_saved_header(value: object) -> _SavedHeader | None:
         if len(texts) != len(cast(list[object], values)):
             return None
         decoded[key] = texts
-    return _SavedHeader((numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5]),
-                        whole_file, closing, decoded)
+    return _SavedHeader(revision, whole_file, closing, decoded)
 
 
 def _load_headers() -> dict[str, _SavedHeader]:
@@ -1062,9 +1329,110 @@ def shared_record_headers() -> Generator[None]:
             _save_headers(cache.entries)
 
 
+class LiveList(StrEnum):
+    CURRENT = "live"
+
+
+class ListView(NamedTuple):
+    backup: Path | LiveList = LiveList.CURRENT
+    # A server can miss the entire stop between two reads.
+    released: Path | LiveList = LiveList.CURRENT
+
+
+_list_views: dict[object, Callable[[], ListView]] = {}
+
+
+def show_lists_from(view: Callable[[], ListView]) -> Callable[[], None]:
+    """Install the page reader until its server closes."""
+    owner = object()
+    _list_views[owner] = view
+
+    def remove() -> None:
+        _ = _list_views.pop(owner, None)
+
+    return remove
+
+
+def list_view() -> ListView:
+    memo = _folder_memo.get()
+    if memo is not None:
+        return memo.view
+    return current_list_view()
+
+
+def page_view_installed() -> bool:
+    return bool(_list_views)
+
+
+def current_list_view() -> ListView:
+    """Read the state even when a render already selected its folders."""
+    return next(reversed(_list_views.values()), ListView)()
+
+
+def stable_list_read[T](read: Callable[[], T]) -> T:
+    """Discard a result or error if the stop changed the view during the read."""
+    while True:
+        view = current_list_view()
+        token = _folder_memo.set(_FolderMemo(state_root(), view, {}, {}))
+        try:
+            result = read()
+        except Exception:
+            if view == current_list_view():
+                raise
+        else:
+            if view == current_list_view():
+                return result
+        finally:
+            _folder_memo.reset(token)
+
+
+def list_root() -> Path:
+    backup = list_view().backup
+    if isinstance(backup, Path):
+        return backup
+    memo = _folder_memo.get()
+    return state_root() if memo is None else memo.root
+
+
+_item_writes = 0
+_item_writes_lock = Lock()
+
+
+def count_item_write() -> None:
+    """Tell each open read of the List that this process changed the file of an item."""
+    global _item_writes
+    with _item_writes_lock:
+        _item_writes += 1
+
+
+def item_writes() -> int:
+    """Count the List items that this process wrote. A different count makes an earlier read of the List old."""
+    return _item_writes
+
+
+def view_store_path(path: Path) -> Path:
+    """Map native Review folders to the copy. External document folders stay in place."""
+    backup = list_view().backup
+    if isinstance(backup, Path) and path.is_relative_to(root := state_root()):
+        parts = path.relative_to(root).parts
+        if parts and (parts[0] in ("review-folders", "review-later.json", "review-reply-proofs") or
+                      len(parts) > 1 and parts[1] in ("questions", "investigations", "proposals")):
+            return backup.joinpath(*parts)
+    return path
+
+
+def live_list_folder(folder: Path) -> Path:
+    """Keep indexes and locks beside the live records."""
+    backup = list_view().backup
+    if isinstance(backup, Path) and folder.is_relative_to(backup):
+        return state_root() / folder.relative_to(backup)
+    return folder
+
+
 @dataclass(frozen=True)
 class _FolderMemo:
     root: Path
+    view: ListView
     folders: dict[tuple[str, str], Path]
     identities: dict[Path, Path]
 
@@ -1078,7 +1446,7 @@ def shared_record_folders() -> Generator[None]:
 
     The Studio page asks for List folders about 4,300 times in each render. A staff move shows on the next render.
     """
-    token = _folder_memo.set(_FolderMemo(state_root(), {}, {}))
+    token = _folder_memo.set(_FolderMemo(state_root(), list_view(), {}, {}))
     try:
         yield
     finally:
@@ -1314,7 +1682,7 @@ def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *
                  review_scan: bool = False, sources: list[Path] | None = None
                  ) -> dict[staff.StaffId, staff.StaffRow | None]:
     """Find staff and former staff with local stores."""
-    root = state_root()
+    root = list_root()
     owners: dict[staff.StaffId, staff.StaffRow | None] = {}
     if members is not None:
         owners.update((row.id, row) for row in members.rows
@@ -1441,6 +1809,8 @@ class LockedRecordNumbers:
               folder: Path | None = None, new_record: bool = False, preview: bool = False,
               before_write: Callable[[], None] = lambda: None) -> Generator[None]:
         """Check the registry and reserve the ID unless this is a preview."""
+        if not in_record_scope(path):
+            raise OSError(f"{path}: outside the private record folder")
         try:
             root = (path.parent if folder is None else folder).resolve()
             ceiling = self.number(identity)
@@ -1593,6 +1963,9 @@ def split_section(body: str, length: int, name: str) -> tuple[str, str]:
     return body[:length], body[length + len(marker):]
 
 
+QUESTION_PUSH_HEADERS = frozenset(("record_type", "status", "registration"))
+
+
 @dataclass(frozen=True)
 class NumberedRecords:
     owner: staff.StaffId
@@ -1610,7 +1983,12 @@ class NumberedRecords:
             return saved
         if not self.owner or Path(self.owner).name != self.owner or self.owner in (".", ".."):
             raise self.error_type("invalid owner staff id")
-        folder = (state_root() if memo is None else memo.root) / self.owner / self.collection
+        root = state_root() if memo is None else memo.root
+        folder = root / self.owner / self.collection
+        if self.collection == "list" and isinstance(backup := list_view().backup, Path):
+            physical = folder_identity(folder)
+            base = folder_identity(root)
+            folder = backup / (physical.relative_to(base) if physical.is_relative_to(base) else folder.relative_to(root))
         if memo is not None:
             memo.folders[(self.owner, self.collection)] = folder
         return folder
@@ -1631,20 +2009,21 @@ class NumberedRecords:
                 if self.collection != "list":
                     raise
                 raise ListWriteLockBusy(error.errno, error.strerror or str(error), lock) from error
+            if self.collection in ("list", "unallocated-list"):
+                _list_locks.held.add(lock)
+                _ = locks.callback(_list_locks.held.remove, lock)
             if check is not None:
                 _ = check()
             yield
 
     def lock_path(self) -> Path:
-        return self.folder() / ".lock"
+        return live_list_folder(self.folder()) / ".lock"
 
     def counter_path(self) -> Path:
-        return self.folder() / ".next-number"
+        return live_list_folder(self.folder()) / ".next-number"
 
     def require_list_keeper(self) -> None:
-        keeper = list_keeper(conf.read_or_repository("console"), staff.snapshot())
-        if keeper is None:
-            raise self.error_type("The List keeper is unavailable.")
+        keeper = list_keeper_row(conf.read_or_repository("console"), staff.snapshot(), self.error_type)
         if self.collection != "list" or self.prefix != "L" or keeper.id != self.owner:
             raise self.error_type(f"only {keeper.name}'s List folder can allocate List numbers")
 
@@ -1723,7 +2102,7 @@ class NumberedRecords:
         write_text_atomic(self.counter_path(), f"{number + 1}\n", new_file_mode=0o600)
 
     def _allocation_only_counter(self) -> Path:
-        return self.folder() / ".list-allocation-only"
+        return live_list_folder(self.folder()) / ".list-allocation-only"
 
     def has_allocation_only_sequence(self) -> bool:
         sequence = self._saved_next_number(self.counter_path())
@@ -1803,11 +2182,18 @@ class NumberedRecords:
 
     def write(self, identity: str, fields: Mapping[str, str], body: str, *, path: Path | None = None,
               new_record: bool = False) -> None:
-        header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
-        if self.collection == "list" and "question_registration" in fields:
+        push = self.collection == "list" and "question_registration" in fields
+        header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items()
+                           if not push or key not in QUESTION_PUSH_HEADERS)
+        if push:
             header += "\n" + "\n".join(issues.question_push_fields(fields["question_registration"], fields["state"]))
         write_text = create_record_text if new_record else write_text_atomic
-        write_text(self.path(identity) if path is None else path, f"---\n{header}\n---\n\n{body}")
+        target = self.path(identity) if path is None else path
+        try:
+            write_text(live_list_folder(target) if self.collection == "list" else target, f"---\n{header}\n---\n\n{body}")
+        finally:
+            if self.collection == "list":
+                count_item_write()
 
     def records[T](self, load: Callable[[str], T], *, sources: list[Path] | None = None,
                    states: tuple[str, ...] = ()) -> list[T]:

@@ -129,6 +129,31 @@ class AccountFaultsTest(unittest.TestCase):
         self.assertNotIn(75, active.active())
 
     def test_a_fault_alerts_after_the_hold_and_at_the_repeat_interval(self) -> None:
+        first = status_note.StatusNote("claude2: usage unavailable", login_state_unknown=False, usage_failure=AT)
+        pending = status_note.StatusNote(str(first), login_state_unknown=False,
+                                         usage_failure=status_note.UsageAlertRule.READ_IN_PROGRESS)
+        for retry, due in ((0, 0), (5, 10), (12, 13)):
+            with self.subTest(retry=retry):
+                self.messages.clear()
+                self.path = self.path.with_name(f"retry-{retry}.json")
+                self.assertEqual(self.watch((first,), 0), [])
+                if not retry:
+                    self.assertEqual(self.watch((first,), 11), [])
+                    self.assertEqual(self.watch((), 12), [])
+                    self.assertEqual(self.messages, [])
+                    self.assertEqual(account_faults.active(HOLD, self.path), [])
+                    continue
+                self.assertEqual(self.watch((pending,), retry), [])
+                second = status_note.StatusNote(str(first), login_state_unknown=False,
+                                                usage_failure=AT + timedelta(minutes=retry))
+                if retry < 10:
+                    self.assertEqual(self.watch((second,), retry + 1), [])
+                self.assertEqual(self.watch((second,), due), ["account faults: sent alert 75"])
+                self.assertEqual(self.watch((second,), due + 1), [])
+                self.assertEqual(len(self.messages), 1)
+                self.assertIn("since Nov 30, 2026, 09:00 EST", self.messages[0])
+        self.path = self.path.with_name("account_faults.json")
+        self.messages.clear()
         for minutes in (0, 2, 4, 6, 8):
             self.assertEqual(self.watch((WARNING,), minutes), [])
         self.assertEqual(self.messages, [])
@@ -141,7 +166,7 @@ class AccountFaultsTest(unittest.TestCase):
             "If none is open, make one List item to fix the bug, and assign it.",
             "Alert 75 (Accounts fault). It repeats every 24 h while the fault stays.",
         ))])
-        self.assertIn("Nov 30, 2026, 09:00 EST", active.active()[75].notice)
+        self.assertIn(f"since {active.time_mark(AT.timestamp())}, 6 reads", active.active()[75].notice)
         for minutes in (13, 30, 1449):
             self.assertEqual(self.watch((WARNING,), minutes), [])
         self.assertEqual(self.watch((WARNING,), 1450), ["account faults: sent alert 75"])

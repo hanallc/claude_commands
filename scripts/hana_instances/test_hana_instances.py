@@ -281,7 +281,7 @@ class HanaInstancesTests(unittest.TestCase):
         self.assertFalse((self.root / "remote-signals").exists())
 
     def test_checkout_cleanup_scopes_unreadable_environments_to_its_processes(self) -> None:
-        from scripts.lint import folder_audit, tmp_sweep
+        from scripts.lint import tmp_sweep
 
         checkout = self.root / "scratch" / "checkout"
         checkout.mkdir(parents=True)
@@ -308,7 +308,7 @@ class HanaInstancesTests(unittest.TestCase):
                     redirect_stdout(output), redirect_stderr(errors),
                     mock.patch.object(hana_instances, "collect_processes", side_effect=inventories) as collect,
                     mock.patch.object(hana_instances, "stop_process", side_effect=AssertionError("unreadable process signalled")) as stop,
-                    mock.patch.object(folder_audit, "process_uses", return_value=tmp_sweep.ProcessUsesKnown([])) as uses,
+                    mock.patch.object(tmp_sweep, "process_uses_with_lsof", return_value=tmp_sweep.ProcessUsesKnown([])) as uses,
                 ):
                     code = hana_instances.main(["stop-checkout", str(checkout)])
                 stop.assert_not_called()
@@ -316,7 +316,7 @@ class HanaInstancesTests(unittest.TestCase):
                     self.assertEqual((code, output.getvalue(), errors.getvalue()),
                                      (0, "hana-instances: checkout clear\n", ""))
                     self.assertEqual(collect.call_count, 2)
-                    uses.assert_called_once_with([checkout.resolve()])
+                    uses.assert_called_once_with(tmp_sweep.PROC_DIR, (f"{checkout.resolve().parent}/",))
                 else:
                     self.assertNotEqual(code, 0)
                     self.assertEqual(output.getvalue(), "")
@@ -446,7 +446,7 @@ class HanaInstancesTests(unittest.TestCase):
         self.assertEqual(hana_instances.check_checkout(active, failed), NotClear("Hana still runs in the checkout"))
 
     def test_stop_checkout_stops_a_test_hana_before_it_reports_clear(self) -> None:
-        from scripts.lint import folder_audit, tmp_sweep
+        from scripts.lint import tmp_sweep
 
         checkout = self.process(101, {"HANA_TEST_OWNER": "proof"}).resolve()
         stop = hana_instances.stop_process
@@ -462,16 +462,16 @@ class HanaInstancesTests(unittest.TestCase):
         with (redirect_stdout(output), redirect_stderr(errors),
               mock.patch.object(hana_instances, "collect_processes", side_effect=collect_fixture),
               mock.patch.object(hana_instances, "stop_process", side_effect=stop_fixture),
-              mock.patch.object(folder_audit, "process_uses", return_value=tmp_sweep.ProcessUsesKnown([])) as uses):
+              mock.patch.object(tmp_sweep, "process_uses_with_lsof", return_value=tmp_sweep.ProcessUsesKnown([])) as uses):
             code = hana_instances.main(["stop-checkout", str(checkout)])
         self.assertEqual((code, output.getvalue(), errors.getvalue()),
                          (0, "natedev:101: stopped\nhana-instances: checkout clear\n", ""))
         self.assertEqual(self.signals, [(101, signal.SIGTERM), (101, signal.SIGKILL)])
         self.assertEqual(self.sleeps, [0.125])
-        uses.assert_called_once_with([checkout])
+        uses.assert_called_once_with(tmp_sweep.PROC_DIR, (f"{checkout.parent}/",))
 
     def test_stop_checkout_uses_the_hana_classification_from_before_the_process_scan(self) -> None:
-        from scripts.lint import folder_audit, tmp_sweep
+        from scripts.lint import tmp_sweep
 
         unrelated = self.process(101, {"HANA_TEST_OWNER": "proof"})
         checkout = self.root.resolve() / "checkout"
@@ -480,8 +480,8 @@ class HanaInstancesTests(unittest.TestCase):
         alias.symlink_to(unrelated)
         row = replace(self.local_rows()[0], checkout=alias)
 
-        def uses_fixture(paths: list[Path]) -> tmp_sweep.ProcessUsesKnown:
-            self.assertEqual(paths, [checkout])
+        def uses_fixture(_proc: str, prefixes: tuple[str, ...]) -> tmp_sweep.ProcessUsesKnown:
+            self.assertEqual(prefixes, (f"{checkout.parent}/",))
             alias.unlink()
             alias.symlink_to(checkout)
             return tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(202,))
@@ -490,15 +490,15 @@ class HanaInstancesTests(unittest.TestCase):
         with (redirect_stdout(output), redirect_stderr(errors),
               mock.patch.object(hana_instances, "collect_processes", return_value=([row], [])) as collect,
               mock.patch.object(hana_instances, "stop_process") as stop,
-              mock.patch.object(folder_audit, "process_uses", side_effect=uses_fixture) as uses):
+              mock.patch.object(tmp_sweep, "process_uses_with_lsof", side_effect=uses_fixture) as uses):
             code = hana_instances.main(["stop-checkout", str(checkout)])
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, "hana-instances: checkout clear\n", ""))
         self.assertEqual(collect.call_count, 2)
-        uses.assert_called_once_with([checkout])
+        uses.assert_called_once_with(tmp_sweep.PROC_DIR, (f"{checkout.parent}/",))
         stop.assert_not_called()
 
     def test_stop_checkout_reports_mac_unreachable_before_resolving_known_hana(self) -> None:
-        from scripts.lint import folder_audit
+        from scripts.lint import tmp_sweep
 
         unreadable = self.process(101, {"HANA_TEST_OWNER": "proof"})
         checkout = self.root / "checkout"
@@ -515,7 +515,7 @@ class HanaInstancesTests(unittest.TestCase):
               mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve_fixture),
               mock.patch.object(hana_instances, "collect_processes", return_value=(rows, ["mac: unreachable"])),
               mock.patch.object(hana_instances, "stop_process") as stop,
-              mock.patch.object(folder_audit, "process_uses") as uses):
+              mock.patch.object(tmp_sweep, "process_uses_with_lsof") as uses):
             code = hana_instances.main(["stop-checkout", str(checkout)])
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (2, "", "hana-instances: mac: unreachable\n"))
         stop.assert_not_called()

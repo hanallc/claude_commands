@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.lib import build_folders
+from scripts.lib import build_folders, conf
 from scripts.lib.socket_test_support import (
-    PARENT, ShortSocketDirectory, ShortUnixSocket, browser_socket_environment, short_socket_directory, socket_address,
-    socket_parent,
+    PARENT, ShortSocketDirectory, ShortUnixSocket, browser_socket_environment, checkout_socket_directory,
+    shared_socket_directory, short_socket_directory, socket_address, socket_parent,
 )
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -41,7 +41,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
         self.assertIn(str(parent / longer), str(refused.exception))
 
     def test_short_socket_binds_under_a_40_byte_system_root(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with short_socket_directory() as directory:
             root = Path(directory) / ("x" * (39 - len(os.fsencode(directory))))
             root.mkdir()
             self.assertEqual(len(os.fsencode(root)), 40)
@@ -56,7 +56,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
             self.assertEqual(list((root / PARENT).iterdir()), [])
 
     def test_browser_socket_refuses_a_long_root_and_releases_its_folder(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory) / ("x" * 80)
             root.mkdir()
             config = Path(directory) / "config"
@@ -69,7 +69,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
             self.assertEqual(list((root / PARENT).iterdir()), [])
 
     def test_socket_parent_uses_current_build_folder_configuration(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory)
             config = root / "build_folders.conf"
             _ = config_environment(root)
@@ -85,8 +85,26 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                             listener.bind(str(path / "s"))
                     self.assertFalse(path.exists())
 
+    def test_checkout_folder_ignores_a_fixture_without_folder_settings(self) -> None:
+        checkout = conf.repository_root() / "config" / "build_folders.conf"
+        system = Path(conf.read(checkout).text("roots.system")).expanduser()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "config"
+            fixture.mkdir()
+            _ = (fixture / "build_folders.conf").write_text("", encoding="utf-8")
+            # A read of the home configuration gives this other root.
+            home = root / "home"
+            _ = write_config_fixture(home / ".claude/config/build_folders.conf", f"roots.system={root}\n")
+            with patch.dict(os.environ, {"CONF_DIR": str(fixture), "HOME": str(home)}):
+                with checkout_socket_directory() as socket_directory:
+                    self.assertEqual(Path(socket_directory).parent, system / PARENT)
+                    self.assertEqual(os.environ["CONF_DIR"], str(fixture))
+                self.assertFalse(Path(socket_directory).exists())
+            self.assertFalse((root / PARENT).exists())
+
     def test_socket_binds_with_long_tmpdir_and_private_folder_is_removed(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        with tempfile.TemporaryDirectory() as root:
             long_tmpdir = Path(root) / ("long-session-" * 8)
             long_tmpdir.mkdir()
             self.assertGreater(len(os.fsencode(long_tmpdir)), 108)
@@ -108,7 +126,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                 self.assertFalse(folder.exists())
 
     def test_a_new_folder_removes_the_free_folders_a_killed_run_left(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory)
             config = root / "build_folders.conf"
             _ = config_environment(root)
@@ -126,7 +144,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                     self.assertTrue(Path(held).is_dir())
 
     def test_socket_sweep_uses_the_selected_parent_outside_the_fixture_root(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory)
             system = root / "system"
             fixture = root / "fixture"
@@ -146,7 +164,7 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                     self.assertTrue(Path(held).is_dir())
 
     def test_socket_sweep_does_not_follow_a_parent_symlink(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory)
             system = root / "system"
             other = root / "other"
@@ -159,8 +177,43 @@ class ShortSocketDirectoryTests(unittest.TestCase):
             self.assertTrue(left.is_dir())
             self.assertTrue(left.with_name(left.name + ".lease.json").is_file())
 
+    def test_one_process_shares_a_held_folder_and_removes_it_at_its_end(self) -> None:
+        probe = """import os, stat, sys
+from pathlib import Path
+from scripts.lib import build_folders
+from scripts.lib.socket_test_support import shared_socket_directory
+with shared_socket_directory() as first, shared_socket_directory() as second:
+    one, two = Path(first), Path(second)
+    held = one.parent
+    assert one != two and two.parent == held
+    assert stat.S_IMODE(one.stat().st_mode) == stat.S_IMODE(held.stat().st_mode) == 0o700
+    (one / "s").touch()
+    assert list(two.iterdir()) == []
+assert not one.exists() and not two.exists()
+child = os.fork()
+if child == 0:
+    with shared_socket_directory() as other:
+        assert Path(other).parent != held
+    sys.exit(0)
+assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+assert list(held.iterdir()) == [] and build_folders.build_folder_state(held) == "held"
+with shared_socket_directory() as third:
+    assert Path(third).parent == held
+print(held)
+"""
+        with shared_socket_directory() as directory:
+            root = Path(directory)
+            _ = config_environment(root)
+            _ = write_config_fixture(root / "build_folders.conf", f"roots.system={root}\n")
+            with patch.dict(os.environ, {"CONF_DIR": str(root)}):
+                result = subprocess.run([sys.executable, "-c", probe], check=False, capture_output=True, text=True,
+                                        cwd=Path(__file__).resolve().parents[2])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()).parent, root / PARENT)
+            self.assertEqual(list((root / PARENT).iterdir()), [])
+
     def test_one_process_sweeps_a_parent_once(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        with shared_socket_directory() as directory:
             root = Path(directory)
             config = root / "build_folders.conf"
             _ = config_environment(root)

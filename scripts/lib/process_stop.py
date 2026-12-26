@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum, auto
 import fcntl
 import json
@@ -68,6 +68,10 @@ class GateControllerRegistrationFailed(OSError):
 
 class GateControllerStopFailed(SliceStopFailed):
     """The stop could not confirm the end of a gate controller."""
+
+
+class GateControllerOutsideRunSlice(GateControllerStopFailed):
+    """The caller cannot start a controller for a different run slice."""
 
 
 class GateControllerBusy(GateControllerStopFailed):
@@ -173,6 +177,9 @@ def _read_cgroup_file(directory: int, name: str) -> bytes:
 
 
 DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
+# The TMPDIR of the caller of a detached run. A process that outlives the run's command takes it back,
+# because the run removes its own TMPDIR when the command ends. An empty value means no TMPDIR.
+DETACHED_OUTER_TEMP_ENV = "DETACHED_RUN_OUTER_TMPDIR"
 RUN_SLICE_RECORD_SUFFIX = ".run-slice"
 GATE_CONTROLLER_ENV = "AWS_GATE_CONTROLLER_RECORD"
 _GATE_UNIT = re.compile(r"cloud-(?:gate|paired-trial)-[0-9a-f]{32}")
@@ -297,6 +304,37 @@ def gate_controller_lock(folder: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class GateCleanupNotice:
+    invocation: str
+    expires: int
+    message: str
+
+    @classmethod
+    def save(cls, expires: int, message: str) -> None:
+        if saved := _gate_controller_invocation():
+            record, invocation = saved
+            notice = cls(invocation, expires, message)
+            atomic_file.write_text_atomic(record.with_suffix(".notice"), json.dumps(asdict(notice)), new_file_mode=0o600)
+
+    @staticmethod
+    def discard() -> None:
+        if saved := _gate_controller_invocation():
+            saved[0].with_suffix(".notice").unlink(missing_ok=True)
+
+    @staticmethod
+    def current_message(record: Path, invocation: str) -> str:
+        with suppress(OSError, ValueError, RecursionError):
+            value = cast(object, json.loads(record.with_suffix(".notice").read_text()))
+            match value:
+                case {"invocation": str(owner), "expires": int(end), "message": str(message)} if (
+                        owner == invocation and time.time() < end):
+                    return message
+                case _:
+                    pass
+        return ""
+
+
+@dataclass(frozen=True)
 class GateController:
     unit: str
     timeout: float
@@ -311,7 +349,7 @@ class GateController:
         if slice_name:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
                        for parent in cgroup_path(os.getpid()).parents):
-                raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
+                raise GateControllerOutsideRunSlice(f"{unit}: the caller is outside its run slice")
         controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
         atomic_file.write_text_atomic(controller.record, json.dumps({
             "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,
@@ -356,7 +394,7 @@ class GateController:
     def _forget(self) -> None:
         self._forget_index()
         self.record.unlink(missing_ok=True)
-        for suffix in (".stop", ".started", ".clean", ".ended"):
+        for suffix in (".stop", ".started", ".clean", ".ended", ".notice"):
             self.record.with_suffix(suffix).unlink(missing_ok=True)
 
     def _has_receipt(self, invocation: str) -> bool:
@@ -491,6 +529,8 @@ class GateController:
                 return
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        if message := GateCleanupNotice.current_message(self.record, invocation):
+            raise GateControllerCleanupUnconfirmed(message)
         log_path = f" Read {self.log_path}." if self.unit.startswith("cloud-gate-") else ""
         raise GateControllerCleanupUnconfirmed(
             "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.{log_path}")
@@ -547,6 +587,12 @@ def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
             failures.append(str(error))
     if failures:
         raise GateControllerStopFailed("\n".join(failures))
+
+
+def scope_memory_args(memory_max: int) -> list[str]:
+    if not memory_max:
+        return []
+    return [f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill"]
 
 
 def scope_slice_args(default: str = "", *, environment: Mapping[str, str] = os.environ) -> list[str]:
@@ -691,6 +737,19 @@ def _open_saved_slice(scope: RunSliceIdentity) -> int:
         os.close(directory)
         raise _SliceIdentityChanged("cannot open run slice: the directory identity changed")
     return directory
+
+
+def slice_memory_kill(scope: RunSliceIdentity) -> bool:
+    """The run slice keeps the counters after systemd removes the command scope."""
+    directory = _open_saved_slice(scope)
+    try:
+        events = dict(line.split() for line in _read_cgroup_file(directory, "memory.events").splitlines())
+        if not {b"oom", b"oom_group_kill"} <= events.keys() or any(not value.isdigit() for value in events.values()):
+            raise ValueError("invalid memory counters")
+        # Queue steps do not kill the group. A system-wide shortage does not increment oom in this slice.
+        return int(events[b"oom_group_kill"]) > 0 and int(events[b"oom"]) > 0
+    finally:
+        os.close(directory)
 
 
 def _check_saved_slice(scope: RunSliceIdentity) -> None:

@@ -21,7 +21,7 @@ import time
 import traceback
 import types
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -30,14 +30,17 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from types import CodeType
-from typing import Literal, TextIO, TypedDict, cast, override
+from typing import TYPE_CHECKING, IO, Literal, Protocol, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.testing_marker import active_test_run_folder
+from scripts.message import review_hold
 from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
@@ -46,10 +49,16 @@ from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.development_roles import base_kind, staff_kind
 
+if TYPE_CHECKING:
+    from scripts.message import send
+
+# A live worker moves only with an open task, so its tests are in test_worker_switch.py.
+LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
-# stderr that the test reads, so the folder is removed at exit instead (List 2840).
-_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+# The import makes no folder. The first fixture makes it below the run folder, when the run starts
+# before the import. The cleanup of that folder removes it after a stop (List 6475). A TemporaryDirectory
+# that is collected during a test writes a ResourceWarning into the stderr that the test reads (List 2840).
+_FIXTURE_ACCOUNTS = (active_test_run_folder() or Path(tempfile.gettempdir())) / f"staff-test-accounts-{secrets.token_hex(8)}"
 _ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
@@ -62,9 +71,10 @@ def foreign_hostname() -> Generator[None]:
         _ = startup.write_text('import os, socket\nsocket.gethostname = lambda: os.environ.get("GATE_TEST_HOST", "gate-fixture")\n')
         pythonpath = os.pathsep.join((directory, os.environ.get("PYTHONPATH", "")))
         from scripts.production import production_lifecycle, update_registration
-        from scripts.agents import shutdown
+        from scripts.agents import shutdown, unit_retirement
 
         with (mock.patch.object(shutdown, "local_machine", side_effect=lambda: remote.local_machine()),
+              mock.patch.object(unit_retirement, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(production_lifecycle, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(socket, "gethostname", return_value="gate-fixture"),
@@ -106,8 +116,7 @@ DEFAULT_SHOWRUNNER_LOG = Path("production.log")
 _PREVIOUS_MAIN_GUARD = '''GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
 
 
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts"))
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs"))
 
 
 def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
@@ -142,10 +151,7 @@ _PREVIOUS_MAIN_WRITER = r'''def _store(rows: list[StaffRow], pending: set[StaffI
     retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
     unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
     _validate(rows, unknown)
-    # Keep the design link when a staff transaction removes the worker row.
-    design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
-                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown}
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
@@ -480,6 +486,20 @@ def fixture_member(kind: staff.Kind, *, name: str,
                         worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
 
 
+def fixture_list_producer(name: str = "list-producer") -> staff.StaffRow:
+    """Publish a private List producer and name it in the private page.list.owner (List 3016).
+
+    A producer rename or retire needs this row: the List producer check refuses it otherwise.
+    """
+    folder = conf.directory().resolve()
+    shared = (Path("~/.claude/config").expanduser().resolve(), CHECKOUT / "config")
+    if "CONF_DIR" not in os.environ or folder in shared:
+        raise AssertionError(f"a fixture List producer needs a private CONF_DIR, not {folder}")
+    row = fixture_member("producer", name=name)
+    _ = write_config_fixture(folder / "console.conf", f"{staff.LIST_KEEPER_KEY}={row.id}\n")
+    return row
+
+
 def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
     """Mark one private fixture tree with test kinds."""
     path = staff.record_path()
@@ -626,10 +646,56 @@ def private_publication_peer(root: Path) -> Generator[None]:
         yield
 
 
+def _hide_courier(variables: dict[str, str], root: Path, contexts: ExitStack) -> None:
+    """Hide the cargo-courier of this machine in PATH until the exit. A program that a test puts below its root stays."""
+    if "PATH" not in variables:
+        return
+    hidden: dict[str, str] = {}
+    folders: list[str] = []
+    for folder in variables["PATH"].split(os.pathsep):
+        if os.path.exists(os.path.join(folder, "cargo-courier")) and not Path(folder).resolve().is_relative_to(root):
+            # The other programs of the folder stay available.
+            others = contexts.enter_context(tempfile.TemporaryDirectory(prefix="programs-"))
+            hidden[others] = folder
+            # An empty entry of PATH is the current folder.
+            for name in os.listdir(folder or "."):
+                if name != "cargo-courier":
+                    os.symlink(os.path.abspath(os.path.join(folder, name)), os.path.join(others, name))
+            folder = others
+        folders.append(folder)
+    variables["PATH"] = os.pathsep.join(folders)
+
+    def restore() -> None:
+        # A folder that the caller added to PATH stays.
+        if "PATH" in variables:
+            variables["PATH"] = os.pathsep.join(hidden.get(folder, folder) for folder in variables["PATH"].split(os.pathsep))
+
+    if hidden:
+        _ = contexts.callback(restore)
+
+
 @contextmanager
-def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False) -> Generator[None]:
+def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False,
+                        message_root: Path | None = None) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
+    root = (message_root or path.parent).resolve()
+    from scripts.lib.python_startup.sitecustomize import startup_pythonpath
+
+    home = Path(environment.get("HOME") or Path.home()).resolve()
+    state = Path(environment.get("XDG_STATE_HOME") or os.environ.get("XDG_STATE_HOME") or home / ".local/state").resolve()
+    if not state.is_relative_to(root):
+        state = (root / "state").resolve()
+    if not state.is_relative_to(root):
+        raise AssertionError(f"Unsafe private state {state}")
+    environment["HOME"] = str(home if home.is_relative_to(root) else root)
+    environment["XDG_STATE_HOME"] = str(state)
+    from scripts.lib.python_startup.message_guard_test_support import share_report
+
+    share_report()
+    environment["DEVTOOLS_TEST_MESSAGE_REPORT"] = os.environ.get("DEVTOOLS_TEST_MESSAGE_REPORT", "")
+    environment["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
+    environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")))
     if "XDG_CONFIG_HOME" not in environment or environment["XDG_CONFIG_HOME"] == os.environ.get("XDG_CONFIG_HOME"):
         environment["XDG_CONFIG_HOME"] = str(path.parent / "config")
     _ = environment.setdefault("CLAUDE_CONFIG_DIR", str(path.parent / "claude"))
@@ -645,9 +711,14 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     # A row removal edits the restart record; a fixture never edits the live one.
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
+        inherited = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
+        for variables in (environment, inherited):
+            _hide_courier(variables, root, contexts)
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
-        if private_model_config or configured is None:
-            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
+        # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
+        if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
+            root.mkdir(parents=True, exist_ok=True)
+            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir=root))
             folder = Path(configured)
             if private_model_config:
                 _ = write_registry(folder / "models.conf")
@@ -670,12 +741,17 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
         environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),
+            **inherited,
             "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
             "NOTIFIER_STATE_DIR": environment["NOTIFIER_STATE_DIR"],
             "SHOWRUNNER_STATE_DIR": environment["SHOWRUNNER_STATE_DIR"],
             "NOTIFIER_SESSIONS_DIR": environment["NOTIFIER_SESSIONS_DIR"],
             "HERDR_PANE_RECORD_DIR": environment["HERDR_PANE_RECORD_DIR"],
             "XDG_CONFIG_HOME": environment["XDG_CONFIG_HOME"],
+            "HOME": environment["HOME"],
+            "PYTHONPATH": environment["PYTHONPATH"],
+            "DEVTOOLS_TEST_MESSAGE_GUARD": "1",
+            "XDG_STATE_HOME": environment["XDG_STATE_HOME"],
             "SESSION_TEMP_ROOT": environment["SESSION_TEMP_ROOT"],
             "SHUTDOWN_STATE_DIR": environment["SHUTDOWN_STATE_DIR"],
             "CODEX_HOME": environment.get("CODEX_HOME", os.environ.get("CODEX_HOME", "")),
@@ -692,6 +768,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
                 _ = contexts.enter_context(mock.patch.object(
                     module, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"]),
                 ))
+        _ = contexts.enter_context(isolated_unread_requests(root))
         _ = contexts.callback(_PRIVATE_STAFF_FILE.reset, _PRIVATE_STAFF_FILE.set(path.resolve()))
         yield
 
@@ -781,8 +858,7 @@ def source_environment(source: Path) -> dict[str, str]:
         ("HERDR_PANE_RECORD_DIR", "panes"), ("NOTIFIER_SESSIONS_DIR", "sessions"),
         ("XDG_CONFIG_HOME", "config"),
         ("UNIT_WORKERS_STATE", "unit-workers"), ("ROSTER_RUN_ROOT", "runs"),
-        ("ASTRA_ROLES_STATE", "astra-roles"), ("ASTRA_REVIEW_DIR", "astra-runs"),
-        ("DESIGN_ROLES_STATE", "design-roles"), ("DESIGN_OWNERSHIP_STATE", "design-ownership"),
+        ("ASTRA_REVIEW_DIR", "astra-runs"),
     )}
 
 
@@ -1126,8 +1202,25 @@ def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProc
     return route
 
 
+def use_direct_git_locks() -> None:
+    """Run short Git lock commands with the same timeout and publication descriptors."""
+    from scripts.lib import process_supervisor
+
+    supervised = process_supervisor.run
+
+    def run(command: Sequence[str], *, timeout: float, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+            stdin: int | IO[bytes] | IO[str] | None = None, pass_fds: Sequence[int] = (),
+            ) -> subprocess.CompletedProcess[str]:
+        if command[:2] == ["git", "-C"] and command[3:5] in (["worktree", "lock"], ["worktree", "unlock"]):
+            return subprocess.run(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds,
+                                  capture_output=True, text=True, check=False)
+        return supervised(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds)
+
+    _ = unittest.enterModuleContext(mock.patch.object(process_supervisor, "run", run))
+
+
 class SharedStaffOwner:
-    """Own one lazy import cache and all request children for a test."""
+    """Keep one import cache and own all request children for the fixture."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -1177,6 +1270,85 @@ class SharedStaffOwner:
         self.lifetime.close()
 
 
+# A nested fixture replaces the outer guard until its own cleanup.
+_release_inbox = review_hold.release_inbox
+_release_request = review_hold.release_request
+
+
+class _NoticeWriter(Protocol):
+    def __call__(self, target: str, sender: str, body: str, reason: str, receipt: str, *,
+                 print_archive: bool = True) -> send.Result: ...
+
+
+@contextmanager
+def guard_message_paths(root: Path) -> Generator[None]:
+    """Check the active fixture before a release or a failed notice writes a file."""
+    from scripts.message import send
+
+    private = root.resolve()
+    failures: list[str] = []
+    writer: _NoticeWriter = send.save_failed_message
+    # A nested fixture replaces the outer bound. Keep any writer that the test supplied.
+    if isinstance(writer, types.FunctionType) and "fixture_writer" in vars(writer):
+        writer = cast(_NoticeWriter, vars(writer)["fixture_writer"])
+
+    def check(path: Path, *, notice: bool = False) -> None:
+        if not path.resolve().is_relative_to(private):
+            detail = "Unsafe unread notice path. " if notice else ""
+            caller = traceback.extract_stack(limit=3)[0]
+            failures.append(f"{detail}Unsafe message write {path} outside {private}, caller {caller.filename}:{caller.lineno}")
+            raise AssertionError(failures[-1])
+
+    def inbox() -> Path:
+        check(review_hold.message_state_directory() / "releases")
+        directory = _release_inbox()
+        check(directory)
+        return directory
+
+    def request(command: list[str]) -> tuple[Path, str]:
+        path, payload = _release_request(command)
+        check(path)
+        return path, payload
+
+    def notice(target: str, sender: str, body: str, reason: str, receipt: str, *,
+               print_archive: bool = True) -> send.Result:
+        for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
+            check(path, notice=True)
+        check(send.STATE / "undelivered-messages", notice=True)
+        return writer(target, sender, body, reason, receipt, print_archive=print_archive)
+
+    setattr(notice, "fixture_writer", writer)
+    try:
+        with (mock.patch.object(review_hold, "release_inbox", inbox),
+              mock.patch.object(review_hold, "release_request", request),
+              mock.patch.object(send, "save_failed_message", notice)):
+            yield
+    finally:
+        if failures:
+            raise AssertionError(failures[0])
+
+
+def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
+    _ = test.enterContext(guard_message_paths(root))
+
+
+@contextmanager
+def isolated_unread_requests(root: Path) -> Generator[None]:
+    """Save each unread request in the fixture without a worker."""
+    from scripts.message import send
+
+    with (mock.patch.object(send, "STATE", review_hold.message_state_directory()),
+          guard_message_paths(root),
+          mock.patch.object(review_hold, "request_unread_delivery", save_unread_request)):
+        yield
+
+
+def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "", restarted: str = "") -> None:
+    """Save the release request that request_unread_delivery saves, without its worker."""
+    path, payload = review_hold.release_request(review_hold.unread_command(identity, previous, host, restarted))
+    write_text_atomic(path, payload)
+
+
 class StaffTestCase(unittest.TestCase):
     private_model_config: bool = False
     root: Path = Path()
@@ -1221,6 +1393,7 @@ class StaffTestCase(unittest.TestCase):
             **run_environment(),
             **fixture_git_environment(self.root),
             "HOME": str(self.root / "home"),
+            "XDG_STATE_HOME": str(self.root / "state"),
             **interpreter_cache_environment(self.root / "cache"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "STAFF_TEST_SSH_LOG": str(self.ssh_log),
@@ -1236,9 +1409,15 @@ class StaffTestCase(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
-        _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
+        _ = self.enterContext(isolated_staff_file(
+            self.staff_file, {}, private_model_config=self.private_model_config, message_root=self.root))
+        owner_lock = self.enterContext((review_hold.release_inbox() / "owner").open("a"))
+        fcntl.flock(owner_lock, fcntl.LOCK_EX)
         _ = self.enterContext(self.machine("natedev"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
+
+    def bind_message_state(self) -> None:
+        _ = self.enterContext(isolated_unread_requests(self.root))
 
     @property
     def source_root(self) -> Path:
@@ -1260,7 +1439,7 @@ class StaffTestCase(unittest.TestCase):
             environment["STAFF_TEST_OWNER_PORT"] = self.shared_owner.port
         with ExitStack() as contexts:
             _ = contexts.enter_context(isolated_staff_file(
-                self.staff_file if machine == "natedev" else self.mac_file, environment,
+                self.staff_file if machine == "natedev" else self.mac_file, environment, message_root=self.root,
             ))
             _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
             _ = contexts.enter_context(mock.patch(
@@ -1504,9 +1683,9 @@ class StaffTestCase(unittest.TestCase):
 
     @contextmanager
     def lock_notice(self, lock: Path) -> Generator[socket.socket]:
-        from scripts.lib.socket_test_support import short_socket_directory
+        from scripts.lib.socket_test_support import shared_socket_directory
 
-        with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
+        with shared_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "operation-notice.sock"
             listener.bind(str(path))
             listener.listen()

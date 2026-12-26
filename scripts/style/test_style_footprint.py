@@ -17,11 +17,7 @@ from typing import final, override
 
 from scripts.style import style_footprint
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 
 
 SCRIPT = Path(__file__).with_name("style_footprint.py")
@@ -37,6 +33,7 @@ class StyleFootprintTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
@@ -46,6 +43,7 @@ class StyleFootprintTests(unittest.TestCase):
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
+        _ = fixture.git("config", "core.fsync", "none")
         fixture.write("Cargo.toml", '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
 
     @override
@@ -2026,7 +2024,6 @@ class StyleFootprintTests(unittest.TestCase):
                     tree = style_footprint.RevisionTree(case.repo, base)
                     result = style_footprint.prove_item_moves(changes, tree)
                     self.assertIsInstance(result, style_footprint.NoItemMoves, result)
-                    self.assertEqual(style_footprint.moved_files(changes, tree), frozenset())
                     if not edit and name == "widget_tests":
                         _ = case.assert_review(base, head)
                 finally:

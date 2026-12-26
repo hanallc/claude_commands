@@ -220,6 +220,7 @@ class ContextMessageSwitchTests(unittest.TestCase):
             session_folder.ROOT_ENV: str(sessions),
         }))
         _ = write_config_fixture(self.root / "context_usage.conf", "transcript.tail_bytes=524288\n")
+        _ = write_config_fixture(self.root / "models.conf")
 
     def call(self, *, subagent: bool = False) -> str:
         payload = {"transcript_path": str(self.transcript), "session_id": "fixture-session"}

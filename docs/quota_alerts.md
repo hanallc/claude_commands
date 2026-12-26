@@ -17,8 +17,17 @@ For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
 The action is “Move it on the Accounts page.”
 The reminder has no body.
-Only entries that target another account and have readable role history count as coverage.
-Entries that cover every group on the account suppress the reminder.
+Each queued entry that is not used counts as coverage. The move history shows the used entries.
+The reminder names only the groups with no queued move.
+Entries that cover every group on the account suppress the reminder, also when a queued move cannot run.
+For such a move, the `move-faults` duty holder gets one urgent message, alert 82, also before the move is due.
+Alert 82 goes out once for each entry while its cause stays the same. A failed send retries at the next check.
+If the cause changes and comes back after `move.alert_repeat_minutes`, alert 82 goes out again.
+If the move history cannot be read, a queued entry can be a used one.
+The phone then names only the groups with no entry. With no such group, it gets no push.
+The duty holder gets one alert 82 for the groups with an entry. It names the account, its percentage and these groups.
+If no group has an entry, there is no alert 82.
+After the history can be read again, the phone gets a push that is still due.
 Accounts with only ungrouped sessions send no reminder.
 A failed delivery retries at the next check.
 A successful delivery ends retries for the episode.
@@ -41,7 +50,11 @@ The weekly balance used for the forecast must come from the current weekly windo
 The quota check sends `quota.claude_expiry` at or below `claude_expiry.alert_percent` if the forecast is before the weekly reset.
 The threshold defaults to 10% in `config/showrunners.conf`.
 The quota check sends at most one expiry push per account per weekly period.
-Scheduled moves suppress the push when they cover every group on that account.
+Scheduled moves suppress the push when they cover every group on that account, also when a move cannot run.
+The push names only the groups with no queued move. A queued move to only the account itself does not count.
+A queued move that cannot run sends alert 82 to the `move-faults` duty holder.
+A low account and the forecast together send one alert 82 for one entry and one cause.
+With an unreadable move history, a group with a queued entry goes to alert 82, and the push does not name it.
 Consumed moves give no coverage.
 The push title is `<account> (<roles>) runs out <time>`.
 The forecast uses the user's time zone.
@@ -78,33 +91,19 @@ A fresh zero also blocks the move when the reset time is unknown and credits can
 The move check uses the saved Claude balance only when credit use is on.
 The queued move stays in place if this check refuses the destination before the selection changes.
 
-natedev uses Accounts stored status to read the Mac's saved weekly readings by login.
-It validates each account and weekly window independently.
-It uses the newest fresh reading for both the prepared move check and the stop decision.
-When observation times match, a reading above zero prevents a stop.
-If the Mac usage read fails, natedev uses its local readings and defers Mac stops.
+natedev uses only its own fresh weekly reading for the prepared move and the stop decision.
+If the Mac detects zero first, the next fresh zero on natedev triggers the check.
+natedev checks the local reading again before each stop.
 natedev stops verified Claude processes on the exhausted account unless a move covers them.
-natedev stops its local processes first.
-It sends the Mac the account home, login, zero reading time, and protected sessions through the account command transport.
-Both machines need the request format that includes the zero reading time.
-A committed selection away from the exhausted account protects the Mac members of that group.
-An active move claim also protects its members.
-The Mac checks the home and applies the stop. It returns a JSON report.
-Before each signal, the Mac reads the saved weekly usage for that login.
-A newer reading with weekly allowance causes the Mac to refuse the signal and report the reason.
-The Mac uses the Accounts transport rules to validate each window and check its age.
-If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
-Both stops skip processes with an authentication, provider, or network override.
-They use the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
-They check only whether each variable is present.
+A group move protects its members when it selects another account or holds an active claim.
+natedev skips processes with an authentication, provider, or network override.
+It checks only for the presence of the variables that the Mac token relay uses, including `CLAUDE_CODE_USE_FOUNDRY`.
 
-natedev holds the group selection claims until the SSH process for the request exits.
-At the local time limit, natedev ends and reaps SSH before it releases the claims.
+natedev holds the group selection claims during the local stop.
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
-natedev checks the credit policy again before each stop request.
-Each machine checks the login before it sends signals.
-Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
+natedev checks the credit policy and the login again before the stop.
+It checks `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
 Linux excludes processes that no longer exist or belong to another user.
 For an unreadable process, Linux uses the executable link to identify Claude or another program.
@@ -115,16 +114,8 @@ Linux excludes processes that it identifies as another program.
 For Claude or an unknown identity, Linux reports the process as unverified if its home matches or the home check fails.
 An unreadable or invalid environment also causes Linux to report the process as unverified.
 A readable environment with no home excludes the process.
-The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
-For Node-based Claude, the Mac resolves the script path in the process arguments.
-That path must match a verified Claude Code script.
-The Mac checks executable candidates from `CLAUDE_BIN`, `~/.local/bin`, each PATH directory, and global npm locations.
-The same resolver checks candidates in launch order when a worker starts.
-The Mac checks the start time and signals the verified PID version.
 The local pass records the process lifetimes before it sends SIGKILL.
-Before each signal, the Mac checks its SSH input for EOF without a wait.
 natedev logs each reported signal.
-The Mac uses kqueue to confirm each exit.
 natedev retains unresolved local lifetimes for a later pass.
 Claude stops do not start Codex worker cleanup.
 
@@ -133,18 +124,6 @@ Accepted limits for linked implicit homes
 - The stop cannot detect a separate mount of `.claude.json` in the process.
 - The stop skips a session if its alternate `.claude.json` names a different login from the linked directory.
   Restart refuses that layout, and no tool creates it.
-
-Accepted limits for Mac stops
-
-- A Node process with the matching account home can pass the check if its script symlink now resolves to Claude.
-- A move can claim a member during the SSH EOF delay or between the EOF check and the signal.
-- The Mac stop misses workers that use an assignment-only `CLAUDE_BIN` outside known install locations.
-  The natedev stop and launch refusal still apply.
-- The Mac can stop an unrelated Node script at the Claude package path if it uses the account's config home.
-  Only our tools write to that path and home.
-- If the Mac clock moves backward after it saves a positive reading, the Mac discards it as future-dated.
-  natedev can stop workers based on the older zero.
-  Both clocks use NTP.
 
 ## Claude login reminders
 
@@ -165,18 +144,9 @@ The quota check sends one `quota.token_expiry` reminder per token in each config
 The default windows start 30 and 7 days before the end date in the user's time zone.
 The key `token_expiry.lead_days` in `config/showrunners.conf` contains the day counts as a space-separated list.
 Each `token_expiry.<name>.ends` key supplies a token's end date as `YYYY-MM-DD`.
-The Mac fallback token gets its estimated end date from its metadata.
 If a check misses a window, it uses the current window.
 A missing or invalid date adds an anomaly to the log and leaves other reminders due.
-Saved Mac expiry attempts still apply to the same token and window.
-If two saved attempts refer to the same reminder, the quota check keeps the delivered attempt.
-
-A Mac relay login rejection sends the separate `quota.mac_token_login` reminder.
-A later successful relay suppresses the reminder for an earlier rejection.
-For the same token, a new reminder requires a successful relay after the claimed rejection.
-A check for an older token keeps the claim for a newer token.
-Both reminders say “Read the Accounts page.”
-Both Mac reminders require a Mac observation from the last 24 hours.
+Each reminder says “Read the Accounts page.”
 
 During silence, the quota check skips these reminders and saves no attempt.
 The phone sender refuses these reminders if silence begins after the quota check.
@@ -228,6 +198,7 @@ The alert pass sends phone pushes and writes move journal rows.
 `/quota_refresh` sends the workers-back notice when it clears no-worker mode.
 Showrunners keep no held quota-alert list.
 `always` selects the `quota-notices` duty. The holder and the running showrunners get Claude five-hour notices, Claude no-room notices, and blocked account move notices.
+The receiver of alert 82 gets only that alert for a group with no room or a blocked group move.
 
 The Codex `5-hour limit:` notice from `five_hour.py` writes one log line per low spell, with its back-above line also logged. The Claude five-hour notice is unchanged: tell the user in one line and change nothing else. Escalation goes to the phone unless the user types in a terminal within 15 minutes.
 
@@ -247,6 +218,8 @@ One log line says `workers wait for <label>'s 5-hour reset at <time>`.
 Exactly 20 minutes, a passed reset, or an unknown window or reset causes a move.
 The picker excludes the refusing home and chooses the Codex account with room whose weekly reset is soonest, including credits.
 The workers role changes through `swap workers`.
+Each Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same thread on the new account.
 A pane move stops a live agent, then resumes its conversation in the same pane.
 An active or refused pass receives one resume message; an idle worker receives no text.
 The log says `workers moved from <old> to <new>: <old> refused (<window> limit until <reset>)`.
@@ -331,7 +304,7 @@ If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
 Without room, or after a failed move at weekly zero, the pass starts no-worker mode.
-The pass checks every Codex account at weekly zero with credits off.
+Only natedev selects Codex accounts for a stop at weekly zero with credits off.
 The quota pass takes the workers move run lock without waiting.
 It skips the stop if the move holds the lock.
 It holds the lock until the stop completes.
@@ -381,7 +354,7 @@ The quota pass retries a failed cleanup.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 The notice `quota.codex_workers_stay` reports the wait or pause.
 The pass saves the earliest known reset for the wait.
-With credits off and a workers entry queued, the stop also applies at weekly zero.
+On natedev, the weekly stop also applies when credits are off and a workers entry waits in the queue.
 The entry stays queued and the notice says that workers wait for their queued move.
 Turning credits on permits recovery when the selected account can work.
 An account with credits off cannot buy room from its credit balance.
@@ -403,7 +376,9 @@ Unknown capacity cannot confirm exhaustion.
 At weekly zero with credits off, a failed move counts as no room, so it can start the mode.
 On the refusal path, a failed move alone does not start the mode.
 Starting the mode sends the no-capacity notice.
-The weekly-zero path starts its account stop before the notice. Other paths start the worker stop with the notice.
+At weekly zero, only natedev starts the account stop before the notice.
+The Mac continues to send notices.
+Other paths start the worker stop with the notice.
 Capacity recovery ends the mode without a timer or delay.
 An off-to-on change is recorded in the episode, so a later on-to-off change acts again.
 

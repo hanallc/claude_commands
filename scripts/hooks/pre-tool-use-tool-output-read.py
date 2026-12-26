@@ -9,7 +9,7 @@ with no prompt (probed 2026-10-18), so this hook refuses the call and names them
 
 `rm`, `cp`, `mv` and `tee` with a saved-output path, and a `>` redirect into one, also ask, and
 units have waited hours on them (2026-10-21). Nothing needs deleting, so this hook refuses them
-and names `cat <file> > /tmp/claude/<name>` to keep a copy. A command this hook cannot split is
+and names `cat <file> > $TMPDIR/<name>` to keep a copy. A command this hook cannot split is
 allowed.
 """
 
@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 TOOL_OUTPUT = re.compile(r"\.claude\d*/projects/\S*tool-results/")
 # The sed scripts that run with no prompt: print one line, or a range of lines, by number.
 LINE_PRINT = re.compile(r"\d+(,\d+)?p")
-SEPARATORS = frozenset(("|", "||", "&&", ";", "&", "|&", "(", ")", "\n"))
+SEPARATORS = frozenset("|&;()\n")
 AWK = frozenset(("awk", "gawk", "mawk", "nawk"))
 WRITERS = frozenset(("rm", "cp", "mv", "tee"))
 
@@ -63,7 +63,7 @@ def segments(command: str) -> list[list[str]] | None:
         return None
     found: list[list[str]] = [[]]
     for token in tokens:
-        if token in SEPARATORS:
+        if token and SEPARATORS.issuperset(token):  # shlex joins adjacent separators, as in `);`.
             found.append([])
         else:
             found[-1].append(token)
@@ -116,7 +116,7 @@ def change_refusal(program: str) -> str:
     return (
         f"Refused: this {program} on saved tool output asks for permission and waits on the user.\n"
         + "Leave saved output alone: nothing needs deleting. "
-        + "To keep a copy, use `cat <file> > /tmp/claude/<name>`."
+        + "To keep a copy, use `cat <file> > $TMPDIR/<name>`."
     )
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
-from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
+from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_startup, copy_test_runner,
                                               direct_test_fixture_environment, without_user_test_manager)
 
+from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
+import ctypes
 from io import StringIO
 from dataclasses import dataclass
 import errno
@@ -29,6 +31,7 @@ from unittest.mock import patch
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup import message_guard_test_support as message_guard
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.process_test_support import OwnedTestProcesses
@@ -122,6 +125,7 @@ class ModuleToolProfileTests(unittest.TestCase):
             self.assertIn("stderr: probe failure\nstdout: version output", errors.getvalue())
 
 FORK_AUDIT_CASES = """\
+from collections.abc import Callable
 from contextlib import ExitStack
 import gc
 import json
@@ -473,7 +477,7 @@ class LiveConfigGuardTests(unittest.TestCase):
         runner = f"""import subprocess, sys
 from pathlib import Path
 from scripts.test_times import module_run
-with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}), Path({str(root / 'violations')!r})):
+with module_run.guard_live_config(Path({str(root / 'live-config')!r}), Path({str(startup)!r}), Path({str(root / 'violations')!r})):
     subprocess.run([sys.executable, '-c', sys.argv[1]], check=True)
 """
         environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(config),
@@ -664,6 +668,306 @@ config.write_text("expired")
                 self.assertEqual(result.stdout, "refused\n")
         self.assertEqual(config.read_text(), "expired")
         self.assertFalse((root / "sitecustomize.py").exists())
+
+    def capture_guard(self, root: Path) -> Callable[[str, tuple[object, ...]], None]:
+        # Keep the two guards separate. Python cannot remove an audit hook.
+        hooks: list[Callable[[str, tuple[object, ...]], None]] = []
+        with patch.object(sys, "addaudithook", hooks.append):
+            module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), str(RUNNER))
+        return hooks[0]
+
+    def guard_pairs(self, root: Path) -> tuple[tuple[Callable[[str, tuple[object, ...]], None], ...], ...]:
+        """Give both guards of a test process in each order. Both protect root/protected."""
+        live = self.capture_guard(root)
+        message = cast(Callable[[str, tuple[object, ...]], None], getattr(message_guard, "_audit"))
+        _ = self.enterContext(patch.object(message_guard, "_live", (f"{root / 'protected'}/",)))
+        _ = self.enterContext(patch.object(message_guard, "_record"))
+        return (live, message), (message, live)
+
+    def test_guard_refuses_a_read_through_the_live_path_only(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "checkout-config"
+        checkout.mkdir()
+        # A test machine links the live folder to the checkout.
+        (root / "protected").symlink_to(checkout, target_is_directory=True)
+        guard = self.capture_guard(root)
+        live = root / "protected/console.conf"
+        guard("open", (str(checkout / "console.conf"), "r", os.O_RDONLY))
+        guard("open", (str(root / "protected-other"), "r", os.O_RDONLY))
+        self.assertFalse((root / "violations").exists())
+        for path in (str(live), os.fsencode(live), str(root / "other/../protected/console.conf"), f"/{live}"):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, f"read live configuration at {live}"):
+                guard("open", (path, "r", os.O_RDONLY))
+        self.assertRegex((root / "violations").read_text(), f"^read live configuration at {live}; set CONF_DIR to [^\n]+\n$")
+
+    def test_a_run_by_hand_reads_the_settings_of_the_checkout(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = root / "fixture"
+        folder.mkdir()
+        _ = (folder / "test_fixture.py").write_text(textwrap.dedent("""
+            import atexit
+            import os
+            import unittest
+            from scripts.lib import conf
+
+            class Fixture(unittest.TestCase):
+                def test_settings(self):
+                    atexit.register(lambda: print("after the run:", os.environ.get("CONF_DIR")))
+                    self.assertGreater(conf.read("test_times").whole("direct_test.time_limit_seconds"), 0)
+                    print("settings:", conf.directory())
+            """), encoding="utf-8")
+        environment = direct_test_fixture_environment(root)
+        environment["PYTHONPATH"] = str(folder)
+        # Without the marks of this test process, the hook of the launcher names the live session root from its own settings.
+        for name in ("CONF_DIR", "DEVTOOLS_TEST_MESSAGE_GUARD", "DEVTOOLS_TEST_LIVE_SESSIONS"):
+            _ = environment.pop(name, None)
+        installed = root / "home/.claude"
+        copy_startup(installed)
+        _ = (root / "config").rename(installed / "config")
+        checkout = RUNNER.parents[2]
+        config = str(checkout / "config")
+        for launcher, selected in (
+            (checkout, {}), (checkout, {"CONF_DIR": ""}), (installed, {}), (installed, {"CONF_DIR": config}),
+        ):
+            with self.subTest(launcher=launcher, selected=selected):
+                result = subprocess.run(
+                    [str(launcher / "scripts/lib/py"), str(RUNNER), str(folder), "test_fixture.py"], cwd=root,
+                    env={**environment, "HOME": str(root / "home"), **selected}, capture_output=True, text=True,
+                    check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"settings: {config}\n", result.stdout)
+                # The removal of the runner's folders fails on the live build root while CONF_DIR is set.
+                self.assertIn(f"after the run: {selected.get('CONF_DIR') or None}\n", result.stdout)
+
+    def test_runner_rejects_a_caught_read_in_a_python_child(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "fixture-home"
+        config = home / ".claude/config/console.conf"
+        config.parent.mkdir(parents=True)
+        _ = config.write_text("original\n")
+        child = """
+from pathlib import Path
+import sys
+try:
+    print(Path(sys.argv[1]).read_text())
+except AssertionError:
+    print("refused")
+"""
+        children: list[subprocess.CompletedProcess[str]] = []
+
+        def fixture_test() -> None:
+            children.append(subprocess.run([sys.executable, "-c", child, str(config)], cwd=root,
+                                           capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS))
+
+        suite = unittest.TestSuite([unittest.FunctionTestCase(fixture_test)])
+        with (patch.object(Path, "home", return_value=home),
+              patch.object(sys, "argv", ["module_run.py", str(root), "test_*.py"]),
+              patch.object(unittest.defaultTestLoader, "loadTestsFromNames", return_value=suite),
+              redirect_stderr(StringIO())):
+            with self.assertRaisesRegex(AssertionError, "Test attempted to read live configuration"):
+                module_run.run_module(module_run.NoConfigReadLog(), root, root / "violations")
+        self.assertEqual([(result.returncode, result.stdout, result.stderr) for result in children], [(0, "refused\n", "")])
+
+    def test_two_guards_ask_the_kernel_once_for_one_write(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "private").mkdir()
+        target = root / "private" / "file"
+        target.touch()
+        asked: list[str] = []
+        kernel_open = cast(Callable[[str, int, int], int], getattr(message_guard, "_open"))
+
+        def counted_open(path: str, flags: int, mode: int = 0o777) -> int:
+            asked.append(path)
+            return kernel_open(path, flags, mode)
+
+        with patch.object(os, "open", counted_open), patch.object(message_guard, "_open", counted_open):
+            pairs = self.guard_pairs(root)
+            for pair in pairs:
+                for event, arguments, paths in (
+                    ("open", (str(target), "w", os.O_WRONLY), [str(target)]),
+                    ("os.remove", (str(target), -1), [str(target.parent)]),
+                    ("os.rename", (str(target), str(root / "new"), -1, -1), [str(target.parent), str(root)]),
+                ):
+                    with self.subTest(event=event, first=pair[0]):
+                        asked.clear()
+                        for guard in pair:
+                            guard(event, arguments)
+                        self.assertEqual(asked, paths)
+
+    def test_guard_answers_end_with_their_write(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("private", "protected"):
+            (root / name).mkdir()
+            (root / name / "file").touch()
+        link = root / "link"
+        rename = cast(Callable[[bytes, bytes], int], ctypes.CDLL(None).rename)
+
+        def point_to(name: str) -> None:
+            # Another process can move a link, and this process then gets no audit event for that write.
+            self.assertEqual(rename(os.fsencode(root / f"next-{name}"), os.fsencode(link)), 0)
+
+        def writes() -> tuple[tuple[str, tuple[object, ...]], ...]:
+            return (("open", (str(link / "file"), "w", os.O_WRONLY)), ("os.remove", (str(link / "file"), -1)))
+
+        for first, second in self.guard_pairs(root):
+            for index in range(2):
+                with self.subTest(first=first, write=index):
+                    for name in ("private", "protected"):
+                        (root / f"next-{name}").symlink_to(root / name)
+                    point_to("private")
+                    # No second guard takes the answers of the first write.
+                    event, arguments = writes()[index]
+                    first(event, arguments)
+                    point_to("protected")
+                    event, changed = writes()[index]
+                    for guard in (second, first):
+                        with self.assertRaisesRegex(AssertionError, "write"):
+                            guard(event, changed)
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        first(event, arguments)
+                    # A refused write ends its answers, so the other guard resolves the path again.
+                    (root / "next-private").symlink_to(root / "private")
+                    event, refused = writes()[index]
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        first(event, refused)
+                    point_to("private")
+                    second(event, refused)
+
+    def test_second_guard_resolves_a_path_that_depends_on_the_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private, protected = root / "private", root / "protected"
+        private.mkdir()
+        protected.mkdir()
+        resolved = cast(Callable[[str, dict[str, str]], str], getattr(message_guard, "_resolved"))
+        answers: dict[str, str] = {}
+        self.assertEqual(resolved(".", answers), os.getcwd())
+        self.assertEqual(answers, {})
+        self.addCleanup(os.chdir, Path.cwd())
+        handle = os.open(private, os.O_RDONLY)
+        self.addCleanup(os.close, handle)
+
+        def select(folder: Path) -> None:
+            os.chdir(folder)
+            descriptor = os.open(folder, os.O_RDONLY)
+            try:
+                _ = os.dup2(descriptor, handle)
+            finally:
+                os.close(descriptor)
+
+        for first, second in self.guard_pairs(root):
+            for event, arguments in (
+                ("os.mkdir", ("new", 0o700, -1)),
+                ("os.mkdir", (b"new", 0o700, -1)),
+                ("os.mkdir", ("new", 0o700, handle)),
+                ("os.rename", ("old", "new", handle, handle)),
+                ("os.truncate", ("new", 0)),
+            ):
+                with self.subTest(first=first, event=event, arguments=arguments):
+                    select(private)
+                    first(event, arguments)
+                    select(protected)
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        second(event, arguments)
+
+    def test_guard_checks_each_route_to_the_protected_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        parent = root / "parent"
+        parent.symlink_to(protected)
+        link = root / "link"
+        link.symlink_to(target)
+        dangling = root / "dangling"
+        dangling.symlink_to(protected / "missing")
+        fd = os.open(protected, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        guard = self.capture_guard(root)
+        for path in (target, parent / "new", link, dangling):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "write live configuration"):
+                guard("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.rename", (str(root / "source"), str(target), -1, -1))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.mkdir", ("relative", 0o700, fd))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.truncate", (fd, 0))
+        self.assertNotEqual(protected.stat().st_dev, os.stat(os.devnull).st_dev)
+        guard("open", (os.devnull, "w", os.O_WRONLY))
+        self.assertEqual((root / "violations").read_text(), f"write live configuration at {target}\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
+    def test_kernel_and_realpath_guards_agree(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "protected").mkdir()
+        (root / "private").mkdir()
+        kernel = self.capture_guard(root)
+        with patch.object(os, "O_PATH", 0):
+            fallback = self.capture_guard(root)
+        for folder in (root / "protected", root / "private"):
+            target = folder / "file"
+            target.touch()
+            parent_link = root / (folder.name + "-folder")
+            parent_link.symlink_to(folder)
+            final_link = root / (folder.name + "-file")
+            final_link.symlink_to(target)
+            fd = os.open(folder, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            for guard in (kernel, fallback):
+                for event, args in (
+                    ("os.remove", (str(parent_link / "file"), -1)),
+                    ("open", (str(final_link), "w", os.O_WRONLY)),
+                    ("open", (str(folder / "missing"), "w", os.O_WRONLY | os.O_CREAT)),
+                    ("os.mkdir", (str(folder / "missing" / "child"), 0o700, -1)),
+                    ("os.remove", ("file", fd)),
+                ):
+                    with self.subTest(folder=folder, kernel=guard is kernel, event=event, args=args):
+                        if folder.name == "protected":
+                            with self.assertRaisesRegex(AssertionError, "write live configuration"):
+                                guard(event, args)
+                        else:
+                            guard(event, args)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
+    def test_guard_refuses_write_when_open_fails_with_emfile(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        with patch.object(os, "open", side_effect=OSError(errno.EMFILE, "Too many open files")) as failed:
+            guard = self.capture_guard(root)
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("open", (str(target), "w", os.O_WRONLY))
+        failed.assert_called_with(str(target), os.O_PATH | os.O_CLOEXEC)
+
+    def test_guarded_write_adds_no_repository_or_used_read(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target = root / "output"
+        target.touch()
+        source = root / "input"
+        source.touch()
+        log = root / "reads"
+        code = f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(RUNNER.parents[2])!r})
+from scripts.test_times import module_run
+root = Path.cwd()
+contents = set()
+module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), module_run.__file__)
+sys.addaudithook(module_run.RepositoryReadAudit(root, set(), contents))
+module_run.install_used_read_log((str(root),), str(root / "reads"))
+(root / "output").write_text("allowed")
+(root / "input").read_bytes()
+print(sorted(contents))
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", code], cwd=root, capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "['input']")
+        self.assertEqual(log.read_text().splitlines(), [f"f\t{source}"])
+        self.assertEqual(target.read_text(), "allowed")
 
     def test_guard_allows_mkdir_on_a_private_symlink(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -868,7 +1172,7 @@ class ModuleRunnerFolderTests(unittest.TestCase):
             self.assertFalse(folder.exists())
 
     def test_gate_runner_holds_the_folder_and_stage_during_setup_and_cleanup(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         parent = root / "build" / "module"
         parent.mkdir(parents=True)
         folder = parent / "case"

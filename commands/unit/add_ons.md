@@ -6,10 +6,13 @@ description: Review a unit run's pending add-ons.
 
 **Usage:** `/unit:add_ons`
 
-Type this to review the add-ons a `/unit:direct` run has accumulated: it walks
-`${NEXT_ITEMS_PENDING}` through <ReviewPendingAddOns/> now. It runs inside the
-current session and already knows the plan and its phases. If no `/unit:direct` run is
-active, say so in one line and stop.
+Check `plan_tool.py format` before each assessment, review or reply.
+If it prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, apply that rule to late showrunner answers. Skip <ReviewPendingAddOns/> and both next-item files.
+
+If no `/unit:direct` run is active, say so in one line and stop.
+Before the move, `/unit:add_ons` reviews `${NEXT_ITEMS_PENDING}` through <ReviewPendingAddOns/> in the current session.
+After the move, `/unit:add_ons` uses “Found work”.
 
 `/unit:direct` reads this file at each phase boundary and at every interactive
 point. It defines <ConsiderNextItems/> and <ReviewPendingAddOns/> in full. Never
@@ -22,14 +25,13 @@ Everything below is the contract.
 ---
 
 <ConsiderNextItems>
-Phased plans only. The unit director performs this assessment; do not launch another
-agent. In loop/verbose, read the current Work Order; in `single`, read the
-current `As-built` block. In all modes, read the phase diff,
-`${SESSION_DIR}/phase_review_retrospective_<phase>.md`,
-`${SESSION_DIR}/phase_review_outcomes_<phase>.md`, remaining `todo` Work Orders,
-`${SESSION_DIR}/next_item_amendments_<phase>.md` when present, and
-`${NEXT_ITEMS_PATH}` when it exists. Inspect targeted in-scope consumer or crate
-code only when those sources cannot confirm a candidate.
+Before the move, assess phased plans only. After the move, assess both plan formats.
+The unit director performs this assessment. Do not launch another agent.
+In loop or verbose mode, read the current Work Order. In `single`, read the current `As-built` block.
+In all modes, read the phase diff and the remaining `todo` Work Orders.
+Read `${SESSION_DIR}/phase_review_retrospective_<phase>.md` and `${SESSION_DIR}/phase_review_outcomes_<phase>.md`.
+Only before the move, also read `${SESSION_DIR}/next_item_amendments_<phase>.md` and `${NEXT_ITEMS_PATH}` when present.
+Inspect relevant consumer or crate code within scope only when those sources cannot confirm a candidate.
 
 A candidate must be needed for the plan's broader outcome and target an
 in-scope consumer named by Delegation Context, the crate's API/implementation,
@@ -38,7 +40,9 @@ remaining Work Order, and optional polish or an idea that is not required.
 Handle current-phase defects under <PhaseEnd/> step 3; in `single`, return them
 to <Synthesize/>.
 
-Each new candidate is an `add` proposal with title, target, need, completion
+After the move, handle each candidate under “Found work”. Skip the rest of this block.
+
+Before the move, each new candidate is an `add` proposal with title, target, need, completion
 condition, source phase, and `Class: gate`. Write the title as one plain
 sentence saying what changes for the user, with no file, type or phase name:
 `/showrunner:proposals` shows it to the user as written. Import each architect proposal with
@@ -58,6 +62,7 @@ without a disposition from <ReviewPendingAddOns/>.
 </ConsiderNextItems>
 
 <ReviewPendingAddOns>
+Skip this step after the owner moves.
 Run only when `${NEXT_ITEMS_PENDING}` is non-empty **and** the run is at an
 interactive point: it is already stopped waiting on the user for a project
 decision, a verbose gate outside an auto window is about to ask, the user has

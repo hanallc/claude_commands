@@ -462,9 +462,7 @@ class PaneMoveRecoveryTests(FolderMoveFixture):
                   mock.patch.object(stop_resume, "_tab_of", return_value=stop_resume.SessionNotFound(self.owner.current_session)),
                   mock.patch.object(stop_resume, "_start_session", side_effect=start),
                   mock.patch.object(stop_resume, "_detach"),
-                  mock.patch.object(sessions, "process_start", return_value="fixture-start"),
-                  mock.patch.object(herdr, "heal_claude_trust", return_value=herdr.Trusted(
-                      self.old_folder, backend.config / ".claude.json", self.old_folder))):
+                  mock.patch.object(sessions, "process_start", return_value="fixture-start")):
                 result = stop_resume.resume(self.owner.id, why="fixture recovery")
             self.assertIsInstance(result, stop_resume.ClaudeUp)
             if reused:

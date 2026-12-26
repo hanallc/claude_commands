@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from scripts.whoami import note_file
 
@@ -73,7 +73,6 @@ class ClaudeUp:
     pane_id: str
     account: str
     elapsed_seconds: float = field(default=0.0, compare=False)
-    trust_copied_from: str = field(default="", compare=False)
     start_state: ClaudeStartState = field(default=ClaudeStartState.STARTED, compare=False)
     pid: int | UnknownProcessId = field(default_factory=UnknownProcessId, compare=False)
 
@@ -102,8 +101,40 @@ class ResumePending:
     reason: str
 
 
+@dataclass(frozen=True)
+class NoAccountSaved:
+    """The worker is paused or exited, and its next resume does not use the target of the move."""
+
+
+@dataclass(frozen=True)
+class NoWorkToStart:
+    """The worker resumed before the move and has no work. It is not paused or exited."""
+
+
+@dataclass(frozen=True)
+class WorkerKeptStopped:
+    """An account move started nothing. The worker is paused or exited, or it resumed before the move and has no work."""
+    session_id: str
+    reason: str
+    saved_account: str | NoAccountSaved | NoWorkToStart
+
+
+@dataclass(frozen=True)
+class WorkerNeedsPaneMove:
+    """The session move left a paused or exited worker as it is. The batch continues with the pane move of the worker."""
+    session_id: str
+    reason: str = "the pane move of the worker did not run"
+
+
+@dataclass(frozen=True)
+class ProgramChangeStart:
+    """The program and the account that a resume of an open program change starts."""
+    family: Literal["claude", "codex"]
+    account: str
+
+
 ResumeResult = ClaudeUp | ResumeFailed | SessionNotFound
-MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending
+MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending | WorkerKeptStopped | WorkerNeedsPaneMove
 
 
 def claude_up_line(result: ClaudeUp) -> str:
@@ -113,8 +144,7 @@ def claude_up_line(result: ClaudeUp) -> str:
     if result.start_state is ClaudeStartState.ALREADY_RUNNING:
         return f"{result.session_id}: unchanged; {agent}runs on {result.account}{placement}"
     return (f"{result.session_id}: {agent + 'is ' if agent else ''}up on {result.account}{placement} "
-            + f"({result.elapsed_seconds:.1f} s)"
-            + (f"; copied folder trust from {result.trust_copied_from}" if result.trust_copied_from else ""))
+            + f"({result.elapsed_seconds:.1f} s)")
 
 
 StopResult = Stopped | NotRunning | StopFailed | SessionNotFound

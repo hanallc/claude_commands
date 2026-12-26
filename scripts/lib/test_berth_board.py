@@ -10,7 +10,7 @@ from typing import cast, final
 from unittest import mock
 
 from scripts.lib.berth_board import (
-    Board, BoardUnavailable, MergeEmpty, MergeNotDerived, MergeProtected, MergeReleased, MergeUnavailable,
+    CHECK_TIMEOUT_SECONDS, Board, BoardUnavailable, MergeEmpty, MergeNotDerived, MergeProtected, MergeReleased, MergeUnavailable,
     read_board,
 )
 
@@ -59,6 +59,7 @@ class BerthBoardTests(unittest.TestCase):
             result = read_board(Path("/tmp/repo"))
         run.assert_called_once_with(
             ["cargo-berth", "board", "--json"], cwd=Path("/tmp/repo"), capture_output=True, text=True, check=False,
+            timeout=CHECK_TIMEOUT_SECONDS,
         )
         return result
 
@@ -86,6 +87,25 @@ class BerthBoardTests(unittest.TestCase):
         outstanding = reservations["product-1"]
         self.assertEqual((outstanding.lifecycle, outstanding.protected_tip), ("outstanding", "34de61b0d"))
         self.assertEqual(reservations["released-1"].protected_tip, "")
+
+    def test_last_activity_is_read_when_the_board_states_it(self) -> None:
+        freshness = {"status": "fresh", "last_activity_at": "1970-01-01T00:00:01.582Z"}
+        for value, expected in ((snapshot("holder"), None), ({**snapshot("holder"), "freshness": freshness}, 1_582_000_000)):
+            with self.subTest(expected=expected):
+                result = self.read_snapshot(value)
+                if not isinstance(result, Board):
+                    self.fail(str(result))
+                self.assertEqual([entry.last_activity_ns for entry in result.reservations()], [expected])
+
+    def test_a_wrong_activity_time_leaves_the_board_readable(self) -> None:
+        # List 6006: one wrong time made the whole board unreadable. The last value has no zone.
+        for stated in ("not a time", "2026-13-40T00:00:00Z", "2026-12-22T09:14:06"):
+            with self.subTest(stated=stated):
+                result = self.read_snapshot({**snapshot("holder"), "freshness": {"last_activity_at": stated}})
+                if not isinstance(result, Board):
+                    self.fail(str(result))
+                self.assertEqual([(entry.reservation_id, entry.last_activity_ns) for entry in result.reservations()],
+                                 [("holder", None)])
 
     def read_snapshot(self, reservation: dict[str, object]) -> Board | BoardUnavailable:
         value = envelope(populated=False)
@@ -197,6 +217,17 @@ class BerthBoardTests(unittest.TestCase):
         self.assertIsInstance(result, BoardUnavailable)
         if isinstance(result, BoardUnavailable):
             self.assertIn("cargo-berth missing", result.reason)
+
+    def test_a_board_that_does_not_answer_in_time_is_unavailable(self) -> None:
+        # List 6219: the old call had no limit, so a busy ledger held the caller without an end.
+        def expire(command: list[str], *, timeout: float = 0, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        with mock.patch("scripts.lib.berth_board.subprocess.run", side_effect=expire):
+            result = read_board(Path("/tmp/repo"))
+        self.assertIsInstance(result, BoardUnavailable)
+        if isinstance(result, BoardUnavailable):
+            self.assertIn(f"timed out after {CHECK_TIMEOUT_SECONDS} seconds", result.reason)
 
     def test_missing_or_unresolved_board_sections_do_not_look_empty(self) -> None:
         value = envelope(populated=False)

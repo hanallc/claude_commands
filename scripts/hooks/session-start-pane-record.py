@@ -20,7 +20,7 @@ from typing import TypedDict, cast
 from collections.abc import Callable, Mapping
 
 from scripts.production.development_roles import base_kind
-from scripts.agents import pane_record  # noqa: E402
+from scripts.agents import code_mode, pane_record  # noqa: E402
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
@@ -150,6 +150,23 @@ def main() -> None:
     if not codex and isinstance(session_id, str) and session_id:
         staff_start.record_hook_start(session_id, "claude")
     payload = cast(HookInput, cast(object, fields))
+    try:
+        _record_pane(payload, environment, codex)
+    finally:
+        if isinstance(session_id, str) and session_id:
+            try:
+                from scripts.production import session_work
+                context = session_work.text(staff.local_by_current_session(session_id))
+                if context:
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                             "additionalContext": context}}))
+            except Exception:
+                # A session without a readable staff row has no work context.
+                pass
+
+
+def _record_pane(payload: HookInput, environment: dict[str, str], codex: bool) -> None:
+    session_id = payload.get("session_id")
     pane_id = environment.get("HERDR_PANE_ID", "")
     if environment.get("HERDR_ENV") != "1" or not pane_id:
         return
@@ -182,7 +199,9 @@ def main() -> None:
         return
     if "-p" in arguments or "--print" in arguments:
         return
-    launch = pane_record.launch(pane_id, session_id, payload.get("cwd") or os.getcwd(), environment, arguments)
+    # The payload folder follows a cd in the shell tool; the proved process keeps its launch folder.
+    folder = owner.cwd if isinstance(owner.cwd, str) and owner.cwd else payload.get("cwd") or os.getcwd()
+    launch = pane_record.launch(pane_id, session_id, folder, code_mode.observed_environment(environment), arguments)
     if staff.runtime_id(owner.pid) == session_id:
         from scripts.message import sessions
         started = sessions.process_start(owner.pid)

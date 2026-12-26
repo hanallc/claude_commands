@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
 import fcntl
-from functools import cache
+from functools import cache, cached_property
 from hashlib import sha256
 import json
 import os
@@ -65,6 +65,27 @@ def gate_root_for(path: Path) -> Path | None:
     if module and Path(module).is_relative_to(root) and path != Path(module) and path.is_relative_to(module):
         return None
     return root
+
+
+ARCHIVE_ROOT_KEY = "roots.archive"
+
+
+def archive_root() -> Path:
+    """Read the archive for this host without opening the folder."""
+    settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+    return Path(settings.text(ARCHIVE_ROOT_KEY)).expanduser()
+
+
+def archive_path(path: Path, build: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
+    """Protect the archive under the selected build root and its configured path."""
+    if isinstance(archive, UseConfiguredValue):
+        archive = archive_root()
+    if path.is_relative_to(archive):
+        return True
+    if not path.is_relative_to(build):
+        return False
+    parts = path.relative_to(build).parts
+    return bool(parts) and parts[0].casefold() == archive.name.casefold()
 
 
 def folder_settings() -> ConfigRead:
@@ -257,7 +278,7 @@ def canonical_path_change_names(paths: Iterable[Path], *, build: Path | None,
     checked_build = (build_root_for_run(configured_build_root(UseConfiguredValue.CURRENT)).resolve()
                      if build is None else build)
     configured = build_root_for_run(configured_build_root(UseConfiguredValue.CURRENT)).resolve()
-    if checked_build.is_relative_to(configured):
+    if path_within(checked_build, configured):
         checked_build = configured
     managed = tuple(root for root in dict.fromkeys((
         checked_build, cleanup_workspace(),
@@ -267,19 +288,20 @@ def canonical_path_change_names(paths: Iterable[Path], *, build: Path | None,
     names: dict[PublicationName, None] = {}
     for path in paths:
         gate_root = gate_root_for(path) or gate
-        if gate_root is not None and gate_publication_home.get() is not None and path.is_relative_to(gate_root):
+        if gate_root is not None and gate_publication_home.get() is not None and path_within(path, gate_root):
             matches = [gate_root] if path != gate_root else []
         else:
-            matches = [root for root in managed if path != root and path.is_relative_to(root)]
-        if run is not None and path.is_relative_to(run):
+            matches = [root for root in managed if path != root and path_within(path, root)]
+        inside_run = run if run is not None and path_within(path, run) else None
+        if inside_run is not None:
             # A live root above the test run is not a root of the test.
-            matches = [root for root in matches if not run.is_relative_to(root)]
+            matches = [root for root in matches if not path_within(inside_run, root)]
         if not matches:
             roots = extra if gate_root is None else (gate_root, *extra)
             if path not in (*managed, *roots):
-                matches = [root for root in roots if path.is_relative_to(root)][:1]
-            if run is not None and path.is_relative_to(run):
-                matches = [root for root in matches if not run.is_relative_to(root)]
+                matches = [root for root in roots if path_within(path, root)][:1]
+            if inside_run is not None:
+                matches = [root for root in matches if not path_within(inside_run, root)]
         names.update((PublicationName(root, path), None) for root in matches)
     return tuple(names)
 
@@ -297,7 +319,7 @@ def publication_case_sensitive(directory: int) -> bool:
 
 def verify_publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) -> VerifiedPublicationName:
     root, path = name.root, name.path
-    if (not root.is_absolute() or path == root or not path.is_relative_to(root)
+    if (not root.is_absolute() or path == root or not path_within(path, root)
             or ".." in path.parts or root.resolve() != root):
         raise ValueError(f"{path}: the publication path does not identify a name under {root}")
     with ExitStack() as opened:
@@ -367,19 +389,24 @@ box_publication_home: ContextVar[Path | None] = ContextVar("box_publication_home
 def private_publication_tree(fixture: Path) -> Path | None:
     """Find the outer private directory of a temporary fixture."""
     temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp")}
-    temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
+    parents = tuple(fixture.parents)
+    temporary.update(parent for parent in parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
     # Read the host kernel: a test that mocks sys.platform still runs on this host.
     kernel = os.uname().sysname
     points: tuple[Path, ...] = ()
     if kernel == "Linux":
         with suppress(OSError, ValueError):
             points = linux_mount_points()
-    if kernel == "Linux" and temporary.isdisjoint(fixture.parents):
+    if kernel == "Linux" and temporary.isdisjoint(parents):
         with suppress(OSError, ValueError):
             temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
+    # The outermost temporary parent ends the search, even when temporary roots nest.
+    boundary = next((parent for parent in reversed(parents) if parent in temporary), None)
+    if boundary is None:
+        return None
     tree = None
-    for parent in (fixture, *fixture.parents):
-        if not any(base in parent.parents for base in temporary):
+    for parent in (fixture, *parents):
+        if parent == boundary:
             break
         with suppress(FileNotFoundError):
             info = parent.stat()
@@ -401,7 +428,7 @@ def _tree_anchor(tree: Path) -> Path:
 
 
 def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
-    if root.is_relative_to(tree):
+    if path_within(root, tree):
         if root != tree:
             # A sandbox can bind a fixture folder at its own path; a bind of another tree is refused.
             _ = verify_publication_name(PublicationName(tree, root), allow_leaf_mount=bound_at_own_path(root))
@@ -430,9 +457,11 @@ def bound_at_own_path(path: Path) -> bool:
     except (OSError, ValueError):
         return False
     leaf = next((mount for mount in reversed(mounts) if mount.point == path), None)
-    parent = max((mount for mount in mounts if mount.point != path and path.is_relative_to(mount.point)),
+    if leaf is None:
+        return False
+    parent = max((mount for mount in mounts if mount.point != path and path_within(path, mount.point)),
                  key=lambda mount: (len(mount.point.parts), mount.mount_id), default=None)
-    if leaf is None or parent is None:
+    if parent is None:
         return False
     return leaf.device == parent.device and leaf.root == parent.root / path.relative_to(parent.point)
 
@@ -499,7 +528,7 @@ def publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) 
         return host_home / ".local/state/build-publication" / host
     run = publication_test_run()
     if (fixture_root := fixture_publication_root.get()) is not None:
-        if run is None or not fixture_root.is_relative_to(run):
+        if run is None or not path_within(fixture_root, run):
             raise ValueError(f"{fixture_root}: the fixture is outside the test run")
         return run / "build-publication" / host / publication_digest(("fixture", str(fixture_root)))
     config = os.environ.get("CONF_DIR")
@@ -519,7 +548,7 @@ def publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) 
     # Roots outside the case but inside the run use the run state.
     if run is not None and run_tree is not None and all(
             _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
-        if any(root.is_relative_to(run_tree) for root in distinct_roots):
+        if any(path_within(root, run_tree) for root in distinct_roots):
             _ = _publication_root_in_fixture(run, _tree_anchor(run_tree), None)
         scope = fixture if fixture is not None else Path.home().resolve()
         return run / FIXTURE_PUBLICATION_DIR / host / publication_digest((str(scope),))
@@ -601,21 +630,48 @@ def _named_holder(busy: BlockingIOError, descriptor: int, *, exclusive: bool) ->
     return PublicationNameHeld(busy.key, reason=reason)
 
 
+@final
+class PublicationLockWait:
+    """The time limit of one lock request. The limit starts at the first refused try or changed lock file.
+
+    A shared request always waits up to the probe limit, because a release locks a free file for a moment.
+    An exclusive request without wait is refused at once.
+    """
+
+    def __init__(self, *, exclusive: bool, wait: bool) -> None:
+        self._refuse_at_once = exclusive and not wait
+
+    @cached_property
+    def _limit(self) -> build_folder_lock.ProbeTiming:
+        return probe_timing()
+
+    @cached_property
+    def _deadline(self) -> float:
+        return time.monotonic() + self._limit.wait_seconds
+
+    def timing(self) -> build_folder_lock.ProbeTiming:
+        """Give the time that remains."""
+        if self._refuse_at_once:
+            return build_folder_lock.NO_WAIT
+        return build_folder_lock.ProbeTiming(max(0, self._deadline - time.monotonic()), self._limit.retry_seconds)
+
+    def ended(self) -> bool:
+        """Tell if a request must stop after its lock file changed. An exclusive request without wait has no limit here."""
+        return not self._refuse_at_once and self.timing().wait_seconds <= 0
+
+
 @contextmanager
 def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                       busy: BlockingIOError) -> Generator[int]:
     """Hold the lock file of one name, and remove the file at release when no process holds it."""
     with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        timing = probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-        deadline = time.monotonic() + timing.wait_seconds if wait else None
+        limit = PublicationLockWait(exclusive=exclusive, wait=wait)
         # A release can remove the lock file between the open and the lock.
         while True:
             descriptor = build_folder_lock.open_lock(path, directory, create=True)
             try:
-                attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
-                    max(0, deadline - time.monotonic()), timing.retry_seconds))
-                if not build_folder_lock.take_lock(descriptor, mode, attempt):
+                if not build_folder_lock.take_lock(descriptor, mode, limit.timing):
                     raise _named_holder(busy, descriptor, exclusive=exclusive)
                 if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
@@ -623,7 +679,7 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 os.close(descriptor)
                 raise
             os.close(descriptor)
-            if deadline is not None and time.monotonic() >= deadline:
+            if limit.ended():
                 raise busy
         try:
             yield descriptor
@@ -743,7 +799,7 @@ def _memory_root_boot(root: Path) -> str | None:
     if sys.platform != "linux":
         return None
     with suppress(OSError, ValueError):
-        mount = max((item for item in linux_mounts() if root.is_relative_to(item.point)),
+        mount = max((item for item in linux_mounts() if path_within(root, item.point)),
                     key=lambda item: (len(item.point.parts), item.mount_id), default=None)
         if mount is not None and mount.filesystem == b"tmpfs":
             return _current_boot()
@@ -918,11 +974,20 @@ def recheck_publication_names(names: Mapping[PublicationName, VerifiedPublicatio
         raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
 
 
+def refuse_changed_names(names: Mapping[PublicationName, VerifiedPublicationName]) -> None:
+    """Another run made or removed a name after the check: the name is taken, as a held name is."""
+    if (changed := changed_publication_name(names)) is not None:
+        raise PublicationNameHeld(names[changed].key, reason="the publication name changed during lock acquisition")
+
+
 @contextmanager
 def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
                            borrow: bool = True, extend: bool = False,
                            shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Hold shared names and ancestors shared."""
+    """Hold changed names exclusively. Hold shared names and ancestors shared.
+
+    A shared request waits up to the probe limit also without wait.
+    """
     requested = (*names, *shared)
     state = (publication_state(tuple(name.root for name in requested), paths=tuple(name.path for name in requested))
              if requested else None)
@@ -942,7 +1007,8 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
         if not missing:
             yield outer
             return
-        # Never wait for another name while a caller holds a prefix.
+        # While a caller holds a prefix, an exclusive request for another name never waits.
+        # A shared request tries only up to the probe limit. Then it is refused, so no deadlock stays.
         wait = False
         verified = {name: proof for name, proof in verified.items() if proof.key in missing}
         keys = missing
@@ -970,9 +1036,7 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
             lock = publication_lock_path(state, key)
             descriptors.append(held.enter_context(publication_lock(
                 state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))))
-        if (changed := changed_publication_name(verified)) is not None:
-            # Another run made or removed the name after the check: the name is taken, as a held name is.
-            raise PublicationNameHeld(verified[changed].key, reason="the publication name changed during lock acquisition")
+        refuse_changed_names(verified)
         held_keys = exclusive | retained.keys if retained is not None else exclusive
         locked = LockedPublicationHold(held_keys, state, tuple(descriptors))
         token = publication_hold.set(locked)
@@ -1111,12 +1175,12 @@ def linux_mounts() -> tuple[LinuxMount, ...]:
     table = Path("/proc/self/mountinfo").read_bytes()
     if table and table == _last_mount_table[0]:
         return _last_mount_table[1]
-    parsed = _parse_linux_mounts(table)
+    parsed = parse_linux_mounts(table)
     _last_mount_table = (table, parsed)
     return parsed
 
 
-def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
+def parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
     for line in table.splitlines():
         fields = line.split()
@@ -1126,9 +1190,10 @@ def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
         if separator + 1 == len(fields):
             raise ValueError("invalid Linux mount table entry")
         root, point = map(_decode_mount_path, fields[3:5])
-        if not root.is_absolute() or not point.is_absolute():
+        filesystem = fields[separator + 1]
+        if not point.is_absolute() or (filesystem != b"nsfs" and not root.is_absolute()):
             raise ValueError("invalid Linux mount path")
-        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, fields[separator + 1]))
+        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, filesystem))
     return tuple(mounts)
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import os
 from typing import Literal
 from scripts.build_targets.execution_transport import (
-    ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport,
+    CargoNextestTransport, ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport, is_box_target,
 )
 
 
@@ -151,15 +151,30 @@ LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
 
 
 def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
-    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, bob 11:22)."""
+    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, producer 11:22)."""
     return frozenset(target.name for target in read_registered_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
                      if isinstance(target, ScalerTarget) or target.platform == "linux")
 
 
+def main_macos_name(names: Sequence[str]) -> str:
+    """The one Mac that takes the steps that need macOS: MAC_TARGET, else the first macOS target (List 2782).
+
+    The order of `targets` places movable runs, so another Mac can stand before this one.
+    """
+    return MAC_TARGET if MAC_TARGET in names or not names else names[0]
+
+
+def macos_names(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """MAC_TARGET and each name with the macOS platform, also one that `targets` does not name."""
+    prefix = "platform."
+    return tuple(sorted({MAC_TARGET, *(key.removeprefix(prefix) for key in registry.keys()
+                                       if key.startswith(prefix) and registry.text(key) == "macos")}))
+
+
 def macos_target(registry: conf.ConfigRead) -> str:
     """The configured macOS target, which a step that needs macOS uses."""
-    return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
-                 if target.platform == "macos"), MAC_TARGET)
+    return main_macos_name([target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                            if target.platform == "macos"])
 
 
 def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
@@ -190,6 +205,12 @@ ConfigError = conf.Unusable
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+def lane_exempt_staff(registry: conf.ConfigRead | None = None) -> str:
+    """Read the raw value of the unit that can exceed a local run limit, a staff ID or a name; give "" when none is set."""
+    registry = conf.read("build_targets") if registry is None else registry
+    return registry.value(LANE_EXEMPT_UNIT_KEY, str, default="")
 
 
 class MacSwitchCheck(Enum):
@@ -281,7 +302,7 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
-        if raw not in {"0", "1"} and (target == "mac"
+        if raw not in {"0", "1"} and (target == MAC_TARGET or registry.values().get(f"platform.{target}") == "macos"
                 or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
         if not raw.isascii() or not raw.isdecimal():
@@ -321,6 +342,7 @@ class CommandConfiguration:
     """Configuration reads retained only during one short command."""
 
     configurations: dict[Path, conf.ConfigRead] = field(default_factory=dict)
+    settings_paths: dict[Path, Path] = field(default_factory=dict)
 
 
 COMMAND_CONFIGURATION: ContextVar[LiveConfiguration | CommandConfiguration] = ContextVar(
@@ -429,10 +451,15 @@ def _target_platform(value: str) -> Platform:
 def _settings_path(value: str, registry: Path) -> Path:
     if not value:
         raise ValueError("expected a settings file")
+    current = COMMAND_CONFIGURATION.get()
+    paths = current.settings_paths if isinstance(current, CommandConfiguration) else {}
     try:
-        return (registry.parent / Path(value).expanduser()).resolve()
+        path = registry.parent / Path(value).expanduser()
+        if path not in paths:
+            paths[path] = path.resolve()
     except RuntimeError as error:
         raise ValueError(str(error)) from error
+    return paths[path]
 
 
 def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[[str], Value],
@@ -539,6 +566,8 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
         if selected and name != selected:
             continue
         try:
+            if name == "cargo-aws" and not selected and not target_enabled(configuration, name):
+                continue
             target = _read_target(configuration, name, purpose)
             if not (pinned and isinstance(target, ScalerTarget)):
                 targets.append(target)
@@ -567,7 +596,7 @@ def configured_ssh_target(target: str) -> SshTarget:
     for configured in read_targets(selected=target, purpose=RegistryRead.PLACEMENT):
         if configured.name == target and isinstance(configured, SshTarget):
             require_target_name(target)
-            if target == "hana-gpu" and not configured.settings.is_file():
+            if is_box_target(target) and not configured.settings.is_file():
                 raise ConfigError(f"settings.{target}: settings file does not exist: {configured.settings}")
             return configured
     raise ConfigError(f"unknown SSH target: {target}")
@@ -580,14 +609,16 @@ def read_execution_transport(target: SshTarget, *,
     def transport_kind(value: str) -> str:
         if value == "ssh":
             return value
-        if value == "hana-gpu" and target.platform == "linux" and target.name == "hana-gpu":
+        if value == "hana-gpu" and target.platform == "linux" and is_box_target(target.name):
             return value
         raise ValueError("expected ssh or the Linux hana-gpu target")
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = settings.value("execution_transport", transport_kind, default="ssh",
-                               recover_invalid=target.name != "hana-gpu")
+                               recover_invalid=not is_box_target(target.name))
     if transport == "hana-gpu":
+        if target.name == "cargo-aws":
+            return CargoNextestTransport(target.settings, target.name)
         return HanaGpuNextestTransport(target.settings, target.name)
     return SshCommandTransport(target.settings)
 

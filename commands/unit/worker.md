@@ -9,7 +9,7 @@ The caller's native identity selects the parent.
 Use the supplied arguments: `$ARGUMENTS`.
 
 1. Use `list [open|closed|all] [--json] [--all-parents]` to inspect workers. The default shows open panes.
-2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With a name, it creates or reconciles that worker.
+2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With the name of an existing worker, it opens that worker. It does not open a paused or exited worker: it prints the `agents resume` command and exits 2. A new name becomes the idle worker or the lowest free number of the role, and one line says so.
 3. Use `end <name>` to close a worker and remove its row after confirmed closure.
 4. Use `restore` to reopen only workers with active dispatches on their recorded native sessions.
 5. Use `check` to list workers without running or resumable evidence.
@@ -34,8 +34,13 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 - `--fix-cause <cause> --fix-pass <number> --activity <text>` for repairs
 - `--early-ready <sentinel>` for a review with two stages
 
-Use `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer` as the explicit role.
-Selection uses the first idle or resumable worker in role-number order.
+Use `impl`, `test`, `fix`, or `review` as the explicit role.
+Selection sees only workers of the assigned role. It skips a paused or exited worker.
+An assign by name to a paused or exited worker prints the `agents resume` command and exits 2. A retry of its open pass does the same.
+It first takes an idle worker whose last pass has this run and this phase.
+Then it takes an idle or closed worker whose last phase is not open in this run, then the others. Each group is in role-number order.
+An assign with another run or phase starts an empty conversation and keeps the worker's row and name.
+An assign with the same run and phase continues the conversation.
 The first standard assignment creates the default team.
 Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
 `worker.py restore` retries an open pass with no delivered prompt through `assign.sh --retry-pass`.
@@ -47,6 +52,10 @@ Retire, wrap, and promote retain worker threads. Idle workers stay closed until 
 When the stop budget is unusable, `worker.py end` prints the configuration refusal and exits 7.
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
+
+The command `detached_runs.py stop` ends only the run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker for delivery.
 
 When the last turn of a pass ended with no DONE, for any reason, `end` stops the pass.
 It saves what the turn left in the reply file: the reply text, the error line, or "The turn left no reply.", and any finished run results.
@@ -64,7 +73,7 @@ If the STOPPED notice remains pending, `end` keeps the worker.
 Run `end <name>` again after the completion or notice settles.
 
 For assignment, exit 0 means submitted or accepted for detached compaction.
-The pass and any held role stay active.
+The pass stays active.
 The launcher returns at once. End the director turn after any assigned synchronous review.
 When compaction is due, the launcher prints `<worker>: compaction runs detached; the prompt follows`.
 The child survives a signal to the caller's process group.

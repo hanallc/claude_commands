@@ -9,7 +9,7 @@ from typing import Literal, cast
 
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue import person_actions, placement
+from scripts.build_queue import approved_moves, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib import test_phase
 from scripts.lint import memory_admit as gate
@@ -33,11 +33,6 @@ class SourceAlertClear:
 
 
 @dataclass(frozen=True)
-class OrderNotStarted:
-    pass
-
-
-@dataclass(frozen=True)
 class NoLostLaunch:
     """The queue has no lost launch for this episode."""
 
@@ -52,7 +47,6 @@ class WaiterPlace:
     owner: wire.Owner
     since: float
     episode: str
-    priority_since: float | OrderNotStarted = OrderNotStarted()
     token_left_at: float | TokenNotLeft = TokenNotLeft()
     queue_identity: records.QueueLifeIdentity = field(kw_only=True)
     landing_merge: bool = field(default=False, kw_only=True)
@@ -61,6 +55,7 @@ class WaiterPlace:
     run: wire.RunIdentity | wire.NoRun = field(default=wire.NO_RUN, kw_only=True)
     # The saved job start keeps the place of a CI step through a service restart.
     ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
     lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
     item: records.ItemRecord | None = field(default=None, kw_only=True)
     run_kind: placement.RunKind = field(default=placement.STANDARD_RUN, kw_only=True)
@@ -163,6 +158,8 @@ class ReservationRecord:
     plan: records.StepPlan | records.NoStepPlan = records.NoStepPlan()
     plan_ended: bool = False
     landing_merge: bool = field(default=False, kw_only=True)
+    # Empty for a step that is not a test, and for a reservation saved before this field.
+    cargo_profile: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -299,7 +296,7 @@ class NoMacOffReading:
 
 @dataclass(frozen=True)
 class MacOffReading:
-    """The last probe of the physical Mac while its switch was off."""
+    """The last probe of a Mac while its switch was off."""
 
     host: str
     finished_at: float
@@ -313,7 +310,6 @@ class ServiceState:
     places: dict[str, WaiterPlace]
     ledger: dict[str, ClientReplayEntry | ReplayEntry]
     spacing: records.StartSpacing
-    priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
     build_history_generation: int = 0
 
     run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
@@ -324,7 +320,7 @@ class ServiceState:
     current_assignments: dict[str, str] = field(default_factory=dict)
     pending_cloud_groups: dict[str, PendingCloudGroup] = field(default_factory=dict)
     queue_pins: QueuePins = ()
-    bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
+    moves: approved_moves.MoveProgress = field(default_factory=approved_moves.MoveProgress, kw_only=True)
     verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
     remote_verify_slots: dict[str, str | RemoteVerifyLineage] = field(default_factory=dict, kw_only=True)
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
@@ -336,17 +332,17 @@ class ServiceState:
     # The assignment takes the permission of the member who pinned the episode.
     pinned_episodes: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
-    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
+    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (producer 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
-    mac_off_reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading, kw_only=True)
+    mac_off_readings: dict[str, MacOffReading] = field(default_factory=dict, kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
 
 
-CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
+CLOUD_SLOTS_FULL = placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON)
 
 
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
@@ -358,6 +354,12 @@ def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
 
 def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
+
+
+def read_state_without_replies(directory: Path) -> ServiceState:
+    """Read the saved state without the replies for repeated requests, which hold most of the file."""
+    raw = cast(dict[str, object], json.loads((directory / "state.json").read_text()))
+    return parse_service_state(json.dumps({**raw, "ledger": {}}))
 
 
 def _valid_current_assignments(state: ServiceState) -> dict[str, str]:

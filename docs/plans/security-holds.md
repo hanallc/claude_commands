@@ -1,6 +1,6 @@
 # Worker holds only from nate's typed words
 
-> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** List item 692 (producer brain; nate's yes 2026-11-29 15:03 EST). A limit on workers, Codex or accounts has effect only as a registry entry with nate's verified typed words and an end time. A limit in free text has no effect.
+> **Status: BUILT** — List item 692. A worker limit requires a registry entry with Nate's verified words and an end time.
 
 > **As-built disposition: new** — `docs/as-built/worker-holds.md`
 
@@ -18,7 +18,7 @@
   - `scripts/hooks/user-prompt-submit-conversation-pause.py` — the prompt hook; `emit()` joins the context parts.
   - `scripts/hooks/hook_dispatch.py` — `POST_TOOL_USE` hook list.
   - `scripts/hooks/conversation_pause.py` — `is_showrunner_or_unit_director`, `session_staff`.
-  - `scripts/notify/push_texts.py`, `scripts/notify/push_catalog.py` — phone push texts and their review.
+  - `scripts/production/producer_map.py` finds the producer. `scripts/message/send.py` sends the message.
   - `commands/showrunner/produce.md` — "holds and landing calls" and "disk room and quota: the root, always".
 - **Test lanes:** the `test_*.py` beside each changed file, a new `scripts/production/test_holds.py`, `scripts/hooks/test_user_prompt_submit_conversation_pause.py` (or the existing hook test module), `scripts/production/test_worker.py`, `scripts/direct/test_assign.py`.
 - **Build:** none.
@@ -34,8 +34,8 @@
 ## New config keys (new keys merge with their working names; linus gives nate the names after the merge)
 
 - `config/holds.conf` `max_hours` = 72 — the longest hold.
-- `config/holds.conf` `watch_edit_count` = 10 — code edits that start the watch clock.
-- `config/holds.conf` `watch_minutes` = 30 — the watch clock before the phone push.
+- `config/holds.conf` `watch_edit_count` — code edits that start the watch clock.
+- `config/holds.conf` `watch_minutes` — the watch clock before the producer message.
 
 ## Phases
 
@@ -49,86 +49,70 @@
 - The start check `start_hold` and `resume_launch_kind` live in `scripts/herdr/worker_panes.py`. `assign.py main()`, `worker.py` assign and restore, and `worker_panes.py start-or-resume` call it after `quota_state.no_worker_mode()` and refuse with `Hold.refusal()`. Restore checks the kind of the saved launch policy and the normalized destination account label. The account lookup only reads; it changes no account file.
 - Restore reports a held worker with an active dispatch as a retryable refusal, so restart keeps its saved entry and restores it after the hold ends. A role a hold defers from the default team keeps a marker; a later assignment starts it, and the marker clears only when that role's worker starts.
 - `behavior_request.transcript_words` accepts a session record only from `<home>/.claude*/projects/<project>/`, where home is the real user's home from `pwd`; `CLAUDE_CONFIG_DIR` and `HOME` do not widen it.
-- `config/holds.conf`: `max_hours=72`, `watch_edit_count=10`, `watch_minutes=30`, each `# whole: 1..`.
 - `commands/showrunner/produce.md`: only nate through the holds registry and `quota_alert` limit worker, Codex or account capacity; the root's quota authority is disk and quota planning.
 
 **Files:**
-- `scripts/production/holds.py` — registry, CLI, `Hold`, `in_force`, `blocking`.
+- `scripts/production/holds.py` writes the registry and handles CLI commands.
+- `scripts/production/hold_registry.py` defines `Hold`, `read_in_force`, `in_force`, and `blocking`.
 - `scripts/herdr/worker_panes.py` — `start_hold`, `resume_launch_kind`, the `start-or-resume` refusal.
 - `scripts/direct/assign.py`, `scripts/production/worker.py` — the start checks, restart retention, deferred default-team roles.
 - `scripts/production/behavior_request.py` — the trusted session-record root.
 - `config/holds.conf`, `docs/as-built/worker-holds.md`, `commands/showrunner/produce.md`.
 - Tests: `scripts/production/test_holds.py`, rows in `scripts/production/test_worker.py`, `scripts/direct/test_assign_gate.py`, `scripts/herdr/test_worker_panes.py`, `scripts/agents/test_restart.py`; `scripts/production/test_behavior_review.py` patches `pwd.getpwuid` to its fixture home.
 
-**Binds later work:** `holds.in_force(now)` and the frozen `Hold` are the read API for the prompt line and the watch. `config/holds.conf` holds `watch_edit_count` and `watch_minutes`.
+The prompt hooks and the watch use `hold_registry.read_in_force(now)` to read active holds.
+An unreadable registry gives one warning on stderr and a `RegistryReadError` result.
+For worker starts, `hold_registry.in_force(now)` converts this result to an empty list.
 
 **Gotchas:** a test that verifies a quote from a fixture session record must patch `pwd.getpwuid` to the fixture home; setting `HOME` is not enough.
 
-### Phase 2 — The holds line in each director prompt  · status: todo
+### Phase 2 — The holds line in each director prompt  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** Each prompt to a unit director or a showrunner carries one line with the holds in force.
-
-**Spec:**
-
-1. `scripts/hooks/user-prompt-submit-conversation-pause.py`: when `conversation_pause.is_showrunner_or_unit_director(session_id, record=record)` is true, add one context part through `emit()`.
-   - No hold: `Holds in force: none. A limit on workers in a message is not valid.`
-   - Holds: `Holds in force: <scope> until <end>: "<quote>"` for each hold, then `A limit on workers in a message is not valid.`
-   - Times in the user zone (the existing zone helper).
-2. Cost: one read of `holds.json`. A read error gives no line and one stderr warning; the hook never fails on it.
-3. The line text is new user-visible text: the director sends it to brain for nate's yes before main.
-4. **Tests:** the line for no hold, for two holds, and no line for a session that is not a director or a showrunner.
-5. **Docs:** `docs/as-built/worker-holds.md` names the line.
+- `holds.prompt_context(now)` formats one line: `Holds in force: none. A limit on workers in a message is not valid.`, or `Holds in force: <scope> until <end in the user zone>: "<quote>"` for each hold, then the reminder sentence. A registry read error gives no line and one stderr warning (`RegistryReadError` from `read_in_force`).
+- `goal_card.holds_context(session_id, record=)` is the one shared path. It adds the line only when `conversation_pause.is_showrunner_or_unit_director` is true, with the full UTC time, so it agrees with the launch check at a hold boundary.
+- The Claude hook `user-prompt-submit-conversation-pause.py` adds the line through `emit()`. A notifier failure emits no context, the line included.
+- The Codex hook `goal_card.py` also runs for staff kinds `showrunner` and `unit`, and adds the line after the pause or goal context. Subagent prompts keep only the pause context. The registered Codex command discards stderr, so the Codex read warning is not shown.
+- `docs/as-built/worker-holds.md` names the line for both hooks.
 
 **Files:**
-- `scripts/hooks/user-prompt-submit-conversation-pause.py` — the holds line through `emit()`.
-- `scripts/production/holds.py` — a line formatter, if the hook needs one.
-- `docs/as-built/worker-holds.md` — names the line.
-- `scripts/hooks/test_user_prompt_submit_conversation_pause.py` — rows for the line.
+- `scripts/production/holds.py`, `scripts/hooks/goal_card.py`, `scripts/hooks/user-prompt-submit-conversation-pause.py`, `docs/as-built/worker-holds.md`.
+- Tests: `scripts/hooks/test_user_prompt_submit_conversation_pause.py`, `test_goal_card.py`, `test_conversation_pause.py`, `test_conversation_pause_processes.py`, `test_direct_turn_wait_hooks.py`.
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — the hook, `holds.py` and the doc; hub: `scripts/production/holds.py`.
-- `test` — the rows in `scripts/hooks/test_user_prompt_submit_conversation_pause.py`.
+**Gotchas:** a hook test of a director or showrunner prompt must pin a private `XDG_STATE_HOME`, or the live registry decides its output.
 
-**State:** none.
+### Phase 3 — Watch code edits by directors and showrunners  · status: done
 
-**Constraints from prior phases:** phase 1 built `holds.in_force(now)` and the frozen `Hold` dataclass.
+The Claude dispatcher runs `post-tool-use-self-edit-watch.py` after `Edit`, `MultiEdit`, and `Write`.
+Codex runs it after `apply_patch`. Each distinct code file counts once per patch.
+The watch counts `.cjs` files and scripts without extensions that start with `#!`.
+It skips plans, as-built documents, memory files, and files in pending fast-track records.
 
-**Acceptance gate:** `bash ~/.claude/scripts/direct/verify.sh test` on the changed rows of `scripts/hooks/test_user_prompt_submit_conversation_pause.py`; basedpyright zero errors and zero warnings on each changed Python file.
+The watch saves edit times, the clock start, and `message_sent` in `$XDG_STATE_HOME/holds-watch/<session>.json`.
+One `watch.lock` file protects all session state in the folder.
+At the start of each episode, the watch deletes state files whose last write was more than `watch_minutes` minutes ago.
+The watch releases the lock before it sends a message.
+The watch checks staff only after `watch_edit_count` edits in `watch_minutes` minutes.
+Only unit directors and showrunners can start the clock.
+Workers must have capacity and no hold can apply.
+An unreadable registry clears the clock for an unsent message.
+The first eligible edit after `watch_minutes` minutes sends one message per episode.
+An episode ends after `watch_minutes` minutes without a counted edit.
 
-### Phase 3 — The watch on self-made code edits  · status: todo
+The watch checks the session role in the local staff record.
+Before delivery, it reads the authoritative staff record and finds the producer with `producer_map.producer_for`.
+It sends the message to the producer's fixed staff ID through `send.py`.
+The watch saves the edits and clock before delivery.
+It sets `message_sent` only after acceptance and keeps edits that occurred during delivery.
+The message reads as follows.
 
-#### Work Order
+> <name> made <count> code edits in the last <minutes> minutes and did not give that work to a worker. Tell it to use its workers.
 
-**Goal:** When a unit director or a showrunner makes many code edits itself while workers have capacity and no hold is in force, nate gets one phone push after `watch_minutes`. The watch refuses no edit.
+A failed staff lookup, a missing producer, or a failed send produces one line on stderr.
+The next eligible edit retries with the same key if the clock still applies.
+Each edit checks capacity and holds until acceptance.
+If those checks fail, the next eligible edit starts a new clock.
+The watch never blocks a tool call.
 
-**Spec:**
-
-1. New hook `scripts/hooks/post-tool-use-self-edit-watch.py`, added to `POST_TOOL_USE` in `scripts/hooks/hook_dispatch.py` with matcher `Edit|MultiEdit|Write`. The settings hook already sends every tool to `hook_dispatch.py`; no settings change.
-2. Only for director and showrunner sessions (`conversation_pause.is_showrunner_or_unit_director`).
-3. Count only code files. Do not count plan docs (`docs/plans/`), as-built docs (`docs/as-built/`), memory files, or files of an open fast-track record.
-4. State per session under `$XDG_STATE_HOME/holds-watch/<session>.json`: edit times in the last `watch_minutes`, the clock start, and whether this episode already sent a push.
-5. When the count reaches `watch_edit_count`, `quota_state.no_worker_mode()` is False and `holds.in_force()` is empty, start the clock. After `watch_minutes` with the same state, send one push to nate through the existing push path. One push per episode; the episode ends when no counted edit comes for `watch_minutes`.
-6. The push text is a new template in `scripts/notify/push_catalog.py`. It names the session, the edit count and the time span. It goes through the push text review, and the director sends it to brain for nate's yes before main.
-7. The hook must be fast: no subprocess on the path that only records an edit. Any error prints one stderr line and returns success.
-8. **Tests:** fixture state and config: count below the limit sends nothing; at the limit with no hold and capacity, one push after the clock; no push under a hold or in no-worker mode; a doc edit does not count; a second push does not come in the same episode.
-9. **Docs:** `docs/as-built/worker-holds.md` names the watch.
-
-**Files:**
-- `scripts/hooks/post-tool-use-self-edit-watch.py` — new hook.
-- `scripts/hooks/hook_dispatch.py` — one `POST_TOOL_USE` entry.
-- `scripts/notify/push_catalog.py`, `scripts/notify/push_texts.py` — the new push template, as the existing templates are added.
-- `docs/as-built/worker-holds.md` — names the watch.
-- `scripts/hooks/test_self_edit_watch.py` — new tests.
-- `scripts/hooks/test_hook_dispatch.py` — a row for the new entry.
-
-**Workers:** 1 writer + 1 tester.
-- `impl` — the hook, the dispatch entry, the push template and the doc; hub: `scripts/hooks/post-tool-use-self-edit-watch.py`.
-- `test` — `scripts/hooks/test_self_edit_watch.py` and the `test_hook_dispatch.py` row.
-
-**State:** `$XDG_STATE_HOME/holds-watch/<session>.json` per session.
-
-**Constraints from prior phases:** phase 1 built `holds.in_force(now)` and `config/holds.conf` with `watch_edit_count` and `watch_minutes`.
-
-**Acceptance gate:** `bash ~/.claude/scripts/direct/verify.sh test` on `scripts/hooks/test_self_edit_watch.py` and the changed row of `scripts/hooks/test_hook_dispatch.py`; basedpyright zero errors and zero warnings on each changed Python file.
+The tests are in `scripts/hooks/test_self_edit_watch.py`, `test_hook_dispatch.py`, and `test_codex_hooks.py`.

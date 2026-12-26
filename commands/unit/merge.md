@@ -18,7 +18,7 @@ Use the exact staff document for the merge branch, gate commands, and publicatio
 For an enrolled production, use its integration checkout for Git, locks, and receipts.
 Use the showrunner checkout for legacy productions.
 Resolve the production LOG and review ledger through the unit's staff parent.
-The merge unit type grants no push authority.
+A land queue row authorizes its push. The merge publishes the row's commit only to the row's destination and branch.
 Apply only the cited contracts from `commands/unit/direct.md`; do not enter its phase loop.
 
 | Contract | Source |
@@ -28,6 +28,7 @@ Apply only the cited contracts from `commands/unit/direct.md`; do not enter its 
 | <WritePromptContract/>, <MergeWorkerCommands/>, <MergeWorkerPaths/> | `docs/direct/write_prompt_contract.md` |
 | <AuthorizationContract/> | `docs/direct/authorization.md` |
 | <RestartTakeover/> | `docs/direct/restart_takeover.md` |
+| <TurnTraffic/>, before each message you send | `commands/message.md` |
 
 Apply <MergeCheckpoint/>, <CIPoint/>, and <PromoteMain/> from `commands/showrunner/produce.md` at their named steps.
 
@@ -66,7 +67,7 @@ Accept checkpoint notices only within the named production's authorization rules
 Record the source order, production, unit, phase, exact checkpoint hash, destination, priority, and required gates before dispatch.
 Apply the order showrunner's judgments under <MergeCheckpoint/> before execution.
 Only the showrunner of the named production authorizes its order.
-For sdlc, natedev, and builds, execute only an explicit showrunner land order; a unit notice only supplies queue information.
+For each production that this merge unit serves, execute only an explicit showrunner land order; a unit notice only supplies queue information.
 For hana, follow the showrunner's checkpoint order, holds, gate scope, and publication instructions.
 Return conflicts to the owning unit through the order's showrunner.
 Request a new exact hash after the unit resolves a conflict.
@@ -85,17 +86,20 @@ Preserve the showrunner's order and active holds when a new notice arrives.
 The showrunner records the producer's go for the exact commit.
 Run `land_queue.py list` to see which rows need migration.
 Ask the showrunner to run `migrate` and record each approval as described in `commands/showrunner/produce.md`.
-A "merge line" notice from `land_queue` means rows wait for you. Act on it when no group of yours runs.
-A "merge line" notice that a group published to your branch means: run the CI and land of that branch.
-When the line is free, call `land_queue.py take-bump`.
-It returns a fix for an open `merge blocking` item first, then a bump row.
-Dispatch its arguments to `merge_checkpoint.py` as a single command.
-If no bump is ready, call `land_queue.py recover-group`.
-Use its group ID to resume an interrupted claim or retry a failure receipt.
-It returns only groups of the productions that you serve.
-Recovery reads the saved members of old groups.
-Call `land_queue.py claim-group` if there is no group to recover.
-Dispatch `land_queue.py run-group <id>` for the recovered or new group through the merge worker.
+1. Run `land_queue.py take-bypass` for a Bypass notice, even when your group runs.
+2. Run `land_queue.py take-merge-first` for a Merge first notice, even when your group runs.
+3. If the command reports a higher priority, run `take-bypass` first.
+   A fix for an open `merge blocking` item takes priority when it has no explicit order.
+4. If the command prints a reason to wait, repeat the command after that cause ends.
+   A claim whose run stopped before the push keeps its order. The same command gives its arguments again.
+5. Send the exact claim arguments to `merge_checkpoint.py` as one command.
+6. When no group runs, check `take-bypass` and then `take-merge-first` for remaining orders.
+7. After the orders end, run `land_queue.py recover-group`.
+   Recovery reads the saved members of groups that your unit serves.
+8. If recovery finds no group, run `land_queue.py claim-group`.
+9. If either command prints a take command, run that command first.
+10. Send `land_queue.py run-group <id>` to the merge worker for the recovered or new group.
+11. Run CI and land the branch when a group publishes to your branch.
 When nate put the merge runs outside the AWS daily limit, add `--outside-daily-limit "<his words>" --approved-by <production>` to `run-group`.
 The showrunner of that production approves each use. The monthly limit still counts the run.
 </MergeQueue>
@@ -110,7 +114,13 @@ Use existing worker roles; command execution can use `--role test`.
 When no worker is free, retain the order and wait for a worker result or capacity notice.
 The no-worker and launch-failure shell fallbacks do not apply to merge operations.
 
-Store the operation's inputs under `OP="$SESSION_DIR/phases/$ORDER_ID"`.
+Store the operation's inputs under `OP`. This command prints the folder and makes it:
+
+```sh
+OP="$(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py work-folder \
+  --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" --kind merge)"
+```
+
 Apply <WritePromptContract/> with <MergeWorkerCommands/> and <MergeWorkerPaths/>.
 Replace the implementation prompt's commit prohibition with the order's exact merge, push, and promotion permissions.
 Treat each order as one recorder phase.
@@ -120,7 +130,7 @@ Before the first assign for that order, open its phase:
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py start-phase \
   --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" \
-  --phase-title "$ORDER_TITLE" --work-order-file "$OP/prompt.md"
+  --phase-title "$ORDER_TITLE" --kind merge --work-order-file "$OP/prompt.md"
 ```
 
 Use the retained worker's short name from `worker.py list`:
@@ -138,15 +148,14 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 
 | Command class | Worker destination |
 | --- | --- |
-| sdlc `land.sh`, `land_mac_ok.sh`, `queue_runner.sh` | Retained merge worker |
-| `merge_checkpoint.py --production sdlc` | Merge worker |
+| `land_queue.py run-group <id>` | Merge worker |
+| `merge_checkpoint.py --production <production>` | Merge worker |
 | `gate.py --checkout . --tests-only` | Gate worker |
 | Hana gate scripts through `copies.py run --repo <integration> --commit <sha>` | Gate worker at the recorded commit |
 | `verify.sh check`, `test`, `lint` | Gate worker |
 | `cargo fmt`, `cargo test`, `cargo nextest` | Gate worker under the production's existing build rules |
 | Cargo release builds | Build worker under the production's existing build rules |
 | `smoke_launch.sh` and other production smoke scripts | Gate worker in an item 143 test copy at the exact tip |
-| `demo_mac.zsh`, `demo_natedev.zsh` | Separate build workers |
 | `gh run watch` and CI collection | CI worker |
 | Merge, fetch, push, and promotion commands, including compound shells | Merge worker |
 | Long notification loops | Authorized notification worker or the existing group messaging command |
@@ -188,28 +197,25 @@ The nightly run checks types.
 Require the reply to name the tested commit, commands, exit codes, and logs.
 Do not transfer a green result to a later tree without the production's existing proof rules.
 Return failures to the owning unit and showrunner with the failed command and evidence.
-For sdlc, the production's merge tests replace CI, smoke, and Mac-run steps.
+For the `~/.claude` repository, the production's merge tests replace CI, smoke, and Mac-run steps.
 </MergeGates>
 
-## Bumps
+## Merge orders
 
-<MergeBumps>
-Apply `commands/showrunner/bump.md` when the order's showrunner bumps a checkpoint.
-Dispatch the urgent checkpoint with `--bump` under <MergeCheckpoint/>.
-Keep the existing independent `bump_gate.py` supervisor and its receipt for the pushed tip.
-Require the worker to return that receipt and the pushed tip.
-Read the gate result from buildlog `gate_runs` by the tip commit, not from a log.
-Adopt an existing supervisor after restart; do not start a second gate for its tip.
-Keep the urgent order active until its required gate passes.
-A gate blocked with "could not complete placement" ran no tests.
-Start it once more with `bump_gate.py --record <step record> --retry-placement`.
-</MergeBumps>
+See `commands/showrunner/merge_first.md` and `commands/showrunner/bypass.md` for the two orders.
+Keep `--claim` and its ID in the single command.
+Only a bypass or a red fix uses `--tests-after-merge`.
+Keep the receipt and the pushed tip from `after_merge_gate.py`.
+Read the result in buildlog `gate_runs` by tip.
+Use the same supervisor after a restart.
+For a placement failure before tests start, run `after_merge_gate.py --record <step record> --retry-placement` once.
+
 
 ## Builds and promotion
 
 <MergePromotion>
-Dispatch demo builds and smoke checks under <CIPoint/> and <PromoteMain/> and the production's rules.
-Require the showrunner's destination authorization before any push or promotion.
+Dispatch smoke checks and Mac runs under <CIPoint/> and <PromoteMain/> and the production's rules.
+Push or promote only to the destination and branch of the land queue row.
 Verify the installed artifact's commit before reporting a demo ready.
 Preserve each completed push receipt when a later promotion step fails.
 </MergePromotion>
@@ -243,14 +249,17 @@ When one named flaky test holds a merge, send its name and repair item to the or
 Apply <RestartTakeover/> before new merge dispatches.
 Compare each operation's evidence with its authorized order under <MergeResults/>.
 Use the saved launcher receipt before resubmitting a prompt.
-Resume pending publication only within the order's destination authorization.
+Resume pending publication only to the destination and branch of the order's land queue row.
 Use `land_queue.py resume-group <id>` to request more runs after a search limit hold.
+A merge that `list` shows as **Killed from the Builds page** also stays stopped until `resume-group <id>`.
 </MergeRecovery>
 
 ## Reporting
 
 <MergeReporting>
-Report to the order's showrunner: production, unit, phase, checkpoint, result, resulting tip, destination, and evidence paths.
+After successful promotion, the queue sends each owner showrunner an urgent notice with the main tip and row merge hashes.
+Without promotion, the notice names the branch and its tip.
+Report the production, unit, phase, checkpoint, result, tip, destination, and evidence paths to the order's showrunner.
 Include worker and dispatch identities, gate receipts, build artifacts, active holds, and the next authorized order when relevant.
 Use the production's existing reporting schedule.
 Route user reports through the order's showrunner.

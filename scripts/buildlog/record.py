@@ -4,7 +4,7 @@
 port_lint.py writes its own call records through write_call() here.
 
   record.py step STATUS START END TTY LOG PEAK ARGV...
-      From invoke.sh's run(), detached, after every step. START and END are
+      From invoke.sh's run(), after every step, in its own session. The step waits for it. START and END are
       epoch seconds; TTY is 1 when a terminal watched the step (no log is
       captured then); LOG is the step's output handed off by run(), PEAK the
       file the cgroup scope wrote memory.peak and memory.pressure to. Either may be empty. Both
@@ -457,8 +457,8 @@ class VerifyEvent(TypedDict):
 def detach() -> None:
     """Leave the caller's session and every descriptor it handed down.
 
-    run() starts this in the background, so it must not hold the caller's
-    terminal, a pipe the caller waits on for EOF, or a lock the caller took.
+    A signal to the caller's group must not stop the recorder, and the recorder must not
+    hold the caller's terminal, a pipe the caller waits on for EOF, or a lock the caller took.
     """
     try:
         _ = os.setsid()
@@ -902,6 +902,11 @@ def _delete_step_sources(held: Path | NoHeldLog, peak: Path | NoPeakFile,
 def _finish_step(path: Path, pending: PendingStep, publish: Callable[[PendingStep], bool]) -> PublishedStep:
     if isinstance(pending.test_phase, UnreadableTestPhaseRecord):
         raise OSError(f"test-phase sidecar unreadable: {pending.test_phase.reason}")
+    saved_log = pending.row.get("log")
+    if (isinstance(saved_log, str) and not (store.root() / saved_log).is_file()
+            and isinstance(pending.held_log, Path) and not pending.held_log.is_file()):
+        # The held log went away with the folder of its run. Finish the row without a log.
+        pending = replace(pending, row={**pending.row, "log": None})
     row = pending.row
     saved_log = row.get("log")
     if isinstance(saved_log, str):
@@ -1271,7 +1276,6 @@ class SshAttempt(TypedDict):
     repo_identity: str
     queued_at: float
     departed_at: float
-    slot: int
     outcome: str
     completion: str
     cleanup: str
@@ -1325,16 +1329,6 @@ def hold_event(args: list[str]) -> None:
 
 
 
-def queue_priority(action: Literal["set", "clear"], unit: str,
-                   why: str, set_by: str, at: float, *, transition_id: str = "", start: int = 0) -> None:
-    host = store.host_name()
-    _ = append_row_once(store.host_file(host, at), {
-        "kind": "queue_priority", "v": RECORD_VERSION,
-        "id": transition_id or f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
-        "action": action, "unit": unit, "why": why, "set_by": set_by,
-    }, start)
-
-
 class IdleFloorTarget(TypedDict):
     folder: str
     last_use: float
@@ -1358,7 +1352,7 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
                cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
                              "finished worktree", "copy release", "leftover part", "session clone target",
-                             "ended session folder"],
+                             "ended session folder", "ended session scratch", "idle worktree output"],
                at: float, *,
                outcome: Literal["intent", "failed"] | None = None) -> None:
     host = store.host_name()

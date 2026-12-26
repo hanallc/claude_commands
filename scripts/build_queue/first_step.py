@@ -1,7 +1,7 @@
 """Hold first-step admission while a caller prepares its numbered copy."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
@@ -18,7 +19,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
 from scripts.buildlog import store, treekey
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
@@ -125,7 +126,7 @@ class FirstStepAdmission:
             os.environ['BUILDLOG_FIRST_STEP_ASSIGNMENT'] = str(self.assignment_file)
             os.environ['BUILDLOG_FIRST_STEP_SINCE'] = str(self.queue_position.since)
             os.environ['BUILDLOG_FIRST_STEP_ROUTE'] = '\t'.join((destination.provider, destination.target,
-                destination.host, str(destination.slot), grant.assignment.episode, grant.assignment.attempt))
+                destination.host, grant.assignment.episode, grant.assignment.attempt))
             return
         self.grant = HandedOff()
 
@@ -178,9 +179,9 @@ class FirstStepAdmission:
 
 
 def _verify_request(command: VerifyCommand, source: Path, folder: Path, owner: wire.Owner,
-                    position: CopyQueuePosition) -> wire.PlacementRequest:
+                    position: CopyQueuePosition, extra: Mapping[str, str] | None = None) -> wire.PlacementRequest:
     request_file = folder / 'request.json'
-    environment = {**os.environ, 'UNIT_DETACHED_RUN': '1',
+    environment = {**os.environ, **(extra or {}), 'UNIT_DETACHED_RUN': '1',
         'BUILDLOG_FIRST_STEP_REQUEST': str(request_file), 'BUILDLOG_FIRST_STEP_PID': str(owner.pid),
         'BUILDLOG_FIRST_STEP_EPISODE': position.episode, 'BUILDLOG_FIRST_STEP_SINCE': str(position.since),
         'BUILDLOG_MEM_ADMIT_SCRIPT': str(Path(__file__).with_name('admission_client.py'))}
@@ -207,10 +208,172 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
     return answer
 
 
+@dataclass(frozen=True)
+class StepWaiting:
+    """The request waits in the queue."""
+
+
+@dataclass(frozen=True)
+class StepGranted:
+    """The queue granted the step; no process has it yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
+class StepAdopted:
+    """A verify process took the grant; its first command has not returned yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
+class StepHanded:
+    """The grant has no further use for the holder: its command returned, or the holder ended it."""
+
+
+HeldStepState = StepWaiting | StepGranted | StepAdopted | StepHanded
+
+
+@dataclass
+class HeldVerifyStep:
+    """The admission of a first verify step whose checkout does not exist yet (List 2714).
+
+    The caller takes its checkout only after the grant, so queue admission bounds how many such checkouts exist.
+    Nothing here changes os.environ, so callers in several threads can each hold one.
+    """
+
+    request: wire.PlacementRequest
+    position: CopyQueuePosition
+    assignment_file: Path
+    state: HeldStepState = field(default_factory=StepWaiting)
+
+    def wait(self, leave: Callable[[], bool]) -> None:
+        """Wait in the queue for the step; when leave gives True, cancel the request and raise FirstStepRefused."""
+        hint = client.TeamRunsHint(self.request.run) if isinstance(self.request.run, wire.RunIdentity) else client.NO_TEAM_RUNS_HINT
+        answer = queue_place.wait_for_placement(self.request, 'the caller left before first-step admission',
+                                                team_hint=hint, leave=leave)
+        if isinstance(answer, client.LeftQueue):
+            raise FirstStepRefused('the caller left before first-step admission', 75)
+        if isinstance(answer, wire.DispatchStatus):
+            raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
+        self.state = StepGranted(answer)
+        client.write_assignment(self.assignment_file, answer)
+
+    def handoff(self) -> dict[str, str]:
+        """Give the environment that lets one verify process adopt the grant.
+
+        A local grant keeps its reservation, so no other run takes the memory before the step starts. Verify reads the
+        shell grant and runs the step in the sidecar of the held request, where the queue looks for its build scope.
+        Call adopted when a process took the environment and returned when that process ended.
+        """
+        state = self.state
+        if not isinstance(state, StepGranted):
+            raise FirstStepRefused('the first step has no grant to hand off')
+        grant = state.grant
+        owner = self.request.owner
+        destination = grant.assignment.destination
+        environment = {'BUILDLOG_RUN': f'{owner.pid}:{owner.start_time}',
+                       'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
+                       'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
+                       'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
+                                                               destination.host, grant.assignment.episode,
+                                                               grant.assignment.attempt))}
+        if isinstance(grant, wire.LocalPlacementGranted):
+            shell_grant = self.assignment_file.with_name('grant.sh')
+            client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)
+            environment['BUILDLOG_FIRST_STEP_GRANT'] = str(shell_grant)
+            local = self.request.local
+            if isinstance(local, wire.LocalAdmissionContext) and local.sidecar:
+                environment['BUILDLOG_FIRST_STEP_PEAK'] = local.sidecar.removesuffix('.cgroup')
+        return environment
+
+    def adopted(self) -> None:
+        """Record that a verify process took the handed environment."""
+        state = self.state
+        if not isinstance(state, StepGranted):
+            raise FirstStepRefused('the first step has no grant to adopt')
+        self.state = StepAdopted(state.grant)
+
+    def returned(self) -> None:
+        """End a local grant that the adopting step left open.
+
+        The reservation belongs to the held request, whose owner is the search process. A verify process that dies
+        before its finish (a memory kill, SIGKILL, or a crash before it reads the grant) leaves the attempt current.
+        The holder then ends it with status 1, so the memory does not stay reserved for the rest of the search.
+        When the queue service does not answer, the grant stays adopted and close tries again.
+        """
+        state = self.state
+        if not isinstance(state, StepAdopted):
+            return
+        try:
+            _end_left_grant(state.grant)
+        except wire.AdmissionUnavailable:
+            return
+        self.state = StepHanded()
+
+    def close(self) -> None:
+        """End a grant that no process took, or one that the adopting step left open."""
+        state = self.state
+        if isinstance(state, StepAdopted):
+            self.state = StepHanded()
+            _end_left_grant(state.grant)
+            return
+        if not isinstance(state, StepGranted):
+            return
+        self.state = StepHanded()
+        grant = state.grant
+        if isinstance(grant, wire.LocalPlacementGranted):
+            _ = client.finish_step(self.assignment_file, 1, 'the run ended before its first step')
+            return
+        try:
+            _ = client.cancel_placement(wire.CancelPlacement(uuid4().hex, grant.assignment.episode,
+                                                             grant.assignment.owner, 'the run ended before its first step'))
+        except wire.AdmissionUnavailable as error:
+            if error.reason != wire.PLACEMENT_REQUEST_MISSING_REASON:
+                raise
+
+
+def _end_left_grant(grant: wire.LocalPlacementGranted | wire.Assignment) -> None:
+    """End a local grant whose attempt is still current; raise AdmissionUnavailable when the service does not answer."""
+    if not isinstance(grant, wire.LocalPlacementGranted):
+        return
+    status = client.placement_status(grant.assignment.episode, grant.assignment.attempt).status
+    if isinstance(status, KnownPlacementStatus) and isinstance(status.state, placement.CurrentAssignment):
+        _ = client.finish_local(grant, 1)
+
+
+@contextmanager
+def held_verify_step(command: Sequence[str], source: Path, environment: Mapping[str, str]) -> Generator[HeldVerifyStep]:
+    """Prepare the queue request of a first verify step in source; the caller waits for it with HeldVerifyStep.wait.
+
+    environment adds to os.environ for the request probe only. A command that is not a verify command is refused.
+    """
+    verify = verify_command(command)
+    if not isinstance(verify, VerifyCommand):
+        raise FirstStepRefused('only a verify command can hold its first step')
+    start = records.process_start_time(os.getpid())
+    if start is None:
+        raise FirstStepRefused('the command has no live process identity')
+    owner = wire.Owner(os.getpid(), start)
+    run = f'{owner.pid}:{owner.start_time}'
+    position = CopyQueuePosition(uuid4().hex, time.time())
+    try:
+        with build_folders.tool_folder('copies-admission') as folder:
+            request = _verify_request(verify, source, folder, owner, position, {**environment, 'BUILDLOG_RUN': run})
+            held = HeldVerifyStep(request, position, folder / 'assignment.json')
+            try:
+                yield held
+            finally:
+                held.close()
+    except wire.AdmissionUnavailable as error:
+        raise FirstStepRefused(str(error)) from error
+
+
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
                      position: CopyQueuePosition, run: wire.RunIdentity,
                      targets: placement.GateTargets | None = None,
-                     replaces: tuple[wire.RunIdentity, ...] = (), *,
+                     replaces: tuple[wire.NamedRun, ...] = (), *,
                      run_kind: placement.RunKind = placement.STANDARD_RUN) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
@@ -237,7 +400,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             arguments.extend(('--type-dirs', word.partition('=')[2]))
             break
     else:
-        if '--types-only' in script_arguments or '--nightly' in script_arguments:
+        if '--types-only' in script_arguments:
             arguments.extend(('--type-dirs', *NIGHTLY_TYPE_DIRS))
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
@@ -249,7 +412,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: CopyQueuePosition, run: wire.RunIdentity,
                    targets: placement.GateTargets | None = None,
-                   replaces: tuple[wire.RunIdentity, ...] = (), *,
+                   replaces: tuple[wire.NamedRun, ...] = (), *,
                    run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.Admitted:
     program = _program_request(command, source, owner, position, run, targets, replaces, run_kind=run_kind)
     unit = ''
@@ -399,16 +562,6 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def nightly_launch_command(command: Sequence[str]) -> bool:
-    """A nightly launcher fetches its test checkout before it requests placement."""
-    program = parse_command_program(command)
-    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
-        return False
-    arguments = program[1]
-    return '--nightly' in arguments and not any(word == '--nightly-copy-commit'
-        or word.startswith('--nightly-copy-commit=') for word in arguments)
-
-
 def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool = False) -> placement.GateTargets:
     """Read the source repository's gate targets from the configuration; no caller names one (L2602 part a)."""
     program = parse_command_program(command)
@@ -421,7 +574,6 @@ def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool
     arguments = tuple(command)
     if isinstance(parent_reservation(arguments), wire.ParentReservation):
         return placement.GateTargets((), ())
-    registry_default = registry_default or '--nightly' in program[1]
     pin = None if registry_default else _gate_pin_module().command_pin(arguments)
     try:
         selected = eligible_gate_targets(source, arguments)
@@ -498,7 +650,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = (), *, no_handoff: bool = False,
+                  sidecar: Path, replaces: tuple[wire.NamedRun, ...] = (), *, no_handoff: bool = False,
                   run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import gate_placement, local_only_flag, parent_reservation
 
@@ -509,7 +661,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
                                      run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
-    tree_key = treekey.read_tree_key(str(source))
+    tree_key = treekey.read_source_key(source)
     if isinstance(tree_key, treekey.KeyUnread):
         raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
     source_key = execution_identity.SourceKeyKnown(tree_key)
@@ -518,13 +670,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     if isinstance(built, str):
         raise FirstStepRefused(built)
     candidates, targets = built
-    # The nightly uses the registry. Other requests carry the caller's pin.
-    program = parse_command_program(command)
-    nightly = not isinstance(program, OtherCommand) and '--nightly' in program[1]
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         candidates, command_kind='final')
-    if not nightly:
-        constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
+    constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
     facts: list[wire.StepFactWord] = []
     if flag is not None:
         facts.append("local-only")
@@ -538,19 +686,17 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
-    """Check the current checkout against the assignment source key.
-
-    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
-    """
-    key = treekey.tree_key(str(source))
-    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
-        return None
+def source_refusal(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Why the current checkout cannot use the assignment, or None when its key is the assignment source key."""
+    key = treekey.read_source_key(source)
+    if isinstance(key, treekey.KeyUnread):
+        return f'The source tree key cannot be read: {key.reason}'
     placed = assignment.source_key
+    if placed == execution_identity.SourceKeyKnown(key):
+        return None
     placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
                    else f'placement key unavailable ({placed.reason})')
-    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
-    return f'{placed_text}, {read_text}'
+    return f'The requested source does not match the placement source: {placed_text}, checkout key {key}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -572,8 +718,8 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if (mismatch := source_mismatch(assignment, source)) is not None:
-        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
+    if (refusal := source_refusal(assignment, source)) is not None:
+        raise FirstStepRefused(refusal)
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):
@@ -581,12 +727,33 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
     return grant
 
 
+def early_selection_file(assignment_file: Path) -> Path:
+    """Name the file that holds the test modules selected before the place request."""
+    return assignment_file.with_name(assignment_file.name + '.early-selection')
+
+
+def _select_early(command: Sequence[str], source: Path, assignment_file: Path) -> None:
+    """Select the test modules with the code of the source, so that a gate holds no place during the selection.
+
+    The process ends before the request, so the wait holds none of its memory.
+    After a failure, or with a source that has no early selection, the gate selects after the grant.
+    """
+    if ('--affected' not in command or '--full' in command
+            or not (source / 'scripts/production/early_selection.py').is_file()):
+        return
+    argv = [str(source / 'scripts/lib/py'), '-m', 'scripts.production.early_selection', str(source), str(assignment_file)]
+    result = cancellation.interruptible(partial(subprocess.run, argv, cwd=source, check=False))
+    if result.returncode:
+        print(f'The early test selection ended with status {result.returncode}. The gate selects after the grant.',
+              file=sys.stderr, flush=True)
+
+
 @contextmanager
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | None = None,
                  place_unnamed_gate: bool = True,
                  inherit_placement: bool = True,
-                 replaces: tuple[wire.RunIdentity, ...] = (),
+                 replaces: tuple[wire.NamedRun, ...] = (),
                  no_handoff: bool = False,
                  run_kind: placement.RunKind = placement.STANDARD_RUN) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
@@ -604,7 +771,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
     if gate and not PROC_ROOT.is_dir():
         raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
     inherited = (os.environ.get('BUILDLOG_PLACEMENT_FILE')
-                 if gate and inherit_placement and not nightly_launch_command(command) else None)
+                 if gate and inherit_placement else None)
     if inherited is not None:
         try:
             file = Path(inherited)
@@ -618,6 +785,24 @@ def admitted_run(command: Sequence[str], source: Path, *,
         selection = gate_targets(command, source)
         if not selection.names and local_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
             selection = replace(selection, names=(local_gate_name(),))
+    if (gate and not no_handoff and selection and selection.names and local_only_flag(tuple(command)) is None
+            and is_claude_gate_source(source)):
+        from scripts.build_targets.gate_targets import gate_scalers, scaler_gate_exclusion
+
+        registry = conf.read("build_targets")
+        for target in gate_scalers(registry):
+            if target.name not in selection.names:
+                continue
+            from scripts.aws_target import style_tools
+
+            try:
+                style_tools.prepare_gate(source)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "Cannot prepare cargo-style: " + " ".join(str(error).splitlines())
+                if not scaler_gate_exclusion(registry, target):
+                    raise FirstStepRefused(reason, 1) from error
+                print(reason, file=sys.stderr, flush=True)
+            break
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')
@@ -646,9 +831,12 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
-                request = replace(request, identity=replace(request.identity, replaces=replaces))
+                if replaces:
+                    named = (*request.identity.replaces, *replaces)
+                    request = replace(request, identity=replace(request.identity, replaces=named))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
+                _select_early(command, source, assignment_file)
                 gate_request = _gate_request(command, source, selection, owner, position, run,
                                              folder / 'placement.cgroup', replaces, no_handoff=no_handoff,
                                              run_kind=run_kind)

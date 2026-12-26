@@ -13,9 +13,8 @@ from scripts.agents import remote
 from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment, copy_fixture_snapshot
 
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
-from textwrap import dedent
 import argparse
 import json
 import contextlib
@@ -40,6 +39,7 @@ from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment, write_fixture_git_config
 from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
 from scripts.production.change_review_test_support import fixture_list_items
@@ -66,6 +66,8 @@ def fixture_type_folders(suites: Sequence[str]) -> list[str]:
 
 GATE_TEST_SETTINGS = """# range: 1..
 gate_time_limit_factor=100
+# range: 1..
+whole_machine_jobs_per_cpu=1.0
 # whole: 0..
 memory_stop_reruns=1
 # whole: 0..
@@ -90,6 +92,11 @@ def install_test_runner(checkout: Path) -> Path:
 
 def prepared_gate_main(arguments: Sequence[str]) -> int:
     """Run fixture suites on their private runner or supplied queue placement."""
+    with nightly_gate() if "--types-only" in arguments else contextlib.nullcontext():
+        return _prepared_gate_main(arguments)
+
+
+def _prepared_gate_main(arguments: Sequence[str]) -> int:
     if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
         return gate.main(arguments)
     if os.environ.get(admission_client.RESERVED_STEP_ENV) and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
@@ -109,101 +116,6 @@ def prepared_gate_main(arguments: Sequence[str]) -> int:
         finally:
             if os.environ.pop(copies.PREPARED_GATE_FD, ""):
                 os.close(reader)
-
-
-def write_nightly_child_fixture(checkout: Path) -> None:
-    """Create the two entry paths that the launcher checks."""
-    for name in ("scripts/lib/py", "scripts/production/gate.py"):
-        path = checkout / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            _ = path.write_text("raise SystemExit('Use the nightly fixture process boundary')\n")
-
-
-def write_nightly_child_program(checkout: Path, body: str) -> None:
-    """Run the gate code from the test source in a child with a fixture checkout."""
-    shim = checkout / "scripts/lib/py"
-    _ = shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "$@"\n')
-    shim.chmod(0o755)
-    program = checkout / "scripts/production/gate.py"
-    _ = program.write_text(dedent(f"""\
-        from pathlib import Path
-        import sys
-
-        entry = Path(__file__).resolve()
-        sys.path.insert(0, {str(SCRIPT.resolve().parents[2])!r})
-        sys.argv[0] = {str(SCRIPT.resolve())!r}
-        from scripts.production import gate
-
-        sys.argv[0] = str(entry)
-        gate.__file__ = str(entry)
-
-        """) + body)
-
-
-def run_nightly_child_fixture(arguments: Sequence[str], checkout: Path) -> int:
-    """Run the child command with its fixture checkout."""
-    with nightly_child_checkout(checkout):
-        return gate.main(arguments)
-
-
-@contextlib.contextmanager
-def nightly_child_checkout(checkout: Path) -> Generator[None]:
-    """Supply the checkout that would contain the child entry script."""
-    run = gate.nightly
-
-    def nightly(args: gate.GateArguments, entry_checkout: Path) -> int:
-        del entry_checkout
-        return run(args, checkout)
-
-    with mock.patch.object(gate, "nightly", side_effect=nightly):
-        yield
-
-
-@dataclass
-class NightlyFixtureProcess:
-    run: Callable[[], int]
-    returncode: int | None = None
-    stdin: None = None
-    stdout: None = None
-    stderr: None = None
-
-    def wait(self, *, timeout: float | None = None) -> int:
-        del timeout
-        if self.returncode is None:
-            self.returncode = 1
-            self.returncode = self.run()
-        return self.returncode
-
-
-@contextlib.contextmanager
-def nightly_child_process(run: Callable[[Sequence[str], Path], int] = run_nightly_child_fixture) -> Generator[None]:
-    """Substitute only the process that the nightly launcher starts."""
-    popen = cast(Callable[..., object], subprocess.Popen)
-
-    def start(command: Sequence[str], *arguments: object, **options: object) -> object:
-        if "--nightly-copy-commit" not in command:
-            return popen(command, *arguments, **options)
-        checkout = cast(Path, options["cwd"])
-        environment = cast(Mapping[str, str], options["env"])
-        name = "CLAUDE_NIGHTLY_START_FD"
-        launch_fd = int(environment[name])
-        confirm = descriptors.enter_context(os.fdopen(os.dup(launch_fd), "wb", buffering=0))
-
-        def invoke() -> int:
-            with confirm:
-                descriptor = os.dup(confirm.fileno())
-                with mock.patch.dict(os.environ, {name: str(descriptor)}):
-                    try:
-                        return run(command[2:], checkout)
-                    finally:
-                        if os.environ.pop(name, ""):
-                            os.close(descriptor)
-
-        return NightlyFixtureProcess(invoke)
-
-    with contextlib.ExitStack() as descriptors, mock.patch.object(subprocess, "Popen", side_effect=start):
-        yield
 
 
 # The fake tools on PATH are Bash: a Python start for each call cost about 60 ms.
@@ -272,12 +184,7 @@ uv)
     exit 0
     ;;
 ssh)
-    if [[ -e $state/mac-answer ]]; then
-        cat "$state/mac-answer" || exit 1
-    else
-        printf 'ff_rc=0\nfixture-head\n'
-    fi
-    exit 0
+    exit 255
     ;;
 suite-python)
     exec __PYTHON__ "$@"
@@ -404,6 +311,8 @@ class FixtureTest(unittest.TestCase):
         attempt.write_text("ran")
         if (state / ("fail-first-" + suite)).exists() and first_run:
             self.fail("fixture first run in " + suite + "/" + module.name)
+        if (state / ("fail-always-" + suite)).exists():
+            self.fail("fixture failure in " + suite + "/" + module.name)
         if not first_run:
             print("fixture rerun in " + suite + "/" + module.name)
         if (state / "leak-child").exists() and suite == "hooks":
@@ -482,7 +391,7 @@ class GateFixtureSeed:
     checkpoint: str
 
 
-# Resolve the tools before a fixture replaces PATH.
+# Resolve both tools before a fixture replaces PATH.
 CP = shutil.which("cp") or "cp"
 RM = shutil.which("rm") or "rm"
 
@@ -502,20 +411,16 @@ def seal_runtime(snapshot: Path) -> None:
 
 
 def restore_seed(snapshot: Path, root: Path) -> None:
-    """Copy a seed, and hard-link its runtime with one cp call.
-
-    The runtime copy under tools/ has about 2,500 entries, and only tools/bin
-    holds fixture tools that tests rewrite. A linked file has no write bits
-    (seal_runtime), so a write to it fails and cannot change the seed.
-    """
-    copy_fixture_snapshot(snapshot, root, symlinks=False, omit_root=("tools",))
-    _ = subprocess.run([CP, "-al", "--", str(snapshot / "tools"), str(root / "tools")], check=True)
-    remove_tree(root / "tools" / "bin")
-    copy_fixture_snapshot(snapshot / "tools" / "bin", root / "tools" / "bin", symlinks=False)
+    """Copy the private case files and keep the links to the sealed runtime."""
+    _ = subprocess.run([CP, "-a", "--", f"{snapshot}/.", str(root)], check=True)
+    # save_fixture_seed leaves out publication state, but an older seed can hold it.
+    publication = root / "config" / build_folders.FIXTURE_PUBLICATION_DIR
+    if publication.exists():
+        remove_tree(publication)
 
 
 def remove_tree(path: Path) -> None:
-    """Remove a case tree with one rm call; Python removal costs about 0.08 CPU s a case."""
+    """Remove the case tree without following its runtime links."""
     _ = subprocess.run([RM, "-rf", "--", str(path)], check=True)
 
 
@@ -563,7 +468,7 @@ class MergeGateFixture(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-", dir="/tmp")))
+        configuration = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="gate-config-")))
         test_runs = cls.fixture_runs_parent(configuration)
         environment = fixture_git_environment(configuration)
         # A test run inside copies.py run or a queue placement inherits that run's gate targets,
@@ -679,8 +584,11 @@ class MergeGateFixture(unittest.TestCase):
                 sampled.add(pid)
             return result
 
-        with mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=sample):
+        # The held modules share readiness files with the test outside the checkout.
+        with mock.patch.object(gate, "_on_local_gate_host", return_value=False), \
+                mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
+                mock.patch.object(gate, "process_memory_mib", side_effect=sample), \
+                mock.patch.object(gate, "process_pss_mib", side_effect=readings.__getitem__):
             yield started
 
     def bind_fixture(self, root: Path) -> None:
@@ -740,13 +648,13 @@ class MergeGateFixture(unittest.TestCase):
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "gate",
             "NOTIFIER_SESSIONS_DIR": str(home / "sessions"),
         })
-        # The seed is copied with copytree; create the FIFO only in restored cases.
+        # Each case needs its own FIFO after the snapshot is complete.
         if self.origin.exists():
             os.mkfifo(self.environment["BUILDLOG_JOBSERVER_FIFO"])
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
-            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            # Set the private staff paths for this case. The seed already has the List.
             with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
                 fixture_list_items(self.environment, 1, 2, 3, 4)
 
@@ -831,12 +739,18 @@ class MergeGateFixture(unittest.TestCase):
     def install_fixture_runner(self) -> None:
         _ = install_test_runner(self.checkout)
 
-    def save_fixture_seed(self, snapshot: Path) -> None:
-        copy_fixture_snapshot(self.fixture_root, snapshot, symlinks=False)
-        seal_runtime(snapshot)
-
     def install_tool_runtime(self) -> None:
-        copy_runtime(self.bin.parent)
+        shared = self.fixture_snapshot / "runtime"
+        if not shared.is_dir():
+            copy_runtime(shared / "tools")
+            seal_runtime(shared)
+        tools = self.bin.parent
+        tools.mkdir()
+        for folder in ("scripts", "config"):
+            (tools / folder).symlink_to(shared / "tools" / folder, target_is_directory=True)
+
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        copy_fixture_snapshot(self.fixture_root, snapshot)
 
     def build_fixture(self, root: Path) -> None:
         self.bind_fixture(root)
@@ -883,7 +797,6 @@ class MergeGateFixture(unittest.TestCase):
         shim = self.checkout / "scripts/lib/py"
         shim.parent.mkdir(parents=True, exist_ok=True)
         _ = shutil.copy2(SCRIPT.parents[1] / "lib/py", shim)
-        write_nightly_child_fixture(self.checkout)
         for suite in self.suites:
             self.write(self.checkout / "scripts" / suite / "test_first.py", SUITE_MODULE)
         if "lib" in self.suites:
@@ -901,6 +814,8 @@ class MergeGateFixture(unittest.TestCase):
         for name in ("basedpyright", "uv", "ssh", "suite-python", "style_sync.py", "systemd-run", "send.py"):
             self.write(self.bin / name, PY_TOOL_STUB if name.endswith(".py") else TOOL_STUB)
             (self.bin / name).chmod(0o755)
+        with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+            fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -958,7 +873,6 @@ class MergeGateFixture(unittest.TestCase):
              "--unit", "fixture", "--phase", "l2",
              "--body", "Fixture checkpoint gate.",
              "--main-repo", str(self.main),
-             "--ssh", str(self.bin / "ssh"),
              *([] if callers_production or "--production" in extra else ["--production", "quiet"]),
              *extra]
         if self.suite_mode is gate.SuiteMode.TARGETED:
@@ -1027,7 +941,6 @@ class MergeGateFixture(unittest.TestCase):
                          own_process: bool = False) -> subprocess.CompletedProcess[str]:
         arguments = [*(["--repo", str(self.checkout)] if explicit_checkout else []), "--merge-branch", "integration",
                      "--promote-only", "--main-repo", str(self.main),
-                     "--ssh", str(self.bin / "ssh"),
                      *([] if "--production" in extra else ["--production", "quiet"]), *extra]
         if own_process:
             return subprocess.run(
@@ -1053,12 +966,6 @@ class MergeGateFixture(unittest.TestCase):
     def pass_records(self) -> list[dict[str, object]]:
         path = Path(self.environment["GATE_PASSED_DIR"]) / "passed-trees.jsonl"
         return [cast(dict[str, object], json.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
-
-    def write_nightly_red_marker(self) -> tuple[Path, str]:
-        marker = Path(self.environment["GATE_STATE_DIR"]) / "full-required"
-        notice = json.dumps({"tree": "red-tree", "at": "2026-10-29T00:00:00+00:00"})
-        self.write(marker, notice)
-        return marker, notice
 
     def clear_gate_events(self) -> None:
         for name in ("modules.jsonl", "tools.jsonl", "types-ran"):
@@ -1124,9 +1031,7 @@ class MergeGateFixture(unittest.TestCase):
         _ = self.git(self.checkout, "push", "origin", "integration")
         tip = self.git(self.origin, "rev-parse", "refs/heads/integration")
         _ = self.save_ci_receipt(tip)
-        return gate.GateArguments(
-            main_repo=str(self.main), merge_branch="integration", production="quiet",
-            ssh=str(self.bin / "ssh"), mac_repo="~/fixture", mac_host="fixture")
+        return gate.GateArguments(main_repo=str(self.main), merge_branch="integration", production="quiet")
 
     @contextlib.contextmanager
     def release_lock_held_by_child(self) -> Generator[subprocess.Popen[str], None, None]:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
@@ -57,6 +56,7 @@ printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
 '''
 
 FIXED_FOLDER_HOLDER = '''
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -65,7 +65,8 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
 
-_, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+*settings, _, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+os.environ.update(setting.split("=", 1) for setting in settings)
 with patch.object(remote, "this_machine", return_value="mac"):
     sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, Path(record)))
 '''
@@ -97,7 +98,7 @@ def start_berth_install_on_fake_mac_answer(server: service.AdmissionServer) -> N
             if isinstance(target, target_config.SshTarget):
                 settings = eligibility.probe_settings(configuration.read(target.settings),
                                                       configuration.read("build_targets"))
-                server._start_mac_berth_install(settings)  # pyright: ignore[reportPrivateUsage]
+                server._start_mac_berth_install(settings, claude_head="fixture")  # pyright: ignore[reportPrivateUsage]
         return evidence
 
     server.host_probe = read
@@ -1404,6 +1405,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "BUILD_TARGETS_NOW": "",
             "BUILD_TARGETS_POLL_S": "0.25",
             "LINT_CONFIG_READER": str(reader),
+            # A lint step would start the real floor sweep over host folders such as /tmp; no test here checks it.
+            "LINT_SKIP_SWEEP": "1",
             "CONF_DIR": str(reader.parent),
             "UNIT_RUN_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",
@@ -1491,7 +1494,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "release_token", "stop_token_renewer",
             "step_state", "publish_step_state", "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change",
             "start_tree_watch", "finish_tree_watch", "stop_tree_watch", "remove_tree_watch", "cancel_tree_run",
-            "record_mac_pass", "cache_record", "user_clock", "finish_mac_pass", "note_event",
+            "record_remote_pass", "cache_record", "cache_lookup", "user_clock", "finish_mac_pass", "note_event",
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
             "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
@@ -1686,7 +1689,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                                  "TEST_REAL_TARGETS": str(VERIFY.parent.parent / "build_targets" / "build_targets.py")})
         with self.hold_environment():
             holders = Path(self.environment["BUILD_HOLD_DIR"])
-            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
+            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
             return self.root / "release" / cycle["id"] / "cycle.json"
@@ -1848,20 +1851,37 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def wait_for_memory_wait(self, process: ManagedProcess[str]) -> None:
         """Wait for a held reply from this fixture's service."""
+        self.wait_until(lambda: self.memory_wait_delivered(process.pid), "the delivered admission wait", (process,))
+
+    def memory_wait_delivered(self, pid: int | None = None) -> bool:
+        """True when a verify, or the verify of this process, saved a held reply."""
         from scripts.build_queue import admission_client, admission_protocol as wire
 
-        def delivered() -> bool:
-            for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=process.pid)
-                         for wait in hold.glob("placement-*.json.wait")):
-                try:
-                    notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(notice.last_reply, wire.Wait):
-                    return True
-            return False
+        for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=pid)
+                     for wait in hold.glob("placement-*.json.wait")):
+            try:
+                notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
+            except (OSError, ValueError):
+                continue
+            if isinstance(notice.last_reply, wire.Wait):
+                return True
+        return False
 
-        self.wait_until(delivered, "the delivered admission wait", (process,))
+    def keep_mac_busy_until_memory_wait(self) -> None:
+        """Free the Mac in the first probe after a verify saved its memory wait. As in service, no ask frees it."""
+        from scripts.build_queue import placement
+        from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+
+        controls = caller_provider_controls(self, caller_admission(self, self.root, self.environment))
+        controls.set_host("mac", placement.TemporaryExclusion("busy"))
+        reader = controls.reader
+
+        def read(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "mac" and self.memory_wait_delivered():
+                _ = controls.hosts.pop("mac", None)
+            return reader(key)
+
+        controls.reader = read
 
     def hold_memory(self) -> Path:
         """Hold admission through its private memory reading. Preserve unrelated sleep commands."""
@@ -1994,7 +2014,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             with self.hold_environment():
                 _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                     build_hold.HolderIdentity("hana", "hana"), "render checks",
-                    build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
+                    build_hold.NoReleaseEta(), datetime.now().astimezone())
             _ = meminfo.write_text("MemAvailable: 67108864 kB\n")
         episode = self.runner_episode()
         if wait_kind in ("hold", "first_hold"):

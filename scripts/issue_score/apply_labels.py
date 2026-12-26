@@ -9,6 +9,7 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,8 @@ from typing import cast
 from scripts.issue_score import questions, vault
 from scripts.issue_score.score_issues import content_hash
 from scripts.lib.conf import UseConfiguredValue
+from scripts.list_stop.admission import admitted
+from scripts.production import proposal_issue
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,20 @@ class ApprovedEdit:
     before: bytes
     after: bytes
     mode: int
+
+
+@dataclass(frozen=True)
+class ApprovedProposal:
+    path: Path
+    before: str
+    changes: dict[str, str]
+
+    def save(self) -> None:
+        def check() -> None:
+            if proposal_issue.read_issue(self.path) != self.before:
+                raise ValueError(f"{self.path}: issue changed during approval; rescore needed")
+
+        _ = proposal_issue.edit(self.path, self.changes, date.today(), check=check)
 
 
 class ApplyArguments(argparse.Namespace):
@@ -72,12 +89,18 @@ def _approved_value(field: str, value: str, areas: set[str]) -> str:
     return value
 
 
-def _field_lines(field: str, value: str, newline: str) -> list[str]:
+def _label_value(field: str, value: str) -> str:
     if field == "area":
-        value = "[[" + value + "]]"
+        return f"[[{value}]]"
     if field == "category":
-        link = f"[[issue structure#{value}|{value}]]"
-        return ["category:" + newline, "  - " + json.dumps(link, ensure_ascii=False) + newline]
+        return f"[[issue structure#{value}|{value}]]"
+    return value
+
+
+def _field_lines(field: str, value: str, newline: str) -> list[str]:
+    value = _label_value(field, value)
+    if field == "category":
+        return ["category:" + newline, "  - " + json.dumps(value, ensure_ascii=False) + newline]
     return [field + ": " + json.dumps(value, ensure_ascii=False) + newline]
 
 
@@ -136,6 +159,7 @@ def _write_edit(edit: ApprovedEdit) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@admitted
 def apply_labels(approvals_path: Path, *, issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
                  area_definitions_path: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
                  rules_dirs: tuple[Path, ...] | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[Path]:
@@ -160,19 +184,26 @@ def apply_labels(approvals_path: Path, *, issues_dir: Path | UseConfiguredValue 
     reviewed_definitions = {area: _text(definition)
                             for area, definition in _object(review.get("area_definitions")).items()}
     definitions = vault.load_area_definitions(area_definitions_path)
-    edits: list[ApprovedEdit] = []
+    edits: list[ApprovedEdit | ApprovedProposal] = []
+    moved = proposal_issue.moved()
     seen: set[Path] = set()
     for approval_value in _list(approvals.get("approvals")):
         approval = _object(approval_value)
         reviewed_path = _text(approval.get("issue_path"))
         path = Path(reviewed_path).resolve()
-        if not path.is_relative_to(issues_dir.resolve()) or path not in by_path or reviewed_path not in rows:
+        on_list = path in by_path and moved and proposal_issue.on_list(path)
+        if path not in by_path or reviewed_path not in rows or not (on_list or path.is_relative_to(issues_dir.resolve())):
             raise ValueError(f"{path}: approval does not identify an open issue in this review")
         if path in seen:
             raise ValueError(f"{path}: duplicate issue approval")
         seen.add(path)
-        before = path.read_bytes()
-        document = vault.parse_document(path, before.decode("utf-8"))
+        if on_list:
+            with proposal_issue.issue_lock(path):
+                before = proposal_issue.read_issue(path)
+                document = vault.proposal_document(proposal_issue.read_proposal(path))
+        else:
+            before = path.read_bytes()
+            document = vault.parse_document(path, before.decode("utf-8"))
         if vault.plain(document.value("status")).casefold() != "open":
             raise ValueError(f"{path}: approval no longer identifies an open issue")
         issue = vault.scoring_issue(document, rules_dirs=rules_dirs)
@@ -191,9 +222,15 @@ def apply_labels(approvals_path: Path, *, issues_dir: Path | UseConfiguredValue 
                 raise ValueError(f"{path}: approved field {field} changed since review")
             changes[field] = approved
         if changes:
-            edits.append(ApprovedEdit(path, before, _edit_frontmatter(before, changes), stat.S_IMODE(path.stat().st_mode)))
+            if isinstance(before, str):
+                edits.append(ApprovedProposal(path, before, {name: _label_value(name, value) for name, value in changes.items()}))
+            else:
+                edits.append(ApprovedEdit(path, before, _edit_frontmatter(before, changes), stat.S_IMODE(path.stat().st_mode)))
     for edit in edits:
-        _write_edit(edit)
+        if isinstance(edit, ApprovedProposal):
+            edit.save()
+        else:
+            _write_edit(edit)
     return [edit.path for edit in edits]
 
 

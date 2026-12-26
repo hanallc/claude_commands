@@ -105,8 +105,6 @@ class UnitRenameFixture(StaffTestCase):
             "SHOWRUNNER_STATE_DIR": str(self.state),
             # No waits by default: a test that needs one sets it.
             "RENAME_UNIT_STOP_WAIT": "0", "RENAME_UNIT_LIVE_WAIT": "0",
-            "DESIGN_ROLES_STATE": str(self.root / "state/astra/design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "state/astra/design-ownership"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
             "PHASE_TABLE_VAULT": str(self.root / "vault/showrunners"),
@@ -400,10 +398,10 @@ class FolderRenameFixture(StaffTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def command(self, *, new: str = "") -> subprocess.CompletedProcess[str]:
+    def command(self, *options: str, new: str = "") -> subprocess.CompletedProcess[str]:
         from scripts.agents import shutdown as folder_rename
 
-        arguments = ["rename", f"folder-production/{self.old_name}", new or self.new_name]
+        arguments = ["rename", f"folder-production/{self.old_name}", new or self.new_name, *options]
         return invoke_cli(folder_rename, lambda: folder_rename.main(arguments), arguments,
                           dict(os.environ), self.checkout)
 

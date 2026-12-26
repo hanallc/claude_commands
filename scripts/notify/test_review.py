@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
-from scripts.lib import agent_program, models_registry
+from scripts.lib import agent_program, models_registry, session_folder
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -838,6 +838,48 @@ class LocalReviewTests(unittest.TestCase):
                              review.RuleFailure(**existing), review.RuleFailure(**added),
                          )))
 
+    def test_console_revision_limits_each_unchanged_sentence_to_its_last_rules(self) -> None:
+        draft = replace(self.draft, title="", action=NoActionRequired(),
+                        body="The file is ready. Phase 1 ended.\nPhase 2 ended.\nRetry now.")
+        key = review.QuestionKey("demo", "retry", console_filing=True)
+        first = review.RuleFailureRecord(rule="console-standard-5", quote="Phase 1")
+        second = review.RuleFailureRecord(rule="console-standard-7", quote="Phase 2")
+        runner = FakeReviewer(verdict(draft, "rewrite", failed_rules=[first, second]))
+        self.assertIsInstance(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                              review.QuestionReviewFailed)
+        revised = replace(draft, body=draft.body.replace("Retry now.", "Retry soon."))
+        changed = review.RuleFailureRecord(rule="console-standard-8", quote="soon")
+        runner.value = verdict(revised, "rewrite", failed_rules=[
+            {"rule": "console-standard-10", "quote": "The file is ready."},
+            {"rule": "console-standard-7", "quote": "Phase 1"}, first, second, changed,
+        ])
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(revised.body, (), tuple(
+                             review.RuleFailure(**item) for item in (first, second, changed))))
+
+    def test_console_split_revision_keeps_only_the_last_hold_from_an_older_record(self) -> None:
+        key = review.QuestionKey("demo", "download")
+        body = "Retry?\n\n1. The download stopped.\n\nRecommended: Retry."
+        revised = body.replace("stopped", "failed")
+        held = review.RuleFailureRecord(rule="console-standard-2", quote="Recommended: Retry.")
+        runner = FakeReviewer(verdict(self.draft))
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            if request["draft"] == body:
+                return question_batch(request, failures=[held])
+            return question_batch(request, failures=[held, {"rule": "console-standard-4", "quote": held["quote"]}])
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertIsInstance(review.review_question(key, body, runner=runner, console_kind="question"),
+                                  review.QuestionReviewFailed)
+            path = review.console_verdict_path(key, "question")
+            saved = review.read_console_verdicts(path)
+            _ = cast(dict[str, object], saved["line_review"]).pop("held_rules", None)
+            write_text_atomic(path, json.dumps(saved))
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (review.RuleFailure(**held),)))
+
     def test_console_revision_keeps_a_quote_that_spans_a_changed_line(self) -> None:
         title = "Retry the download?"
         draft = replace(self.draft, title="", action=NoActionRequired(), body=f"{title}\nThe file is ready.")
@@ -1171,12 +1213,14 @@ class LocalReviewTests(unittest.TestCase):
                              "In phase 4, the panel opens. Use the new view.", False)
         revised = replace(draft, body="The panel opens. Use the new view.")
         failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
-        recheck_failure = review.RuleFailureRecord(rule="console-standard-8", quote="the new view")
+        recheck_failure = review.RuleFailureRecord(rule="console-standard-8", quote="The panel opens.")
+        passed = review.RuleFailureRecord(rule="console-standard-8", quote="the new view")
         original = verdict(draft, "rewrite", failed_rules=[failure])
         suggestion = {"title": "", "text": revised.body}
         real_review = review.review_question
         for label, responses in (
-            ("passes", [original, suggestion, verdict(revised) | {"preserves_original": True},
+            ("passes", [original, suggestion, verdict(revised, "rewrite", failed_rules=[passed])
+                        | {"preserves_original": True},
                         verdict(replace(revised, body="The panel opens."))]),
             ("fails", [original, suggestion, verdict(revised, "rewrite", failed_rules=[recheck_failure])
                        | {"preserves_original": True}]),
@@ -1410,7 +1454,9 @@ class LocalReviewTests(unittest.TestCase):
         _ = fixture_member("showrunner", name="demo", doc=staff.LiveDoc(remote.local_machine(), document))
         for label, rewrite_title in (("trailing", title), ("leading", f" {title}")):
             rewritten = f"## {rewrite_title}\n\nOpen the panel. \n\nYou see: {see} "
+            draft = replace(checked, body=f"## {title}\n\nOpen the panel in /tmp/layout.toml.\n\nYou see: {see}")
             runner = ConsoleEditingReviewer((
+                verdict(draft),
                 {"title": rewrite_title, "text": rewritten},
                 verdict(checked) | {"preserves_original": True},
             ))
@@ -1428,8 +1474,8 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(change_review.main(
                     [*arguments, "--change", rewrite_title, "--check", "Open the panel. "]), 0, errors.getvalue())
                 self.assertEqual(append_rows.call_args.args[1], [change_review.Visible(title, "Open the panel.", see)])
-                self.assertIn(checked.body, runner.prompts[1])
-                self.assertEqual(len(runner.prompts), 2)
+                self.assertIn(checked.body, runner.prompts[2])
+                self.assertEqual(len(runner.prompts), 3)
 
     def test_console_rewrite_approval_survives_image_caption_trimming(self) -> None:
         from scripts.review_links import images
@@ -1450,7 +1496,9 @@ class LocalReviewTests(unittest.TestCase):
             model_rewrite = "\n".join((title, *(f"Look for: {line}" for line in look_for)))
             rewritten = "\n".join((title.strip(), *(f"Look for: {line.strip()}" for line in look_for)))
             checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+            draft = replace(checked, body=f"{title.strip()}\nLook for: See /tmp/layout.png.")
             runner = ConsoleEditingReviewer((
+                verdict(draft),
                 {"title": "", "text": model_rewrite},
                 verdict(checked) | {"preserves_original": True},
             ))
@@ -1460,7 +1508,7 @@ class LocalReviewTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as held:
                     _ = images.register(image, title, owner.id, "Layout", look_for=("See /tmp/layout.png.",))
                 self.assertIn(rewritten, str(held.exception))
-                self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{rewritten}"))
+                self.assertTrue(runner.prompts[2].endswith(f"\nDraft:\n{rewritten}"))
                 if look_for != lines:
                     _, _, after_heading = str(held.exception).partition("The Console check rewrote the draft.\n\n")
                     printed, _, _ = after_heading.partition("\n\nSend this text again as written")
@@ -1473,7 +1521,7 @@ class LocalReviewTests(unittest.TestCase):
                     record = images.register(image, title, owner.id, "Layout", look_for=look_for)
                 self.assertEqual(record["title"], title.strip())
                 self.assertEqual(record["look_for"], [line.rstrip() for line in lines])
-                self.assertEqual(len(runner.prompts), 2)
+                self.assertEqual(len(runner.prompts), 3)
 
     def test_console_file_indentation_requires_another_review(self) -> None:
         from scripts.console_text import check as console_text
@@ -1530,7 +1578,7 @@ class LocalReviewTests(unittest.TestCase):
             self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{text}"))
             _ = file.write_bytes(printed.replace("\n", "\r\n").encode())
             self.assertEqual(console_text.main(args), 0)
-            reader.assert_not_called()
+            reader.assert_called_once()
             self.assertEqual(len(runner.prompts), 2)
 
     def test_console_approval_clears_carried_findings_after_a_zone_change(self) -> None:
@@ -2648,6 +2696,24 @@ class LocalReviewTests(unittest.TestCase):
                     else:
                         self.assertEqual(saved["selected"], {"typical": old})
 
+    def test_texts_keeps_an_approval_that_another_run_saves_during_the_review(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "Finished", push_texts.NoActionNeeded(),
+            "The check passed.", (push_texts.PushExample("typical", {}),), purpose="Test.")
+        draft = review.Draft("script", "0", entry.title, NoActionRequired(), entry.body, False)
+        other: dict[str, dict[str, review.TextApproval]] = {
+            "other": {"typical": {"sha256": "other-digest", "time": "today", "reviewer": "opus"}}}
+        approvals = self.root / "reviewed.json"
+        def runner(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if Path(argv[0]).name == "claude":
+                _ = approvals.write_text(json.dumps(other))
+            return FakeReviewer(verdict(draft))(argv, timeout=timeout, env=env)
+        with (mock.patch.object(push_texts, "catalog", return_value=(entry,)),
+              mock.patch.object(push_texts, "REVIEWED_FILE", approvals), redirect_stdout(io.StringIO())):
+            self.assertEqual(review.texts([entry.id], True, runner=runner), 0)
+        saved = review.text_approvals(cast(object, json.loads(approvals.read_text())))
+        self.assertEqual(saved["other"], other["other"])
+        self.assertEqual(saved["test"]["typical"]["sha256"], push_texts.fingerprint(entry))
+
     def test_texts_cli_requires_approval_for_user_spec_and_passes_source(self) -> None:
         with mock.patch.object(review, "texts", return_value=0) as texts:
             for arguments in (["texts", "--user-spec", "User words"], ["texts", "--approve", "--user-spec", " "]):
@@ -2655,9 +2721,34 @@ class LocalReviewTests(unittest.TestCase):
                     _ = review.main(arguments)
                 self.assertEqual(error.exception.code, 2)
             texts.assert_not_called()
-            self.assertEqual(review.main(["texts", "--id", "shutdown.restart_failed", "--approve",
+            self.assertEqual(review.main(["texts", "--id", "accounts.restart_failed", "--approve",
                                           "--user-spec", "User words"]), 0)
-        texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
+        texts.assert_called_once_with(["accounts.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
+
+    def test_show_without_a_sample_holder_names_the_command(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        with (mock.patch.object(push_samples, "sample_name", side_effect=missing),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(review.main(["show", "session.needs_go"]), 2)
+        self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+
+    def test_texts_reviews_and_saves_a_made_up_name_and_never_the_sample_holder(self) -> None:
+        entry = push_texts.PushText("test", "script", "note", "{session} waits for your go", push_texts.NoActionNeeded(), "",
+            (push_texts.PushExample("typical", {"session": push_texts.SAMPLE_AGENT}),), purpose="Test.")
+        title = f"{push_samples.MADE_UP_NAME} waits for your go"
+        draft = review.Draft("script", "0", title, NoActionRequired(), "", False)
+        objections = [review.RuleFailureRecord(rule="reader-starts-cold", quote=title)]
+        runner = FakeReviewer(verdict(draft, "ask", questions=["Which session?"], failed_rules=objections))
+        approvals = self.root / "reviewed.json"
+        with (mock.patch.object(push_texts, "catalog", return_value=(entry,)),
+              mock.patch.object(push_texts, "REVIEWED_FILE", approvals),
+              mock.patch.object(push_samples, "sample_name", side_effect=AssertionError("read the staff names")),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(review.texts([], True, runner=runner, authority=review.UserSpecifiedText("User words")), 1)
+        self.assertIn(title, output.getvalue())
+        saved = review.text_approvals(cast(object, json.loads(approvals.read_text())))
+        self.assertEqual(saved["test"]["typical"].get("objections"), objections)
+        self.assertEqual(saved["test"]["typical"]["sha256"], push_texts.fingerprint(entry))
 
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
@@ -2672,7 +2763,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIn("Example (typical):\nTitle: trunk waits for your go\nSession: trunk\n", shown)
         self.assertNotIn("{", shown.split("Example (typical):")[1])
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(review.main(["show", "shutdown.restart_failed"]), 0)
+            self.assertEqual(review.main(["show", "accounts.restart_failed"]), 0)
         self.assertTrue(output.getvalue().endswith("Example (typical):\nTitle: trunk did not start on claude4\n"
             + "Action: In the natedev session, run: /agents resume trunk --to claude4\n"))
         with redirect_stdout(io.StringIO()) as output:
@@ -3151,11 +3242,10 @@ class LocalReviewTests(unittest.TestCase):
         launches = [call for call in runner.calls if Path(call.argv[0]).name == "claude"]
         self.assertTrue(launches)
         for launch in launches:
-            folder = Path(launch.environment["TMPDIR"])
-            self.assertEqual(folder.parent, session_root)
-            self.assertEqual(folder.name, launch.environment["CLAUDE_SESSION_FOLDER"])
-            identity = launch.argv[launch.argv.index("--session-id") + 1]
-            self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
+            self.assertEqual(launch.environment[session_folder.HELPER_ENV], "1")
+            self.assertNotIn(session_folder.FOLDER_ENV, launch.environment)
+            self.assertFalse(Path(launch.environment["TMPDIR"]).exists())
+        self.assertEqual(list(session_root.iterdir()), [])
 
     def test_named_unit_account_replaces_the_callers_directory(self) -> None:
         runner = FakeReviewer(verdict(self.draft))

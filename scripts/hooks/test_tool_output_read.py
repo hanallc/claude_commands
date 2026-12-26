@@ -55,7 +55,7 @@ class ToolOutputReadTests(unittest.TestCase):
         reason = decision["permissionDecisionReason"]
         self.assertIn(f"this {program} on saved tool output asks for permission", reason)
         self.assertIn("Leave saved output alone", reason)
-        self.assertIn("`cat <file> > /tmp/claude/<name>`", reason)
+        self.assertIn("`cat <file> > $TMPDIR/<name>`", reason)
 
     def assert_allowed(self, payload: str) -> None:
         result = run_hook(payload)
@@ -74,8 +74,16 @@ class ToolOutputReadTests(unittest.TestCase):
         self.assert_refused(f"cat {SAVED} | /usr/bin/gawk '{{print $1}}'", "gawk")
         self.assert_refused(f"wc -l {SAVED}\nawk 'NR>=5' {SAVED}", "awk")
 
+    def test_sed_after_joined_separators_is_refused(self) -> None:
+        for command in (f"F={SAVED}; n=$(grep -n '^# ' $F | head -1 | cut -d: -f1); "
+                        + "sed -n \"$n,\\$p\" $F | cut -c1-1200 | head -c 26000",
+                        f"F={SAVED}; n=$(echo $(wc -l < $F)); sed -n '$p' $F",
+                        f"(cat {SAVED})| sed -n '$p'"):
+            with self.subTest(command=command):
+                self.assert_refused(command, "sed")
+
     def test_changes_and_copies_of_saved_output_are_refused(self) -> None:
-        for command, program in ((f"rm {SAVED}", "rm"), (f"/bin/rm -f {SAVED}", "rm"),
+        for command, program in ((f"rm {SAVED}", "rm"), (f"rm '' {SAVED}", "rm"), (f"/bin/rm -f {SAVED}", "rm"),
                                  (f"cp {SAVED} /tmp/claude/board.json", "cp"), (f"mv {SAVED} /tmp/x", "mv"),
                                  (f"echo x | tee -a {SAVED}", "tee"), (f"echo x > {SAVED}", ">"),
                                  (f"echo x>>{SAVED}", ">>"), (f"ls; date &> {SAVED}", "&>")):

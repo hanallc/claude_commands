@@ -150,6 +150,7 @@ class Held:
     holder_session: HolderSession | NoHolderSession = NO_HOLDER_SESSION
     kept_claims: tuple[KeptClaim, ...] = ()
     words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
+    waiting: str = ""
 
 
 @dataclass(frozen=True)
@@ -249,11 +250,11 @@ def kept_claim(claim: mac_test.HeldClaim) -> KeptClaim:
 
 def kept_claim_text(kept: KeptClaim, owner: str, zone: tzinfo) -> str:
     """Name a kept claim with its owner and start: the holder session name when known, else the repository."""
-    return f"kept for cleanup: {owner or kept.repository} {kept.what} since {kept_since_text(kept.since, zone)}"
+    return f"kept for cleanup: {owner or kept.repository} {kept.what} since {since_text(kept.since, zone)}"
 
 
-def kept_since_text(since: datetime, zone: tzinfo) -> str:
-    """A kept claim can stay for days, so a start before today shows its date."""
+def since_text(since: datetime, zone: tzinfo) -> str:
+    """A kept claim or a run can stay for days, so a start before today shows its date."""
     from scripts.lib.user_zone import shown_time
 
     return (clock(since, zone) if since.astimezone(zone).date() == utc_now().astimezone(zone).date()
@@ -338,7 +339,8 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
             session = (HolderSession(block.delivery.name)
                        if isinstance(block.delivery, mac_test.RecordedSession) else NO_HOLDER_SESSION)
             return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept,
-                                 words=block.words))
+                                 words=block.words, waiting=mac_test.kept_run_wait(block)
+                                 if isinstance(block, mac_test.PendingMacBlock) else ""))
         if isinstance(eligibility.read_failed_probe(paths.directory, now), eligibility.FailedProbe):
             return snapshot(Unreachable("failed probe"))
         jobs = tuple(running_job(claim) for claim in shown if mac_test.run_holds_work(claim.record))

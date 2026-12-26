@@ -7,11 +7,12 @@ import io
 import json
 import os
 import pwd
-import shutil
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import redirect_stderr, redirect_stdout
@@ -22,7 +23,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, git_files, git_rescue, inotify, process_start, removal_guard, session_move
+from scripts.lib import build_folders, git_files, git_rescue, process_start, removal_guard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.socket_test_support import descriptor_socket_path
 from scripts.lint import tmp_sweep
@@ -31,6 +32,7 @@ from scripts.production import staff
 SCRIPT = Path(__file__).with_name("cleanup_old_folders.py").resolve()
 GATE_LEASE_START = "Wed Nov 25 12:00:00 2026" if sys.platform == "darwin" else "123"
 REUSED_GATE_LEASE_START = "Wed Nov 25 12:00:01 2026" if sys.platform == "darwin" else "124"
+LIST_SIZE = r"<?[0-9]+\.[0-9]{2} (?:MiB|GiB)"
 FIXTURE_GATE_DEVICE = -1
 
 
@@ -50,6 +52,7 @@ class CleanupTests(unittest.TestCase):
         self.gate = base / "gate"
         self.gate.mkdir()
         self.configuration = base / "disks.conf"
+        _ = (base / "rust_roots.txt").write_text("# Folders in use\nhana  # on both machines\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(base)})))
         # The test runner overrides the Git config to stop detached maintenance. Cleanup refuses an override.
         _ = os.environ.pop("GIT_CONFIG_COUNT", None)
@@ -66,6 +69,18 @@ class CleanupTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(base / "missing-proc")))
         _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
 
+    def test_archive_has_a_mask_and_cleanup_cannot_enter_it(self) -> None:
+        archive = self.build / "archive"
+        (archive / "x").mkdir(parents=True)
+        with (self.configuration.parent / "build_folders.conf").open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={archive}\n")
+        self.assertEqual(cleanup_old_folders.protected_mounts(self.home, self.build), (archive,))
+        bounds = cleanup_old_folders.CleanupBounds(self.home, self.build, frozenset())
+        for path in (archive, archive / "x", archive / "x/file"):
+            self.assertTrue(bounds.forbids_walk(path))
+            self.assertTrue(bounds.protects(path))
+        self.assertFalse(bounds.protects(self.build / "other"))
+
     def write_settings(self, dead: str) -> None:
         _ = self.configuration.write_text(
             f"[cleanup]\ncleanup.dead.natedev={dead}\ncleanup.dead.mac={dead}\n"
@@ -81,9 +96,8 @@ class CleanupTests(unittest.TestCase):
         return path
 
     def unreachable(self, arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        self.assertEqual(tuple(arguments), (
-            "ssh", "-o", "BatchMode=yes", "mac", cleanup_old_folders.REMOTE_COMMAND + " --json",
-        ))
+        self.assertEqual(tuple(arguments[:-1]), ("ssh", "-o", "BatchMode=yes", "mac"))
+        self.assertEqual(arguments[-1].splitlines()[1], cleanup_old_folders.REMOTE_COMMAND + " --json")
         return subprocess.CompletedProcess(arguments, 255, "", "connection refused\nssh debug detail\n")
 
     def command(self, *arguments: str,
@@ -99,10 +113,70 @@ class CleanupTests(unittest.TestCase):
         return self.list_digest(output)
 
     def list_digest(self, output: str) -> str:
-        digests = [line.removeprefix("Digest: ") for line in output.splitlines() if line.startswith("Digest: ")]
-        self.assertEqual(len(digests), 1, output)
-        self.assertRegex(digests[0], r"^[0-9a-f]{64}$")
-        return digests[0]
+        command = output.splitlines()[-1]
+        self.assertEqual(output.count(" --go "), 1, output)
+        self.assertRegex(command, r" --go [0-9a-f]{64}$")
+        return command.rsplit(" --go ", 1)[-1]
+
+    def json_digest(self) -> str:
+        status, output, errors = self.command("--host-list", "--json")
+        self.assertEqual((status, errors), (0, ""))
+        record = cleanup_old_folders.message_object(cast(object, json.loads(output)))
+        value = record["digest"]
+        assert isinstance(value, str)
+        self.assertRegex(value, r"^[0-9a-f]{64}$")
+        return value
+
+    def gate_record(self, path: Path) -> cleanup_old_folders.GateRecord:
+        status, output, errors = self.command("--host-list", "--json")
+        self.assertEqual((status, errors), (0, ""))
+        record = cast(cleanup_old_folders.HostRecord, json.loads(output))
+        row = next(row for row in record["rows"] if row["path"] == str(path))
+        assert "gate" in row
+        return row["gate"]
+
+    def test_program_use_reason_names_the_action(self) -> None:
+        path = self.candidate()
+        self.write_settings("~/old")
+        proc, pid = self.proc_fixture()
+        _ = (pid / "comm").write_text("cargo\n")
+        for action, description in (
+            (tmp_sweep.ROOTS_IN, "has its root in this folder"),
+            (tmp_sweep.MAPS_FILE, "maps a file in this folder"),
+            (tmp_sweep.WRITES_FILE, "holds a file open for writing in this folder"),
+        ):
+            uses = cleanup_old_folders.CleanupProcessReview(paths=((str(path), 42, action),))
+            with (self.subTest(action=action),
+                  mock.patch.object(cleanup_old_folders, "process_uses", return_value=uses),
+                  mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc))):
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"stays: the program cargo (pid 42) {description}\n", output)
+
+        uses = cleanup_old_folders.CleanupProcessReview(program_names=((42, "cargo\t\x1b[31m"),))
+        self.assertEqual(uses.use_reason(42, tmp_sweep.WORKS_IN),
+                         r"the program cargo\t\x1b[31m (pid 42) works in this folder")
+
+    def test_standard_list_chooses_the_unit_at_the_gib_cutoff(self) -> None:
+        cleanup = cleanup_old_folders
+        last_mib = (1 << 30) // 100
+        for size, display, kept_size in (
+            (last_mib, "10.24 MiB", "2048.00 MiB"),
+            (last_mib + 1, "0.01 GiB", "2.00 GiB"),
+        ):
+            with self.subTest(size=size), redirect_stdout(io.StringIO()) as output:
+                rows = (
+                    cleanup.Row(self.home / "old", size, cleanup.WouldRemove("a")),
+                    cleanup.Row(self.home / "kept", 2 << 30, removal_guard.Kept("shared cache")),
+                    cleanup.Row(self.home / "link", 0, removal_guard.Kept("worktree link in use")),
+                )
+                cleanup.show(cleanup.HostList(cleanup.Machine.NATEDEV, rows), cleanup.LocalListOnly.REQUESTED)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines[:2], [f"1 folder, {display}, would be removed", "2 folders stay"])
+            self.assertIn(f"natedev\t{str(self.home / 'old')!r}\t{display}\twould remove: no program use found", lines)
+            self.assertIn(f"natedev\t{str(self.home / 'kept')!r}\t{kept_size}\tstays: shared cache", lines)
+            unit = display.split()[-1]
+            self.assertIn(f"natedev\t{str(self.home / 'link')!r}\t<0.01 {unit}\tstays: worktree link in use", lines)
 
     def test_script_help_runs_with_a_private_home(self) -> None:
         result = subprocess.run((sys.executable, "-B", str(SCRIPT), "--help"), cwd=self.home,
@@ -140,6 +214,9 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
                         gate=cleanup.GateDetails("t", 1_700_000_000_000_000_000,
                                                  (cleanup.LeaseStatus(cleanup.LeaseState.DEAD, "PID 42"),),
                                                  "none found")),
+            cleanup.Row(self.home / "rust/loose", None, removal_guard.Kept("review only"), "no Git checkout",
+                        place=cleanup.CleanupPlace.RUST_FOLDER, rust_folder=cleanup.RustFolderDetails(
+                            cleanup.EvidenceUnavailable.UNKNOWN, "no staff row found")),
         )
         review = cleanup.HostList(cleanup.Machine.NATEDEV, rows, ((42, "fixture"),))
         channel = io.StringIO()
@@ -148,7 +225,7 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
         fields = cleanup.WorkerChannel(channel, io.StringIO()).receive()
         received = cleanup.HostList(
             cleanup.Machine.NATEDEV, cleanup.decode_cleanup_rows(fields["rows"], cleanup.Machine.NATEDEV),
-            cleanup.unreadable_records(fields["unreadable"]),
+            cleanup.process_name_records(fields["unreadable"]),
         )
         self.assertEqual(received, review)
 
@@ -203,9 +280,8 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from scripts.disks import cleanup_old_folders as cleanup
 review_local = cleanup.review_local
-def review_and_add(machine: cleanup.Machine, *, mode: cleanup.CleanupMode = cleanup.CleanupMode.STANDARD
-                   ) -> tuple[cleanup.HostList, cleanup.CleanupBounds]:
-    result = review_local(machine, mode=mode)
+def review_and_add(machine: cleanup.Machine) -> tuple[cleanup.HostList, cleanup.CleanupBounds]:
+    result = review_local(machine)
     Path({str(late)!r}).mkdir()
     cleanup.cleanup_git(Path({str(self.home)!r}), "init", "-q", {str(git_result)!r})
     return result
@@ -233,10 +309,9 @@ cleanup.review_local = review_and_add
         apply = cleanup.apply
         late = self.build / "old-late"
 
-        def apply_with_new_name(review: cleanup_old_folders.HostList, bounds: cleanup_old_folders.CleanupBounds, *,
-                                mode: cleanup_old_folders.CleanupMode = cleanup_old_folders.CleanupMode.STANDARD) -> int:
+        def apply_with_new_name(review: cleanup_old_folders.HostList, bounds: cleanup_old_folders.CleanupBounds) -> int:
             late.mkdir()
-            return apply(review, bounds, mode=mode)
+            return apply(review, bounds)
 
         channel = cleanup.WorkerChannel(io.StringIO('{"kind":"apply"}\n'), io.StringIO())
         with (mock.patch.object(cleanup, "process_uses", return_value=cleanup.CleanupProcessReview()),
@@ -336,6 +411,8 @@ for folder in masks:
             masked, (sys.executable, "-B", "-c", program, str(source), str(clone),
                      str(cargo), str(old_cache), str(staff_alias.parent)),
         )
+        drop = command.index("--cap-drop")
+        self.assertEqual(command[drop + 1], "ALL")
         result = subprocess.run(command, env=os.environ | {"STAFF_FILE": str(staff_file)},
                                 text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -349,11 +426,12 @@ for folder in masks:
         with mock.patch.object(self, "unreachable", wraps=self.unreachable) as ssh:
             status, output, errors = self.command()
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"natedev\t{str(path)!r}\t[0-9]+\twould remove")
-        self.assertIn("mac\t-\tunknown\tmac unreachable: connection refused\n", output)
+        self.assertRegex(output.splitlines()[0], rf"^1 folder, {LIST_SIZE}, would be removed$")
+        self.assertRegex(output, rf"natedev\t{str(path)!r}\t{LIST_SIZE}\twould remove: no program use found")
+        self.assertIn("The Mac did not answer (connection refused). This list has no folders of the Mac.\n", output)
         self.assertNotIn("ssh debug detail", output)
-        self.assertIn("mac total: unknown", output)
-        self.assertRegex(output, r"(?m)^Digest: [0-9a-f]{64}$")
+        self.assertNotIn("Digest:", output)
+        _ = self.list_digest(output)
         self.assertEqual((path / "payload").read_text(), "old content\n")
         ssh.assert_called_once()
 
@@ -376,16 +454,21 @@ for folder in masks:
         self.assertIn("argument --go: expected one argument", errors.getvalue())
         self.assertEqual((self.home / "old/payload").read_text(), "old content\n")
         approval = self.approval("--host-list")
+        self.assertEqual(approval, self.json_digest())
         status, output, error = self.command("--host-list", "--go", approval)
         self.assertEqual((status, error), (0, ""))
         self.assertIn(f"removed {str(self.home / 'old')!r}", output)
+        self.assertFalse((self.home / "old").exists())
 
     def test_kept_rows_and_json_have_no_apply_command(self) -> None:
+        _ = self.candidate("sccache", home=self.build)
         self.write_settings("~/missing")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertTrue(output.endswith(f"Digest: {self.list_digest(output)}\n"))
+        self.assertEqual(output.splitlines()[:2], ["No folders would be removed.", "1 folder stays"])
         self.assertNotIn(" these folders, run:", output)
+        self.assertNotIn(" --go ", output)
+        self.assertNotIn("Digest:", output)
 
         self.write_settings(str(self.candidate()))
         status, output, errors = self.command("--host-list", "--json")
@@ -402,53 +485,42 @@ for folder in masks:
             with self.subTest(stderr=stderr), mock.patch.object(subprocess, "run", side_effect=error) as ssh:
                 status, output, errors = self.command(runner=cleanup_old_folders.run_remote)
                 self.assertEqual((status, errors), (0, ""))
-                self.assertIn(f"mac\t-\tunknown\tmac unreachable: {detail}\n", output)
+                self.assertIn(f"The Mac did not answer ({detail}). This list has no folders of the Mac.\n", output)
                 self.assertNotIn("ssh debug detail", output)
-                ssh.assert_called_once_with(
-                    ("ssh", "-o", "BatchMode=yes", "mac", cleanup_old_folders.REMOTE_COMMAND + " --json"),
-                    capture_output=True, text=True, timeout=17, check=False)
+                command = f"(\n{cleanup_old_folders.REMOTE_COMMAND} --json\n)\nprintf '\\nrc=%s\\n' \"$?\""
+                ssh.assert_called_once_with(("ssh", "-o", "BatchMode=yes", "mac", command),
+                                            capture_output=True, text=True, timeout=17, check=False)
 
-    def test_sudo_remote_parent_starts_only_setpriv_and_opens_no_file_for_writing(self) -> None:
+    def test_a_mac_list_that_fails_behind_an_ssh_exit_of_zero_is_not_a_list(self) -> None:
         self.write_settings("~/missing")
-        mac_settings = self.configuration.parent / "mac_test.conf"
-        _ = mac_settings.write_text(mac_settings.read_text().replace(
-            "floor_sweep_timeout_s=17\n", "floor_sweep_timeout_s=invalid\n"))
-        read_log = self.home / "config-reads.log"
-        shift_log = self.home / "config-shift-reads.log"
-        program = """
-import os
-from pathlib import Path
-import subprocess
-import sys
-from unittest.mock import patch
-from scripts.disks import cleanup_old_folders as cleanup
+        empty = json.dumps(cleanup_old_folders.HostList(cleanup_old_folders.Machine.MAC, ()).record())
+        for output, detail in ((empty + "\n\nrc=3\n", "exit 3"), (empty + "\n", "the exit code is missing")):
+            with self.subTest(output=output):
+                status, shown, errors = self.command(
+                    runner=lambda arguments: subprocess.CompletedProcess(arguments, 0, output, ""))
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"The Mac did not answer ({detail}). This list has no folders of the Mac.\n", shown)
 
-def refuse_write(event, arguments):
-    if event == "open" and os.geteuid() == 0 and arguments[2] & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC):
-        raise AssertionError(f"the sudo parent opened a file for writing: {arguments[0]}")
+    def test_a_mac_removal_that_fails_behind_an_ssh_exit_of_zero_fails_the_cleanup(self) -> None:
+        self.write_settings("~/old")
+        path = self.candidate()
+        mac = cleanup_old_folders.HostList(cleanup_old_folders.Machine.MAC, (cleanup_old_folders.Row(
+            self.home / "mac-old", 9, cleanup_old_folders.WouldRemove("a" * 64)),))
+        removal = ""
 
-sys.addaudithook(refuse_write)
-command = ("ssh", "mac")
-user = cleanup.SudoCleanupUser(os.getuid(), os.getgid(), "fixture", Path.home(), "/fixture/setpriv")
+        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if " --json\n" in arguments[-1]:
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac.record()) + "\n\nrc=0\n", "")
+            return subprocess.CompletedProcess(arguments, 0, removal, "")
 
-def process_start(arguments, **kwargs):
-    assert arguments[0] == user.setpriv, arguments
-    return subprocess.CompletedProcess(arguments, 0)
+        approval = self.list_digest(self.command(runner=run)[1])
+        for removal, detail in (("kept\n\nrc=1\n", "exit 1"), ("kept\n", "the exit code is missing")):
+            with self.subTest(removal=removal):
+                status, output, errors = self.command("--go", approval, runner=run)
+                self.assertEqual((status, output, errors), (1, "kept\n", f"mac removal failed: {detail}\n"))
+                self.assertTrue(path.exists())
 
-with patch.object(subprocess, "run", side_effect=process_start) as run:
-    with patch.object(os, "geteuid", return_value=0):
-        assert cleanup.run_remote(command, user=user).returncode == 0
-    assert run.call_count == 1
-    assert tuple(run.call_args.args[0][-2:]) == command
-"""
-        result = subprocess.run((sys.executable, "-B", "-c", program), capture_output=True, text=True, check=False,
-                                env=os.environ | {"CONF_READ_LOG": str(read_log),
-                                                  "CONF_SHIFT_READ_LOG": str(shift_log)})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(read_log.exists())
-        self.assertFalse(shift_log.exists())
-
-    def test_cleanup_import_skips_gate_move_and_showrunners(self) -> None:
+    def test_cleanup_import_skips_session_move_and_showrunners(self) -> None:
         program = """
 import sys
 from scripts.disks import cleanup_old_folders
@@ -460,20 +532,11 @@ assert not loaded, sorted(loaded)
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_sudo_remote_child_uses_the_configured_timeout_and_reports_a_timeout(self) -> None:
-        self.write_settings("~/missing")
-        command = ("ssh", "mac")
-        with (mock.patch.dict(os.environ, {"SUDO_UID": str(os.geteuid()), "SUDO_GID": str(os.getegid())}),
-              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(command, 17)) as ssh,
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(cleanup_old_folders.run_remote_after_drop(command), 1)
-        ssh.assert_called_once_with(command, capture_output=True, text=True, timeout=17, check=False)
-        self.assertEqual(errors.getvalue(), "SSH timed out after 17 seconds\n")
-
     def test_a_changed_digest_refuses_even_when_the_size_is_the_same(self) -> None:
         path = self.candidate()
         self.write_settings("~/old")
         approval = self.approval("--host-list")
+        self.assertEqual(approval, self.json_digest())
         moved = path.with_name("saved")
         _ = path.rename(moved)
         replacement = self.candidate()
@@ -483,11 +546,23 @@ assert not loaded, sorted(loaded)
         self.assertEqual((replacement / "payload").read_text(), "old content\n")
         self.assertEqual((moved / "payload").read_text(), "old content\n")
 
+    def test_a_change_in_a_loose_rust_folder_keeps_the_approval(self) -> None:
+        path = self.candidate()
+        loose = self.candidate("rust/loose")
+        self.write_settings("~/old")
+        approval = self.approval("--host-list")
+        _ = (loose / "log").write_text("new content\n")
+        status, _, errors = self.command("--host-list", "--go", approval)
+        self.assertEqual((status, errors), (0, ""))
+        self.assertFalse(path.exists())
+        self.assertTrue((loose / "log").is_file())
+
     def test_open_files_and_an_incomplete_scan_keep_folders(self) -> None:
         path = self.candidate()
         self.write_settings("~/old")
         for uses, reason in (
-            (tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, "holds a file")]), "pid 42 holds a file"),
+            (tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, tmp_sweep.HOLDS_FILE)]),
+             "the program <command unavailable> (pid 42) holds a file open in this folder"),
             (tmp_sweep.ProcessUsesIncomplete(), "open file scan is incomplete"),
         ):
             with (self.subTest(reason=reason),
@@ -509,6 +584,7 @@ assert not loaded, sorted(loaded)
         _ = (pid / "status").write_text(f"Uid: {uid} {uid} {uid} {uid}\nState: S\nThreads: 1\n")
         (pid / "fd").mkdir()
         (pid / "environ").touch()
+        _ = (pid / "comm").write_text("fixture-process\n")
         return proc, pid
 
     def test_list_names_the_user_and_skips_other_users_processes(self) -> None:
@@ -522,7 +598,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        header = f"Use check: processes of {user} only; other users' processes are not checked."
+        header = f"Programs checked: {user} only. Programs of other users are not checked."
         self.assertEqual(output.splitlines().count(header), 1)
         self.assertIn("would remove", output)
 
@@ -555,7 +631,7 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 for path in (first, second):
-                    self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete")
+                    self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete")
                     self.assertIn("pid 42 fixture-process", output)
                     self.assertTrue((path / "payload").is_file())
                 self.assertNotIn("would remove", output)
@@ -590,276 +666,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertFalse(descriptor.is_symlink())
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup parent")
-    def test_sudo_parent_checks_processes_from_other_users_and_starts_an_unprivileged_worker(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.candidate()
-        self.write_settings(str(path))
-        proc, pid = self.proc_fixture()
-        uid, gid = os.geteuid(), os.getegid()
-        account = pwd.getpwuid(uid)
-        (pid / "cwd").symlink_to(path)
-        request = json.dumps({"kind": "process", "pid": 43, "paths": [str(path)], "links": False,
-                              "descriptors": [], "gate_root": ""})
-        review = json.dumps({"kind": "review", "rows": [], "unreadable": []})
-        incoming = io.StringIO(f"{request}\n{review}\n")
-        outgoing = io.StringIO()
-        child = mock.MagicMock(stdout=incoming, stdin=outgoing)
-        child.configure_mock(**{"wait.return_value": 0})
-        worker = mock.MagicMock()
-        worker.configure_mock(**{"__enter__.return_value": child})
-
-        def fixture_executable(name: str) -> str:
-            return f"/fixture/{name}"
-
-        with (mock.patch.dict(os.environ, {"SUDO_UID": str(uid), "SUDO_GID": str(gid)}),
-              mock.patch.object(os, "geteuid", return_value=0),
-              mock.patch.object(cleanup, "PROC_ROOT", str(proc)),
-              mock.patch.object(cleanup, "LINUX_BUILD_ROOT", self.build),
-              mock.patch.object(cleanup, "protected_mounts", return_value=(self.build / "cargo",)) as masks,
-              mock.patch.object(shutil, "which", side_effect=fixture_executable),
-              mock.patch.object(subprocess, "Popen", return_value=worker) as spawn,
-              mock.patch.object(subprocess, "run", side_effect=AssertionError("sudo move started SSH")) as ssh,
-              mock.patch.object(outgoing, "close"), redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.run_cli(()), 0)
-        checked = cleanup.message_object(cast(object, json.loads(outgoing.getvalue())))
-        self.assertEqual(checked["paths"], [[str(path), 42, tmp_sweep.WORKS_IN]])
-        self.assertEqual(checked["unreadable"], [])
-        self.assertIn("Use check: processes of all users.", output.getvalue())
-        command = cast(tuple[str, ...], spawn.call_args.args[0])
-        self.assertEqual(command[:9], (
-            "/fixture/setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs",
-            "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "/fixture/bwrap",
-        ))
-        drop = command.index("--cap-drop")
-        self.assertEqual(command[drop + 1], "ALL")
-        self.assertEqual(command[-2:], (cleanup.CleanupMode.MOVE_GATE_GIT.value, str(self.build / "cargo")))
-        masks.assert_called_once_with(Path(account.pw_dir), self.build)
-        environment = cast(dict[str, str], spawn.call_args.kwargs["env"])
-        self.assertEqual(environment["HOME"], account.pw_dir)
-        ssh.assert_not_called()
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_list_ends_with_the_apply_command(self) -> None:
-        cleanup = cleanup_old_folders
-        _ = self.gate_checkout_to_move()
-        review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=cleanup.CleanupMode.MOVE_GATE_GIT)
-        incoming = io.StringIO(json.dumps(cleanup.worker_review(review)) + "\n")
-        child = mock.MagicMock(stdout=incoming, stdin=io.StringIO())
-        child.configure_mock(**{"wait.return_value": 0})
-        worker = mock.MagicMock()
-        worker.configure_mock(**{"__enter__.return_value": child})
-        user = cleanup.SudoCleanupUser(1000, 1000, "fixture", self.home, "/fixture/setpriv")
-        with (mock.patch.object(os, "geteuid", return_value=0),
-              mock.patch.object(cleanup, "sudo_cleanup_user", return_value=user),
-              mock.patch.object(cleanup, "protected_mounts", return_value=()),
-              mock.patch.object(cleanup, "masked_cleanup_command", return_value=("bwrap",)),
-              mock.patch.object(subprocess, "Popen", return_value=worker),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.run_cli((), run_ssh=self.unreachable), 0)
-        self.assertIn("would move to disk", output.getvalue())
-        self.assertNotIn("Digest:", output.getvalue())
-        self.assertNotIn("mac\t", output.getvalue())
-        self.assertEqual(output.getvalue().splitlines()[-2:], [
-            "1 folder, 0.00 GiB, would move from memory to disk.",
-            'To move these folders, run: sudo "$(command -v python3)" -IB '
-            + '"$HOME/.claude/scripts/disks/cleanup_old_folders.py" --go',
-        ])
-
-    def test_move_count_line_counts_only_the_moving_folders(self) -> None:
-        cleanup = cleanup_old_folders
-        gib = 1 << 30
-        rows = (cleanup.Row(Path("/example/legacy/t-a"), 3 * gib // 2, cleanup.WouldMove(Path("/build/a"), "a")),
-                cleanup.Row(Path("/example/legacy/t-b"), gib // 2, cleanup.WouldMove(Path("/build/b"), "b")),
-                cleanup.Row(Path("/example/legacy/t-c"), None, cleanup.WouldMove(Path("/build/c"), "c")),
-                cleanup.Row(Path("/example/legacy/t-d"), 7 * gib, cleanup.WouldRemove("d")))
-        local = cleanup.HostList(cleanup.Machine.NATEDEV, rows)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.finish_gate_move(
-                cleanup.parse_arguments(()), local, self.unexpected_move, self.unexpected_confirmation), 0)
-        self.assertIn("3 folders, 2.00 GiB (size unknown for 1), would move from memory to disk.",
-                      output.getvalue().splitlines())
-        with redirect_stdout(io.StringIO()) as output:
-            cleanup.show_apply_command(local, local, "f" * 64, host_list=False)
-        self.assertNotIn("would move from memory to disk", output.getvalue())
-
-    def unexpected_move(self, _rows: tuple[cleanup_old_folders.Row, ...]) -> cleanup_old_folders.GateMoveResult:
-        self.fail("the list started a move")
-
-    def unexpected_confirmation(self, _prompt: str) -> str:
-        self.fail("the list asked for confirmation")
-
-    def sudo_move_command(self, answer: str, *, tty_present: bool = True, is_terminal: bool = True,
-                          before_answer: Callable[[], None] | None = None,
-                          reviewed_sizes: dict[Path, int] | None = None) -> tuple[int, str, str, str, str]:
-        cleanup = cleanup_old_folders
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        local, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        if reviewed_sizes is not None:
-            local = replace(local, rows=tuple(replace(row, size=reviewed_sizes[row.path])
-                                              if row.path in reviewed_sizes else row for row in local.rows))
-        incoming = io.StringIO(json.dumps(cleanup.worker_review(local)) + "\n")
-        outgoing = io.StringIO()
-        uid, gid = os.geteuid(), os.getegid()
-        user = cleanup.SudoCleanupUser(uid, gid, "fixture", self.home, "/fixture/setpriv")
-        child = mock.MagicMock(stdout=incoming, stdin=outgoing)
-        child.configure_mock(**{"wait.return_value": 0})
-        worker = mock.MagicMock()
-        worker.configure_mock(**{"__enter__.return_value": child})
-        keyboard, display = io.StringIO(answer), io.StringIO()
-        requests: list[str] = []
-        write = outgoing.write
-        popen = subprocess.Popen
-        stdout, stderr = io.StringIO(), io.StringIO()
-
-        def apply_request(message: str) -> int:
-            self.assertEqual(json.loads(message), {"kind": "apply"})
-            requests.append(message)
-            reports = io.StringIO()
-            with (mock.patch.object(os, "geteuid", return_value=uid),
-                  mock.patch.object(cleanup, "review_local", return_value=(local, bounds)),
-                  mock.patch.object(cleanup, "process_uses", return_value=cleanup.CleanupProcessReview()),
-                  mock.patch.object(cleanup, "check_protected_masks"),
-                  mock.patch.object(subprocess, "Popen", popen)):
-                self.assertEqual(cleanup.serve_masked_cleanup(
-                    cleanup.WorkerChannel(io.StringIO(message), reports), self.build, frozenset(), mode=mode), 0)
-            position = incoming.tell()
-            _ = incoming.write(reports.getvalue().partition("\n")[2])
-            _ = incoming.seek(position)
-            return write(message)
-
-        def open_terminal(path: str, mode: str = "r", **_options: str) -> io.StringIO:
-            self.assertEqual(path, "/dev/tty")
-            if not tty_present:
-                raise OSError(errno.ENXIO, "no controlling terminal")
-            return keyboard if mode == "r" else display
-
-        read = keyboard.readline
-
-        def type_answer() -> str:
-            self.assertEqual(outgoing.getvalue(), "")
-            self.assertIn("Machine\tPlace\tBytes\tResult", stdout.getvalue())
-            if before_answer is not None:
-                before_answer()
-            return read()
-
-        with (mock.patch.dict(os.environ, {"SUDO_UID": str(uid), "SUDO_GID": str(gid)}),
-              mock.patch.object(os, "geteuid", return_value=0),
-              mock.patch.object(cleanup, "sudo_cleanup_user", return_value=user),
-              mock.patch.object(cleanup, "protected_mounts", return_value=()),
-              mock.patch.object(cleanup, "masked_cleanup_command", return_value=("bwrap",)),
-              mock.patch.object(subprocess, "Popen", return_value=worker),
-              mock.patch.object(outgoing, "write", side_effect=apply_request),
-              mock.patch.object(display, "close", return_value=None),
-              mock.patch.object(keyboard, "isatty", return_value=is_terminal),
-              mock.patch.object(display, "isatty", return_value=is_terminal),
-              mock.patch.object(keyboard, "readline", side_effect=type_answer),
-              mock.patch.object(cleanup, "open", side_effect=open_terminal, create=True),
-              mock.patch.object(sys, "stdin", io.StringIO("yes\n")),
-              mock.patch.object(cleanup, "remote_list", side_effect=AssertionError("sudo move started SSH")),
-              redirect_stdout(stdout), redirect_stderr(stderr)):
-            status = cleanup.run_cli(("--go",))
-        return status, stdout.getvalue(), stderr.getvalue(), "".join(requests), display.getvalue()
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_moves_after_one_typed_yes(self) -> None:
-        path = self.gate_checkout_to_move()
-        status, output, errors, request, prompt = self.sudo_move_command("yes\n")
-        self.assertEqual((status, errors), (0, ""), output)
-        self.assertEqual(prompt, "Type yes to move this 1 folder (0.00 GiB) from memory to disk: ")
-        self.assertEqual(request, '{"kind": "apply"}\n')
-        self.assertEqual(output.splitlines()[-1], "Moved 1 folder, 0.0 GiB.")
-        self.assertFalse(path.exists())
-        target = self.build / "claude/resources/shm-moved" / path.name
-        self.assertEqual((target / "payload").read_text(), "old content\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_declines_every_answer_except_yes(self) -> None:
-        path = self.gate_checkout_to_move()
-        for answer in ("no\n", "\n", "", "yes \n", "YES\n"):
-            with self.subTest(answer=answer):
-                status, output, errors, request, prompt = self.sudo_move_command(answer)
-                self.assertEqual((status, errors, request), (0, "", ""))
-                self.assertTrue(prompt.endswith("from memory to disk: "))
-                self.assertEqual(output.splitlines()[-1], "Nothing moved.")
-                self.assertEqual((path / "payload").read_text(), "old content\n")
-                self.assertFalse((self.build / "claude/resources/shm-moved").exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_requires_a_terminal(self) -> None:
-        path = self.gate_checkout_to_move()
-        for tty_present, is_terminal in ((False, True), (True, False)):
-            with self.subTest(tty_present=tty_present):
-                status, output, errors, request, prompt = self.sudo_move_command(
-                    "yes\n", tty_present=tty_present, is_terminal=is_terminal)
-                self.assertEqual((status, request, prompt), (1, "", ""))
-                self.assertIn("would move to disk", output)
-                self.assertEqual(errors,
-                                 "cleanup_old_folders refused: --go needs a terminal for the typed yes. Nothing moved.\n")
-                self.assertEqual((path / "payload").read_text(), "old content\n")
-                self.assertFalse((self.build / "claude/resources/shm-moved").exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_skips_the_prompt_when_there_are_no_moves(self) -> None:
-        self.write_settings("~/missing")
-        status, output, errors, request, prompt = self.sudo_move_command("yes\n", tty_present=False)
-        self.assertEqual((status, errors, request, prompt), (0, "", "", ""))
-        self.assertIn("would move to disk: 0", output)
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_a_folder_that_changes_after_review(self) -> None:
-        changed = self.gate_checkout_to_move("t-changed")
-        unchanged = self.gate_checkout_to_move("t-unchanged")
-        new_file = changed / "new-file"
-
-        def change_folder() -> None:
-            _ = new_file.write_text("added after review\n")
-
-        gib = 1 << 30
-        status, output, errors, request, prompt = self.sudo_move_command(
-            "yes\n", before_answer=change_folder, reviewed_sizes={changed: 5 * gib, unchanged: 7 * gib // 4})
-        self.assertEqual((status, errors, request), (0, "", '{"kind": "apply"}\n'), output)
-        self.assertEqual(prompt, "Type yes to move these 2 folders (6.75 GiB) from memory to disk: ")
-        self.assertIn("identity or contents changed since the list was checked", output)
-        self.assertEqual(output.splitlines()[-1], "Moved 1 folder, 1.8 GiB. 1 folder changed and stayed.")
-        target = self.build / "claude/resources/shm-moved"
-        self.assertEqual(new_file.read_text(), "added after review\n")
-        self.assertFalse((target / changed.name).exists())
-        self.assertFalse(unchanged.exists())
-        self.assertEqual((target / unchanged.name / "payload").read_text(), "old content\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_a_copy_failure_before_publication_as_stayed(self) -> None:
-        path = self.gate_checkout_to_move()
-        with mock.patch.object(cleanup_old_folders, "copy_gate_tree", side_effect=OSError(errno.EIO, "copy failed")):
-            status, output, errors, request, _prompt = self.sudo_move_command("yes\n")
-        self.assertEqual((status, errors, request), (0, "", '{"kind": "apply"}\n'))
-        self.assertIn("copy failed", output)
-        self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertFalse((self.build / "claude/resources/shm-moved" / path.name).exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_refuses_a_digest_before_starting_the_worker(self) -> None:
-        cleanup = cleanup_old_folders
-        user = cleanup.SudoCleanupUser(1000, 1000, "fixture", self.home, "/fixture/setpriv")
-        with (mock.patch.object(os, "geteuid", return_value=0),
-              mock.patch.object(cleanup, "sudo_cleanup_user", return_value=user),
-              mock.patch.object(cleanup, "protected_mounts", side_effect=AssertionError("read mounts before refusal")),
-              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("started a worker")),
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(cleanup.run_cli(("--go", "a" * 64)), 1)
-        self.assertEqual(errors.getvalue(),
-                         "cleanup_old_folders refused: the move takes no digest; run --go and type yes\n")
-
-    def test_sudo_move_refuses_a_repeated_go_flag(self) -> None:
-        cleanup = cleanup_old_folders
-        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as refused:
-            _ = cleanup.parse_arguments(("--go=x", "--go"), mode=cleanup.CleanupMode.MOVE_GATE_GIT)
-        self.assertEqual(refused.exception.code, 2)
-        self.assertIn("argument --go: may only be used once", errors.getvalue())
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     def test_standard_cleanup_refuses_a_repeated_go_flag(self) -> None:
         with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as refused:
@@ -872,50 +679,26 @@ assert not loaded, sorted(loaded)
         args = cleanup_old_folders.parse_arguments(("--go", first, "--go", last))
         self.assertEqual(args.go, last)
 
-    def test_parent_refuses_duplicate_moved_paths_fields(self) -> None:
+    def test_parent_refuses_duplicate_status_fields(self) -> None:
         cleanup = cleanup_old_folders
-        line = ('{"kind":"applied","status":0,"moved_paths":["/t-one"],'
-                + '"moved_paths":["/t-two"],"stayed":1}\n')
+        line = '{"kind":"applied","status":0,"status":1}\n'
         channel = cleanup.WorkerChannel(io.StringIO(line), io.StringIO())
         with self.assertRaisesRegex(ValueError, "invalid cleanup message: duplicate key"):
             _ = cleanup.receive_worker_report(channel, "applied")
-
-    def test_sudo_move_result_refuses_unreviewed_or_duplicate_paths_and_worker_sizes(self) -> None:
-        cleanup = cleanup_old_folders
-        gib = 1 << 30
-        small, large = self.gate / "t-small", self.gate / "t-large"
-        moves = (cleanup.Row(small, 2 * gib, cleanup.WouldMove(self.build / small.name, "a")),
-                 cleanup.Row(large, 5 * gib, cleanup.WouldMove(self.build / large.name, "b")))
-        forged: dict[str, object] = {"kind": "applied", "status": 0, "moved": 1, "moved_bytes": 4 * gib, "stayed": 1}
-        with self.assertRaisesRegex(ValueError, "invalid cleanup move result"):
-            _ = cleanup.decode_gate_move_result(forged, moves)
-
-        for paths, stayed in (([str(small), str(small)], 0), ([str(self.gate / "t-other")], 1),
-                              ([2], 1), (str(small), 1)):
-            with self.subTest(paths=paths), self.assertRaises(ValueError):
-                _ = cleanup.decode_gate_move_result(
-                    {"kind": "applied", "status": 0, "moved_paths": paths, "stayed": stayed}, moves)
 
     def test_worker_refuses_duplicate_keys_in_the_apply_message(self) -> None:
         cleanup = cleanup_old_folders
         review = cleanup.HostList(cleanup.Machine.NATEDEV, ())
         bounds = cleanup.CleanupBounds(self.home, self.build, frozenset(), self.gate)
-        uid, gid = os.geteuid(), os.getegid()
-        for mode in cleanup.CleanupMode:
-            with (self.subTest(mode=mode),
-                  mock.patch.dict(os.environ, {"SUDO_UID": str(uid), "SUDO_GID": str(gid)}),
-                  mock.patch.object(cleanup, "review_local", return_value=(review, bounds)),
-                  mock.patch.object(cleanup, "check_protected_masks"),
-                  mock.patch.object(cleanup, "apply", side_effect=AssertionError("applied duplicate approval")) as remove,
-                  mock.patch.object(cleanup, "apply_gate_moves",
-                                    side_effect=AssertionError("applied duplicate approval")) as move):
-                outgoing = io.StringIO()
-                channel = cleanup.WorkerChannel(io.StringIO('{"kind":"cancel","kind":"apply"}\n'), outgoing)
-                with self.assertRaisesRegex(ValueError, "invalid cleanup message: duplicate key"):
-                    _ = cleanup.serve_masked_cleanup(channel, self.build, frozenset(), mode=mode)
-                self.assertEqual(outgoing.getvalue().splitlines(), [json.dumps(cleanup.worker_review(review))])
-                remove.assert_not_called()
-                move.assert_not_called()
+        with (mock.patch.object(cleanup, "review_local", return_value=(review, bounds)),
+              mock.patch.object(cleanup, "check_protected_masks"),
+              mock.patch.object(cleanup, "apply", side_effect=AssertionError("applied duplicate approval")) as remove):
+            outgoing = io.StringIO()
+            channel = cleanup.WorkerChannel(io.StringIO('{"kind":"cancel","kind":"apply"}\n'), outgoing)
+            with self.assertRaisesRegex(ValueError, "invalid cleanup message: duplicate key"):
+                _ = cleanup.serve_masked_cleanup(channel, self.build, frozenset())
+            self.assertEqual(outgoing.getvalue().splitlines(), [json.dumps(cleanup.worker_review(review))])
+            remove.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_the_worker_applies_only_with_the_invoking_user_ids(self) -> None:
@@ -924,15 +707,12 @@ assert not loaded, sorted(loaded)
         review = cleanup.HostList(cleanup.Machine.NATEDEV, ())
         bounds = cleanup.CleanupBounds(self.home, self.build, frozenset(), self.gate)
 
-        def apply_as_invoker(_review: cleanup_old_folders.HostList, _bounds: cleanup_old_folders.CleanupBounds, *,
-                             mode: cleanup_old_folders.CleanupMode = cleanup_old_folders.CleanupMode.STANDARD) -> int:
+        def apply_as_invoker(_review: cleanup_old_folders.HostList, _bounds: cleanup_old_folders.CleanupBounds) -> int:
             self.assertEqual((os.geteuid(), os.getegid()), (uid, gid))
-            self.assertIs(mode, cleanup_old_folders.CleanupMode.STANDARD)
             return 0
 
         for worker_uid, expected in ((0, "refused"), (uid, "applied")):
             with (self.subTest(worker_uid=worker_uid),
-                  mock.patch.dict(os.environ, {"SUDO_UID": str(uid), "SUDO_GID": str(gid)}),
                   mock.patch.object(os, "geteuid", return_value=worker_uid),
                   mock.patch.object(os, "getegid", return_value=gid),
                   mock.patch.object(cleanup, "review_local", return_value=(review, bounds)) as inspect,
@@ -949,16 +729,18 @@ assert not loaded, sorted(loaded)
                     self.assertIn('"kind": "applied", "status": 0', outgoing.getvalue())
                     apply.assert_called_once_with(review, bounds)
 
-    def test_root_without_a_sudo_user_stops_before_review(self) -> None:
+    def test_root_stops_before_review(self) -> None:
         cleanup = cleanup_old_folders
-        with (mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(os, "geteuid", return_value=0),
-              mock.patch.object(cleanup, "protected_mounts") as mounts,
-              mock.patch.object(cleanup, "run_masked_cleanup", side_effect=ValueError("started a worker")),
-              mock.patch.object(cleanup, "review_local") as inspect, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(cleanup.run_cli(("--host-list",)), 1)
-        self.assertIn("SUDO_UID", errors.getvalue())
-        mounts.assert_not_called()
-        inspect.assert_not_called()
+        for environment in ({}, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())}):
+            with (self.subTest(environment=environment), mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(os, "geteuid", return_value=0),
+                  mock.patch.object(cleanup, "protected_mounts") as mounts,
+                  mock.patch.object(cleanup, "run_masked_cleanup", side_effect=ValueError("started a worker")),
+                  mock.patch.object(cleanup, "review_local") as inspect, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(cleanup.run_cli(("--host-list",)), 1)
+                self.assertEqual(errors.getvalue(), "cleanup_old_folders refused: run this command without sudo\n")
+                mounts.assert_not_called()
+                inspect.assert_not_called()
 
     def test_kernel_denials_keep_folders_and_name_each_process(self) -> None:
         free = self.candidate()
@@ -995,15 +777,16 @@ assert not loaded, sorted(loaded)
         names = "pid 42 hidden-cwd, pid 43 hidden-fd"
         self.assertEqual(output.splitlines().count(f"Open file scan is incomplete: {names}"), 1)
         for path in (free, cwd, open_file):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete: {names}")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete: {names}")
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(free)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(cwd)!r}\t[0-9]+\tpid 44 works in it")
-        self.assertRegex(output, rf"{str(open_file)!r}\t[0-9]+\tpid 44 holds a file open in it")
+        self.assertRegex(output, rf"{str(free)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(cwd)!r}\t{LIST_SIZE}\tstays: the program reader \(pid 44\) works in this folder")
+        self.assertRegex(output, rf"{str(open_file)!r}\t{LIST_SIZE}\tstays: "
+                         + r"the program reader \(pid 44\) holds a file open in this folder")
 
     def test_pwd_denials_keep_folders_and_links_and_name_each_process_once(self) -> None:
         free = self.candidate()
@@ -1050,16 +833,17 @@ assert not loaded, sorted(loaded)
         names = "pid 42 hidden-pwd, pid 45 hidden-environment"
         self.assertEqual(output.splitlines().count(f"Open file scan is incomplete: {names}"), 1)
         for path in (free, held, unused_link, used_link):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete: {names}")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete: {names}")
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (free, unused_link):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(used_link)!r}\t[0-9]+\tpid 43 .* uses the link in PWD")
-        self.assertRegex(output, rf"{str(held)!r}\t[0-9]+\tpid 44 uses it in PWD")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
+        for path, pid in ((used_link, 43), (held, 44)):
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + rf"the program <command unavailable> \(pid {pid}\) works in this folder")
 
     def test_linux_preview_and_apply_use_the_proc_table(self) -> None:
         path = self.candidate()
@@ -1072,7 +856,7 @@ assert not loaded, sorted(loaded)
               mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesIncomplete()) as lsof):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("pid 42 works in", output)
+            self.assertIn("the program fixture-process (pid 42) works in this folder", output)
             cwd.unlink()
             preview = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", preview)
@@ -1104,7 +888,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertNotIn("open file scan is incomplete", output)
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     def test_missing_environ_keeps_the_row_until_the_process_exits(self) -> None:
         path = self.candidate()
@@ -1120,17 +904,17 @@ assert not loaded, sorted(loaded)
             _ = pid.rename(proc / "exited")
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     def test_matching_live_lease_keeps_and_dead_or_reused_pid_lists(self) -> None:
         path = self.candidate(home=self.build)
         self.write_settings(str(path))
         _ = build_folders.lease_path(path).write_text(json.dumps({"pid": 42, "process_start": "123"}))
         for current, reason in (
-            (process_start.Started("123"), "lease PID 42 is still running"),
+            (process_start.Started("123"), "a program with PID 42 is still running"),
             (process_start.Gone(), "would remove"),
             (process_start.Started("124"), "would remove"),
-            (process_start.Unreadable("denied"), "cannot verify lease PID 42"),
+            (process_start.Unreadable("denied"), "this tool cannot check the program with PID 42"),
         ):
             with (self.subTest(current=type(current).__name__),
                   mock.patch.object(process_start, "process_start", return_value=current)):
@@ -1150,6 +934,10 @@ assert not loaded, sorted(loaded)
             _ = build_folders.lease_path(path).write_text(json.dumps(record))
             path.with_suffix(".lock").touch()
 
+        child = dead / "child"
+        child.mkdir()
+        _ = build_folders.lease_path(child).write_bytes(build_folders.lease_path(dead).read_bytes())
+
         def lease_owner(pid: int) -> process_start.Started | process_start.Gone:
             self.assertIn(pid, (42, 43))
             return process_start.Gone() if pid == 42 else process_start.Started(REUSED_GATE_LEASE_START)
@@ -1159,12 +947,17 @@ assert not loaded, sorted(loaded)
             self.assertEqual((status, errors), (0, ""))
             rows = {line.split("\t")[1]: line.split("\t")[3] for line in output.splitlines()
                     if line.startswith("natedev\t")}
-            self.assertEqual({place for place, result in rows.items() if result.startswith("would remove if named")},
-                             {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
-            self.assertIn(f"lease=dead (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
-            self.assertIn("lease=alive (PID 43)", rows[repr(str(live))])
-            self.assertIn("lease PID 43 is still running", rows[repr(str(live))])
-            self.assertIn("gate recovery record", rows[repr(str(recovery))])
+            unnamed = {place for place, result in rows.items()
+                       if result.startswith("stays: the cleanup settings do not name it")}
+            self.assertEqual(unnamed, {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
+            self.assertIn(f"the recorded program ended (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
+            owner = f"PID 42 start {GATE_LEASE_START!r}"
+            self.assertEqual(rows[repr(str(dead))].count(f"the recorded program ended ({owner})"), 1)
+            self.assertEqual(self.gate_record(dead)["lease"], [["dead", owner], ["dead", owner]])
+            self.assertEqual(self.gate_record(live)["lease"], [["alive", "PID 43"]])
+            self.assertIn("a program with PID 43 is still running", rows[repr(str(live))])
+            self.assertIn("stays:", rows[repr(str(live))])
+            self.assertIn("it may hold data that a stopped merge check needs to continue", rows[repr(str(recovery))])
 
         self.write_settings(f"{self.gate}/t-*, {recovery}")
         with mock.patch.object(process_start, "process_start",
@@ -1176,8 +969,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Unreadable("denied")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("cannot verify lease PID 42", output)
-        self.assertNotRegex(output, rf"{str(dead)!r}\t[0-9]+\twould remove")
+        self.assertIn("this tool cannot check the program with PID 42", output)
+        self.assertNotRegex(output, rf"{str(dead)!r}\t{LIST_SIZE}\twould remove")
 
     def test_gate_rows_keep_git_repositories_by_name(self) -> None:
         marker_folder = self.candidate("t-directory", home=self.gate)
@@ -1195,10 +988,11 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (marker_folder, marker_file, module.parents[3], bare):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tholds a Git repository; manual review")
-        self.assertIn("kept (holds a Git repository; manual review): 4 (0.002 GiB)", output)
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold a Git repository; a person must check it first")
+        self.assertEqual(output.splitlines()[1], "4 folders stay")
 
-    def gate_checkout_to_move(self, name: str = "t-checkout") -> Path:
+    def gate_checkout(self, name: str = "t-checkout") -> Path:
         path = self.candidate(name, home=self.gate)
         metadata = path / ".git"
         metadata.mkdir()
@@ -1206,209 +1000,25 @@ assert not loaded, sorted(loaded)
         self.write_settings(str(path))
         return path
 
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
-    def test_gate_copy_child_inherits_the_prefix_and_directory_descriptors(self) -> None:
-        source = self.gate_checkout_to_move()
-        destination = source.with_name("copy-destination")
-        destination.mkdir()
-        original = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
-        copied = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            with build_folders.hold_publication_names((build_folders.PublicationName(self.gate, source),)) as hold:
-                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as child:
-                    cleanup_old_folders.copy_gate_tree(original, copied)
-                child.assert_called_once()
-                descriptors = cast(tuple[int, ...], child.call_args.kwargs["pass_fds"])
-                self.assertEqual(set(descriptors), {original, copied, *hold.descriptors})
-        finally:
-            os.close(copied)
-            os.close(original)
-
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_when_the_destination_has_a_prefix_hold(self) -> None:
+    def test_gate_checks_the_source_hold_before_the_legacy_lock(self) -> None:
         cleanup = cleanup_old_folders
-        source = self.gate_checkout_to_move()
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        target = cleanup.gate_move_target(source, bounds)
-        names = (build_folders.PublicationName(bounds.build, target),)
-        copy = cleanup.copy_gate_tree
-        copies: list[int] = []
-
-        def observe_copy(original: int, destination: int) -> None:
-            copies.append(destination)
-            copy(original, destination)
-
-        with (build_folders.hold_publication_names(names),
-              mock.patch.object(cleanup, "copy_gate_tree", side_effect=observe_copy),
-              redirect_stdout(io.StringIO())):
-            _ = Context().run(cleanup.apply, review, bounds, mode=mode)
-        self.assertEqual(copies, [])
-        self.assertTrue(source.is_dir())
-        self.assertFalse(target.exists())
-        self.assertEqual(list(target.parent.glob(".gate-move-*")), [])
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_checks_the_source_hold_before_the_legacy_lock(self) -> None:
-        cleanup = cleanup_old_folders
-        source = self.gate_checkout_to_move()
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        target = cleanup.gate_move_target(source, bounds)
+        source = self.candidate("t-held", home=self.gate)
+        self.write_settings(str(source))
+        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
+        self.assertIsInstance(next(row.outcome for row in review.rows if row.path == source), cleanup.WouldRemove)
         name = build_folders.PublicationName(self.gate, source)
         with (build_folders.hold_publication_names((name,)),
               mock.patch.object(build_folders, "folder_removal_lease") as lease,
-              mock.patch.object(cleanup, "copy_gate_tree") as copy,
               redirect_stdout(io.StringIO())):
-            self.assertEqual(Context().run(cleanup.apply, review, bounds, mode=mode), 0)
+            self.assertEqual(Context().run(cleanup.apply, review, bounds), 1)
         lease.assert_not_called()
-        copy.assert_not_called()
         self.assertTrue(source.is_dir())
-        self.assertFalse(target.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_copies_links_without_following_them(self) -> None:
+    def test_gate_keeps_sockets_and_recovery_records(self) -> None:
         cleanup = cleanup_old_folders
-        scripts = self.home / "checkout/scripts"
-        shim = self.home / "worker/scripts/lib/py"
-        runtime = self.home / "run/current-system/sw/bin/python3"
-        scripts.mkdir(parents=True)
-        for referent in (scripts / "helper", shim, runtime):
-            referent.parent.mkdir(parents=True, exist_ok=True)
-            _ = referent.write_text("keep outside the gate\n")
-        for referent in (scripts, scripts / "helper", shim, runtime):
-            os.utime(referent, ns=(1, 1))
-
-        # Another process may read an outside target, so its atime proves nothing; its content, inode and mtime do.
-        def outside_state(path: Path) -> tuple[int, int, int, tuple[str, ...] | bytes]:
-            info = path.stat()
-            content = tuple(sorted(os.listdir(path))) if path.is_dir() else path.read_bytes()
-            return info.st_dev, info.st_ino, info.st_mtime_ns, content
-
-        outside = {path: outside_state(path) for path in (scripts, scripts / "helper", shim, runtime)}
-
-        directory_link = self.gate_checkout_to_move("fc-scripts") / ".claude/scripts"
-        shim_link = self.gate_checkout_to_move("merge-gate-shim") / "case/.claude/scripts/lib/py"
-        internal_link = self.gate_checkout_to_move("targeted-test-stub") / "case/bin/ssh"
-        relative_link = self.candidate("targeted-test-relative", home=self.gate) / "session/.id/c-movable"
-        runtime_link = self.gate_checkout_to_move("t-runtime") / "case/bin/uv"
-        link_targets = {directory_link: str(scripts), shim_link: str(shim),
-                        internal_link: str(internal_link.with_name("command-stub")),
-                        relative_link: "demo", runtime_link: str(runtime)}
-        for link, target_text in link_targets.items():
-            link.parent.mkdir(parents=True)
-            link.symlink_to(target_text)
-            os.utime(link, ns=(1_700_000_000_000_000_000, 1_700_000_001_000_000_000), follow_symlinks=False)
-        _ = internal_link.with_name("command-stub").write_text("stub\n")
-        link_stamps = {link: link.lstat() for link in link_targets}
-        self.write_settings(str(self.gate / "*"))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        standard, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
-        self.assertTrue(all(isinstance(row.outcome, removal_guard.Kept) for row in standard.rows))
-
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        self.assertEqual(len(review.rows), len(link_targets))
-        destinations: dict[Path, Path] = {}
-        for row in review.rows:
-            self.assertIsInstance(row.outcome, cleanup.WouldMove, row)
-            assert isinstance(row.outcome, cleanup.WouldMove)
-            destinations[row.path] = row.outcome.target
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        for link, target_text in link_targets.items():
-            relative = link.relative_to(self.gate)
-            source = self.gate / relative.parts[0]
-            self.assertFalse(source.exists())
-            moved = destinations[source] / link.relative_to(source)
-            self.assertTrue(moved.is_symlink())
-            self.assertEqual(os.readlink(moved), target_text)
-            before, after = link_stamps[link], moved.lstat()
-            self.assertEqual((after.st_mode, after.st_mtime_ns), (before.st_mode, before.st_mtime_ns))
-        for referent, before in outside.items():
-            self.assertEqual(outside_state(referent), before, referent)
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_when_the_copy_changes_link_text(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        link = path / "alias"
-        link.symlink_to("old-target")
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        row, = review.rows
-        self.assertIsInstance(row.outcome, cleanup.WouldMove)
-        assert isinstance(row.outcome, cleanup.WouldMove)
-        copy = cleanup.copy_gate_tree
-
-        def change_link(source: int, destination: int) -> None:
-            copy(source, destination)
-            folder = os.fstat(destination)
-            before = os.stat("alias", dir_fd=destination, follow_symlinks=False)
-            os.unlink("alias", dir_fd=destination)
-            os.symlink("new-target", "alias", dir_fd=destination)
-            os.utime("alias", ns=(before.st_atime_ns, before.st_mtime_ns), dir_fd=destination, follow_symlinks=False)
-            os.utime(destination, ns=(folder.st_atime_ns, folder.st_mtime_ns))
-
-        with (mock.patch.object(cleanup, "copy_gate_tree", side_effect=change_link),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        self.assertIn("copy differs from the checked source: alias", output.getvalue())
-        self.assertEqual(os.readlink(link), "old-target")
-        self.assertFalse(row.outcome.target.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_list_keeps_directories_without_owner_write_or_search(self) -> None:
-        cleanup = cleanup_old_folders
-        blocked: dict[Path, Path] = {}
-        for name, permissions in (("t-no-write", 0o500), ("t-no-search", 0o600)):
-            folder = self.gate_checkout_to_move(name)
-            directory = folder / "child/nested"
-            directory.mkdir(parents=True)
-            (directory / "payload").touch()
-            directory.chmod(permissions)
-            self.addCleanup(directory.chmod, 0o700)
-            blocked[folder] = directory
-        self.write_settings(str(self.gate / "*"))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        self.assertEqual({row.path: row.outcome for row in review.rows}, {
-            path: removal_guard.Kept(f"{directory}: directory needs write and search permission")
-            for path, directory in blocked.items()
-        })
-        with mock.patch.object(cleanup, "copy_gate_tree") as copy:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        copy.assert_not_called()
-        for path, directory in blocked.items():
-            self.assertTrue(directory.is_dir())
-            self.assertFalse(os.path.lexists(cleanup.gate_move_target(path, bounds)))
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_copies_a_fifo_without_opening_it_for_io(self) -> None:
-        cleanup = cleanup_old_folders
-        folder = self.gate_checkout_to_move("merge-gate-with-pipe")
-        pipe = folder / "jobserver"
-        os.mkfifo(pipe)
-        watcher = inotify.open_watch()
-        self.addCleanup(os.close, watcher)
-        opened = 0x00000020  # IN_OPEN from linux/inotify.h.
-        _ = inotify.add_watch(watcher, pipe, opened)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        row, = review.rows
-        self.assertIsInstance(row.outcome, cleanup.WouldMove)
-        assert isinstance(row.outcome, cleanup.WouldMove)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        self.assertFalse(any(event.mask & opened for event in inotify.events(watcher)))
-        self.assertFalse(folder.exists())
-        self.assertTrue((row.outcome.target / pipe.name).is_fifo())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_sockets_and_recovery_records(self) -> None:
-        cleanup = cleanup_old_folders
-        folder = self.gate_checkout_to_move("merge-gate-with-socket")
+        folder = self.candidate("merge-gate-with-socket", home=self.gate)
         endpoint = folder / "listener"
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
@@ -1416,207 +1026,24 @@ assert not loaded, sorted(loaded)
             listener.bind(descriptor_socket_path(parent, endpoint.name))
         finally:
             os.close(parent)
-        recovery = self.gate_checkout_to_move("t-with-recovery")
+        recovery = self.gate_checkout("t-with-recovery")
         plain = self.candidate("fc-without-git", home=self.gate)
         (recovery / "run.json").touch()
         self.write_settings(str(self.gate / "*"))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
+        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
         rows = {row.path: row.outcome for row in review.rows}
-        self.assertEqual(rows[folder], removal_guard.Kept(f"contains a socket or device: {endpoint}"))
-        self.assertEqual(rows[recovery], removal_guard.Kept("gate recovery record"))
-        self.assertIsInstance(rows[plain], cleanup.WouldMove)
+        self.assertEqual(rows[folder],
+                         removal_guard.Kept(f"it holds a link or another special file, so this tool does not remove it: {endpoint}"))
+        self.assertEqual(rows[recovery],
+                         removal_guard.Kept("it may hold data that a stopped merge check needs to continue"))
+        self.assertIsInstance(rows[plain], cleanup.WouldRemove)
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
+            self.assertEqual(cleanup.apply(review, bounds), 0, output.getvalue())
         self.assertTrue(endpoint.is_socket())
-        self.assertFalse(os.path.lexists(cleanup.gate_move_target(folder, bounds)))
         self.assertTrue((recovery / "run.json").is_file())
         self.assertFalse(plain.exists())
 
-    def test_gate_move_list_reports_progress_only_on_a_terminal(self) -> None:
-        cleanup = cleanup_old_folders
-        _ = self.candidate("fc-first", home=self.gate)
-        _ = self.candidate("t-second", home=self.gate)
-        other = self.candidate()
-        self.write_settings(str(other))
-        for terminal, expected in ((True, "\rChecking folder 1 of 2\rChecking folder 2 of 2\r\x1b[K"), (False, "")):
-            with (self.subTest(terminal=terminal), redirect_stderr(io.StringIO()) as errors,
-                  mock.patch.object(errors, "isatty", return_value=terminal)):
-                _ = cleanup.review_local(cleanup.Machine.NATEDEV, mode=cleanup.CleanupMode.MOVE_GATE_GIT)
-            self.assertEqual(errors.getvalue(), expected)
-
-    def test_move_list_uses_standard_only_for_a_non_gate_checkout(self) -> None:
-        cleanup = cleanup_old_folders
-        _source, path = self.git_fixture(linked=False)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        with (mock.patch.object(cleanup, "cleanup_git", side_effect=AssertionError("move list ran Git")) as git,
-              mock.patch.object(cleanup, "inspect_cleanup_tree", wraps=cleanup.inspect_cleanup_tree) as inspect):
-            review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        git.assert_not_called()
-        inspect.assert_not_called()
-        self.assertEqual(review.rows, (cleanup.Row(path, None, cleanup.STANDARD_CLEANUP_ONLY),))
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_copies_git_files_with_internal_or_missing_registrations(self) -> None:
-        cleanup = cleanup_old_folders
-        inside = self.candidate("t-inside", home=self.gate)
-        registration = inside / "checkout/store/worktrees/linked"
-        registration.mkdir(parents=True)
-        _ = (registration / "HEAD").write_text("ref: refs/heads/main\n")
-        missing = self.candidate("t-missing", home=self.gate)
-        missing_registration = self.home / "missing/worktrees/linked"
-        markers = {
-            inside / "checkout/.git": "gitdir: store/worktrees/linked\n",
-            missing / ".git": f"gitdir: {missing_registration}\n",
-        }
-        for marker, text in markers.items():
-            _ = marker.write_text(text)
-        self.write_settings(str(self.gate / "*"))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        with mock.patch.object(cleanup, "cleanup_git") as run_git:
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual({row.path for row in review.rows}, {inside, missing})
-            for row in review.rows:
-                self.assertIsInstance(row.outcome, cleanup.WouldMove)
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        run_git.assert_not_called()
-        for folder in (inside, missing):
-            self.assertFalse(folder.exists())
-            target = cleanup.gate_move_target(folder, bounds)
-            for marker, text in markers.items():
-                if marker.is_relative_to(folder):
-                    self.assertEqual((target / marker.relative_to(folder)).read_text(), text)
-        self.assertFalse(missing_registration.exists())
-
-    def test_gate_move_keeps_gitdirs_with_dot_parts_or_links(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.candidate("t-aliased", home=self.gate)
-        nested = self.home / "shared/nested"
-        nested.mkdir(parents=True)
-        registration = nested.with_name("registration")
-        registration.mkdir()
-        alias = path / "alias"
-        alias.symlink_to(nested)
-        marker = path / ".git"
-        self.write_settings(str(path))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        for target in ("alias/../registration", "./registration", "alias/registration", "alias"):
-            with self.subTest(target=target):
-                text = f"gitdir: {target}\n"
-                _ = marker.write_text(text)
-                review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-                row, = review.rows
-                expected = f"a Git checkout here has a gitdir path that cannot be checked: {target}"
-                self.assertEqual(row.outcome, removal_guard.Kept(expected))
-                with mock.patch.object(cleanup, "copy_gate_tree") as copy:
-                    self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-                copy.assert_not_called()
-                self.assertFalse(cleanup.gate_move_target(path, bounds).exists())
-                self.assertEqual(marker.read_text(), text)
-        self.assertTrue(alias.is_symlink())
-        self.assertTrue(registration.is_dir())
-
-    def test_gate_move_keeps_a_missing_gitdir_relative_to_the_outside(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.candidate("t-relative", home=self.gate)
-        marker = path / ".git"
-        target = "../registration"
-        _ = marker.write_text(f"gitdir: {target}\n")
-        self.assertFalse((self.gate / "registration").exists())
-        self.write_settings(str(path))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        row, = review.rows
-        expected = f"a Git checkout here has a gitdir path that cannot be checked: {target}"
-        self.assertEqual(row.outcome, removal_guard.Kept(expected))
-        with mock.patch.object(cleanup, "copy_gate_tree") as copy:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        copy.assert_not_called()
-        self.assertFalse(cleanup.gate_move_target(path, bounds).exists())
-        self.assertTrue(marker.is_file())
-
-    def test_gate_move_keeps_a_git_file_with_an_external_registration(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.candidate("t-external", home=self.gate)
-        marker = path / "checkout/.git"
-        marker.parent.mkdir()
-        registration = self.home / "store/.git/worktrees/linked"
-        registration.mkdir(parents=True)
-        head = registration / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        text = f"gitdir: {registration}\n"
-        _ = marker.write_text(text)
-        self.write_settings(str(path))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        row, = review.rows
-        expected = f"a Git checkout here belongs to a repository outside this folder: {registration}"
-        self.assertEqual(row.outcome, removal_guard.Kept(expected))
-        with mock.patch.object(cleanup, "copy_gate_tree") as copy:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        copy.assert_not_called()
-        self.assertEqual(marker.read_text(), text)
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
-        self.assertFalse(cleanup.gate_move_target(path, bounds).exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux metadata-only open")
-    def test_gate_move_keeps_unreadable_invalid_and_symlink_git_files(self) -> None:
-        cleanup = cleanup_old_folders
-        invalid = self.candidate("t-invalid", home=self.gate) / ".git"
-        unreadable = self.candidate("t-unreadable", home=self.gate) / ".git"
-        link = self.candidate("t-link", home=self.gate) / ".git"
-        _ = invalid.write_text("missing pointer\n")
-        _ = unreadable.write_text("gitdir: missing\n")
-        link.symlink_to(invalid)
-        self.write_settings(str(self.gate / "*"))
-        open_entry = os.open
-
-        def refuse_read(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777,
-                        *, dir_fd: int | None = None) -> int:
-            if path == unreadable.name and dir_fd is not None and not flags & os.O_PATH:
-                info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
-                if os.path.samestat(info, unreadable.stat()):
-                    raise PermissionError("fixture refuses reads")
-            return open_entry(path, flags, mode, dir_fd=dir_fd)
-
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        with mock.patch.object(os, "open", side_effect=refuse_read):
-            review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        self.assertEqual({row.path: row.outcome for row in review.rows}, {
-            invalid.parent: removal_guard.Kept(f"{invalid}: .git file has no valid gitdir: line"),
-            unreadable.parent: removal_guard.Kept(f"{unreadable}: cannot read the .git file: fixture refuses reads"),
-            link.parent: removal_guard.Kept("linked worktree; its registration is elsewhere"),
-        })
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_if_external_registration_appears_after_copy(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.candidate("t-registration", home=self.gate)
-        registration = self.home / "new-registration"
-        text = f"gitdir: {registration}\n"
-        marker = path / ".git"
-        _ = marker.write_text(text)
-        self.write_settings(str(path))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        copy_tree = cleanup.copy_gate_tree
-
-        def create_registration(source: int, destination: int) -> None:
-            copy_tree(source, destination)
-            registration.mkdir()
-
-        with (mock.patch.object(cleanup, "copy_gate_tree", side_effect=create_registration),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        self.assertIn(f"a Git checkout here belongs to a repository outside this folder: {registration}",
-                      output.getvalue())
-        self.assertEqual(marker.read_text(), text)
-        self.assertTrue(registration.is_dir())
-
-    def test_gate_move_keeps_a_nested_clone_with_alternates(self) -> None:
+    def test_gate_keeps_a_nested_clone_with_alternates(self) -> None:
         cleanup = cleanup_old_folders
         path = self.candidate("t-shared", home=self.gate)
         objects = path / "borrower/.git/objects"
@@ -1629,387 +1056,70 @@ assert not loaded, sorted(loaded)
         alternates = info / "alternates"
         _ = alternates.write_text(f"{alternate}\n")
         self.write_settings(str(path))
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
+        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
         row = next(row for row in review.rows if row.path == path)
-        self.assertEqual(row.outcome, removal_guard.Kept("Git alternates; manual review"))
+        self.assertEqual(row.outcome,
+                         removal_guard.Kept("it may use data from another Git repository; a person must check it first"))
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
+            self.assertEqual(cleanup.apply(review, bounds), 0, output.getvalue())
         self.assertEqual(alternates.read_text(), f"{alternate}\n")
         self.assertTrue(alternate.is_dir())
 
-    def test_gate_move_keeps_a_common_directory_with_alternates_and_no_head(self) -> None:
+    def test_gate_keeps_a_common_directory_with_alternates_and_no_head(self) -> None:
         cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
+        path = self.gate_checkout()
         plain = self.candidate("t-common", home=self.gate)
         for folder in (path, plain):
             alternates = folder / "nested/common/objects/info/alternates"
             alternates.parent.mkdir(parents=True)
             _ = alternates.write_text("/fixture/objects\n")
-        self.write_settings(f"{path} {plain}")
-        for mode in (cleanup.CleanupMode.MOVE_GATE_GIT, cleanup.CleanupMode.STANDARD):
-            with self.subTest(mode=mode):
-                review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-                rows = {row.path: row.outcome for row in review.rows}
-                for folder in (path, plain):
-                    self.assertEqual(rows[folder], removal_guard.Kept("Git alternates; manual review"))
+        self.write_settings(f"{path}, {plain}")
+        review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
+        rows = {row.path: row.outcome for row in review.rows}
+        for folder in (path, plain):
+            self.assertEqual(rows[folder],
+                             removal_guard.Kept("it may use data from another Git repository; a person must check it first"))
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_requires_the_callers_ownership_at_listing_and_removal(self) -> None:
+    def test_gate_checks_the_owner_at_listing_and_removal(self) -> None:
         cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        target.parent.mkdir(parents=True)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        self.assertIsInstance(next(row.outcome for row in review.rows if row.path == path), cleanup.WouldMove)
-
-        uid, gid = os.geteuid(), os.getegid()
-        with (mock.patch.dict(os.environ, {"SUDO_UID": str(uid + 1), "SUDO_GID": str(gid)}),
-              mock.patch.object(cleanup, "review_local") as inspect):
-            channel = cleanup.WorkerChannel(io.StringIO(), io.StringIO())
-            with self.assertRaisesRegex(ValueError, "must run as the sudo caller"):
-                _ = cleanup.serve_masked_cleanup(channel, self.build, frozenset(), mode=mode)
-            inspect.assert_not_called()
-
+        path = self.candidate("t-owned", home=self.gate)
+        self.write_settings(str(path))
+        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
+        self.assertIsInstance(next(row.outcome for row in review.rows if row.path == path), cleanup.WouldRemove)
         with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
-            other_owner, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
+            other_owner, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
         self.assertEqual(next(row.outcome for row in other_owner.rows if row.path == path),
-                         removal_guard.Kept("other user's files; live use not provable"))
-
-        fstat = os.fstat
-        parent_info = target.parent.stat()
-
-        def other_parent_owner(fd: int) -> os.stat_result:
-            info = fstat(fd)
-            if os.path.samestat(info, parent_info):
-                fields = list(info)
-                fields[4] = info.st_uid + 1
-                return os.stat_result(fields)
-            return info
-
-        with (mock.patch.object(os, "fstat", side_effect=other_parent_owner),
+                         removal_guard.Kept("some files belong to another user, so this tool cannot check all program use"))
+        stamp = cleanup.entry_stamp
+        foreign_stamp: Callable[[os.stat_result], cleanup_old_folders.EntryStamp] = (
+            lambda info: stamp(info)._replace(uid=os.geteuid() + 1))
+        with (mock.patch.object(cleanup, "entry_stamp", side_effect=foreign_stamp),
               redirect_stdout(io.StringIO()) as output):
-            wrong_parent, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(next(row.outcome for row in wrong_parent.rows if row.path == path),
-                             removal_guard.Kept("the move target parent belongs to another user"))
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        self.assertIn("the move target parent belongs to another user", output.getvalue())
+            self.assertEqual(cleanup.apply(review, bounds), 1)
+        self.assertIn(cleanup.GATE_OTHER_OWNER, output.getvalue())
         self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertEqual(list(target.parent.iterdir()), [])
 
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_the_source_when_the_verified_copy_changes_before_publication(self) -> None:
+    def test_gate_keeps_rows_with_recovery_use_or_incomplete_scan(self) -> None:
         cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        verify = cleanup.verify_gate_copy
-        publication_states: list[bool] = []
-
-        def change_after_verification(
-                checked: cleanup_old_folders.CheckedCleanup, source: int, destination: int, target_parent: int,
-                entries: dict[Path, cleanup_old_folders.CleanupEntry],
-                sidecars: cleanup_old_folders.WorktreeSidecars, *, target_path: Path,
-                checked_git_files: frozenset[removal_guard.CheckedGitFile],
-                ) -> cleanup_old_folders.VerifiedGateCopy:
-            publication_states.append(target.exists())
-            verified = verify(checked, source, destination, target_parent, entries, sidecars, target_path=target_path,
-                              checked_git_files=checked_git_files)
-            if len(publication_states) == 1:
-                self.assertEqual(os.fstat(target_parent).st_mode & 0o777, 0o700)
-                fd = os.open("payload", os.O_WRONLY | os.O_TRUNC, dir_fd=destination)
-                with os.fdopen(fd, "w") as payload:
-                    _ = payload.write("changed after verification\n")
-            return verified
-
-        with (mock.patch.object(cleanup, "verify_gate_copy", side_effect=change_after_verification),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 1, output.getvalue())
-        self.assertEqual(publication_states, [False, True])
-        self.assertIn("copy differs", output.getvalue())
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertEqual((target / "payload").read_text(), "changed after verification\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_the_source_when_a_published_file_changes_during_hashing(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        (path / "z-last").touch()
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        read_entry = session_move.read_entry
-
-        def change_after_hash(parent: int, relative: Path, info: os.stat_result,
-                              kind: session_move.HashedEntry, mount: int) -> session_move.TreeEntry:
-            result = read_entry(parent, relative, info, kind, mount)
-            if relative.name == "z-last" and target.exists() and os.path.samestat(os.fstat(parent), target.stat()):
-                _ = (target / "payload").write_text("")
-            return result
-
-        with (mock.patch.object(session_move, "read_entry", side_effect=change_after_hash),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 1, output.getvalue())
-        self.assertIn("the published copy changed", output.getvalue())
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertEqual((target / "payload").read_text(), "")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_when_final_scan_removes_copied_lease(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        path.with_name(path.name + ".lock").touch()
-        source_lease = build_folders.lease_path(path)
-        copied_lease = build_folders.lease_path(target)
-        lease_contents = '{"pid": 42, "process_start": "123"}'
-        _ = source_lease.write_text(lease_contents)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        scan = cleanup.require_no_process_use
-
-        def remove_copied_lease(
-                scanned_path: Path, fds: Sequence[int], *, sidecars: tuple[Path, ...],
-                gate_root: Path | cleanup_old_folders.GateRootNotSelected = cleanup.GateRootNotSelected.NOT_SELECTED,
-        ) -> None:
-            if scanned_path == path and gate_root == self.gate and target.is_dir():
-                copied_lease.unlink()
-            scan(scanned_path, fds, sidecars=sidecars, gate_root=gate_root)
-
-        with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              mock.patch.object(cleanup, "require_no_process_use", side_effect=remove_copied_lease),
-              redirect_stdout(io.StringIO()) as output):
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 1, output.getvalue())
-        self.assertIn("the published copy changed during verification", output.getvalue())
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertEqual(source_lease.read_text(), lease_contents)
-        self.assertFalse(copied_lease.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_when_final_copy_check_removes_copied_lease(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        path.with_name(path.name + ".lock").touch()
-        source_lease = build_folders.lease_path(path)
-        copied_lease = build_folders.lease_path(target)
-        lease_contents = '{"pid": 42, "process_start": "123"}'
-        _ = source_lease.write_text(lease_contents)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        check_destination = removal_guard.ProvedCopyCleanup.require_unchanged_destination
-        destination_checks = 0
-
-        def remove_copied_lease(proof: removal_guard.ProvedCopyCleanup, approved_target: Path) -> None:
-            nonlocal destination_checks
-            destination_checks += 1
-            if destination_checks == 2:
-                copied_lease.unlink()
-            check_destination(proof, approved_target)
-
-        with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              mock.patch.object(removal_guard.ProvedCopyCleanup, "require_unchanged_destination", remove_copied_lease),
-              redirect_stdout(io.StringIO()) as output):
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 1, output.getvalue())
-        self.assertIn("the published copy changed during verification", output.getvalue())
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertEqual(source_lease.read_text(), lease_contents)
-        self.assertFalse(copied_lease.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_rolls_back_published_paths_when_a_sidecar_rename_fails(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        lock = path.with_name(path.name + ".lock")
-        lock.touch()
-        source_lease = build_folders.lease_path(path)
-        _ = source_lease.write_text('{"pid": 42, "process_start": "123"}')
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        rename = session_move.rename_exclusive
-        target_present: list[bool] = []
-
-        def refuse_lock(source: int, name: str, parent: int, destination: str) -> None:
-            if name == lock.name and os.path.samestat(os.fstat(parent), target.parent.stat()):
-                target_present.append(target.is_dir())
-                raise OSError(errno.EIO, "fixture cannot publish lock")
-            rename(source, name, parent, destination)
-
-        with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              redirect_stdout(io.StringIO()) as output):
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            with mock.patch.object(session_move, "rename_exclusive", side_effect=refuse_lock):
-                self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-            self.assertIn("fixture cannot publish lock", output.getvalue())
-            self.assertEqual(target_present, [True])
-            for source in (path, lock, source_lease):
-                self.assertTrue(source.exists(), source)
-                self.assertFalse(target.with_name(source.name).exists(), source)
-            retry, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(cleanup.apply(retry, bounds, mode=mode), 0, output.getvalue())
-        self.assertEqual((target / "payload").read_text(), "old content\n")
-        self.assertFalse(path.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_can_retry_after_fsync_fails_after_a_rename(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        fsync = os.fsync
-        failed = False
-
-        def fail_after_rename(fd: int) -> None:
-            nonlocal failed
-            if not failed and target.is_dir() and os.path.samestat(os.fstat(fd), target.parent.stat()):
-                self.assertEqual((target / "payload").read_text(), "old content\n")
-                failed = True
-                raise OSError(errno.EIO, "fixture cannot sync the published folder")
-            fsync(fd)
-
-        with redirect_stdout(io.StringIO()) as output:
-            with mock.patch.object(os, "fsync", side_effect=fail_after_rename):
-                self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-            self.assertIn("fixture cannot sync the published folder", output.getvalue())
-            self.assertEqual((path / "payload").read_text(), "old content\n")
-            self.assertFalse(target.exists())
-            staged, = target.parent.glob("*/" + target.name)
-            self.assertEqual((staged / "payload").read_text(), "old content\n")
-            retry, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(cleanup.apply(retry, bounds, mode=mode), 0, output.getvalue())
-        self.assertEqual((target / "payload").read_text(), "old content\n")
-        self.assertFalse(path.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_preserves_contents_modes_times_hard_links_and_sidecars(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        payload = path / "payload"
-        payload.chmod(0o640)
-        os.utime(payload, ns=(1_700_000_000_000_000_000, 1_700_000_001_000_000_000))
-        (path / "hard-link").hardlink_to(payload)
-        source_info = payload.stat()
-        sidecars = {path.with_name(path.name + ".lock"): "",
-                    build_folders.lease_path(path): '{"pid": 42, "process_start": "123"}'}
-        for sidecar, contents in sidecars.items():
-            _ = sidecar.write_text(contents)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        remove = removal_guard.remove_cleanup
-
-        def remove_sidecars(checked: removal_guard.CheckedCleanupPath, approved: removal_guard.ApprovedCleanup,
-                            *additional: removal_guard.CleanupTarget,
-                            before_delete: Callable[[], None] | None = None) -> None:
-            self.assertFalse(path.exists())
-            self.assertEqual({checked.path, *(entry.checked.path for entry in additional)}, set(sidecars))
-            remove(checked, approved, *additional, before_delete=before_delete)
-
-        with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              mock.patch.object(removal_guard, "remove_cleanup", side_effect=remove_sidecars) as finish,
-              redirect_stdout(io.StringIO()) as output):
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        finish.assert_called_once()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        self.assertFalse(path.exists())
-        self.assertEqual((target / ".git/HEAD").read_text(), "ref: refs/heads/main\n")
-        self.assertEqual((target / "payload").read_text(), "old content\n")
-        target_info = (target / "payload").stat()
-        self.assertTrue(os.path.samestat(target_info, (target / "hard-link").stat()))
-        self.assertEqual((target_info.st_mode, target_info.st_mtime_ns), (source_info.st_mode, source_info.st_mtime_ns))
-        for sidecar, contents in sidecars.items():
-            self.assertFalse(sidecar.exists())
-            self.assertEqual(target.with_name(sidecar.name).read_text(), contents)
-        self.assertEqual(set(target.parent.iterdir()), {target, *(target.with_name(sidecar.name) for sidecar in sidecars)})
-        self.assertIn(f"moved {str(path)!r} to {str(target)!r}", output.getvalue())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_source_and_copy_after_same_size_content_mismatch(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        lock = path.with_name(path.name + ".lock")
-        lock.touch()
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        copy = cleanup.copy_gate_tree
-
-        def corrupt(source: int, destination: int) -> None:
-            copy(source, destination)
-            fd = os.open("payload", os.O_WRONLY, dir_fd=destination)
-            with os.fdopen(fd, "wb") as payload:
-                info = os.fstat(fd)
-                _ = payload.write(b"new content\n")
-                payload.flush()
-                os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-        with (mock.patch.object(cleanup, "copy_gate_tree", side_effect=corrupt),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        self.assertIn("copy differs", output.getvalue())
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertFalse(target.exists())
-        staged, = target.parent.glob("*/" + target.name)
-        self.assertEqual((staged / "payload").read_text(), "new content\n")
-        self.assertTrue(lock.is_file())
-        self.assertTrue(staged.with_name(lock.name).is_file())
-
-    def test_gate_move_keeps_git_rows_with_recovery_use_or_incomplete_scan(self) -> None:
-        cleanup = cleanup_old_folders
-        recovery = self.gate_checkout_to_move("t-recovery")
-        used = self.gate_checkout_to_move("t-used")
-        unreadable = self.gate_checkout_to_move("t-unreadable")
+        recovery = self.gate_checkout("t-recovery")
+        used = self.candidate("t-used", home=self.gate)
+        unreadable = self.candidate("t-unreadable", home=self.gate)
         (recovery / ".git/run.json").touch()
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
         for evidence, expected in (
-            (cleanup.CleanupProcessReview(paths=((str(used), 42, tmp_sweep.WORKS_IN),)), "pid 42 works in it"),
+            (cleanup.CleanupProcessReview(paths=((str(used), 42, tmp_sweep.WORKS_IN),)),
+             "the program <command unavailable> (pid 42) works in this folder"),
             (cleanup.CleanupProcessReview(path_failure=removal_guard.Kept("open file scan is incomplete")),
              "open file scan is incomplete"),
         ):
             with (self.subTest(expected=expected), mock.patch.object(cleanup, "process_uses", return_value=evidence)):
-                review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
+                review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
                 rows = {row.path: row.outcome for row in review.rows}
-                self.assertEqual(rows[recovery], removal_guard.Kept("gate recovery record"))
+                self.assertEqual(rows[recovery],
+                                 removal_guard.Kept("it may hold data that a stopped merge check needs to continue"))
                 self.assertEqual(rows[used if evidence.paths else unreadable], removal_guard.Kept(expected))
-        self.assertFalse((self.build / "claude/resources/shm-moved").exists())
 
-    def test_gate_move_list_names_the_target_and_writes_no_copy(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        record = review.record()
-        worker_record = cleanup.worker_review(review)
-        decoded = cleanup.decode_cleanup_rows(cast(object, json.loads(json.dumps(worker_record["rows"]))), review.machine)
-        self.assertEqual(decoded, review.rows)
-        with redirect_stdout(io.StringIO()) as output:
-            cleanup.show(review, cleanup.LocalListOnly.REQUESTED, mode=mode)
-        self.assertIn(f"would move to disk at {str(target)!r}", output.getvalue())
-        self.assertRegex(output.getvalue(), r"would move to disk: 1 \([0-9.]+ GiB\)")
-        self.assertTrue(path.is_dir())
-        self.assertFalse(target.parent.exists())
-        self.assertEqual(record["rows"][0].get("move_to"), str(target))
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_the_source_when_the_target_appears_after_listing(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        target.mkdir(parents=True)
-        _ = (target / "existing").write_text("keep this\n")
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0)
-        self.assertIn("move target already exists", output.getvalue())
-        self.assertEqual((target / "existing").read_text(), "keep this\n")
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_moves_bare_and_nested_git_and_keeps_standard_cleanup_rows(self) -> None:
+    def test_gate_keeps_bare_and_nested_git_when_removing_an_ordinary_folder(self) -> None:
         cleanup = cleanup_old_folders
         bare = self.candidate("t-bare", home=self.gate)
         (bare / "refs").mkdir()
@@ -2019,162 +1129,46 @@ assert not loaded, sorted(loaded)
         for head in (bare / "HEAD", nested / "child/.git/HEAD"):
             _ = head.write_text("ref: refs/heads/main\n")
         ordinary = self.candidate()
-        self.write_settings(str(ordinary))
-        preview, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
+        self.write_settings(f"{ordinary}, {bare}, {nested}")
+        preview, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
         self.assertIsInstance(next(row.outcome for row in preview.rows if row.path == ordinary), cleanup.WouldRemove)
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
-        moves, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-        rows = {row.path: row.outcome for row in moves.rows}
-        for path in (bare, nested):
-            self.assertIsInstance(rows[path], cleanup.WouldMove)
-        self.assertEqual(rows[ordinary], removal_guard.Kept("use the standard cleanup list to remove this folder"))
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cleanup.apply(moves, bounds, mode=mode), 0, output.getvalue())
-        destination = self.build / "claude/resources/shm-moved"
-        for path, relative in ((bare, "HEAD"), (nested, "child/.git/HEAD")):
-            self.assertFalse(path.exists())
-            self.assertEqual((destination / path.name / relative).read_text(), "ref: refs/heads/main\n")
-            self.assertIn(f"moved {str(path)!r} to {str(destination / path.name)!r}", output.getvalue())
-        self.assertTrue(ordinary.is_dir())
+            self.assertEqual(cleanup.apply(preview, bounds), 0, output.getvalue())
+        for head in (bare / "HEAD", nested / "child/.git/HEAD"):
+            self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
+        self.assertFalse(ordinary.exists())
 
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_a_source_changed_after_copy_verification(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        metadata = path / "nested/.git"
-        metadata.mkdir(parents=True)
-        head = metadata / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        target = self.build / "claude/resources/shm-moved" / path.name
-        verify = cleanup.verify_gate_copy
-
-        def change_source_after_verification(
-                checked: cleanup_old_folders.CheckedCleanup, source: int, destination: int, target_parent: int,
-                entries: dict[Path, cleanup_old_folders.CleanupEntry],
-                sidecars: cleanup_old_folders.WorktreeSidecars, *, target_path: Path,
-                checked_git_files: frozenset[removal_guard.CheckedGitFile],
-                ) -> cleanup_old_folders.VerifiedGateCopy:
-            verified = verify(checked, source, destination, target_parent, entries, sidecars, target_path=target_path,
-                              checked_git_files=checked_git_files)
-            if target_path == target:
-                self.assertTrue(target.is_dir())
-                info = head.stat()
-                _ = head.write_text("ref: refs/heads/next\n")
-                os.utime(head, ns=(info.st_atime_ns, info.st_mtime_ns))
-            return verified
-
-        with mock.patch.object(cleanup, "verify_gate_copy", side_effect=change_source_after_verification):
-            status, output, errors, _request, _prompt = self.sudo_move_command("yes\n")
-        self.assertIn("entry changed before removal", output)
-        self.assertEqual((status, errors), (0, ""), output)
-        self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
-        self.assertEqual(head.read_text(), "ref: refs/heads/next\n")
-        self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertFalse(target.exists())
-        staged, = target.parent.glob("*/" + target.name)
-        self.assertEqual((staged / head.relative_to(path)).read_text(), "ref: refs/heads/main\n")
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_a_source_edited_during_staging_as_stayed(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        copy_tree = cleanup.copy_gate_tree
-
-        def edit_after_copy(source: int, destination: int) -> None:
-            copy_tree(source, destination)
-            self.assertFalse(target.exists())
-            _ = (path / "payload").write_text("changed during staging\n")
-
-        with mock.patch.object(cleanup, "copy_gate_tree", side_effect=edit_after_copy):
-            status, output, errors, _request, _prompt = self.sudo_move_command("yes\n")
-        self.assertIn("entry changed before removal", output)
-        self.assertEqual((status, errors), (0, ""), output)
-        self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
-        self.assertEqual((path / "payload").read_text(), "changed during staging\n")
-        self.assertFalse(target.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_a_source_made_unreadable_after_publication_as_stayed(self) -> None:
-        path = self.gate_checkout_to_move()
-        payload = path / "payload"
-        target = self.build / "claude/resources/shm-moved" / path.name
-        original = path.stat()
-        read_entry = session_move.read_entry
-
-        def revoke_read(parent: int, relative: Path, info: os.stat_result,
-                        kind: session_move.HashedEntry, mount: int) -> session_move.TreeEntry:
-            if relative == Path("payload") and target.is_dir() and os.path.samestat(os.fstat(parent), original):
-                payload.chmod(0)
-            return read_entry(parent, relative, info, kind, mount)
-
-        with mock.patch.object(session_move, "read_entry", side_effect=revoke_read):
-            status, output, errors, _request, _prompt = self.sudo_move_command("yes\n")
-        self.assertIn("Permission denied", output)
-        self.assertEqual((status, errors), (0, ""), output)
-        self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
-        self.assertEqual(payload.stat().st_mode & 0o777, 0)
-        self.assertFalse(target.exists())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_a_source_sidecar_changed_after_publication_as_stayed(self) -> None:
-        path = self.gate_checkout_to_move()
-        target = self.build / "claude/resources/shm-moved" / path.name
-        lock = path.with_name(path.name + ".lock")
-        lock.touch()
+    def test_gate_keeps_a_folder_when_its_lease_changes_before_deletion(self) -> None:
+        path = self.candidate("t-lease", home=self.gate)
+        self.write_settings(str(path))
+        path.with_suffix(".lock").touch()
         lease = build_folders.lease_path(path)
         _ = lease.write_text('{"pid": 42, "process_start": "123"}')
-        changed = '{"pid": 43, "process_start": "456"}'
-        remove = removal_guard.remove_proved_copy
+        changed = '{"pid": 43, "process_start": "4567"}'
+        remove = removal_guard.remove_cleanup
 
-        def change_lease(checked: removal_guard.CheckedCleanupPath, proof: removal_guard.ProvedCopyCleanup,
-                         approved_target: Path, *, before_delete: Callable[[], None],
-                         after_copy_check: Callable[[], None]) -> None:
-            self.assertTrue(target.is_dir())
+        def change_lease(checked: removal_guard.CheckedCleanupPath, approved: removal_guard.ApprovedCleanup,
+                         *additional: removal_guard.CleanupTarget,
+                         before_delete: Callable[[], None] | None = None) -> None:
             _ = lease.write_text(changed)
-            remove(checked, proof, approved_target, before_delete=before_delete, after_copy_check=after_copy_check)
+            remove(checked, approved, *additional, before_delete=before_delete)
 
-        with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              mock.patch.object(removal_guard, "remove_proved_copy", side_effect=change_lease)):
-            status, output, errors, _request, _prompt = self.sudo_move_command("yes\n")
-        self.assertIn("worktree sidecars changed", output)
-        self.assertEqual((status, errors), (0, ""), output)
-        self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
+        with mock.patch.object(process_start, "process_start", return_value=process_start.Gone()):
+            approval = self.approval("--host-list")
+            with mock.patch.object(removal_guard, "remove_cleanup", side_effect=change_lease):
+                status, output, errors = self.command("--host-list", "--go", approval)
+        self.assertEqual((status, errors), (1, ""), output)
+        self.assertIn("the folder records changed", output)
         self.assertEqual(lease.read_text(), changed)
         self.assertEqual((path / "payload").read_text(), "old content\n")
-        self.assertFalse(target.exists())
-        self.assertFalse(build_folders.lease_path(target).exists())
-        self.assertFalse(target.with_name(lock.name).exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_sudo_go_counts_the_move_when_sidecar_cleanup_fails(self) -> None:
+    def test_gate_keeps_a_source_opened_during_the_removal_walk(self) -> None:
         cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
-        source_lock = path.with_name(path.name + ".lock")
-        source_lock.touch()
-        target = self.build / "claude/resources/shm-moved" / path.name
-
-        def fail_sidecar_removal(*_args: object, **_kwargs: object) -> None:
-            self.assertFalse(path.exists())
-            self.assertEqual((target / "payload").read_text(), "old content\n")
-            raise OSError(errno.EIO, "cannot remove the source sidecar")
-
-        with mock.patch.object(cleanup, "remove_reviewed_entries", side_effect=fail_sidecar_removal):
-            status, output, errors, _request, _prompt = self.sudo_move_command(
-                "yes\n", reviewed_sizes={path: 2 << 30})
-        self.assertEqual((status, errors), (1, ""), output)
-        self.assertIn("cannot remove the source sidecar", output)
-        self.assertEqual(output.splitlines()[-1], "Moved 1 folder, 2.0 GiB.")
-        self.assertTrue(source_lock.is_file())
-        self.assertTrue(target.with_name(target.name + ".lock").is_file())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
-    def test_gate_move_keeps_a_source_opened_during_the_removal_walk(self) -> None:
-        cleanup = cleanup_old_folders
-        path = self.gate_checkout_to_move()
+        path = self.candidate("t-open", home=self.gate)
+        self.write_settings(str(path))
         payload = path / "payload"
         payload_info = payload.stat()
-        target = self.build / "claude/resources/shm-moved" / path.name
         proc, process = self.proc_fixture()
         (process / "cwd").symlink_to(self.gate)
         (process / "root").symlink_to(self.gate)
@@ -2183,22 +1177,26 @@ assert not loaded, sorted(loaded)
         mount_id = removal_guard.mount_id
 
         def open_during_walk(fd: int) -> str:
-            if target.is_dir() and os.path.samestat(os.fstat(fd), payload_info) and not opened.is_symlink():
+            if os.path.samestat(os.fstat(fd), payload_info) and not opened.is_symlink():
                 opened.symlink_to(payload)
             return mount_id(fd)
 
-        mode = cleanup.CleanupMode.MOVE_GATE_GIT
+        remove = removal_guard.remove_cleanup
+
+        def during_preflight(checked: removal_guard.CheckedCleanupPath, approved: removal_guard.ApprovedCleanup,
+                             *additional: removal_guard.CleanupTarget,
+                             before_delete: Callable[[], None] | None = None) -> None:
+            with mock.patch.object(removal_guard, "mount_id", side_effect=open_during_walk):
+                remove(checked, approved, *additional, before_delete=before_delete)
+
         with mock.patch.object(cleanup, "PROC_ROOT", str(proc)):
-            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
-            self.assertIsInstance(next(row.outcome for row in review.rows if row.path == path), cleanup.WouldMove)
-            with (mock.patch.object(removal_guard, "mount_id", side_effect=open_during_walk),
+            review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
+            self.assertIsInstance(next(row.outcome for row in review.rows if row.path == path), cleanup.WouldRemove)
+            with (mock.patch.object(removal_guard, "remove_cleanup", side_effect=during_preflight),
                   redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        self.assertIn("pid 42 holds a file open", output.getvalue())
+                self.assertEqual(cleanup.apply(review, bounds), 1, output.getvalue())
+        self.assertIn("the program fixture-process (pid 42) holds a file open in this folder", output.getvalue())
         self.assertEqual(payload.read_text(), "old content\n")
-        self.assertFalse(target.exists())
-        staged, = target.parent.glob("*/" + target.name)
-        self.assertEqual((staged / payload.name).read_text(), "old content\n")
 
     def test_gate_listing_does_not_start_git(self) -> None:
         source, checkout = self.git_fixture()
@@ -2213,7 +1211,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         run.assert_not_called()
         for path in (fixture, gate_checkout):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tholds a Git repository; manual review")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold a Git repository; a person must check it first")
 
     def test_other_rows_keep_git_data_in_the_gate_root_without_starting_git(self) -> None:
         source, worktree = self.git_fixture()
@@ -2234,7 +1233,10 @@ assert not loaded, sorted(loaded)
         _ = (alternate_clone / ".git/objects/info/alternates").write_text(
             f"{gate_alias / gate_repo.name}/.git/objects\n")
         _ = (worktree / ".git").write_text(f"gitdir: {gate_repo}/.git/worktrees/old\n")
-        rows = (worktree, origin_clone, alternate_clone)
+        missing = self.home / "missing-origin-clone"
+        _ = self.git(self.home, "clone", "-q", str(gate_repo), str(missing))
+        _ = self.git(missing, "remote", "set-url", "origin", str(self.gate / "missing-origin"))
+        rows = (worktree, origin_clone, alternate_clone, missing)
         self.write_settings(", ".join(map(str, rows)))
 
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("cleanup started Git")) as run:
@@ -2242,7 +1244,9 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         run.assert_not_called()
         for path in rows:
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tGit data in the gate root; manual review")
+            with self.subTest(path=path):
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_git_storage_on_the_gate_device_keeps_the_row_without_starting_git(self) -> None:
         source, linked = self.git_fixture()
@@ -2269,7 +1273,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 run.assert_not_called()
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tGit data in the gate root; manual review")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder(self) -> None:
         _, worktree = self.git_fixture()
@@ -2284,7 +1289,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             self.assertIn(f"{str(worktree)!r}\t", output)
-            self.assertIn("cannot verify the legacy gate root; manual review", output)
+            self.assertIn("this tool cannot check the former build folder on the memory disk", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""))
@@ -2314,14 +1319,15 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (named, nested):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tgate recovery record")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold data that a stopped merge check needs to continue")
         _, bounds = cleanup_old_folders.review_local(machine)
         guard = cleanup_old_folders.read_cleanup_guard(frozenset((named, nested)), bounds)
         for row in approved.rows:
             if row.path in (named, nested):
                 self.assertIsInstance(row.outcome, cleanup_old_folders.WouldRemove)
                 assert isinstance(row.outcome, cleanup_old_folders.WouldRemove)
-                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "it may hold data that a stopped merge check needs to continue"):
                     cleanup_old_folders.remove_configured_folder(row.path, guard, machine, row.outcome)
         status, output, errors = self.command("--host-list", "--go", self.list_digest(output))
         self.assertEqual((status, errors), (0, ""))
@@ -2353,10 +1359,11 @@ assert not loaded, sorted(loaded)
 
                 status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
-                self.assertRegex(output, rf"{str(self.gate)!r}\t[0-9]+\tgate recovery record")
+                self.assertRegex(output, rf"{str(self.gate)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"it may hold data that a stopped merge check needs to continue")
                 _, bounds = cleanup_old_folders.review_local(machine)
                 guard = cleanup_old_folders.read_cleanup_guard(frozenset((self.gate,)), bounds)
-                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "it may hold data that a stopped merge check needs to continue"):
                     cleanup_old_folders.remove_configured_folder(self.gate, guard, machine, row.outcome)
                 self.assertEqual(payload.read_text(), "recovery data")
 
@@ -2395,8 +1402,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 for path in (first, second):
-                    self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t"
-                                     + "gate root open through another path; live use not provable")
+                    self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                     + "a program can use the folder through another path, and this tool cannot check that")
                 reference.unlink()
                 if reference == cwd:
                     cwd.symlink_to(self.gate)
@@ -2421,8 +1428,8 @@ assert not loaded, sorted(loaded)
                 root.unlink()
                 executable.unlink()
                 self.assertEqual((status, errors), (0, ""))
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t"
-                                 + "gate root open through another path; live use not provable")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + "a program can use the folder through another path, and this tool cannot check that")
 
     def test_an_unreadable_gate_root_keeps_one_row_and_lists_other_folders(self) -> None:
         other = self.candidate()
@@ -2440,8 +1447,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         self.assertEqual(output.count(f"\t{str(self.gate)!r}\t"), 1)
         self.assertRegex(output, rf"{str(self.gate)!r}\tunknown\t.*permission denied")
-        self.assertRegex(output, rf"{str(other)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(cache)!r}\t[0-9]+\tkept: shared tool cache, list only")
+        self.assertRegex(output, rf"{str(other)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(cache)!r}\t{LIST_SIZE}\tstays: shared tool cache; this tool never removes it")
 
     def test_gate_newest_time_includes_the_lock_and_lease(self) -> None:
         path = self.candidate("t-stamps", home=self.gate)
@@ -2472,7 +1479,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started(GATE_LEASE_START)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tcannot verify the start time for lease PID 42")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                         + r"this tool cannot check when the program started, PID 42")
 
     def test_gate_row_keeps_an_entry_owned_by_another_user(self) -> None:
         path = self.candidate("mg-other-owner/nested", home=self.gate)
@@ -2489,7 +1497,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "entry_stamp", side_effect=foreign_owner):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path.parent)!r}\t[0-9]+\tother user's files; live use not provable")
+        self.assertRegex(output, rf"{str(path.parent)!r}\t{LIST_SIZE}\tstays: "
+                         + r"some files belong to another user, so this tool cannot check all program use")
 
     def test_gate_rows_keep_a_path_open_in_a_nonleader_thread(self) -> None:
         gate = self.candidate("mg-thread", home=self.gate)
@@ -2508,10 +1517,13 @@ assert not loaded, sorted(loaded)
         (thread / "fd/5").symlink_to(gate / "payload")
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
+            self.assertEqual(self.gate_record(gate)["use"],
+                             "the program fixture-process (pid 42) holds a file open in this folder")
         self.assertEqual((status, errors), (0, ""))
         row = next(line for line in output.splitlines() if line.startswith(f"natedev\t{str(gate)!r}\t"))
-        self.assertRegex(row, r"\t[0-9]+\tpid 42 holds a file open")
-        self.assertIn("use=pid 42 holds a file open", row)
+        self.assertRegex(row, rf"\t{LIST_SIZE}\tstays: "
+                         + r"the program fixture-process \(pid 42\) holds a file open in this folder")
+        self.assertEqual(row.count("the program fixture-process (pid 42) holds a file open in this folder"), 1)
 
     def test_gate_summary_counts_measured_bytes_by_kind_and_verdict(self) -> None:
         large = self.candidate("t-large", home=self.gate)
@@ -2527,18 +1539,48 @@ assert not loaded, sorted(loaded)
         self.write_settings(str(self.home / "missing"))
         os.utime(large, (1_700_000_000, 1_700_000_000))
         os.utime(large / "payload", (1_700_000_001, 1_700_000_001))
-        status, output, errors = self.command("--host-list")
+        with mock.patch.object(time, "time_ns", return_value=1_700_259_202_000_000_000):
+            status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("newest=2023-11-14T22:13:21Z", output)
-        self.assertRegex(output, rf"{str(unknown)!r}\t[0-9]+\tunknown gate entry type")
-        self.assertRegex(output, rf"{str(alias)!r}\t[0-9]+\tgate entry is a link")
-        self.assertRegex(output, rf"{str(orphan)!r}\t[0-9]+\torphan gate sidecars")
-        self.assertRegex(output, rf"{str(nested_record.parents[1])!r}\t[0-9]+\tgate recovery record")
+        self.assertEqual(self.gate_record(large)["newest_ns"], 1_700_000_001_000_000_000)
+        self.assertRegex(output, rf"{str(targeted)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it"
+                         + r"; no program use found; last changed today")
+        self.assertEqual(output.splitlines()[:2], ["No folders would be removed.", "6 folders stay"])
+        self.assertRegex(output, rf"{str(large)!r}\t2\.[0-9]{{2}} MiB\tstays: .*last changed 3 days ago")
+        self.assertNotRegex(output, r"\b(?:kind|newest|lease|use)=")
+        for place, reason in (
+            (unknown, "this tool does not know what made this folder, so it does not remove it"),
+            (alias, "this is a link, not a folder, so this tool does not remove it"),
+            (orphan, "the folder is missing, but its records remain"),
+            (nested_record.parents[1], "it may hold data that a stopped merge check needs to continue"),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(output, rf"{str(place)!r}\t{LIST_SIZE}\tstays: {reason}")
         rows = [line.split("\t")[1] for line in output.splitlines() if line.startswith("natedev\t")]
         self.assertEqual(rows[:2], [repr(str(large)), repr(str(targeted))])
-        self.assertIn("Gate rows on natedev: t and targeted-test would remove if named: 2 (0.002 GiB); "
-                      + "t would remove if named: 1 (0.002 GiB); targeted-test would remove if named: 1 (0.000 GiB); "
-                      + "fc kept: 1 (0.000 GiB); mg kept: 2 (0.000 GiB); unknown kept: 1 (0.000 GiB)", output)
+
+        long_folder = self.candidate("t-" + "x" * 250, home=self.gate)
+        file = self.gate / "unrecognized"
+        file.touch()
+        link = targeted / "alias"
+        link.symlink_to(large)
+        configured = self.candidate("t-relative", home=self.gate)
+        self.write_settings(str(configured))
+        relative = configured / "nested/alias"
+        relative.parent.mkdir()
+        relative.symlink_to("../payload")
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        for place, reason in (
+            (configured, f"it holds a link or another special file, so this tool does not remove it: {relative}"),
+            (file, "this tool does not know what made this file, so it does not remove it"),
+            (targeted, f"it holds a link or another special file, so this tool does not remove it: {link}"),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(output, rf"{str(place)!r}\t{LIST_SIZE}\tstays: {re.escape(reason)}")
+
+        self.assertIn(f"{str(long_folder)!r}\tunknown\tstays: this tool cannot check the folder records\n", output)
+        self.assertNotIn(build_folders.lease_path(long_folder).name, output)
 
     def test_child_lease_keeps_parent_in_preview_and_apply(self) -> None:
         payload = self.candidate("old/nested/copy") / "payload"
@@ -2548,7 +1590,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started("123")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("lease PID 42 is still running", output)
+        self.assertIn("a program with PID 42 is still running", output)
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(process_start, "process_start", side_effect=(
@@ -2557,7 +1599,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("lease PID 42 is still running", output)
+        self.assertIn("a program with PID 42 is still running", output)
         self.assertEqual(payload.read_text(), "old content\n")
 
     def test_apply_rechecks_use_with_the_lease_held(self) -> None:
@@ -2581,8 +1623,19 @@ assert not loaded, sorted(loaded)
                 return tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, "holds a file")])
             return tmp_sweep.ProcessUsesKnown([])
 
+        active = tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, tmp_sweep.HOLDS_FILE)], commands={42: "cargo"})
+        use = "the program cargo (pid 42) holds a file open in this folder"
+        with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=(active, tmp_sweep.ProcessUsesKnown([]), active)):
+            status, output, errors = self.command("--host-list")
+            self.assertEqual((status, errors), (0, ""))
+            self.assertIn(f"stays: {use}", output)
+            status, output, errors = self.command("--host-list", "--go", approval)
+            self.assertEqual((status, errors), (1, ""))
+            self.assertIn(use, output)
+            self.assertTrue((path / "payload").is_file())
+
         for changed, reason in (
-            (False, "pid 42 holds a file"),
+            (False, "the program <command unavailable> (pid 42) holds a file"),
             (True, "identity or contents changed since the list was checked"),
         ):
             with self.subTest(changed=changed), mock.patch.object(tmp_sweep, "lsof_paths", side_effect=opened):
@@ -2593,7 +1646,15 @@ assert not loaded, sorted(loaded)
         self.assertEqual((path / "new").read_text(), "keep the new file")
         with lock.open("r+") as holder:
             fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIn("a folder lock is held", self.command("--host-list")[1])
+            self.assertIn("a program holds the folder, or this tool cannot check that", self.command("--host-list")[1])
+
+        _ = build_folders.copy_keep_file(path).write_text("keep this work")
+        _ = build_folders.lease_path(path).write_text(json.dumps({
+            "machine": path.name, "repository": path.parent.name, "pid": 42,
+        }))
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn("stays: a keep file protects the folder", output)
 
     def test_list_only_takes_priority_over_dead_config(self) -> None:
         cases = (
@@ -2608,14 +1669,17 @@ assert not loaded, sorted(loaded)
                 status, output, errors = self.command()
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"{str(path)!r}", output)
-                self.assertIn(f"\tkept: {reason}, list only\n", output)
+                self.assertIn(f"\tstays: {reason}; this tool never removes it\n", output)
                 self.assertNotIn("would remove", output)
-                self.assertEqual(self.command("--go", self.list_digest(output))[0], 0)
+                approval = self.json_digest()
+                if machine is cleanup_old_folders.Machine.NATEDEV:
+                    approval = cleanup_old_folders.digest((approval, cleanup_old_folders.MAC_UNREACHABLE))
+                self.assertEqual(self.command("--go", approval)[0], 0)
                 self.assertTrue((path / "payload").is_file())
                 with mock.patch.object(cleanup_old_folders, "platform_mounts", return_value=lambda: (Path("/"), path)):
                     status, output, errors = self.command("--host-list")
                     self.assertEqual((status, errors), (0, ""))
-                    self.assertIn(f"{str(path)!r}\tunknown\tkept: {reason}, list only; ", output)
+                    self.assertIn(f"{str(path)!r}\tunknown\tstays: {reason}; this tool never removes it; ", output)
                     self.assertIn(removal_guard.RefusalReason.MOUNT.value, output)
 
     def test_a_machine_without_list_only_keys_keeps_no_folder_by_setting(self) -> None:
@@ -2636,7 +1700,14 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", side_effect=failure):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"{str(cache)!r}\tunknown\tkept: shared tool cache, list only; {failure}\n", output)
+        self.assertIn(f"{str(cache)!r}\tunknown\tstays: shared tool cache; this tool never removes it; {failure}\n", output)
+
+        reason = "cache, list only during maintenance"
+        _ = self.configuration.write_text(self.configuration.read_text().replace("shared tool cache", reason))
+        with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", side_effect=failure):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"{str(cache)!r}\tunknown\tstays: {reason}; this tool never removes it; {failure}\n", output)
 
     def test_only_known_repositories_have_protected_model_folders(self) -> None:
         fixture = self.build / "p-fixture"
@@ -2646,8 +1717,8 @@ assert not loaded, sorted(loaded)
         self.write_settings(f"{fixture}, {hana}")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\twould remove")
-        self.assertIn(f"{str(hana)!r}\tunknown\tcontains a model folder: {hana / 'main'}", output)
+        self.assertRegex(output, rf"{str(fixture)!r}\t{LIST_SIZE}\twould remove")
+        self.assertIn(f"{str(hana)!r}\tunknown\tstays: contains a model folder: {hana / 'main'}", output)
 
     def test_disk_cleanup_excludes_a_managed_numbered_copy(self) -> None:
         copy = self.candidate("hana/unit/1", home=self.build)
@@ -2655,7 +1726,7 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertNotIn(f"{str(copy)!r}\t", output)
-        self.assertIn(f"{str(copy.parent)!r}\tunknown\tcontains a model folder: {copy}", output)
+        self.assertIn(f"{str(copy.parent)!r}\tunknown\tstays: contains a model folder: {copy}", output)
 
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(("git", "-C", str(path), *arguments), check=True,
@@ -2694,8 +1765,11 @@ assert not loaded, sorted(loaded)
         _ = (path / "untracked").write_text("new work\n")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"clone of {str(source)!r}, dirty: yes, unpushed: 1, stash: no", output)
-        self.assertIn(f"saved to {str(source)!r} refs/rescue on --go", output)
+        for text in (f"Git clone of {str(source)!r}: uncommitted changes, 1 commit not pushed, no stash",
+                     f"the removal first saves its commits in {str(source)!r}"):
+            with self.subTest(text=text):
+                self.assertIn(text, output)
+        self.assertNotIn("refs/rescue", output)
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
         approval = self.list_digest(output)
         status, output, errors = self.command("--host-list", "--go", approval)
@@ -2729,7 +1803,7 @@ assert not loaded, sorted(loaded)
     def assert_clone_kept_for(self, path: Path, ref: str) -> None:
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"\t{cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, dirty: no", output)
+        self.assertIn(f"\tstays: {cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, Git: no uncommitted changes", output)
         self.assertNotIn("would remove", output)
         self.assertTrue(path.is_dir())
 
@@ -2766,7 +1840,7 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"{str(path)!r}\t", output)
-                self.assertIn("\tgit config include\n", output)
+                self.assertIn("\tstays: git config include\n", output)
                 self.assertNotIn("would remove", output)
                 git.assert_not_called()
 
@@ -2789,7 +1863,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertIn(f"{str(path)!r}\t", output)
-        self.assertIn("review only: Git metadata", output)
+        self.assertIn("the Git entry", output)
         self.assertNotIn("would remove", output)
         run.assert_not_called()
 
@@ -2829,7 +1903,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.dict(os.environ, overrides):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("saved to", output)
+            self.assertIn(f"the removal first saves its commits in {str(source)!r}", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
             self.assertEqual((status, errors), (0, ""), output)
@@ -2850,9 +1924,10 @@ assert not loaded, sorted(loaded)
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(inherited)}):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"registration: {str(git_files.at(checkout).git_dir)!r}", output)
+        self.assertIn("Git work folder:", output)
+        self.assertNotIn(str(git_files.at(checkout).git_dir), output)
         self.assertIn(f"{str(source)!r}\t", output)
-        self.assertIn("\tthe clone has registered linked worktrees", output)
+        self.assertIn("\tstays: Git lists other work folders for this clone", output)
 
     def test_local_git_config_with_a_protected_path_is_review_only(self) -> None:
         _, checkout = self.clone_fixture()
@@ -2864,7 +1939,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "LINUX_BUILD_ROOT", self.build):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"review only: local Git config names a protected path: {protected}", output)
+        self.assertIn(f"the local Git settings name a protected path: {protected}", output)
         self.assertNotIn("would remove", output)
 
     def test_git_worktree_root_must_match_the_row_before_status(self) -> None:
@@ -2875,7 +1950,7 @@ assert not loaded, sorted(loaded)
                 with mock.patch.object(cleanup_old_folders, "cleanup_git", wraps=cleanup_old_folders.cleanup_git) as git:
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
-                self.assertIn("review only: Git worktree root does not match the row path", output)
+                self.assertIn("Git names a different work folder", output)
                 self.assertFalse(any("status" in invocation.args for invocation in git.call_args_list))
                 self.assertNotIn("would remove", output)
         _ = self.git(checkout, "config", "--local", "core.worktree", "..")
@@ -2917,7 +1992,7 @@ assert not loaded, sorted(loaded)
               mock.patch.object(git_files, "at", side_effect=read_checkout)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"clone of {str(source)!r}", output)
+        self.assertIn(f"Git clone of {str(source)!r}:", output)
         self.assertIn("would remove", output)
         self.assertIn(self.home / "rust", read_folders)
         self.assertIn(self.build, read_folders)
@@ -2942,6 +2017,12 @@ assert not loaded, sorted(loaded)
                 self.assertNotIn("would remove", output)
                 self.assertTrue((path / "work").is_file())
                 (objects / "info/alternates").unlink()
+        damaged = self.candidate("rust/scratch/damaged")
+        _ = (damaged / ".git").write_text(f"gitdir: {self.home / 'missing/.git/worktrees/damaged'}\n")
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: this tool cannot read the Git repository in "
+                         + rf"{str(damaged)!r}, so it cannot check that no other repository needs this folder: ")
 
     def test_clone_review_skips_a_gate_pointer_only_if_its_git_directory_is_missing(self) -> None:
         _, clone = self.clone_fixture()
@@ -2951,15 +2032,16 @@ assert not loaded, sorted(loaded)
 
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(clone)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\tholds a Git repository; manual review")
+        self.assertRegex(output, rf"{str(clone)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(fixture)!r}\t{LIST_SIZE}\tstays: "
+                         + r"it may hold a Git repository; a person must check it first")
 
         broken_registration = self.home / "source/.git/worktrees/no-backlink"
         broken_registration.mkdir(parents=True)
         _ = pointer.write_text(f"gitdir: {broken_registration}\n")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertNotRegex(output, rf"{str(clone)!r}\t[0-9]+\twould remove")
+        self.assertNotRegex(output, rf"{str(clone)!r}\t{LIST_SIZE}\twould remove")
         self.assertIn(str(broken_registration / "gitdir"), output)
 
     def test_orphan_row_does_not_block_clone_review_or_removal(self) -> None:
@@ -2978,8 +2060,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders.CleanupBounds, "storage_path", check_storage):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
-            self.assertRegex(output, rf"{str(orphan)!r}\t[0-9]+\tlist only: no setting names it")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(orphan)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it")
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -2993,9 +2075,11 @@ assert not loaded, sorted(loaded)
         head = self.git(source, "rev-parse", "HEAD")
         _ = self.git(source, "update-ref", "refs/stash", head)
         preview = self.command("--host-list")
-        self.assertIn("dirty: yes, unpushed: 0, stash: yes", preview[1])
-        self.assertIn(f"registration: {str(git_files.at(path).git_dir)!r}", preview[1])
-        self.assertIn("saved to refs/rescue on --go", preview[1])
+        self.assertIn("Git work folder: uncommitted changes, 0 commits not pushed, a stash", preview[1])
+        for hidden in ("registration:", str(git_files.at(path).git_dir), "refs/rescue"):
+            with self.subTest(hidden=hidden):
+                self.assertNotIn(hidden, preview[1])
+        self.assertIn("the removal first saves its commits in the main repository", preview[1])
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
         approval = self.list_digest(preview[1])
         status, output, errors = self.command("--host-list", "--go", approval)
@@ -3028,7 +2112,7 @@ assert not loaded, sorted(loaded)
         _ = self.git(source, "worktree", "lock", str(path))
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("\tgit worktree locked\n", output)
+        self.assertIn("\tstays: git worktree locked\n", output)
         applied = self.command("--host-list", "--go", approval)
         self.assertEqual(applied[0], 1)
         self.assertTrue((path / ".git").is_file())
@@ -3138,7 +2222,7 @@ assert not loaded, sorted(loaded)
                       mock.patch.object(removal_guard, "remove_cleanup", side_effect=during_preflight)):
                     status, output, errors = self.command("--host-list", "--go", approval)
                 self.assertEqual((status, errors), (1, ""), output)
-                self.assertIn("pid 42 holds a file", output)
+                self.assertIn("the program <command unavailable> (pid 42) holds a file", output)
                 self.assertEqual(payload.read_text(), "keep this file")
 
     def test_partial_cleanup_records_deleted_entries_and_keeps_the_git_marker(self) -> None:
@@ -3172,7 +2256,7 @@ assert not loaded, sorted(loaded)
         _ = (path / "work").write_text("new commit\n")
         commit = commit_repository(path, "local work")
         preview = self.command("--host-list")
-        self.assertIn("dirty: no, unpushed: 1, stash: no", preview[1])
+        self.assertIn("no uncommitted changes, 1 commit not pushed, no stash", preview[1])
         approval = self.list_digest(preview[1])
         self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertFalse(path.exists())
@@ -3201,7 +2285,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=(clear, clear, active)):
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("pid 42 holds a file", output)
+        self.assertIn("the program <command unavailable> (pid 42) holds a file", output)
         self.assertTrue(self.git(source, "for-each-ref", "refs/rescue"))
         self.assertEqual((path / "work").read_text(), "keep active work\n")
 
@@ -3223,7 +2307,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""), output)
-        self.assertIn("pid 42 holds a file open in it", output)
+        self.assertIn("the program fixture-process (pid 42) holds a file open in this folder", output)
         self.assertTrue((registration / "index").is_file())
         self.assertTrue((path / "work").is_file())
 
@@ -3240,9 +2324,9 @@ assert not loaded, sorted(loaded)
         source, path = self.git_fixture(linked=False)
         preview = self.command("--host-list")
         self.assertIn("no local source repository", preview[1])
-        self.assertIn("dirty: no, unpushed: 0, stash: no", preview[1])
-        self.assertNotIn("saved to refs/rescue on --go", preview[1])
-        approval = self.list_digest(preview[1])
+        self.assertIn("Git: no uncommitted changes, 0 commits not pushed, no stash", preview[1])
+        self.assertNotIn("the removal first saves its commits in the main repository", preview[1])
+        approval = self.json_digest()
         self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertEqual((path / "work").read_text(), "original\n")
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
@@ -3346,7 +2430,7 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in included:
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
         for path in excluded:
             self.assertNotIn(str(path), output)
         self.assertNotIn("/alias/", output)
@@ -3375,14 +2459,15 @@ assert not loaded, sorted(loaded)
         for extra in (wrapper / "notes.txt", target / "target/notes.txt", profile / "target/debug/notes.txt", notes):
             _ = extra.write_text("keep my notes")
         self.write_settings("~/rust/.saved-target-*")
-        uses = tmp_sweep.ProcessUsesKnown([(str(busy / "target/debug/tool"), 42, "holds a file")])
+        uses = tmp_sweep.ProcessUsesKnown([(str(busy / "target/debug/tool"), 42, tmp_sweep.HOLDS_FILE)])
         with mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertRegex(output, rf"{str(clean)!r}\t[0-9]+\twould remove")
-            self.assertRegex(output, rf"{str(busy)!r}\t[0-9]+\tpid 42 holds a file")
+            self.assertRegex(output, rf"{str(clean)!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(busy)!r}\t{LIST_SIZE}\tstays: "
+                             + r"the program <command unavailable> \(pid 42\) holds a file open in this folder")
             for path in (wrapper, target, profile, doc, wrong_type, wrong_doc, doc_profile, unknown_directory):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t.*not verified as Cargo output")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: this tool cannot confirm that Cargo made the saved files")
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3407,7 +2492,7 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(saved)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(saved)!r}\t{LIST_SIZE}\twould remove")
 
     def test_saved_target_removes_known_mend_links_without_removing_their_targets(self) -> None:
         target = self.saved_target("rust/.saved-target-mend-alias")
@@ -3431,8 +2516,8 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(target)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(mixed)!r}\t[0-9]+\t.*not verified as Cargo output")
+        self.assertRegex(output, rf"{str(target)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(mixed)!r}\t{LIST_SIZE}\tstays: this tool cannot confirm that Cargo made the saved files")
         approval = self.list_digest(output)
         status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3450,16 +2535,16 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(saved)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(saved)!r}\t{LIST_SIZE}\twould remove")
         _ = (profile / "other.wasm").write_bytes(b"unknown output")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("review only: saved target contents are not verified as Cargo output", output)
+        self.assertIn("this tool cannot confirm that Cargo made the saved files", output)
 
-    def staff_at(self, path: Path) -> staff.StaffSnapshot:
+    def staff_at(self, path: Path, machine: str = "natedev") -> staff.StaffSnapshot:
         row = staff.StaffRow(staff.StaffId("fixture-staff"), "worker", "fixture worker",
                              staff.ReportsTo(staff.StaffId("parent")), current_session=staff.StaffId("fixture"),
-                             worktree=staff.PresentWorktree("natedev", path))
+                             worktree=staff.PresentWorktree(machine, path))
         return staff.StaffSnapshot((row,))
 
     def test_top_worktree_links_check_pwd_and_staff_and_unlink_only_the_link(self) -> None:
@@ -3479,8 +2564,9 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for name in ("dead", "free"):
-                self.assertRegex(output, rf"{str(links[name])!r}\t[0-9]+\twould remove")
-            self.assertIn("pid 42 fixture-shell uses the link in PWD", output)
+                self.assertRegex(output, rf"{str(links[name])!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(links['in-pwd'])!r}\t{LIST_SIZE}\t"
+                             + r"stays: the program fixture-shell \(pid 42\) works in this folder")
             self.assertIn("staff row fixture worker", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
@@ -3503,7 +2589,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "process_uses", side_effect=(clear, clear, active)):
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""), output)
-        self.assertIn("pid 42 uses it in PWD", output)
+        self.assertIn("the program <command unavailable> (pid 42) works in this folder", output)
         self.assertTrue(path.is_symlink())
 
     def test_link_does_not_probe_its_protected_target(self) -> None:
@@ -3543,9 +2629,10 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (scratch, target, folder, link):
-                self.assertRegex(output, rf"{str(path)!r}\t(?:[0-9]+|unknown)\tlist only: no setting names it")
+                self.assertRegex(output, rf"{str(path)!r}\t(?:{LIST_SIZE}|unknown)\tstays: "
+                                 + r"the cleanup settings do not name it")
             self.assertNotIn("would remove", output)
-            approval = self.list_digest(output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         for path in (scratch, target, folder, link):
             self.assertTrue(os.path.lexists(path))
@@ -3567,10 +2654,9 @@ assert not loaded, sorted(loaded)
                 raise PermissionError(errno.EACCES, "denied", path)
             return read_bytes(path)
 
-        def apply_after_denial(review: cleanup_old_folders.HostList, bounds: cleanup_old_folders.CleanupBounds, *,
-                               mode: cleanup_old_folders.CleanupMode = cleanup_old_folders.CleanupMode.STANDARD) -> int:
+        def apply_after_denial(review: cleanup_old_folders.HostList, bounds: cleanup_old_folders.CleanupBounds) -> int:
             with mock.patch.object(Path, "read_bytes", deny_reads):
-                return apply(review, bounds, mode=mode)
+                return apply(review, bounds)
 
         read_bytes = Path.read_bytes
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
@@ -3578,9 +2664,9 @@ assert not loaded, sorted(loaded)
                 status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (link, orphan):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t.*open file scan is incomplete: pid 42 unreadable-shell")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\t.*open file scan is incomplete: pid 42 unreadable-shell")
             self.assertNotIn("would remove", output)
-            approval = self.approval("--host-list")
+            approval = self.json_digest()
             with mock.patch.object(cleanup_old_folders, "apply", side_effect=apply_after_denial):
                 status, output, errors = self.command("--host-list", "--go", approval)
             self.assertEqual((status, errors), (1, ""))
@@ -3610,9 +2696,9 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (dead, lease_only, lock_only):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tlist only: no setting names it")
-            self.assertIn("lease PID 42 is still running", output)
-            approval = self.list_digest(output)
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it")
+            self.assertIn("a program with PID 42 is still running", output)
+            approval = self.json_digest()
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
         for path in (dead, lease_only, lock_only):
@@ -3634,7 +2720,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual(len(rows), 1)
         self.assertEqual(len(rows[0]), 4)
         self.assertEqual(rows[0][1], repr(str(path)))
-        self.assertTrue(rows[0][3].endswith(f"includes {lock.name!r}"), rows)
+        self.assertEqual(rows[0][3], "stays: the cleanup settings do not name it", rows)
+        self.assertNotIn(repr(lock.name), output)
 
     def test_top_real_folders_show_staff_or_git_state_without_approval(self) -> None:
         source, checkout = self.git_fixture()
@@ -3644,6 +2731,14 @@ assert not loaded, sorted(loaded)
         _ = self.git(repo, "switch", "-c", "fixture-branch")
         _ = commit_repository(repo, "unpushed", allow_empty=True)
         _ = (repo / "dirty").write_text("local change")
+        own = self.home / "worktrees/own"
+        own.mkdir()
+        _ = self.git(own, "init", "-q", "-b", "main")
+        _ = commit_repository(own, "on main", allow_empty=True)
+        _ = self.git(own, "switch", "-qc", "topic")
+        _ = commit_repository(own, "on topic", allow_empty=True)
+        _ = self.git(own, "switch", "-q", "main")
+        _ = self.git(own, "update-ref", "--create-reflog", "refs/stash", "topic")
         model = self.candidate("worktrees/claude")
         proc, pid = self.proc_fixture()
         (pid / "cwd").symlink_to(busy)
@@ -3652,15 +2747,125 @@ assert not loaded, sorted(loaded)
               mock.patch.object(staff, "snapshot", return_value=self.staff_at(busy))):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("pid 42 works in it; staff row fixture worker", output)
-            self.assertRegex(output, rf"{str(repo)!r}\tunknown\tlist only: no setting names it; review only,"
-                                     + r" dirty: 1, unpushed: 1, branch: 'fixture-branch'")
+            self.assertIn("the program fixture-process (pid 42) works in this folder; staff row fixture worker", output)
+            self.assertRegex(output, rf"{str(repo)!r}\tunknown\tstays: the cleanup settings do not name it,"
+                                     + r" Git work folder: 1 uncommitted change, 1 commit not pushed, branch: 'fixture-branch'")
+            self.assertRegex(output, rf"{str(own)!r}\tunknown\tstays: the cleanup settings do not name it, Git work folder:"
+                                     + r" 0 uncommitted changes, 2 commits not pushed, 1 stash entry, branch: 'main'")
             self.assertNotIn(str(model), output)
             self.assertNotIn("would remove", output)
-            approval = self.list_digest(output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertTrue(repo.is_dir())
         self.assertTrue(busy.is_dir())
+
+    def test_rust_folders_that_the_roots_file_does_not_name_show_their_state_and_stay(self) -> None:
+        cleanup = cleanup_old_folders
+        source, checkout = self.git_fixture()
+        named = self.candidate("rust/hana")
+        old = self.candidate("rust/old")
+        busy = self.candidate("rust/busy")
+        (busy / "inside").mkdir()
+        repo = self.home / "rust/retired"
+        _ = self.git(source, "worktree", "move", str(checkout), str(repo))
+        _ = self.git(repo, "switch", "-c", "fixture-branch")
+        _ = commit_repository(repo, "unpushed", allow_empty=True)
+        trial = self.candidate("rust/scratch/trial")
+        nested = trial / "deep/repo"
+        nested.mkdir(parents=True)
+        _ = self.git(nested, "init", "-q", "-b", "main")
+        _ = (nested / "dirty").write_text("local change")
+        _ = self.git(trial, "init", "-q", "--bare", "store")
+        own = trial / "own"
+        own.mkdir()
+        _ = self.git(own, "init", "-q", "-b", "main")
+        _ = commit_repository(own, "on main", allow_empty=True)
+        _ = self.git(own, "switch", "-qc", "topic")
+        _ = commit_repository(own, "on topic", allow_empty=True)
+        _ = self.git(own, "switch", "-q", "main")
+        for entry in ("topic", "main"):
+            _ = self.git(own, "update-ref", "--create-reflog", "refs/stash", entry)
+        link = self.home / "rust/link"
+        link.symlink_to(source, target_is_directory=True)
+        file = self.home / "rust/file"
+        file.touch()
+        three_days_ago = time.time() - 3 * 86_400
+        for path in (old / "payload", old):
+            os.utime(path, (three_days_ago, three_days_ago))
+        proc, pid = self.proc_fixture()
+        (pid / "cwd").symlink_to(busy / "inside")
+        self.write_settings("~/missing")
+        stays = "stays: the cleanup settings do not name it"
+        expected = {
+            old: f"{stays}, no Git checkout; last changed 3 days ago; owner: no staff row found",
+            busy: f"{stays}; the program fixture-process (pid 42) works in this folder; staff row fixture worker,"
+                  + " no Git checkout; last changed today; owner: staff row fixture worker",
+            repo: f"{stays}, Git work folder: 0 uncommitted changes, 1 commit not pushed, branch: 'fixture-branch';"
+                  + " last changed today; owner: no staff row found",
+            trial: f"{stays}, 'deep/repo': Git work folder: 1 uncommitted change, 0 commits not pushed, branch: 'main';"
+                   + " 'own': Git work folder: 0 uncommitted changes, 2 commits not pushed, 2 stash entries, branch: 'main';"
+                   + " 'store': it may hold a Git repository; a person must check it first;"
+                   + " last changed today; owner: no staff row found",
+        }
+        for machine in cleanup.Machine:
+            with (self.subTest(machine=machine),
+                  mock.patch.object(cleanup, "local_machine", return_value=machine),
+                  mock.patch.object(cleanup, "PROC_ROOT", str(proc)),
+                  mock.patch.object(staff, "snapshot", return_value=self.staff_at(busy / "inside", machine.value))):
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                for path, result in expected.items():
+                    self.assertRegex(output, rf"{re.escape(repr(str(path)))}\t{LIST_SIZE}\t{re.escape(result)}\n")
+                for path in (named, link, file, trial.parent):
+                    self.assertNotIn(f"{str(path)!r}", output)
+                self.assertNotIn("would remove", output)
+                review, bounds = cleanup.review_local(machine)
+                forced = cleanup.HostList(machine, tuple(
+                    replace(row, outcome=cleanup.WouldRemove("a" * 64)) for row in review.rows if row.path in expected))
+                self.assertEqual(len(forced.rows), len(expected))
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cleanup.apply(forced, bounds), 1)
+                self.assertEqual(output.getvalue().count("the folder is for review only"), len(expected))
+        for path in expected:
+            self.assertTrue(path.is_dir())
+
+    def test_an_unreadable_roots_file_lists_no_rust_folder(self) -> None:
+        folder = self.candidate("rust/loose")
+        trial = self.candidate("rust/scratch/trial")
+        other = self.candidate()
+        self.write_settings(str(other))
+        roots = self.configuration.with_name("rust_roots.txt")
+        roots.unlink()
+        for contents in (b"", b"hana\xff\n"):
+            with self.subTest(contents=contents):
+                if contents:
+                    _ = roots.write_bytes(contents)
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"{str(self.home / 'rust')!r}\tunknown\tstays: "
+                              + "this tool cannot find the folders in it that config/rust_roots.txt does not name: ", output)
+                self.assertIn(f"{str(other)!r}", output)
+                for path in (folder, trial):
+                    self.assertNotIn(str(path), output)
+
+    def test_mac_rust_folder_shows_only_the_details_in_its_record(self) -> None:
+        cleanup = cleanup_old_folders
+        self.write_settings("~/missing")
+        newest = time.time_ns() - 3 * 86_400 * 10**9
+        rows = (
+            cleanup.Row(self.home / "rust/new", 9, removal_guard.Kept("review only"),
+                        place=cleanup.CleanupPlace.RUST_FOLDER,
+                        rust_folder=cleanup.RustFolderDetails(newest, "staff row fixture worker")),
+            cleanup.Row(self.home / "rust/earlier", 9, removal_guard.Kept("review only")),
+        )
+        answer = json.dumps(cleanup.HostList(cleanup.Machine.MAC, rows).record()) + "\n\nrc=0\n"
+        status, output, errors = self.command(
+            runner=lambda arguments: subprocess.CompletedProcess(arguments, 0, answer, ""))
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn("stays: review only; last changed 3 days ago; owner: staff row fixture worker\n", output)
+        self.assertRegex(output, r"rust/earlier'\t.*\tstays: review only\n")
+        self.assertEqual(cleanup.HostList(cleanup.Machine.MAC, (replace(rows[0], size=10), rows[1])).record()["digest"],
+                         cleanup.HostList(cleanup.Machine.MAC, rows).record()["digest"])
 
     def test_build_scratch_includes_its_sidecars_and_waits_for_lease_pid(self) -> None:
         path = self.candidate("p-old", home=self.build)
@@ -3672,7 +2877,10 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started("reused")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"lease PID 42 is still running; includes {lease.name!r}, {lock.name!r}", output)
+        self.assertIn("stays: a program with PID 42 is still running\n", output)
+        for record in (lease, lock):
+            with self.subTest(record=record):
+                self.assertNotIn(record.name, output)
         unlink = os.unlink
 
         def after_folder(name: str | Path, *, dir_fd: int | None = None) -> None:
@@ -3717,11 +2925,10 @@ assert not loaded, sorted(loaded)
 
             def check_retirement(folder: Path, guard: cleanup_old_folders.CleanupGuard,
                                  lease: build_folders.HeldFolderRemovalLease,
-                                 approved: cleanup_old_folders.WorktreeSidecars,
-                                 *, ignored_fds: Sequence[int] = ()) -> None:
+                                 approved: cleanup_old_folders.WorktreeSidecars) -> None:
                 self.assertFalse(path.exists())
                 require_holds()
-                finish(folder, guard, lease, approved, ignored_fds=ignored_fds)
+                finish(folder, guard, lease, approved)
 
             with (mock.patch.object(build_folders, "folder_removal_lease", side_effect=check_before_lock),
                   mock.patch.object(cleanup, "finish_sidecars", side_effect=check_retirement) as retire,
@@ -3762,7 +2969,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list", "--go", approval)
                 descriptor.unlink()
                 self.assertEqual((status, errors), (1, ""), output)
-                self.assertIn("open file scan is incomplete" if incomplete else "pid 42 holds a file", output)
+                self.assertIn("open file scan is incomplete" if incomplete else
+                              "the program fixture-process (pid 42) holds a file open in this folder", output)
                 self.assertIn(f"deleted {str(path)!r}", output)
                 self.assertFalse(path.exists())
                 self.assertEqual(lease.read_text(), record)
@@ -3779,10 +2987,17 @@ assert not loaded, sorted(loaded)
               mock.patch.object(process_start, "process_start", return_value=process_start.Started("current"))):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("lease PID 42 is still running", output)
-            self.assertIn(lease.name, output)
-            self.assertIn(lock.name, output)
-            approval = self.list_digest(output)
+            self.assertIn("a program with PID 42 is still running", output)
+            status, raw, errors = self.command("--host-list", "--json")
+            self.assertEqual((status, errors), (0, ""))
+            record = cast(cleanup_old_folders.HostRecord, json.loads(raw))
+            row = next(item for item in record["rows"] if item["path"] == str(path))
+            for name in (lease.name, lock.name):
+                with self.subTest(name=name):
+                    self.assertNotIn(name, output)
+                    self.assertIn(name, row.get("sidecars", ()))
+            self.assertNotIn("; the records of the folder go with it", output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertTrue(path.is_dir())
         self.assertTrue(lease.is_file())
@@ -3818,8 +3033,15 @@ assert not loaded, sorted(loaded)
               mock.patch.object(os, "unlink", side_effect=record_order)):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn(lease.name, output)
-            self.assertIn(lock.name, output)
+            status, raw, errors = self.command("--host-list", "--json")
+            self.assertEqual((status, errors), (0, ""))
+            record = cast(cleanup_old_folders.HostRecord, json.loads(raw))
+            row = next(item for item in record["rows"] if item["path"] == str(worktree))
+            for name in (lease.name, lock.name):
+                with self.subTest(name=name):
+                    self.assertNotIn(name, output)
+                    self.assertIn(name, row.get("sidecars", ()))
+            self.assertIn("; the records of the folder go with it", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3848,7 +3070,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("worktree sidecars changed", output)
+        self.assertIn("the folder records changed", output)
         self.assertTrue((worktree / ".git").is_file())
         self.assertEqual(lease.read_text(), replacement)
         self.assertTrue(lock.exists())
@@ -3907,15 +3129,15 @@ assert not loaded, sorted(loaded)
         visited: list[str] = []
 
         def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            visited.append(arguments[-1])
-            if arguments[-1].endswith(" --json"):
-                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac_record), "")
-            return subprocess.CompletedProcess(arguments, 0, f"removed {str(mac_path)!r}\n", "")
+            visited.append(arguments[-1].splitlines()[1])
+            if " --json\n" in arguments[-1]:
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac_record) + "\n\nrc=0\n", "")
+            return subprocess.CompletedProcess(arguments, 0, f"removed {str(mac_path)!r}\n\nrc=0\n", "")
 
         status, output, errors = self.command(runner=run)
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"mac\t{str(mac_path)!r}\t9\twould remove", output)
-        self.assertIn("mac total: 9 bytes", output)
+        self.assertIn(f"mac\t{str(mac_path)!r}\t<0.01 MiB\twould remove", output)
+        self.assertRegex(output.splitlines()[0], rf"^2 folders, {LIST_SIZE}, would be removed$")
         approval = self.list_digest(output)
         self.assertNotEqual(approval, mac_record["digest"])
         status, output, errors = self.command("--go", approval, runner=run)

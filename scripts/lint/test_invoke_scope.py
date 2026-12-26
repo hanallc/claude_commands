@@ -485,7 +485,8 @@ buildlog_sample_anon "$1" "$2" "$$"
         except PermissionError:
             return True
         try:
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+            # The parent's wait shows a reaped process as X before its /proc entry goes (L2912).
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] not in ("Z", "X")
         except (FileNotFoundError, ProcessLookupError):
             # With procfs, a missing stat file means that the process was reaped after the signal check.
             return not Path("/proc/self/stat").exists()
@@ -614,6 +615,9 @@ class SweepStartupTests(unittest.TestCase):
             os.mkfifo(ready)
             read_fd = os.open(ready, os.O_RDWR)
             self.addCleanup(os.close, read_fd)
+            # Only the sweep keeps the writer after the step, so its close shows the end of the sweep.
+            sweep_end, writer = os.pipe()
+            self.addCleanup(os.close, sweep_end)
             command = """
 source "$1"
 planning_fd=$2
@@ -624,7 +628,7 @@ invoke_sweep() {
     if [[ /dev/fd/$planning_fd -ef planning || /dev/fd/$validation_fd -ef validation ]]; then
         printf 'inherited\n' > ready
     else
-        printf 'closed\n' > ready
+        printf 'closed %s\n' "$LINT_RUN_DIR" > ready
     fi
 }
 sweep_after_step test-step
@@ -637,11 +641,15 @@ sweep_after_step test-step
                 environment = {**os.environ, "COPIES_COMMAND_LEASE_FDS": ",".join(map(str, leases))}
                 result = subprocess.run(("bash", "-c", command, "sweep-test", str(INVOKE), *map(str, leases)),
                                         cwd=root, capture_output=True, text=True, check=False,
-                                        pass_fds=leases, env=environment)
+                                        pass_fds=(*leases, writer), env=environment)
+            os.close(writer)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             readable, _, _ = select.select([read_fd], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
             self.assertTrue(readable, "the sweep did not report its descriptors")
-            self.assertEqual(os.read(read_fd, 4096), b"closed\n")
+            folder = runtime / "lint-sweep/lint-run"
+            self.assertEqual(os.read(read_fd, 4096).decode(), f"closed {folder}\n")
+            _ = self.read_until_closed(sweep_end, time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(list(folder.parent.glob(f"{folder.name}*")), [])
 
     def sweep_run(self, switch: str, systemd_cat: str = JOURNAL_WRITER, *,
                   stale_lease_variables: tuple[str, ...] = ()) -> SweepRun:
@@ -784,15 +792,17 @@ sweep_after_step test-step
 
 
 class BuildAdmissionTests(unittest.TestCase):
-    def clippy_capture(self, root: Path, command: str, config_text: str) -> subprocess.CompletedProcess[str]:
+    def clippy_capture(self, root: Path, command: str, config_text: str, *,
+                       pool: str = "cargo-pool") -> subprocess.CompletedProcess[str]:
         cargo = root / "cargo"
         _ = cargo.write_text('''#!/bin/sh
 printf '%s\\n' "$@" > "$TMPDIR/cargo-argv"
 printf '%s\\n' "${CARGO_MAKEFLAGS-absent}" "${MAKEFLAGS-absent}" "${MFLAGS-absent}" > "$TMPDIR/cargo-pool"
+printf '%s' "${MOLD_JOBS-absent}" > "$TMPDIR/mold-jobs"
 ''')
         cargo.chmod(0o755)
         config = root / "lint.conf"
-        _ = config.write_text("clippy=on\n[clippy]\n" + config_text)
+        _ = config.write_text("clippy=on\ndoc=on\n[clippy]\n" + config_text)
         shell = '''
 buildlog_step_compiles() { return 1; }
 buildlog_begin() { BUILDLOG_START="" BUILDLOG_PEAK=""; }
@@ -805,8 +815,19 @@ sweep_after_step() { :; }
             "PATH": str(root) + os.pathsep + os.environ["PATH"],
             "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "CONF_DIR": str(config.parent),
             "LINT_INVOKE_SOURCED": "", "BUILDLOG_MEM_RESERVATION": "",
-            "CARGO_MAKEFLAGS": "cargo-pool", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
+            "CARGO_MAKEFLAGS": pool, "MOLD_JOBS": "4", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
         })
+
+    def test_only_a_run_in_a_shared_pool_links_one_program_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pool, jobs in (("--jobserver-auth=fifo:" + str(root / "pool"), "1"), ("--jobserver-auth=3,4", "absent")):
+                with self.subTest(pool=pool):
+                    # A child process reads the value, as mold does.
+                    result = self.run_invoke(root, "\"$BASH\" -c 'printf %s \"${MOLD_JOBS-absent}\"'", [], environment={
+                        "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "LINT_INVOKE_SOURCED": "",
+                        "CARGO_MAKEFLAGS": pool})
+                    self.assertEqual((result.returncode, result.stdout), (0, jobs), result.stderr)
 
     def test_clippy_fix_uses_configured_jobs_and_plain_clippy_keeps_the_pool(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -832,6 +853,13 @@ sweep_after_step() { :; }
             self.assertEqual((root / "cargo-argv").read_text().splitlines(), ["clippy", *scope, *lints])
             self.assertEqual((root / "cargo-pool").read_text().splitlines(),
                              ["cargo-pool", "make-pool", "m-pool"])
+            for command, verb in (("invoke_clippy_fix", "clippy"), ("invoke_doc", "doc")):
+                with self.subTest(command=command):
+                    result = self.clippy_capture(root, command, "", pool=f"--jobserver-auth=fifo:{root}/pool")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / "cargo-argv").read_text().splitlines()[0], verb)
+                    self.assertEqual((root / "cargo-pool").read_text().splitlines(), ["absent"] * 3)
+                    self.assertEqual((root / "mold-jobs").read_text(), "1")
 
     def test_clippy_fix_warns_once_for_invalid_jobs_and_uses_eight(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -939,33 +967,6 @@ run_once fixture-step
                 self.assertFalse((root / "python-called").exists())
                 self.assertEqual((root / "peak.cpu.stat").read_text(), "usage_usec 99\n")
                 self.assertEqual((root / "peak.io.stat").read_text(), "")
-
-    def test_linux_target_runs_without_natedev_admission_or_hold(self) -> None:
-        shell = r'''
-buildlog_begin() { BUILDLOG_START="" BUILDLOG_MEM_RESERVATION=""; }
-buildlog_exec() { "$@"; }
-buildlog_end() { :; }
-sweep_after_step() { :; }
-cargo() { printf 'target command ran\n'; }
-buildlog_memory_python() { echo unexpected-admission >&2; return 93; }
-run_once cargo check --workspace
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            holders = root / "holders"
-            holders.mkdir()
-            _ = (holders / "holder.json").write_text('{"holder":"natedev-owner"}')
-            reader = root / "lint_config.sh"
-            _ = reader.write_text("lint_config_enabled() { return 0; }\n")
-            result = self.run_invoke(root, shell, [], environment={
-                "LINT_CONFIG_READER": str(reader),
-                "BUILDLOG_CALLER": "verify-linux", "BUILDLOG_CALL_ID": "remote-step",
-                "BUILD_TARGETS_SCRIPT": "/nonexistent/build_targets.py", "OSTYPE": "linux-gnu",
-            })
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("target command ran\n", result.stdout)
-            self.assertEqual(result.stderr, "")
-            self.assertFalse((root / "buildlog").exists())
 
     def test_taplo_does_not_compile_and_existing_command_classification_is_preserved(self) -> None:
         cases = [

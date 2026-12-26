@@ -573,7 +573,8 @@ class WorktreeLifecycleFixture(unittest.TestCase):
     def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = (),
                         discard: bool = False) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""
-        scan = checkout_safety.ProcessDirectoriesRead(directories)
+        scan = checkout_safety.ProcessDirectoriesRead(tuple(
+            checkout_safety.ProcessDirectory(42, path) for path in directories))
         with patch.object(checkout_safety, "process_directories", lambda: scan):
             return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree),
                                                   *(("--discard",) if discard else ())])
@@ -582,6 +583,14 @@ class WorktreeLifecycleFixture(unittest.TestCase):
         tip = self.commit(tree, "code.txt", f"{branch}\n")
         self.publish(tree, branch)
         self.land(branch)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tip
+
+    def picked_on_main(self, tree: Path, branch: str) -> str:
+        """Put the change of the branch on main in another commit."""
+        tip = self.commit(tree, "code.txt", f"{branch}\n")
+        self.publish(tree, branch)
+        _ = self.git(self.merge_tree, "cherry-pick", "-x", tip)
         _ = self.git(self.merge_tree, "push", "origin", "integration:main")
         return tip
 

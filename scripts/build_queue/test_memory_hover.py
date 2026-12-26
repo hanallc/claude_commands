@@ -4,6 +4,7 @@ from scripts.build_queue import admission_records, admission_wire
 
 from collections.abc import Mapping
 from dataclasses import replace
+import html
 import json
 import os
 from datetime import UTC, datetime
@@ -22,8 +23,8 @@ from xml.etree import ElementTree
 from typing import TypedDict, cast
 from scripts.accounts import account_colors
 from scripts.lint import memory_admit as gate
-from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
-from scripts.build_queue import scheduled_runs, test_memory_feed
+from scripts.build_queue import memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
+from scripts.build_queue import queue_snapshot, scheduled_runs, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
@@ -31,7 +32,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
-from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import chrome_page_dom, firefox_probe_results, shared_chrome
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -60,44 +61,49 @@ def header_name(cell: ElementTree.Element) -> str | None:
 
 
 def step_text(element: ElementTree.Element, path: str) -> str:
-    """Return the whole text of the Step cell at path; a waiting step keeps each word in its own span."""
+    """Return the whole text of the element at path, with the text of each element in it."""
     cell = element.find(path)
     assert cell is not None
     return "".join(cell.itertext())
 
 
+# 19:06 in Asia/Ho_Chi_Minh.
+PEAK_RUN_START_MS = int(datetime(2026, 11, 27, 12, 6, tzinfo=UTC).timestamp()) * 1000
+
+
 def program_memory_fixture(*, started: bool, with_past: bool = True) -> program_memory_feed.ProgramMemoryView:
     compile_phase: program_memory_feed.ProgramMemoryPhase = {
-        "state": "complete", "duration_ms": 8000, "segments": (((2000, GIB), (8000, 4 * GIB)),),
-        "peak": (8000, 4 * GIB), "reserve_bytes": 5 * GIB, "above_half_reserve_ms": 2000,
+        "state": "complete", "duration_ms": 8000, "segments": (((2000, GIB), (8000, 4 * GIB)),), "peak": (8000, 4 * GIB),
     }
     test_phase: program_memory_feed.ProgramMemoryPhase = {
-        "state": "sampling", "duration_ms": 6000, "segments": (((2000, GIB), (6000, 2 * GIB)),),
-        "peak": (6000, 2 * GIB), "reserve_bytes": 3 * GIB, "above_half_reserve_ms": 0,
+        "state": "sampling", "duration_ms": 6000, "segments": (((2000, GIB), (6000, 2 * GIB)),), "peak": (6000, 2 * GIB),
     }
     past: program_memory_feed.ProgramMemoryRun = {
-        "compile": {**compile_phase, "duration_ms": 12000, "reserve_bytes": 6 * GIB,
-                    "segments": (((2000, GIB), (4000, 7 * GIB)), ((10000, 4 * GIB), (12000, GIB))),
-                    "peak": (4000, 7 * GIB), "above_half_reserve_ms": 4000},
-        "test": {**test_phase, "state": "complete", "duration_ms": 10000, "reserve_bytes": 4 * GIB},
+        "compile": {**compile_phase, "duration_ms": 12000, "peak": (4000, 7 * GIB),
+                    "segments": (((2000, GIB), (4000, 7 * GIB)), ((10000, 4 * GIB), (12000, GIB)))},
+        "test": {**test_phase, "state": "complete", "duration_ms": 10000},
         "hana_crate_bands": ((8000, 12000),), "hana_compile_ms": 4000,
     }
     not_started: program_memory_feed.ProgramMemoryPhase = {
         "state": "not_started", "duration_ms": 0, "segments": (), "peak": None,
-        "reserve_bytes": None, "above_half_reserve_ms": None,
     }
     return {
         "live": {"compile": compile_phase if started else {**compile_phase, "state": "sampling"},
                  "test": test_phase if started else not_started, "hana_crate_bands": (), "hana_compile_ms": 0},
-        "past": past if with_past else None, "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
+        "past": past if with_past else None,
+        "peak_run": {"kind": "saved", "started_at_ms": PEAK_RUN_START_MS} if with_past else None,
+        "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
         "test_reserve": ({"bytes": 3 * GIB, "source": "live"} if started else
                          {"bytes": 4 * GIB, "source": "past"} if with_past else None),
     }
 
 
-def program_memory_row(memory: program_memory_feed.ProgramMemoryView) -> dict[str, object]:
+PROGRAM_MEMORY_PATH = "program_memory/hana.json"
+
+
+def program_memory_row() -> dict[str, object]:
     return {"key": "hana", "name": "Hana · nextest", "used": 4, "reserved": 1, "queued": True,
-            "started_at": 390, "program_memory": memory}
+            "started_at": 390, "program_memory": PROGRAM_MEMORY_PATH}
 
 
 def aws_cost_fixture() -> dict[str, object]:
@@ -167,7 +173,20 @@ def aws_cost_fixture() -> dict[str, object]:
             "next_read_at": int(datetime(2026, 11, 19, 17, 43, tzinfo=UTC).timestamp()), "read_error": None,
             "price_day": "2026-11-17", "records_start": "2026-11-02", "today": "2026-11-19",
             "limits": {"day_usd": "35.00", "month_usd": "400.00"},
-            "days": days, "kept": {"month_usd": "28.20", "items": [
+            "days": days, "bill_days": {
+                "2026-11-17": {"state": "billed", "amount_usd": "2.53", "categories": [
+                    {"name": "Machines", "detail": "machine", "amount_usd": "1.204", "parts": [
+                        {"name": "c7i.8xlarge", "location": "us-east-1", "amount_usd": "1.204"}]},
+                    {"name": "AWS API requests", "detail": "charge", "parts": [
+                        {"name": "APIRequest", "location": "us-east-1", "amount_usd": "0.894"}]},
+                    {"name": "AmazonCloudWatch", "detail": "charge", "parts": [
+                        {"name": "AmazonCloudWatch-AlarmMonitorUsage", "location": "us-west-2", "amount_usd": "0.432"}]},
+                ]},
+                "2026-11-16": {"state": "final", "amount_usd": "3.06", "categories": [
+                    {"name": "Disks", "detail": "charge", "parts": [
+                        {"name": "EBS:SnapshotUsage", "location": "us-east-1", "amount_usd": "3.06"}]},
+                ]},
+            }, "kept": {"month_usd": "28.20", "items": [
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
@@ -177,9 +196,12 @@ def write_page_proof_fixture(folder: Path) -> None:
     test_memory_feed.write_browser_fixture(folder)
     _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
     _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
-    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
+    charts = folder / "program_memory"
+    charts.mkdir(exist_ok=True)
+    _ = (charts / "running-tip.json").write_text(json.dumps(program_memory_fixture(started=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
+    _ = write_config_fixture(folder / "user_zone.conf")
     with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
         _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
                                                    staff.StaffSnapshot(()), new_item_dialog.render))
@@ -292,6 +314,122 @@ class MemoryHoverTests(unittest.TestCase):
                                               "runner": "linus", "units": 2, "since": 100, "pending": 5, **group}}
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def queue_move_page(self, script: str) -> bytes:
+        """Return a page with the queue move functions, the reload check and the shared save functions."""
+        html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        start = html.index("const queueMovePath =")
+        moves = html[start:html.index("const mergeGroupDialog =", start)]
+        start = html.index("const pageVersion =")
+        reload = html[start:html.index("const pageRefresh=", start)]
+        return ("""<!doctype html><meta name="builds-page-version" content="v1"><body>
+<div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
+                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves + reload + """
+ const $=id=>document.getElementById(id), latest=null, failures=[];
+ let refreshes=0;
+ const pageRefresh={refresh:()=>refreshes++};
+ const unconfirmed='The queue could not confirm the move.', line=()=>$('queue-status').textContent;
+ const check=(pass,problem)=>{ if(!pass) failures.push(problem); };
+ const busy=()=>Response.json({reason:'The queue is busy.'},{status:503});
+ const access={token:'fixture',reply_seconds:30,repeat_seconds:0.001};
+ const moveOf=digit=>({id:digit.repeat(32),rowId:'build',access,answeredAt:0});
+""" + script + "\n})();\n</script>").encode()
+
+    def test_queue_move_repeats_and_shows_the_waiting_line(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch;
+ for(const later of ['','Undo not available']){
+  const move=moveOf('a'), ids=[];
+  let reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
+  queueMoves=[move];
+  refreshes=0;
+  window.fetch=async(path,options)=>{
+   ids.push(JSON.parse(options.body).request_id);
+   if(ids.length===1) return busy();
+   if(ids.length===2) throw new TypeError('No reply.');
+   if(ids.length===3) return new Response('');
+   return new Promise(resolve=>{finish=resolve;reading();});
+  };
+  const sent=sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  await pending;
+  check(queueMoves[0]===move && !move.answeredAt && !refreshes,'The page must keep the move while it waits.');
+  check(line()===unconfirmed && !$('queue-feedback').hidden,'The page must show the waiting line.');
+  queueMessage('');
+  check(line()===unconfirmed,'A new action must keep the waiting line.');
+  if(later) queueMessage(later,true);
+  finish(Response.json({answered_at:123}));
+  await sent;
+  check(ids.length===4 && new Set(ids).size===1,'Each repeat must use the same request ID.');
+  check(move.answeredAt===123 && refreshes===1,'The page must refresh after the move.');
+  check(line()===later && $('queue-feedback').hidden===!later,'The end of the wait must remove only its own line.');
+  queueMessage('');
+ }
+ const refused=moveOf('b');
+ let requests=0;
+ queueMoves=[refused];
+ window.fetch=async()=>++requests===1 ? busy() : Response.json({reason:'That step left the queue.'},{status:409});
+ await sendQueueMove(refused,'1',{kind:'QueueMoveRequest'});
+ check(line()==='That step left the queue.' && !queueMoves.length,'A refusal must replace the waiting line.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_the_page_does_not_reload_before_each_queue_move_has_its_answer(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch, consoleHidden=()=>false, paused=false;
+ let reloads=0;
+ const location={pathname:'/memory_live.html',reload:()=>reloads++};
+ const answers=[], sent=[0,1].map(()=>Promise.withResolvers());
+ window.fetch=(path,options)=>options.method==='HEAD'
+  ? Promise.resolve(new Response(null,{headers:{'X-Builds-Page-Version':'v2'}}))
+  : new Promise(resolve=>{answers.push(resolve);sent[answers.length-1].resolve();});
+ const first=moveOf('a'), second=moveOf('b');
+ queueMoves=[first,second];
+ const sends=sendQueueMove(first,'1',{kind:'QueueMoveRequest'})
+  .then(()=>sendQueueMove(second,'1',{kind:'QueueUndoRequest',move_request_id:first.id}));
+ for(const request of sent){
+  await request.promise;
+  await reloadWhenPageChanges();
+  check(!line() && !reloads,'The page must not reload while a move has no answer.');
+  answers.at(-1)(Response.json({answered_at:123}));
+ }
+ await sends;
+ await reloadWhenPageChanges();
+ check(reloads===1,'The page must reload after the last answer.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_a_new_page_does_not_send_the_waiting_move_of_a_closed_page(self) -> None:
+        probe = self.queue_move_page("""
+ if(location.pathname==='/old' || location.pathname==='/new'){
+  const old=location.pathname==='/old', move=moveOf(old ? 'a' : 'b');
+  window.fetch=async(path,options)=>{
+   parent.sent(JSON.parse(options.body).request_id,line());
+   return old ? busy() : Response.json({answered_at:123});
+  };
+  await sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  parent.finished();
+  return;
+ }
+ const open=path=>{const frame=document.createElement('iframe');frame.src=path;document.body.append(frame);return frame;};
+ const ids=[];
+ let repeated,lastLine;
+ const waiting=new Promise(resolve=>repeated=resolve), complete=new Promise(resolve=>window.finished=resolve);
+ window.sent=(id,shown)=>{ids.push(id);lastLine=shown;if(ids.length===2) repeated();};
+ const closed=open('/old');
+ await waiting;
+ check(ids[0]===ids[1] && lastLine===unconfirmed,'The open page must repeat its move.');
+ check(localStorage.length===0,'The page must not store the move.');
+ closed.remove();
+ ids.length=0;
+ open('/new');
+ await complete;
+ check(ids.join()==='b'.repeat(32),'The new page must send only its own move.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
@@ -508,56 +646,6 @@ class MemoryHoverTests(unittest.TestCase):
             "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
             "fixed": True, "row": "4 runs · 3 failed · Running", "count": "Running. Showing 4 of 4 runs.",
         })
-
-    def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
-        wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
-                                     ["Test <one>", "Test two"])
-        waits = {"disk": wait}
-        cell = limits_view.Cell(limit=2, used=1, runs=["Build <one>"], waits=waits)
-        disk = limits_view.Metric("disk", 20, 31, "GiB", "minimum", waits)
-        machine = limits_view.MachineLimits("In use", (disk,), waits)
-        empty = limits_view.MachineLimits("", (), {})
-        mac = limits_view.MachineLimits("On", (), {}, 1, "A Mac claim has no repository name that this page can show.")
-        hana = limits_view.Cell(limit=2, used=2, gpu=limits_view.Metric("gpu", 0, 2), verify_used=2)
-        section = limits_view.BuildLimits(machine, mac, empty,
-            (limits_view.RepositoryRow("repo:example", natedev=cell),
-             limits_view.RepositoryRow("hana", natedev=hana, mac=limits_view.Cell(waits=waits))), False, {})
-        keys = ("limit:cell:natedev:repo:example", "limit:machine:natedev", "limit:metric:natedev:disk",
-                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana",
-                "limit:gpu:natedev:hana GPU tests")
-        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip, gpu_tip = cast(list[str], self.page_expression("""(() => {
-            renderBuildLimits(data.build_limits);
-            return [$('build-limits-content').innerHTML, ...data.keys.map(key => pageTooltipHtml(key, data))];
-        })()""", {"build_limits": snapshot_codec.snapshot_value(section), "keys": keys}, limits=True))
-        table = ElementTree.fromstring(f"<root>{rendered}</root>")
-        detail = table.find(f".//td[@data-tip='{keys[0]}']/span")
-        assert detail is not None
-        self.assertIsNotNone(detail.find(".//span[@data-lane-mark='run']/{http://www.w3.org/2000/svg}svg"))
-        self.assertEqual(detail.findtext(".//span[@class='build-limit-value']"), "2")
-        self.assertEqual(len(detail.findall(".//button[@disabled]")), 2)
-        self.assertNotIn("Test two", rendered)
-        self.assertNotIn("wait for space", rendered)
-        pending = table.find(f".//td[@data-tip='{keys[5]}']/span/span[@data-wait-count='2']")
-        assert pending is not None
-        self.assertEqual(pending.findtext("span"), "2")
-        self.assertEqual([icon.get("class") for icon in pending.findall("{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-hourglass"])
-        gpu = table.find(f".//td[@data-tip='{keys[6]}']")
-        assert gpu is not None
-        self.assertEqual(gpu.findtext(".//span[@class='build-limit-value']"), "2")
-        self.assertIsNotNone(table.find(".//th[@data-tip='limit:machine:mac']"))
-        for value in (tooltip, heading, metric, mac_wait_tip):
-            column = ElementTree.fromstring(value)
-            self.assertEqual(column.tag, "dl")
-            self.assertIn("Waiting", [row.text for row in column.findall("dt")])
-            self.assertIn("Because", [row.text for row in column.findall("dt")])
-            self.assertIn("Test <one>, Test two", [row.text for row in column.findall("dd")])
-            self.assertIn("2 runs wait for space.", [row.text for row in column.findall("dd")])
-        self.assertIn("Build &lt;one&gt;", tooltip)
-        self.assertNotIn("Build &lt;one&gt;", rendered)
-        self.assertIn("Verify runs", hana_tip)
-        self.assertIn("The GPU limit applies to tests for this repository on natedev.", gpu_tip)
-        self.assertIn("A Mac claim has no repository name that this page can show.", mac_tip)
 
     def test_decoded_work_names_match_the_table_chart_and_hover(self) -> None:
         fixture = test_memory_feed.MemoryFeedTests()
@@ -907,6 +995,31 @@ class MemoryHoverTests(unittest.TestCase):
         cells = table.findall(".//td[@class='machine-label']/span")
         self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "mac", "mac-linux"])
 
+    def test_running_regions_show_the_reported_region_or_configured_place(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        registry = fixture.root / "build_targets.conf"
+        _ = write_config_fixture(registry, "place.natedev=Richmond\nplace.mac=Portland\n")
+        published = test_memory_feed.fixture_published_view(test_memory_feed.reservation_reading())
+        with (mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published)):
+            local = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+            _ = registry.write_text(registry.read_text().replace("place.natedev=Richmond\n", ""))
+            unconfigured = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+        native = next(row for row in fixture.handler_mac_page()["walk"] if row.get("kind") == "mac-build")
+        guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
+        aws_page, _with_job = fixture.unitless_gpu_and_scaler_pages()
+        scaler = next(row for row in aws_page["walk"] if row.get("machine") == "claude-aws")
+        gpu = next(row for row in aws_page["walk"] if row.get("machine") == "hana-gpu")
+        reading = {"total": 64, "read_at": 200, "walk": snapshot_codec.snapshot_value(
+            [scaler, gpu, local, native, guest, {**unconfigured, "key": "unconfigured-local"}])}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-region']")
+        self.assertEqual(["".join(cell.itertext()) for cell in cells],
+                         ["eu-south-2", "—", "Richmond", "Portland", "Portland", "—"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -1000,7 +1113,7 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"]),
             (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
@@ -1067,19 +1180,22 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(len(set(forms.values())), len(forms))
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
-            {"states": ["run", "dim"], "names": list(forms)}, walk=True)
+            {"states": ["run", "dim", "off"], "names": list(forms)}, walk=True)
         icons = ElementTree.fromstring(f"<root>{rendered}</root>")
-        self.assertEqual(len(icons), 2 * len(forms))
-        for index, state in enumerate(("run", "dim")):
+        self.assertEqual(len(icons), 3 * len(forms))
+        for index, state in enumerate(("run", "dim", "off")):
             for offset, (name, (symbol, badge_symbol, emoji_badge)) in enumerate(forms.items()):
                 with self.subTest(name=name, state=state):
                     icon = icons[index * len(forms) + offset]
                     self.assertEqual(icon.get("class"), f"machine machine-icon {state}")
                     self.assertEqual(icon.get("data-machine"), name)
-                    self.assertEqual(icon.get("aria-label"), name)
+                    self.assertEqual(icon.get("aria-label"), f"{name} (not available)" if state == "off" else name)
                     self.assertEqual(icon.get("role"), "img")
                     self.assertEqual(icon.get("data-badge"), emoji_badge)
                     expected: list[tuple[str | None, list[str | None]]] = [(None, [symbol])]
+                    # The badge comes last, so it stays on top of the off mark.
+                    if state == "off":
+                        expected.append(("machine-off", []))
                     if badge_symbol is not None:
                         expected.append(("machine-badge", [badge_symbol]))
                     self.assertEqual([(svg.get("class"), [use.get("href") for use in svg.findall("use")])
@@ -1134,40 +1250,22 @@ class MemoryHoverTests(unittest.TestCase):
                     self.assertEqual("".join(owner.itertext()), "Holder " + holder)
                     self.assertEqual(len(owner.findall("span")), int(holder == "builder"))
 
-    def test_priority_tooltips_color_each_name_before_joining(self) -> None:
-        entries = [{"unit": name} for name in ("builder", "helper", "<unknown>")]
-        # One bump line for a unit entry and one for a run entry.
-        lines = ['builder (natemerge: "natemerge can bump at will")',
-                 'helper · nextest (one run) (nate (plain shell): "typed by nate in a plain shell")']
-        data = {"unmatched_priority_entries": entries, "unmatched_priority_lines": lines,
-                "walk": [{"name": "Compile", "priority_entries": entries, "priority_lines": lines, "queued": True}]}
-        for key in ("walkhead", "row:fixture-run-0"):
-            with self.subTest(key=key):
-                body = str(self.page_expression("(()=>{" + self.role_setup()
-                    + "return tooltipHtml(" + json.dumps(key) + ",data);})()", data, walk=True))
-                grid = ElementTree.fromstring(body)
-                priority = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Priority")
-                self.assertEqual("".join(priority.itertext()), "builder, helper, <unknown>")
-                self.assertEqual([span.text for span in priority.findall("span")], ["builder", "helper"])
-                self.assertEqual(["".join(grid[index + 1].itertext()) for index, cell in enumerate(grid)
-                                  if cell.text == "Bump"], lines)
-
-    def test_bump_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
-        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "bump_notices": [
-            {"unit": "builder", "detail": "saved at 16:30 PST, waiting for the queue"},
-            {"unit": "", "detail": "not applied: <reason>"},
+    def test_move_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_notices": [
+            {"unit": "builder", "detail": "Move saved at 16:30 PST, waiting for the queue"},
+            {"unit": "", "detail": "Not applied: <reason>"},
         ]}
         body, shown, hidden = cast(tuple[str, bool, bool], self.page_expression("(() => {" + self.role_setup()
-            + "renderWalk(data);const notices = $('bump-notices');"
+            + "renderWalk(data);const notices = $('move-notices');"
             + "const body = notices.innerHTML, shown = !notices.hidden;"
-            + "renderWalk({...data, bump_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
+            + "renderWalk({...data, move_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
         self.assertTrue(shown)
         self.assertTrue(hidden)
         notices = ElementTree.fromstring(f"<root>{body}</root>")
         self.assertEqual([notice.tag for notice in notices], ["div", "div"])
-        self.assertEqual("".join(notices[0].itertext()), "Bump for builder saved at 16:30 PST, waiting for the queue")
+        self.assertEqual("".join(notices[0].itertext()), "builder: Move saved at 16:30 PST, waiting for the queue")
         self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
-        self.assertEqual("".join(notices[1].itertext()), "Bumps not applied: <reason>")
+        self.assertEqual("".join(notices[1].itertext()), "Not applied: <reason>")
 
     def test_the_tables_have_no_moved_column_even_for_a_row_with_a_saved_move(self) -> None:
         # nate, 11-30 (List 919): the Moved column is removed; a saved move shows nothing.
@@ -1275,12 +1373,9 @@ class MemoryHoverTests(unittest.TestCase):
                     self.assertEqual(moved, "running" if kind == "row" else "queued")
 
     def test_queued_titles_share_the_header_row_and_free_shows_in_the_waiting_title(self) -> None:
-        for units, expected in (([], "Queued, in order of submission"),
-                                (["research"], "Queued, research first, then in submission order"),
-                                (["research", "cables"], "Queued, research followed by cables and then in submission order"),
-                                (["a<&", "b"], "Queued, a<& followed by b and then in submission order")):
-            with self.subTest(units=units):
-                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "queued_priority_units": units,
+        for revision, expected in (("", "Queued, in order of submission"), ("moved", "Waiting, in queue order")):
+            with self.subTest(revision=revision):
+                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_revision": revision,
                     "walk": [{"name": "running", "queued": True}, {"name": "second running", "queued": True}],
                     "waiters": [{"name": "first", "since": 100, "detail": "research", "pid": 200}]}
                 running_title, rendered = cast(list[str], self.page_expression(
@@ -1349,7 +1444,8 @@ const runningHeadings = bounds(document.querySelector('.walk-table thead'));
 const title = tip.querySelector('dt.title');
 const range = document.createRange();
 range.selectNodeContents(title);
-const lines = new Set([...range.getClientRects()].map(box => box.top));
+// The line clamp keeps the hidden lines in the range. Measure only the lines in the title box.
+const lines = [...range.getClientRects()].filter(box => box.bottom <= bounds(title).bottom);
 const heading = document.querySelector('.queue-title');
 const bar = heading.parentElement.querySelector('.roomb');
 const titleStatus = bounds(tip.querySelector('dd.title'));
@@ -1359,17 +1455,50 @@ const runningCard = row.closest('.card');
 const cardStyle = getComputedStyle(runningCard);
 const lastBadge = Math.max(...[...runningCard.querySelectorAll('.machine-key .machine-badge')]
   .map(badge => bounds(badge).bottom));
-document.querySelector('#result').textContent = JSON.stringify({
+const measured = {
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
   columnHeadingOverlap:overlaps(card, runningHeadings),
   highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
-  titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
+  titleLines:new Set(lines.map(box => box.top)).size, titleStatusOverlap:lines.some(box => overlaps(box, titleStatus)),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
+  sameBand:getComputedStyle(heading.parentElement, '::before').backgroundColor
+    === getComputedStyle(document.querySelector('.walk-head')).backgroundColor,
   bottomPaddingMatches:cardStyle.paddingBottom === cardStyle.paddingLeft,
   legendClearance:Math.round(bounds(runningCard).bottom - parseFloat(cardStyle.borderBottomWidth) - lastBadge),
   titleWidth:bounds(title).width, textWidth:range.getBoundingClientRect().width,
   cardWidth:card.width, statusWidth:titleStatus.width,
-});
+};
+const walk = document.querySelector('#walk');
+const showBand = (cap, used, room) => {
+  render({...latest, cap, room, taken:used, ram:{...ram, cap_bytes:cap * GIB, build_covered_bytes:used * GIB, room_bytes:room * GIB}});
+  stopCapMotion();
+  fitLabels();
+  const head = walk.querySelector('.walk-chart .queue-head'), title = head.querySelector('.queue-title');
+  const [words, count] = title.children;
+  const label = head.querySelector('.free-amount'), box = bounds(label), room_ = bounds(head.querySelector('.roomb'));
+  const middle = part => (bounds(part).top + bounds(part).bottom) / 2 - (bounds(head).top + bounds(head).bottom) / 2;
+  const memory = head.querySelector('.track'), column = walk.querySelector('.walk-table tr.queue-head .step');
+  const twoLines = bounds(memory).top >= bounds(title).bottom;
+  const near = (a, b) => Math.abs(a - b) <= 1;
+  const inside = label.classList.contains('in-bar');
+  return {lines:twoLines ? 2 : 1, height:bounds(head).height,
+    side:inside && near(box.left + box.right, room_.left + room_.right) && room_.left + 6 <= box.left + 0.1 ? 'inside'
+      : !inside && near(room_.left - box.right, 6) ? 'left' : !inside && near(box.left - room_.right, 6) ? 'right' : 'wrong',
+    centered:near(middle(column), 0) && near(middle(label), middle(memory))
+      && (twoLines ? near(middle(title) + middle(memory), 0) : near(middle(title), 0) && near(middle(memory), 0)),
+    sameHeight:near(bounds(head).height, bounds(column.parentElement).height),
+    touches:[box, room_].some(part => overlaps(bounds(title), part)),
+    wordsCut:words.scrollWidth > words.clientWidth,
+    countCut:count.scrollWidth > Math.ceil(bounds(count).width) || bounds(count).right > bounds(title).right + 0.5
+      || bounds(title).right > bounds(column.parentElement).left,
+    barClear:bounds(title).right + 6 < room_.left,
+    place:[bounds(memory).left, bounds(memory).width, bounds(walk.querySelector('.walk-table')).left].map(Math.round)};
+};
+measured.bands = {idle:showBand(28, 0, 28), busy:showBand(28, 16, 12), nearTitle:showBand(11.5, 10.5, 1),
+  narrow:showBand(28, 27, 1), right:showBand(28, 0.5, 1)};
+document.body.style.width = '390px';
+measured.phone = {idle:showBand(28, 0, 28), busy:showBand(28, 27, 1)};
+document.querySelector('#result').textContent = JSON.stringify(measured);
 } catch (error) { document.querySelector('#result').textContent = JSON.stringify({error:String(error.stack)}); }
 """.replace("__READING__", memory_feed.page_json(reading))
         with tempfile.TemporaryDirectory(prefix="running-card-layout-") as folder:
@@ -1384,9 +1513,26 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertNotIn("error", measured, measured)
         for check, expected in (("rowOverlap", False), ("columnHeadingOverlap", False), ("highlightOffset", 0),
                                 ("titleLines", 1), ("titleStatusOverlap", False),
-                                ("headingOverlap", False), ("bottomPaddingMatches", True), ("legendClearance", 18)):
+                                ("headingOverlap", False), ("sameBand", True),
+                                ("bottomPaddingMatches", True), ("legendClearance", 18)):
             with self.subTest(check=check):
                 self.assertEqual(measured[check], expected, measured)
+        bands = cast(dict[str, dict[str, object]], measured["bands"])
+        phone = cast(dict[str, dict[str, object]], measured["phone"])
+        # A Free bar or an amount near the full title goes to a second line. The words end in an ellipsis only on a phone.
+        for name, band, lines, side, words_cut in (
+                ("idle", bands["idle"], 2, "inside", False), ("busy", bands["busy"], 1, "inside", False),
+                ("near title", bands["nearTitle"], 2, "left", False), ("narrow", bands["narrow"], 1, "left", False),
+                ("right", bands["right"], 2, "right", False),
+                ("phone idle", phone["idle"], 2, "left", True), ("phone busy", phone["busy"], 2, "left", True)):
+            with self.subTest(band=name):
+                self.assertEqual(band, {"lines": lines, "height": 60 if lines == 2 else 44, "side": side, "centered": True,
+                                        "sameHeight": True, "touches": False, "wordsCut": words_cut, "countCut": False,
+                                        "barClear": band["barClear"], "place": band["place"]})
+        # Near the title, only the amount is too near: the bar has its space.
+        self.assertTrue(bands["nearTitle"]["barClear"])
+        # The memory use does not move the tracks or the table.
+        self.assertEqual(bands["idle"]["place"], bands["busy"]["place"])
 
     def test_running_and_queued_names_color_only_the_leading_unit(self) -> None:
         names = staff_names.StaffNames(staff.StaffSnapshot((
@@ -1634,8 +1780,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
                 tokens = [("Tokens", "—")] if state == "running" else []
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
-                                 [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
-                                  *tokens, ("Step", "nextest (2 of 2)"), *location,
+                                 [("demo nextest", state), *tokens, ("Step", "nextest (2 of 2)"), *location,
                                   *([("Memory", "no memory reading")] if state == "running" else [])])
                 self.assertNotIn("unavailable", str(rows))
 
@@ -1675,7 +1820,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         root = ElementTree.fromstring(f"<root>{rendered}</root>")
         buttons = root.findall(".//button[@class='row-add']")
         self.assertEqual([button.get("aria-label") for button in buttons],
-                         ["New item for Running <gate>", "New item for Mac nextest",
+                         ["New item for Running <gate>", "New item for Mac nextest", "New item for Mac offline",
                           "New item for hana CI", "New item for Queued gate"])
         rows = root.findall(".//tr")
         self.assertEqual([row[-2].find("button") for row in rows if row[-2].find("button") is not None], buttons)
@@ -1684,6 +1829,41 @@ document.querySelector('#result').textContent = JSON.stringify({
             icon = button.find("{http://www.w3.org/2000/svg}svg")
             assert icon is not None
             self.assertEqual(icon.get("class"), "lucide lucide-plus")
+
+    def test_kept_places_and_runs_outside_the_queue_have_a_new_item_button(self) -> None:
+        # List 595: no Builds row leaves nate with nothing that he can do.
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the outside queue table.")
+        outside = {"command": "cargo test", "owner": "queue", "unit": "", "pid": 4321, "start_time": 7,
+                   "age_seconds": 60, "cpu_seconds": 12}
+        reading = {"total": 64, "read_at": 200, "walk": [], "waiters": [], "held_places": [self.kept_place_row()],
+                   "outside_queue": [outside], "ram": RAM_FIXTURE, "swap": SWAP_FIXTURE, "swap_by": []}
+        script = self.role_setup() + """
+const reading = __READING__;
+renderWalk(reading);
+renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
+document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
+  [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
+  ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
+    key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
+""".replace("__READING__", json.dumps(reading)).replace("__LIMITS__", json.dumps(new_item_dialog.BUILD_EVIDENCE_LIMITS))
+        with tempfile.TemporaryDirectory(prefix="row-action-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
+                          ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
         limits = new_item_dialog.BUILD_EVIDENCE_LIMITS
@@ -1694,8 +1874,9 @@ document.querySelector('#result').textContent = JSON.stringify({
                  (31, 31.0, long_title, long_caption))
         for cap, expected, title, caption in cases:
             with self.subTest(cap=cap, title_length=len(title)):
+                gate_job = title == "Builds gate"
                 step = {"name": title, "queued": True, "showrunner": "builds", "started_at": 100,
-                        "used": 3, "reserved": 2, "about": caption, "changes": "main"}
+                        "used": 3, "reserved": 2, "about": caption, **({"changes": "main"} if gate_job else {})}
                 rendered = cast(dict[str, object], self.page_expression(
                     "(() => {const capture = buildStepEvidence('row:fixture-run-0', data, data.walk[0], "
                     + "[{label:'Pid',value:'123'}], tooltipRows('row:fixture-run-0', data), "
@@ -1715,33 +1896,36 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(evidence.memory.free_text, "18.0 GiB")
                 self.assertIn(new_item_dialog.MemorySegment("Build tools", 4, new_item_dialog.MemoryTone.TOOLS, "4.0 GiB"),
                               evidence.memory.segments)
-                expected_entry = (new_item_dialog.TipField("Work", caption) if len(caption) <= 30
-                                  else new_item_dialog.TipDetail(caption[:limits["text"]]))
-                self.assertIn(expected_entry, evidence.tip)
-                self.assertIn(new_item_dialog.TipField("Changes", "main"), evidence.tip)
+                # List 557: a gate job shows no text about its work.
+                self.assertEqual([entry for entry in evidence.tip if isinstance(entry, new_item_dialog.TipCaption)],
+                                 [] if gate_job else [new_item_dialog.TipCaption(caption[:limits["text"]])])
+                self.assertEqual(new_item_dialog.TipField("Changes", "main") in evidence.tip, gate_job)
                 self.assertIn(new_item_dialog.TipField("Runs on", "natedev"), evidence.tip)
                 # List 1086: the row memory bar shows the use, so the tooltip and its evidence have no Uses line.
                 self.assertNotIn("Uses", [entry.label for entry in evidence.tip if isinstance(entry, new_item_dialog.TipField)])
                 preview = ElementTree.fromstring(cast(str, rendered["preview"]))
-                self.assertIn(caption[:limits["text"]], "".join(preview.itertext()))
+                self.assertEqual(caption[:limits["text"]] in "".join(preview.itertext()), not gate_job)
 
-    def test_new_item_evidence_includes_the_values_from_both_program_memory_charts(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=True))
+    def test_new_item_evidence_includes_the_values_of_the_program_memory_chart(self) -> None:
         rendered = cast(dict[str, object], self.page_expression(
             "(() => {const capture = buildStepEvidence('row:hana', data, data.walk[0], [], "
             + "tooltipRows('row:hana', data), " + json.dumps(new_item_dialog.BUILD_EVIDENCE_LIMITS)
-            + "); return {evidence:capture.evidence, preview:tipRowsHtml(capture.clippedTip)};})()",
-            {"read_at": 400, "walk": [row]}, walk=True))
+            + ", data.chart); return {evidence:capture.evidence, preview:tipRowsHtml(capture.clippedTip)};})()",
+            {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [program_memory_row()],
+             "chart": program_memory_fixture(started=True)}, walk=True))
         evidence = new_item_dialog.read_evidence(rendered["evidence"])
         assert isinstance(evidence, new_item_dialog.BuildStepEvidence)
         expected = (
-            ("Compile · Live last sample", "4.0 GiB"),
-            ("Compile · Past peak", "7.0 GiB"),
-            ("Compile · Past >½ reserve", "4s"),
-            ("Compile · Past hana crate", "4s"),
-            ("Test · Live sample", "2.0 GiB"),
-            ("Test · Past peak", "2.0 GiB"),
-            ("Test · Past >½ reserve", "0s"),
+            ("Peak run", "Nov 27, 2026 · 19:06 GMT+7"),
+            ("Compile · Reserved", "5.0 GiB"),
+            ("Compile · Elapsed", "8s"),
+            ("Compile · Last sample", "4.0 GiB"),
+            ("Compile · Peak run peak", "7.0 GiB"),
+            ("Compile · Peak run hana crate compile", "4s"),
+            ("Test · Reserved", "3.0 GiB"),
+            ("Test · Elapsed", "6s"),
+            ("Test · Now", "2.0 GiB"),
+            ("Test · Peak run peak", "2.0 GiB"),
         )
         self.assertEqual(evidence.tip[-len(expected):], tuple(new_item_dialog.TipField(*pair) for pair in expected))
         preview = ElementTree.fromstring(cast(str, rendered["preview"]))
@@ -1794,6 +1978,14 @@ document.querySelector('#result').textContent = JSON.stringify({
             self.assertEqual(title, "Running, in start order (1)")
             rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
             self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
+        for machine_filter, expected in (("mac", ["wait:fixture-wait-0"]), ("natedev", ["wait:fixture-wait-1"])):
+            with self.subTest(off_machine_filter=machine_filter):
+                waiters = [{"name": name, "need": 1, "since": 120, "targets": [], "off_targets": [machine]}
+                           for name, machine in (("mac nextest", "mac"), ("hana nextest", "natedev"))]
+                filtered = self.page_expression(f"(machineFilter = '{machine_filter}', renderWalk(data), $('walk').innerHTML)",
+                                                {**data, "walk": [], "waiters": waiters}, walk=True)
+                rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+                self.assertEqual([tip for row in rows if (tip := row.get("data-tip"))], expected)
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -1832,70 +2024,240 @@ document.querySelector('#result').textContent = JSON.stringify({
         rows = cast(list[dict[str, object]], self.page_expression("tooltipRows('row:fixture-run-0', data)", data))
         self.assertFalse({"Uses", "+ Build reserved", "= In queue cap"} & {row["label"] for row in rows})
 
-    def test_program_memory_draws_both_phases_with_separate_reserves_and_axes(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=True))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"read_at": 400, "walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        self.assertEqual(["".join(item.itertext()) for item in tip.findall("./dd/div[@class='program-key']/span")],
-                         ["This run (live)", "Past run"])
-        compile_phase, test_phase = tip.findall("./dd/section[@class='program-phase']")
-        self.assertEqual(compile_phase.findtext("div/h2"), "Compile")
-        self.assertEqual(test_phase.findtext("div/h2"), "Test")
-        fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
-        self.assertIn(("Elapsed", "8s"), fields)
-        self.assertIn(("Axis", "scaled to past run"), fields)
-        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "12s")
-        self.assertEqual(test_phase.findtext("./div[@class='program-times']/span[3]"), "10s")
-        self.assertEqual(len(compile_phase.findall("./svg/polyline[@class='program-past-line']")), 2)
-        self.assertEqual(len(compile_phase.findall("./svg/rect[@class='program-crate']")), 1)
-        self.assertIn("hana crate", list(compile_phase.itertext()))
-        self.assertIn("7.0 GiB peak", list(compile_phase.itertext()))
-        self.assertIn("5.0 GiB reserved", list(compile_phase.itertext()))
-        self.assertIn("3.0 GiB reserved", list(test_phase.itertext()))
-        self.assertEqual([chart.get("x1") for chart in tip.findall(".//line[@class='program-marker']")],
-                         ["238", "144.4"])
-        self.assertEqual(fields[-3:], [("Live sample", "2.0 GiB"), ("Past peak", "2.0 GiB"), ("Past >½ reserve", "0s")])
+    def program_memory_tip(self, memory: program_memory_feed.ProgramMemoryView, **row: object) -> ElementTree.Element:
+        data = {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [{**program_memory_row(), **row}], "chart": memory}
+        tip = ElementTree.fromstring(str(self.page_expression(
+            "(programChart = {path:data.walk[0].program_memory, memory:data.chart}, buildsTooltipHtml('row:hana', data))",
+            data, walk=True)))
+        chart, = tip.findall("./dd/section/svg")
+        self.assertEqual(self.chart_size(chart), ("344", "185"))
+        # The chart text is 10 px high and its y is the middle, so each label is whole.
+        _, top, _, height = map(float, chart.get("viewBox", "").split())
+        for label in chart.findall(".//text"):
+            middle = float(label.get("y", ""))
+            self.assertTrue(top + 5 <= middle <= top + height - 5, f"{label.text} at {middle} is cut")
+        return tip
+
+    @staticmethod
+    def chart_size(chart: ElementTree.Element) -> tuple[str, str]:
+        _, _, width, height = chart.get("viewBox", "").split()
+        return width, height
+
+    @staticmethod
+    def program_memory_table(tip: ElementTree.Element) -> list[list[str]]:
+        return [["".join(cell.itertext()) for cell in row] for row in tip.iterfind(".//table//tr")]
+
+    @staticmethod
+    def program_memory_key(tip: ElementTree.Element) -> list[str]:
+        return ["".join(item.itertext()) for item in tip.findall("./dd/div[@class='program-key']/span")]
+
+    @staticmethod
+    def reserve_points(tip: ElementTree.Element) -> list[tuple[float, float]]:
+        line = tip.find(".//polyline[@class='program-reserve']")
+        assert line is not None
+        points = [point.split(",") for point in line.get("points", "").split()]
+        return [(float(x), float(y)) for x, y in points]
+
+    def test_program_memory_draws_both_phases_in_one_chart(self) -> None:
+        tip = self.program_memory_tip(program_memory_fixture(started=True))
+        self.assertEqual(self.program_memory_key(tip),
+                         ["This run (live)", "Peak run · Nov 27, 2026 · 19:06 GMT+7", "Reserved"])
+        self.assertEqual(self.program_memory_table(tip), [["", "Compile", "Test"], ["Reserved", "5.0 GiB", "3.0 GiB"],
+                                                          ["Elapsed", "8s", "6s"], ["Now", "—", "2.0 GiB"]])
+        words = list(tip.itertext())
+        for word in ("Compile", "Test", "Now", "12s", "1m", "Peak run hana crate compile · 4s"):
+            self.assertIn(word, words)
+        self.assertEqual([(mark.get("data-series"), mark.get("data-phase"), mark.findtext("text"))
+                          for mark in tip.findall(".//g[@class='program-peak']")],
+                         [("past", "compile", "7.0"), ("past", "test", "2.0"), ("live", "compile", "4.0"), ("live", "test", "2.0")])
+        self.assertEqual(len(tip.findall(".//polyline[@class='program-past-line']")), 3)
+        self.assertEqual(len(tip.findall(".//polyline[@class='program-live-line']")), 2)
+        self.assertEqual(len(tip.findall(".//rect[@class='program-crate']")), 1)
+        # Compile takes its least width, 64 px. The tests run for 6 s of the 60 s in the Test part.
+        now = tip.find(".//line[@class='program-current-time']")
+        assert now is not None
+        self.assertAlmostEqual(float(now.get("x1", "")), 27 + 64 + (344 - 5 - 27 - 64) * 6 / 60)
         self.assertFalse(tip.findall(".//dl"))
-        unavailable = {**row, "used": {"kind": "RunUseUnavailable", "reason": "memory.stat is missing"}}
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)",
-                                    {"read_at": 400, "walk": [unavailable]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
         # bob, 11-30 (List 913): a row with no memory sample shows its state, never unavailable.
+        tip = self.program_memory_tip(program_memory_fixture(started=True),
+                                      used={"kind": "RunUseUnavailable", "reason": "memory.stat is missing"})
         self.assertEqual(tip.findtext("./dd[@class='title']"), "running 10s")
         self.assertNotIn("unavailable", "".join(tip.itertext()))
-        self.assertEqual([section.findtext("div/h2") for section in tip.findall("./dd/section")],
-                         ["Compile", "Test"])
-        self.assertEqual(len(tip.findall("./dd/section/svg")), 2)
+
+    def test_program_memory_now_label_stays_off_the_axis_at_the_start_of_a_run(self) -> None:
+        memory = program_memory_fixture(started=False)
+        memory["live"]["compile"].update(duration_ms=100, segments=(((100, GIB),),), peak=(100, GIB))
+        tip = self.program_memory_tip(memory)
+        now = tip.find(".//text[@class='program-current-label']")
+        name = tip.find(".//text[@class='program-phase-name']")
+        assert now is not None and name is not None
+        self.assertEqual((now.get("x"), name.text, name.get("x")), ("39", "Compile", "55"))
 
     def test_program_memory_test_before_start_uses_the_past_reserve(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=False))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        test_phase = tip.findall(".//section[@class='program-phase']")[1]
-        self.assertIn("not started", list(tip.itertext()))
-        self.assertIn("4.0 GiB reserved", list(test_phase.itertext()))
-        fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
-        self.assertEqual(fields[-4:-2], [("Reserve source", "past run"), ("Live sample", "not started")])
-        self.assertIsNone(test_phase.find("./svg/polyline[@class='program-live-line']"))
+        tip = self.program_memory_tip(program_memory_fixture(started=False))
+        self.assertEqual(self.program_memory_table(tip)[1:], [["Reserved", "5.0 GiB", "4.0 GiB"], ["Elapsed", "8s", "—"],
+                                                              ["Now", "4.0 GiB", "not started"]])
+        start, split, step, end = self.reserve_points(tip)
+        axis = tip.find(".//line[@class='program-axis']")
+        assert axis is not None
+        self.assertEqual((start[0], end[0]), (float(axis.get("x1", "")), float(axis.get("x2", ""))))
+        self.assertEqual((split[0], step[1]), (step[0], end[1]))
+        self.assertLess(split[1], step[1])
 
     def test_program_memory_shows_live_compile_without_a_past_run(self) -> None:
-        row = program_memory_row(program_memory_fixture(started=False, with_past=False))
-        html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"walk": [row]}, walk=True)
-        tip = ElementTree.fromstring(str(html))
-        compile_phase, test_phase = tip.findall(".//section[@class='program-phase']")
-        self.assertIn("none recorded", list(tip.itertext()))
-        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "8s")
-        self.assertIsNotNone(compile_phase.find("./svg/polyline[@class='program-live-line']"))
-        self.assertIsNone(compile_phase.find("./svg/polyline[@class='program-past-line']"))
-        self.assertIsNone(test_phase.find("./svg/line[@class='program-reserve']"))
+        tip = self.program_memory_tip(program_memory_fixture(started=False, with_past=False))
+        self.assertEqual(self.program_memory_key(tip), ["This run (live)", "Past run · none recorded", "Reserved"])
+        self.assertIsNotNone(tip.find(".//polyline[@class='program-live-line']"))
+        self.assertIsNone(tip.find(".//polyline[@class='program-past-line']"))
+        self.assertEqual(len(self.reserve_points(tip)), 2)
+
+    def test_program_memory_of_a_step_without_tests_has_only_the_compile_part(self) -> None:
+        memory = program_memory_fixture(started=False)
+        assert memory["past"] is not None
+        memory["live"]["test"] = memory["past"]["test"] = memory["test_reserve"] = None
+        tip = self.program_memory_tip(memory)
+        self.assertEqual(self.program_memory_table(tip), [["", "Compile"], ["Reserved", "5.0 GiB"], ["Elapsed", "8s"],
+                                                          ["Now", "4.0 GiB"]])
+        self.assertNotIn("Test", list(tip.itertext()))
+        axis = tip.find(".//line[@class='program-axis']")
+        assert axis is not None
+        self.assertEqual([x for x, _ in self.reserve_points(tip)], [float(axis.get("x1", "")), float(axis.get("x2", ""))])
+
+    def test_program_memory_of_an_ended_trace_has_no_value_now(self) -> None:
+        memory = program_memory_fixture(started=False)
+        memory["live"]["compile"]["state"] = "stopped"
+        tip = self.program_memory_tip(memory)
+        self.assertEqual(self.program_memory_table(tip)[-1], ["Now", "—", "not started"])
+        self.assertIsNone(tip.find(".//line[@class='program-current-time']"))
+
+    def test_program_memory_gives_the_total_time_of_two_hana_crate_parts(self) -> None:
+        memory = program_memory_fixture(started=True)
+        assert memory["past"] is not None
+        memory["past"].update(hana_crate_bands=((1000, 4000), (8000, 12000)), hana_compile_ms=7000)
+        caliper = self.program_memory_tip(memory).find(".//g[@class='program-caliper']")
+        assert caliper is not None
+        self.assertEqual([text.text for text in caliper.findall("text")],
+                         ["3s", "4s", "Peak run hana crate compile · 7s total"])
+
+    def test_program_memory_with_a_label_above_the_plot_keeps_its_height(self) -> None:
+        memory = program_memory_fixture(started=True)
+        assert memory["past"] is not None
+        # The live line covers the whole plot height, so its peak label finds no free place.
+        points = tuple((index * 40, (index % 2) * 7 * GIB) for index in range(201))
+        memory["live"]["compile"].update(segments=(points,), peak=points[101])
+        tip = self.program_memory_tip(memory)
+        chart, = tip.findall("./dd/section/svg")
+        self.assertEqual(chart.get("viewBox"), "0 0 344 185")
+
+    def test_program_memory_without_data_has_an_empty_chart_of_the_final_height(self) -> None:
+        for failed, words in (("false", ""), ("true", "Chart not available.")):
+            with self.subTest(failed=failed):
+                tip = ElementTree.fromstring(str(self.page_expression(
+                    f"(programChart = {{path:data.walk[0].program_memory, memory:null, failed:{failed}}}, "
+                    + "buildsTooltipHtml('row:hana', data))",
+                    {"read_at": 400, "zone": "Asia/Ho_Chi_Minh", "walk": [program_memory_row()]}, walk=True)))
+                chart, = tip.findall("./dd/section[@class='program-phase empty']/svg")
+                self.assertEqual(self.chart_size(chart), ("344", "185"))
+                self.assertEqual("".join(chart.itertext()).strip(), words)
+                self.assertEqual(self.program_memory_key(tip), ["This run (live)"])
+                self.assertEqual([row[0] for row in self.program_memory_table(tip)], ["", "Reserved", "Elapsed", "Now"])
+
+    def test_the_page_reads_a_chart_file_only_for_the_open_tooltip(self) -> None:
+        source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        state = source[source.index("let programChart = null;"):source.index("const tip =")]
+        reader = source[source.index("async function readProgramMemory("):source.index('document.getElementById("pill").addEventListener("click", hideTip)')]
+        javascript = """
+const requests = [], shown = [], steps = [];
+let latest = {walk:{'row:a':{program_memory:'a.json'}, 'row:b':{program_memory:'b.json'}, 'row:plain':{}}};
+let paused = false, open;
+const stepRow = (key, data) => data.walk[key];
+const pageTooltipHtml = () => '<dl></dl>';
+const programMemoryHtml = memory => memory.name, programEmptyHtml = failed => failed ? 'not available' : 'empty';
+const SECONDS = 3, limits = [];
+const AbortSignal = {timeout:ms => { const limit = new AbortController(); limits.push(ms);
+  return Object.assign(limit.signal, {expire:() => limit.abort()}); }};
+const fetch = (path, {signal}) => new Promise((resolve, reject) => {
+  signal.addEventListener('abort', () => reject(signal.reason));
+  requests.push({path, reject, expire:signal.expire,
+    reply:name => resolve({ok:true, json:async () => ({name})}), refuse:() => resolve({ok:false, status:404})});
+});
+const tips = {key:() => open, refresh:html => shown.push(html.slice(4, -5))};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const show = key => { openProgramChart(key); open = key; };
+const reading = () => { void refreshProgramChart(); };
+const record = async name => { await settle(); steps.push([name, requests.length, currentBuildsTooltip(open ?? 'row:plain').slice(4, -5), shown.length]); };
+""" + state + reader + """
+(async () => {
+  reading();
+  await record('no open tooltip');
+  show('row:plain'); reading();
+  await record('row without a chart');
+  show('row:a'); reading();
+  await record('one request at a time');
+  requests[0].reply('a1');
+  await record('first data');
+  reading(); open = undefined; requests[1].reply('late');
+  await record('late reply of a closed tooltip');
+  show('row:a'); open = undefined; show('row:a'); requests[2].reply('late');
+  await record('late reply of an earlier opening');
+  requests[3].reply('a2');
+  await record('reply of this opening');
+  reading(); requests[4].refuse();
+  await record('failed read keeps the chart');
+  reading(); show('row:b'); requests[5].reply('late');
+  await record('late reply of another row');
+  requests[6].reject(new Error('offline'));
+  await record('failed first read');
+  reading(); requests[7].reply('b1');
+  await record('next reading tries again');
+  reading(); paused = true; requests[8].reply('b2'); await settle(); reading();
+  await record('paused page keeps the chart');
+  paused = false; reading(); await settle(); reading();
+  await record('request without a reply');
+  requests[9].expire();
+  await record('the time limit ends the request');
+  reading(); requests[10].reply('b3');
+  await record('next reading after the time limit');
+  open = undefined; latest.walk['row:b'] = {}; show('row:b');
+  latest.walk['row:b'] = {program_memory:'b.json'}; reading();
+  await record('chart file that comes back after the opening');
+  steps.push(['time limits', ...new Set(limits)]);
+  process.stdout.write(JSON.stringify(steps));
+})();
+"""
+        result = subprocess.run([test_memory_feed.node_executable(), "-e", javascript], text=True, capture_output=True,
+            timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            ["no open tooltip", 0, "", 0],
+            ["row without a chart", 0, "", 0],
+            ["one request at a time", 1, "empty", 0],
+            ["first data", 1, "a1", 1],
+            ["late reply of a closed tooltip", 2, "", 1],
+            ["late reply of an earlier opening", 4, "a1", 1],
+            ["reply of this opening", 4, "a2", 2],
+            ["failed read keeps the chart", 5, "a2", 3],
+            ["late reply of another row", 7, "empty", 3],
+            ["failed first read", 7, "not available", 4],
+            ["next reading tries again", 8, "b1", 5],
+            ["paused page keeps the chart", 9, "b1", 5],
+            ["request without a reply", 10, "b1", 5],
+            ["the time limit ends the request", 10, "b1", 6],
+            ["next reading after the time limit", 11, "b3", 7],
+            ["chart file that comes back after the opening", 12, "empty", 7],
+            ["time limits", 3000],
+        ])
 
     def test_open_program_memory_tooltip_updates_with_the_next_reading(self) -> None:
-        before = program_memory_row(program_memory_fixture(started=False))
-        after = program_memory_row(program_memory_fixture(started=True))
+        path = "program_memory/next.json"
+        before, after = program_memory_row(), {**program_memory_row(), "program_memory": path}
+        charts = {PROGRAM_MEMORY_PATH: program_memory_fixture(started=False), path: program_memory_fixture(started=True)}
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         restore = source[source.index("function restoreReportView("):source.index("function render(d)")]
         expression = """(() => {
           globalThis.latest = data;
+          const setChart = path => { programChart = {path, memory:data.charts[path]}; };
+          setChart(data.walk[0].program_memory);
           globalThis.window = {innerWidth: 1600, innerHeight: 720, addEventListener() {}};
           globalThis.document = {documentElement: {clientWidth: 1600, clientHeight: 720},
             addEventListener() {}, querySelector: () => null};
@@ -1915,6 +2277,7 @@ document.querySelector('#result').textContent = JSON.stringify({
           const before = tip.innerHTML;
           const initialBounds = bounds();
           latest = { ...data, walk: [data.next] };
+          setChart(data.next.program_memory);
         """ + restore + """
           restoreReportView({details: []});
           const refreshed = tip.innerHTML;
@@ -1925,11 +2288,10 @@ document.querySelector('#result').textContent = JSON.stringify({
           return [before, refreshed, key, [initialBounds, refreshedBounds, bounds()]];
         })()"""
         opened, refreshed, key, positions = cast(tuple[str, str, str, list[tuple[int, int]]], self.page_expression(
-            expression, {"read_at": 400, "walk": [before], "next": after}, walk=True))
+            expression, {"read_at": 400, "walk": [before], "next": after, "charts": charts}, walk=True))
         self.assertIn("not started", opened)
         self.assertNotIn("not started", refreshed)
-        test_phase = ElementTree.fromstring(refreshed).findall(".//section[@class='program-phase']")[1]
-        self.assertIsNotNone(test_phase.find("./svg/polyline[@class='program-live-line']"))
+        self.assertEqual(len(ElementTree.fromstring(refreshed).findall(".//polyline[@class='program-live-line']")), 2)
         self.assertEqual(key, "row:hana")
         for stage, (top, bottom) in zip(("initial", "refreshed", "reopened"), positions, strict=True):
             with self.subTest(stage=stage):
@@ -1971,13 +2333,14 @@ document.querySelector('#result').textContent = JSON.stringify({
                 self.assertEqual(hover[1], "\n".join(lines))
         for row, expected in (({"between_steps": True, "used": 1, "reserved": 2}, "between steps"),
                               ({"used": {"kind": "RunUseUnavailable", "reason": "private memory.stat is missing"}, "reserved": 2}, "running"),
+                              ({"between_steps": True, "used": 1, "reserved": 2, "started_at": 0}, "between steps"),
                               ({"used": 1, "reserved": 0, "started_at": 100}, "running 5m")):
             with self.subTest(row=row):
                 run_data = {"read_at": 400, "walk": [{
                     "name": "gate", "unit": "fixture", "queued": True, "keep_text": "", "counted": 1,
                     "need": 4.0, "need_part": False, **row}]}
                 hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", run_data))
-                self.assertIn(expected, hover[0])
+                self.assertTrue(hover[0].endswith(f"  {expected}"), hover[0])
                 if "used" in row and isinstance(row["used"], dict):
                     # List 913: no unavailable words, in the title or in the lines.
                     self.assertEqual(hover[1], "Tokens  —")
@@ -2011,7 +2374,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                     self.assertNotIn("Unit", [pair[0] for pair in fields])
                     self.assertNotIn("not recorded", html)
 
-    def test_a_gate_hover_says_what_the_job_does_and_changes_below_its_title(self) -> None:
+    def test_a_gate_hover_says_what_the_job_changes_below_its_title(self) -> None:
         about = "Merges the checkpoint into the sdlc branch, runs every test module, then pushes sdlc"
         row = {"name": "natemerge integrate", "queued": True, "used": 1, "reserved": 0, "counted": 1,
                "showrunner": "builds", "unit": "natemerge", "runner": "unit director",
@@ -2022,13 +2385,12 @@ document.querySelector('#result').textContent = JSON.stringify({
             with self.subTest(key=key):
                 html = cast(str, self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(html)
-                cells = [(cell.text or "", cell.get("class") or "") for cell in grid]
-                self.assertTrue(cells[0][0].startswith("natemerge · integrate"))
-                self.assertEqual(cells[2:5], [("Work", ""), ("", ""), (about, "long")])
+                self.assertTrue((grid[0].text or "").startswith("natemerge · integrate"))
+                self.assertNotIn(about, html)
                 fields = [(cell.text, grid[index+1].text) for index, cell in enumerate(grid) if cell.tag == "dt"]
-                self.assertEqual(fields[2:4], [("Changes", "sdlc branch"), ("Showrunner", "builds")])
+                self.assertEqual(fields[1:3], [("Changes", "sdlc branch"), ("Showrunner", "builds")])
 
-    def test_a_test_only_gate_hover_shows_its_work_and_no_changes_line(self) -> None:
+    def test_a_test_only_gate_hover_shows_no_work_and_no_changes_line(self) -> None:
         # nate, 12-01 (List 898): a run that only tests shows no Changes line; a merge shows its branch.
         row = {"name": "test all", "queued": True, "used": 1, "reserved": 0, "counted": 1,
                "unit": "owner not recorded", "about": "Runs every test module", "changes": ""}
@@ -2037,7 +2399,9 @@ document.querySelector('#result').textContent = JSON.stringify({
             with self.subTest(key=key):
                 html = str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(html)
-                self.assertIn("<dt>Work</dt><dd>Runs every test module</dd>", html)
+                # nate, List 557: "take the word "Work" line out completely at the top".
+                self.assertNotIn("<dt>Work</dt>", html)
+                self.assertNotIn("Runs every test module", html)
                 self.assertNotIn("<dt>Changes</dt>", html)
                 self.assertNotIn("no branch", html)
                 self.assertIsNone(grid.find(".//dd[@class='caption']"))
@@ -2257,6 +2621,46 @@ document.querySelector('#result').textContent = JSON.stringify({
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(json.loads(output), {"wait": text, "memory": "no memory reading", "overlap": False, "fits": True})
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the hover width check.")
+    def test_a_long_title_ends_in_an_ellipsis_and_cuts_no_value(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        expression = """(() => {
+  const reading = __READING__;
+  const run = {key:'long-title', name:'long title', unit:'cargo-liner-style',
+    showrunner:'cargo-liner', caller:'cargo-liner-style', detail:'step 5 of 5', about:'Holds memory between build steps',
+    title:__TITLE__, between_steps:true, started_at:0, queued:true, keep_text:'',
+    used:0, reserved:4.5, counted:4.5, run_folder:{kind:'RunFolderNotReported'}};
+  render({...reading, walk:[run], waiters:[], held_places:[]});
+  showTip('row:long-title', innerWidth / 2, 420);
+  const card = document.querySelector('#tip > .tip'), box = card.getBoundingClientRect();
+  const edge = box.right - parseFloat(getComputedStyle(card).paddingRight);
+  const title = card.querySelector('dt.title'), style = getComputedStyle(title);
+  return {width:box.width, inside:box.left >= 0 && box.right <= innerWidth, status:card.querySelector('dd.title').textContent,
+    cut:[...card.querySelectorAll('dd')].filter(cell => cell.getBoundingClientRect().right > edge + 1
+      || cell.scrollWidth > cell.clientWidth + 1).map(cell => cell.textContent),
+    oneLine:title.clientHeight < 2 * parseFloat(style.lineHeight), shortened:title.scrollHeight > title.clientHeight};
+})()""".replace("__READING__", memory_feed.page_json(fixture.guest_gate_page()))
+        browser = shared_chrome(self)
+        with tempfile.TemporaryDirectory(prefix="long-title-") as folder:
+            page = Path(folder) / PAGE_NAME
+            _ = page.write_text(memory_feed.page_document(0), encoding="utf-8")
+            for width, title in ((width, title) for width in (1440, 390) for title in (
+                    {"unit": "cargo-liner-style", "step": "nextest cargo-mend"},
+                    {"unit": "", "step": "one_unbroken_test_name_that_is_wider_than_the_tooltip"})):
+                with self.subTest(width=width, title=title):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                    browser.navigate(page.as_uri())
+                    reply = browser.command("Runtime.evaluate", {"expression": expression.replace("__TITLE__", json.dumps(title)),
+                                                                 "returnByValue": True}, browser.session)
+                    self.assertNotIn("exceptionDetails", reply, reply)
+                    shown = cast(dict[str, object], cast(dict[str, object], reply["result"])["value"])
+                    self.assertLessEqual(cast(float, shown.pop("width")), 376.5)
+                    self.assertEqual(shown, {"inside": True, "status": "between steps", "cut": [], "oneLine": True,
+                                             "shortened": True})
+
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
         run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
@@ -2392,7 +2796,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([header_name(cell) for cell in headers],
-                                 ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"])
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -2519,9 +2923,10 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertEqual(step_text(table, "./th[@class='step']"), "mend")
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
-        action = table.find("./td[@class='row-action']")
-        assert action is not None
-        self.assertEqual(len(action), 0)
+        # List 595: a kept place has a New item button, as a queue row has.
+        button = table.find("./td[@class='row-action']/button[@class='row-add']")
+        assert button is not None
+        self.assertEqual(button.get("aria-label"), "New item for queue kept place")
         machine = table.find("./td[@class='machine']")
         waiting_machine = grid.find(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='machine']")
         assert machine is not None and waiting_machine is not None
@@ -2531,7 +2936,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         wait_rows = [row for row in grid.findall(".//div") if "wait" in row.get("class", "").split()]
         self.assertEqual([row.get("data-tip") for row in wait_rows], ["wait:fixture-wait-0", "wait:fixture-wait-1"])
         self.assertTrue(all(row.find(".//div[@class='track']") is not None for row in wait_rows))
-        self.assertEqual(grid.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
+        self.assertEqual(step_text(grid, ".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
         reading["held_places"] = [{**held, "failed_step": ""}]
         html = self.page_expression(render, reading, walk=True)
         self.assertNotIn("its last run failed", str(html))
@@ -2591,7 +2996,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                 grips = grid.findall(".//button[@class='queue-grip']")
                 self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
                 if "kept-1" in expected:
-                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    kept = grid.find(".//tr[@data-tip='held:4242-99']/td[@class='place']/button")
                     assert kept is not None
                     self.assertEqual(kept.get("aria-label"), "Move queue kept place")
 
@@ -3639,14 +4044,6 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertEqual(fields["Swap coming back"], "1.0 GiB")
         self.assertEqual(fields["Target"], "2.0 GiB")
 
-    def test_heading_keeps_all_structured_priority_entries(self) -> None:
-        data = {"unmatched_priority_entries": [{"unit": "research", "why": "first"},
-                                                {"unit": "cables", "why": "second"}],
-                "unmatched_priority_text": "text is not parsed"}
-        heading = self.page_expression("tipText('walkhead', data)", data)
-        self.assertIn("Priority  research, cables", str(heading))
-        self.assertNotIn("text is not parsed", str(heading))
-
     def test_equal_group_members_keep_their_process_identity(self) -> None:
         data = {"read_at": 220, "walk": [{"name": "Codex servers", "group": "codex", "used": 0.4,
             "about": "These processes serve Codex sessions",
@@ -3659,7 +4056,7 @@ document.querySelector('#result').textContent = JSON.stringify(
 
     def test_a_hidden_console_frame_reads_nothing_until_the_console_shows_it(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const calls = [];
 const listeners = [];
@@ -3695,7 +4092,7 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
 
     def test_page_reload_compares_the_loaded_page_on_start_and_on_visibility(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
@@ -3741,7 +4138,7 @@ void check();
     def test_space_pauses_every_read_and_space_again_resumes(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];
@@ -3946,6 +4343,161 @@ document.querySelector('#result').textContent = JSON.stringify(results);
 """)
         self.assertEqual(json.loads(output), [[True, True, True]] * 4)
 
+    def test_aws_bill_period_rounds_exact_charges_once(self) -> None:
+        result = self.page_expression("""(() => {
+          const category = (name, amount_usd) => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd}]});
+          const period = (values, disk) => {
+            const bills = values.map((value,i) => ({amount_usd:(Number(value) + (i ? 0 : disk)).toFixed(2),
+              categories:[category("Machines", value), ...(!i && disk ? [category("Disks","0.01")] : [])]}));
+            const groups = awsBillGroups(bills);
+            const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), bills.length);
+            return [groups.map(group => group.cents), html.split('Total</td><td class="num">')[1].split("<")[0]];
+          };
+          return [period(["0.006","0.006","-0.012"],0), period(["1.006","1.006","-2.012"],0),
+            period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
+            period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [[[0], "$0.00"], [[0], "$0.00"], [[301, 1], "$3.02"],
+                                  [[703], "$7.03"], [[4], "$0.04"], [[-703], "$-7.03"]])
+
+    def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
+        from decimal import Decimal
+        from scripts.aws_target import ledger
+        from scripts.build_queue import aws_bill_categories
+
+        for raw, count, daily, period in (("0.025", 28, "0.03", 70), ("-0.025", 28, "-0.03", -70),
+                                          ("0.125", 7, "0.13", 88), ("1.005", 1, "1.01", 101)):
+            with self.subTest(raw=raw):
+                usd = Decimal(raw)
+                bill = ledger.ChargeRead("2026-11-01", 86400, 0, 86400, usd, usd, Decimal(0),
+                                         (ledger.UsageTypeCost("USE2-EBS:Disk", usd),))
+                day = aws_bill_categories.category_day(bill)
+                self.assertEqual(day["categories"][0]["amount_usd"], raw)
+                self.assertEqual(day["amount_usd"], raw)
+                shown = self.page_expression("awsAmount(awsSum([data]))",
+                                             {"state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(usd)}, walk=True)
+                self.assertEqual(shown, "$" + daily)
+                result = self.page_expression("""(() => {
+                  const measure = n => {
+                    const [group] = awsBillGroups(Array(n).fill(data.bill));
+                    return [group.cents, [...group.parts.values()][0].cents];
+                  };
+                  return [measure(1), measure(data.count)];
+                })()""", {"bill": day, "count": count}, walk=True)
+                self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
+
+    def test_aws_bill_bars_history_and_total_agree_when_rounded_days_do_not(self) -> None:
+        from decimal import Decimal
+        from scripts.build_queue import aws_bill_categories
+
+        days: list[dict[str, object]] = []
+        bills: dict[str, dict[str, object]] = {}
+        for date in ("2026-11-03", "2026-11-02", "2026-11-01"):
+            # Three rounded days add up to $3.00. The exact sum is 3.012.
+            bills[date] = {"state": "final", "amount_usd": "1.004", "categories": [
+                {"name": "Disks", "detail": "charge", "amount_usd": "1.004",
+                 "parts": [{"name": "EBS:Disk", "location": "us-east-1", "amount_usd": "1.004"}]}]}
+            days.append({"day": date, "state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(Decimal("1.004"))})
+        shown = cast(list[str], self.page_expression("""["month","year"].flatMap(period => {
+          const [row] = awsPeriods(period, data.days);
+          return [awsAmount(row), awsPeriodDetail(row, data.bills, awsNewPeriodView())];
+        })""", {"days": days, "bills": bills}, walk=True, history=True))
+        month, month_detail, year, year_detail = shown
+        self.assertEqual((month, year), ("$3.01", "$3.01"))
+        for detail in (month_detail, year_detail):
+            self.assertIn('Total</td><td class="num">$3.01', detail)
+        self.assertIn("2026-11-02 · $1.00", month_detail)
+        self.assertIn("November 2026 · $3.01", year_detail)
+
+    def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
+        low, day, month = cast(list[str], self.page_expression("""(() => {
+          const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
+            parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"12.18"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"4.00"}];
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayRuns({...day, amount_usd:"4.00"}, view, bill), awsDayRuns(day, view, bill),
+            awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
+        })()""", {}, walk=True, history=True))
+        for table, estimate in ((low, None), (day, "~$0.18"), (month, "~$4.18")):
+            self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
+            self.assertIn('Total</td><td class="num">$12.00</td><td class="num">100%</td>', table)
+            if estimate is None:
+                self.assertNotIn("Not in the AWS bill yet", table)
+            else:
+                self.assertIn(f'Not in the AWS bill yet, estimate</td><td class="num">{estimate}</td>', table)
+
+    def test_aws_bill_small_charges_add_up_to_the_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd:"0.004"}]}));
+          const bills = Array(28).fill({categories, amount_usd:"0.008"});
+          const days = Array(28).fill({amount_usd:"0.01", state:"final", runs:0});
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), 28, awsSum(days));
+          return [groups.map(group => group.cents), html];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [11, 11])
+        self.assertEqual(html.count("$0.11"), 4)
+        self.assertIn('Total</td><td class="num">$0.22', html)
+        self.assertNotIn("Not in the AWS bill yet", html)
+        self.assertNotIn("adjustment", html)
+
+    def test_aws_bill_unknown_charges_expand_separately(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Alarm","Dashboard"].map(usage => ({name:"AmazonCloudWatch", usage,
+            detail:"charge", parts:[{name:usage, location:"here", amount_usd:"1.00"}]}));
+          const bills = [{categories, amount_usd:"2.00"}];
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set([groups[0].key]));
+          return [groups.length, html.includes(">Alarm<"), html.includes(">Dashboard<")];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [2, True, False])
+
+    def test_aws_bill_chart_draws_credits_below_zero(self) -> None:
+        chart = cast(str, self.page_expression("""(() => {
+          const row = awsPeriods("week", data.days)[0];
+          return awsBillChart(row, {[row.days[0].day]:{amount_usd:"-5.00"},
+                                    [row.days[1].day]:{amount_usd:"1.00"}});
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("highest day $1.00", chart)
+        self.assertIn('class="aws-credit"', chart)
+        self.assertIn("--aws-bill-zero:16.666", chart)
+
+    def test_aws_bill_rounding_keeps_charge_signs_and_the_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["0.006","0.006","-0.012"].map((amount_usd,i) => ({name:String(i),
+            detail:"charge", parts:[{name:String(i), location:"here", amount_usd}]}));
+          const bills = [{categories, amount_usd:"0.00"}];
+          return [awsBillGroups(bills).map(row => row.cents), awsBillCategories(bills, new Set())];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [1, 1, -1])
+        self.assertIn('Total</td><td class="num">$0.00', html)
+
+    def test_aws_bill_categories_show_saved_amounts_and_calendar_bars(self) -> None:
+        day, week, month, year = cast(list[str], self.page_expression("""(() => {
+          const bill = data.bill_days["2026-11-17"];
+          const day = {...data.days[2], state:"estimate"};
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayDetail(day, data.price_day, view, null, bill),
+            ...["week","month","year"].map(period =>
+              awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("Billed, not final", day)
+        self.assertIn('Total</td><td class="num">$2.53', day)
+        self.assertNotIn("Not in the AWS bill yet", day)
+        self.assertNotIn("no amount", day)
+        for detail, bars in ((week, 7), (month, 30), (year, 12)):
+            self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
+            self.assertIn("Bill categories", detail)
+            self.assertIn('Total</td><td class="num">$5.59', detail)
+            self.assertIn('Not in the AWS bill yet, estimate</td><td class="num">~$', detail)
+        self.assertIn("2026-11-17 · $2.53", week)
+        self.assertIn("November 2026 · $5.59", year)
+
     def test_aws_cost_breakdowns_use_bill_day_states_and_recorded_job_and_unit_names(self) -> None:
         estimate, units, billed, no_attempt, older, zero = cast(list[str], self.page_expression(
             "[awsDayDetail(data.days[0], data.price_day, {groupBy:'job', openGroups:new Set(['[\"hana\"]'])}),"
@@ -3955,16 +4507,18 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m 34s", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
+        self.assertIn('test nightly</button></td><td class="num">1</td><td class="num">9m</td>', estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
-        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">29h 39m 45s</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>(?:<td></td>)*<td class="num">2h 22m</td><td class="num">~\$0\.30</td>')
+        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
+        self.assertIn('Hana machine with no run</td><td class="num">—</td><td class="num">2h 22m</td>'
+                      + '<td class="num">~$0.30</td>', units)
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
@@ -3974,7 +4528,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         self.assertRegex(no_attempt, r'Compute with no run record</td>.*\$4\.24</td>')
         self.assertRegex(no_attempt, r'Costs with no run.*<td class="num">\$1\.60</td>')
         self.assertNotIn("with no run", zero)
-        self.assertIn("no record", older)
+        self.assertIn("AWS has no amount for this day yet.", older)
         for detail in (estimate, billed, older):
             self.assertNotRegex(detail, r"(?i)\bgate\b|targeted test")
 
@@ -4021,7 +4575,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             "<td>Hana machine with no run</td>" + cells, detail)) else None for detail in details]
         group = [re.findall(r"<td[^>]*>([^<]*)</td>", match[1])[1] if (match := re.search(
             "Hana check and lint</button></td>" + cells, detail)) else None for detail in details]
-        self.assertEqual(idle, ["2h 22m 55s", "—", "58m 41s"])
+        self.assertEqual(idle, ["2h 22m", "—", "58m"])
         # A group with no run has no run time, as other groups with no run.
         self.assertEqual(group, ["21s", "—", "—"])
 
@@ -4136,21 +4690,19 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         self.assertEqual([row for row in tips[1] if row["label"] == "PID"], [])
 
     def page_expression(self, expression: str, data: object, *, walk: bool = False, swap: bool = False,
-                        limits: bool = False, queue_move: bool = False, history: bool = False) -> object:
+                        queue_move: bool = False, history: bool = False) -> object:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         html = html.replace("__RUNNING_TABLE_RULE__", json.dumps(memory_feed.RUNNING_TABLE_RULE))
         functions = html[html.index("function field("):html.index("const tip =")]
         if history:
             functions += html[html.index("function awsCurrentNote("):html.index("function renderAwsCosts(")]
-        constants = ""
+        # The page measures text on a canvas, which node does not have.
+        constants = "const programTextWidth = text => 6 * text.length;\n"
         if walk:
             functions += html[html.index("function rowAdd("):html.index("const queueMovePath =")]
             start = html.index("const RUN_COST_FORMAT")
             functions += html[start:html.index("document.addEventListener('click'", start)]
-        if limits:
-            functions += html[html.index("function limitMarks("):html.index('$("build-limits").addEventListener')]
-            constants += f"const buildLimitIcons = {json.dumps(memory_feed.build_limit_icons())};\n"
-        if walk or limits or history:
+        if walk or history:
             functions += html[html.index("function esc(s)"):html.index("const consoleHidden =")]
             constants += """
 const elements = new Map();
@@ -4169,7 +4721,7 @@ function fitLabels() {}
 """
         if queue_move:
             start = html.index("const queueMovePath =")
-            functions += html[start:html.index('$("queue-action").addEventListener', start)]
+            functions += html[start:html.index("const mergeGroupDialog =", start)]
             constants += """
 const document = {activeElement:null};
 function beginCapUpdate() { return null; }
@@ -4238,6 +4790,21 @@ renderWalk = reading => { painted = reading; };
                           (value.text for value in tooltip.findall("dd")), strict=True))
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
+
+    def test_a_row_with_only_off_machines_shows_no_reason_line(self) -> None:
+        reason = "natedev: the target is off"
+        for wait in (admission_records.BuildSpaceLow(8, 10), admission_records.BehindHead("first", 1, "head-session")):
+            for off_targets in ([], ["natedev"]):
+                with self.subTest(wait=wait, off_targets=off_targets):
+                    row = {"name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(wait), "reason": reason,
+                           "because": reason, "show_reason": True, "targets": [], "off_targets": off_targets}
+                    chart, tip = cast(list[str], self.page_expression(
+                        "(renderWalk(data), [$('walk').innerHTML, tipText('wait:fixture-wait-0', data).join(' ')])",
+                        {"read_at": 200, "waiters": [row, {**row, "order_note": "Newest eligible copy starts first"}]}, walk=True))
+                    self.assertEqual(chart.count("the target is off"), 0 if off_targets else 2)
+                    # The order note is not a reason line, so it stays.
+                    self.assertIn("Newest eligible copy starts first", chart)
+                    self.assertIn("the target is off", tip)
 
     def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
         reason = "memory safety floor (3.0 GiB)"

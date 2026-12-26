@@ -108,10 +108,15 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
 
    For a proposal, write the completed record to a private scratch file.
    Run `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/proposal_issue.py" number --draft-file "<draft>" "<issue path>"`.
-   The command checks the draft once and publishes it with its P number.
+   The command checks the draft.
+   The `source` route publishes a proposal file with a P number.
+   The `moved` route publishes only a List item with an L number.
+   Keep the List path for subsequent commands. Use the original path for a proposal that has a stored file.
+   Send ranking edits to `proposal_issue.py stars`. Leave the stored file unchanged.
    If it fails, report the reason and stop.
 
-9. Show the user the created file path and a summary of what was created.
+9. Show the user the List number or the file path and a summary.
+   For a List proposal, stop here.
 
 10. Report the ranking. The vault's background watcher computes `backlog_score` and `backlog_rank` from the survey inputs — it does NOT finish within a tool-call round trip. Even a full re-rank measures about 3-4 seconds end to end (0.5s poll detection, debounce, snapshot, apply, validate, settle). Repeatedly re-reading the file in a tight loop just returns nothing several times and invites a false "the watcher isn't running" report.
 
@@ -121,12 +126,12 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
     f="$HOME/rust/hanadocs/issues/<derived-filename>.md"
     until grep -q "backlog_rank" "$f"; do sleep 2; done
     grep -E "backlog_score|backlog_rank" "$f"
-    cat /tmp/hanadocs-prioritize/last-status
+    cat ~/.local/state/hanadocs-prioritize/last-status
     ```
 
     Run it with `run_in_background: true` and a `timeout` of 60000. Report `backlog_rank` (and `backlog_score`) to the user, so they see where the new issue landed in the global ordering.
 
-    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. That is self-healing — the daemon coalesces and retries within a few seconds, and the wait loop above rides through it. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `/tmp/hanadocs-prioritize/events.log` for the failure and whether `run_watcher.sh --daemon` is alive.
+    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. That is self-healing — the daemon coalesces and retries within a few seconds, and the wait loop above rides through it. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `~/.local/state/hanadocs-prioritize/events.log` for the failure and whether `run_watcher.sh --daemon` is alive.
 
     If a re-rank ever takes tens of seconds again, check `ProcessType` in `~/.claude/scripts/prioritize/com.natemccoy.hanadocs-prioritize.plist`. `Background` puts the daemon in the DARWIN_BG band, which adds a per-write I/O throttle delay — that alone turned a 0.5s 338-file apply into 38-47s. It must stay `Standard`.
 

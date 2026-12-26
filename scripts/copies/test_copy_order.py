@@ -19,18 +19,24 @@ import unittest
 from scripts.build_queue import admission_client as client, admission_protocol as wire, first_step, queue_place
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.copies import copies
-from scripts.copies.copies_test_support import AdmissionWaitReached, copy_folders, stop_before_copy
+from scripts.copies.copies_test_support import AdmissionWaitReached, copy_folders, snapshot_folder, stop_before_copy
 from scripts.copies.copy_order_test_support import CHECKOUT, CopyOrderFixture
 from scripts.lib import build_folders
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_pressure_reading
-from scripts.production import bump_gate, checkpoint_gate, waiting
+from scripts.production import after_merge_gate, checkpoint_gate, waiting
 from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_member
 
 
 class CopyOrderTests(CopyOrderFixture):
+    def test_cargo_in_a_copy_uses_one_link_in_a_fifo_pool(self) -> None:
+        process = self.start_shell_cargo(self.root / "no-bus", shell=False)
+        self.assertEqual(Path(self.next_step(process)["cwd"]), self.copy_root / "origin/copy-order/1")
+        self.finish_step(process)
+        self.finish(process)
+
     def test_shell_cargo_admits_in_its_leased_copy_and_runs_the_app(self) -> None:
         self.queue.hold_starts()
         runtime = self.queue.socket_dir
@@ -91,30 +97,30 @@ class CopyOrderTests(CopyOrderFixture):
             waiting.scratch_test(production, unit.name, command, self.root / "scratch-state")
         admit.assert_called_once()
 
-    def test_bump_queue_command_waits_before_it_creates_a_copy(self) -> None:
+    def test_after_merge_queue_command_waits_before_it_creates_a_copy(self) -> None:
         self.queue.hold_starts()
         tip = subprocess.run(["git", "-C", str(self.source), "rev-parse", "HEAD"], check=True,
             capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
         command = [sys.executable, str(self.source / "gate.py"), "--tests-only"]
-        record: checkpoint_gate.BumpGateRecord = {
+        record: checkpoint_gate.AfterMergeGateRecord = {
             "tip": tip, "checkpoint": tip, "production_doc": str(self.root / "production.md"),
             "owner_id": self.owner, "unit_id": self.owner, "name": "fixture", "merge_branch": "main",
             "checkout": str(self.source), "production_log": "production.log", "zone": "UTC", "unit": "fixture",
             "delivered_to": [], "paths": [], "merge_tests": [command], "flakes": [], "flaky_tests": [],
             "started": "2026-11-17T00:00:00Z", "pid": 0, "proc_start": "", "result": "pending",
-            "detail": "", "log": str(self.root / "bump.log")}
-        path = self.root / "bump.json"
+            "detail": "", "log": str(self.root / "after-merge.log")}
+        path = self.root / "after-merge.json"
         checkpoint_gate.save_record(path, record)
-        with (mock.patch.object(bump_gate, "run_checkpoint_test_steps",
-                  side_effect=AssertionError("the bump command started before admission")),
-              mock.patch.object(bump_gate, "complete_gate",
-                  side_effect=AssertionError("the pending bump gate sent a result")),
+        with (mock.patch.object(after_merge_gate, "run_checkpoint_test_steps",
+                  side_effect=AssertionError("the command after the merge started before admission")),
+              mock.patch.object(after_merge_gate, "complete_gate",
+                  side_effect=AssertionError("the pending gate after the merge sent a result")),
               self.assertRaises(AdmissionWaitReached), stop_before_copy(self, self.copy_root)):
-            _ = bump_gate.run_gate(path)
+            _ = after_merge_gate.run_gate(path)
         request = next(request for request in self.requests if isinstance(request, wire.AdmitRequest))
         self.assertEqual(request.identity.job, StepJob("test-all"))
 
-    def test_bump_admission_selects_the_package_from_its_tip(self) -> None:
+    def test_after_merge_admission_selects_the_package_from_its_tip(self) -> None:
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
@@ -127,14 +133,14 @@ class CopyOrderTests(CopyOrderFixture):
         _ = copies.git(self.source, "add", "Cargo.toml")
         _ = copies.git(self.source, "-c", "user.name=Test", "-c", "user.email=copies@example.invalid",
                        "commit", "-qm", "rename the current package")
-        record: checkpoint_gate.BumpGateRecord = {
+        record: checkpoint_gate.AfterMergeGateRecord = {
             "tip": tip, "checkpoint": tip, "production_doc": str(self.root / "production.md"),
             "owner_id": self.owner, "unit_id": self.owner, "name": "fixture", "merge_branch": "main",
             "checkout": str(self.source), "production_log": "production.log", "zone": "UTC", "unit": "fixture",
             "delivered_to": [], "paths": ["src/lib.rs"], "merge_tests": [], "flakes": [], "flaky_tests": [],
             "started": "2026-11-17T00:00:00Z", "pid": 0, "proc_start": "", "result": "pending",
-            "detail": "", "log": str(self.root / "bump.log")}
-        path = self.root / "bump.json"
+            "detail": "", "log": str(self.root / "after-merge.log")}
+        path = self.root / "after-merge.json"
         checkpoint_gate.save_record(path, record)
         self.queue.hold_starts()
 
@@ -145,13 +151,13 @@ class CopyOrderTests(CopyOrderFixture):
             raise AdmissionWaitReached("the private admission wait has no copy")
 
         with (mock.patch.dict(os.environ, {**environment, "MERGE_CHECKPOINT_VERIFY": str(CHECKOUT / "scripts/direct/verify.sh")}),
-              mock.patch.object(bump_gate, "run_checkpoint_test_steps",
-                  side_effect=AssertionError("the bump command started before admission")),
-              mock.patch.object(bump_gate, "complete_gate",
-                  side_effect=AssertionError("the pending bump gate sent a result")),
+              mock.patch.object(after_merge_gate, "run_checkpoint_test_steps",
+                  side_effect=AssertionError("the command after the merge started before admission")),
+              mock.patch.object(after_merge_gate, "complete_gate",
+                  side_effect=AssertionError("the pending gate after the merge sent a result")),
               self.assertRaises(AdmissionWaitReached),
               mock.patch.object(client.WaitOutput, "__call__", new=staticmethod(observe))):
-            _ = bump_gate.run_gate(path)
+            _ = after_merge_gate.run_gate(path)
         request = next(request for request in self.requests if isinstance(request, wire.PlacementRequest))
         self.assertEqual(request.constraints.package, "sample")
 
@@ -204,12 +210,12 @@ verify_helper() {
         printf 'settings\tmacos\tsession\n'
     else
         printf '%s\0' "$@" >> "$TEST_PLACEMENT_ARGUMENTS"
-        printf 'ssh\tmac\tmac\t1\tparent-episode\tattempt\n'
+        printf 'ssh\tmac\tmac\tparent-episode\tattempt\n'
     fi
 }
 placement_failed() { exit "$1"; }
 BUILDLOG_FIRST_STEP_ASSIGNMENT="$HOLD_WAIT_DIR/parent-assignment.json"
-BUILDLOG_FIRST_STEP_ROUTE=$'ssh\tmac\tmac\t1\tparent-episode\tattempt'
+BUILDLOG_FIRST_STEP_ROUTE=$'ssh\tmac\tmac\tparent-episode\tattempt'
 BUILDLOG_FIRST_STEP_SINCE=123.25
 BUILDLOG_RUN=4242:parent-start
 BUILDLOG_MEM_ADMIT_SCRIPT=admission-client
@@ -261,7 +267,7 @@ placement_once
         process.kill()
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(copy_folders(self.copy_root), [])
-        self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+        self.assertFalse(list(self.copy_root.glob("*/*/[0-9]*.lease.json")))
 
     def test_term_ends_a_waiting_run_and_it_leaves_the_queue(self) -> None:
         # nate, List 1010: every waiting run is killable; TERM ends the wait, not only a SIGKILL.
@@ -294,7 +300,7 @@ placement_once
         self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
-        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertFalse((snapshot_folder(self.copy_root)).exists())
         self.assertEqual(list(build_folders.held_folder_leases()), [])
         self.assertTrue(self.queue.callers_released())
 
@@ -396,7 +402,7 @@ placement_once
         errors = notice.decode(errors="replace") + errors
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copy_folders(self.copy_root), [])
-        self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+        self.assertFalse(list(self.copy_root.glob("*/*/[0-9]*.lease.json")))
         with self.queue.loop_turn():
             # The launcher itself waited in the queue. Read the disconnect its exit left first:
             # a forked launcher exits at once after it closes its socket.

@@ -12,21 +12,17 @@
     ]
   },
   {
-    "request": {"blobs": ["f15fa22d066ffb8efb4c20da106d0ac40b50114d"], "commits": [], "facts": ["declarations", "module_scan", "name_sites", "rust_code", "tokens"]},
+    "request": {"blobs": ["f15fa22d066ffb8efb4c20da106d0ac40b50114d"], "commits": [], "facts": ["module_scan", "rust_code", "tokens"]},
     "reply": [
-      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "declarations", "value": {"body_tokens": "original", "items": [{"first_line": 1, "implemented_trait": "none", "implemented_type": "none", "import_position": "file_level", "keyword": "fn", "keyword_line": 1, "last_line": 1, "name": "old_name", "owner": "module"}], "others": [], "spans": [{"body": {"close": 6, "open": 5}, "end": 6, "keyword": 1}]}},
       {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "module_scan", "value": {"declarations": []}},
-      {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "name_sites", "value": [{"sites": []}]},
       {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "rust_code", "value": "2220d100f4887f8fdc97ac27084cf10af09421c6948fdb18ac6ec14fce3ab104"},
       {"blob": "f15fa22d066ffb8efb4c20da106d0ac40b50114d", "fact": "tokens", "value": [{"kind": "identifier", "line": 1, "start": 0, "value": "pub"}, {"kind": "identifier", "line": 1, "start": 4, "value": "fn"}, {"kind": "identifier", "line": 1, "start": 7, "value": "old_name"}, {"kind": "punctuation", "line": 1, "start": 15, "value": "("}, {"kind": "punctuation", "line": 1, "start": 16, "value": ")"}, {"kind": "punctuation", "line": 1, "start": 18, "value": "{"}, {"kind": "punctuation", "line": 1, "start": 19, "value": "}"}]}
     ]
   },
   {
-    "request": {"blobs": ["f9a320d31b14ae7f7363d57577799da737e19ff2"], "commits": [], "facts": ["declarations", "module_scan", "name_sites", "rust_code", "tokens"]},
+    "request": {"blobs": ["f9a320d31b14ae7f7363d57577799da737e19ff2"], "commits": [], "facts": ["module_scan", "rust_code", "tokens"]},
     "reply": [
-      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "declarations", "value": {"body_tokens": "original", "items": [{"first_line": 1, "implemented_trait": "none", "implemented_type": "none", "import_position": "file_level", "keyword": "fn", "keyword_line": 1, "last_line": 1, "name": "new_name", "owner": "module"}], "others": [], "spans": [{"body": {"close": 6, "open": 5}, "end": 6, "keyword": 1}]}},
       {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "module_scan", "value": {"declarations": []}},
-      {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "name_sites", "value": [{"sites": []}]},
       {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "rust_code", "value": "9ed0552db162df1e0bb480b1e576faf0c45e4cb61e3068e2230156069c133b50"},
       {"blob": "f9a320d31b14ae7f7363d57577799da737e19ff2", "fact": "tokens", "value": [{"kind": "identifier", "line": 1, "start": 0, "value": "pub"}, {"kind": "identifier", "line": 1, "start": 4, "value": "fn"}, {"kind": "identifier", "line": 1, "start": 7, "value": "new_name"}, {"kind": "punctuation", "line": 1, "start": 15, "value": "("}, {"kind": "punctuation", "line": 1, "start": 16, "value": ")"}, {"kind": "punctuation", "line": 1, "start": 18, "value": "{"}, {"kind": "punctuation", "line": 1, "start": 19, "value": "}"}]}
     ]

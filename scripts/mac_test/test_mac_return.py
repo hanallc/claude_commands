@@ -184,20 +184,21 @@ cat source > "$HOME/installed-berth-source"
         self.install_boot_transport()
         run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
 
+        # Only the forked launcher changes the outage reply for a retry.
+        self.fixture.update(run_lines=[{"stream": "ssh_stderr", "text": "client_loop: send disconnect: Broken pipe"}],
+                            run_status_reported=False, run_ssh_status=255)
+        self.set_leftover_answer("clean")
+        admission = caller_admission(self, self.root, self.environment)
+        outage_wait = eligibility.unreachable_wait_seconds()
         scenarios = ("finished", "live_then_finished", "live_at_deadline", "identity_missing", "slow", "restart",
                      "live_then_no_reply", "live_then_fetch", "restart_cleanup_timeout", "restart_folder_held")
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
                 self.reset_leftover_case()
                 self.set_fixture_boot(self.first_boot)
-                self.fixture.update(run_lines=[{"stream": "ssh_stderr",
-                                               "text": "client_loop: send disconnect: Broken pipe"}],
-                                    run_status_reported=False, run_ssh_status=255)
-                self.set_leftover_answer("clean")
                 probes = 0
                 cleanups = 0
                 offset = 0.0
-                outage_wait = eligibility.unreachable_wait_seconds()
 
                 def advance(seconds: float) -> None:
                     nonlocal offset
@@ -283,7 +284,6 @@ cat source > "$HOME/installed-berth-source"
                         return run(command, **options)
 
                 clock = mock.Mock(wraps=time, monotonic=lambda: time.monotonic() + offset, sleep=advance)
-                admission = caller_admission(self, self.root, self.environment)
                 handle = admission.server.handle_request
                 losses: list[placement.PlacementAssignment] = []
 

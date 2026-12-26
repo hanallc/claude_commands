@@ -87,7 +87,7 @@ class OutsideShortfall:
     largest: tuple[AgentScope, ...] = ()
 
 
-# What the duty holder does at once when no queue event ends the wait (bob, List 2856).
+# What the duty holder does at once when no queue event ends the wait (producer, List 2856).
 ACT_NOW = ("Act now:",
            "1. Read the live queue: admission_client.py explain.",
            "2. Find the holds and the largest memory users: the holds in the queue and the agent sessions above.",
@@ -518,8 +518,7 @@ def _send_alert(key: str, text: str, run: Callable[[list[str], str], bool]) -> b
     except (OSError, ValueError) as error:
         print(f"head-stall watch: cannot route the alert: {error}", file=sys.stderr)
         return False
-    command = session_send_argv(recipient.address, sender=SENDER, urgent=False)
-    command.extend(["--key", key])
+    command = session_send_argv(recipient.address, "--key", key, sender=SENDER, urgent=False)
     return run(command, recipient.message(text))
 
 

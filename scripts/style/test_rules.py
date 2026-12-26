@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-
-from scripts.style import rules
+from scripts.style import _rule_request, rules
 from scripts.style import style_rules
-from scripts.style.candidate_generators import CandidatesSpecError, read_candidates_spec
+from scripts.style.ledger_test_support import private_ticket_reader
+from scripts.style.style_reader_test_support import same_judgment
 
 
 @final
@@ -49,7 +49,7 @@ class RuleTests(unittest.TestCase):
         for content in (b"", "# Café 日本語\n".encode(), b"# Rule\r\nText.\r\n"):
             with self.subTest(content=content):
                 _ = path.write_bytes(content)
-                rule = rules._load_rule(path, "global", self.global_dir.parent, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+                rule = rules.load_rules(None)[0]
                 expected = subprocess.run(
                     ["git", "hash-object", "--stdin"], input=content, capture_output=True, check=True,
                 ).stdout.decode().strip()
@@ -57,7 +57,7 @@ class RuleTests(unittest.TestCase):
 
                 edited = content + b"# Edited\n"
                 _ = path.write_bytes(edited)
-                reloaded = rules._load_rule(path, "global", self.global_dir.parent, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+                reloaded = rules.load_rules(None)[0]
                 expected_edited = subprocess.run(
                     ["git", "hash-object", "--stdin"], input=edited, capture_output=True, check=True,
                 ).stdout.decode().strip()
@@ -69,18 +69,12 @@ class RuleTests(unittest.TestCase):
         path = repo / "docs/member/style/rule.md"
         path.parent.mkdir(parents=True)
         _ = path.write_text("---\ntier: C\nfamily: names\n---\n# Rule\n")
-        failure = PermissionError("manifest unreadable")
-        original = Path.read_text
-
-        def read(source: Path) -> str:
-            if source.name == "Cargo.toml":
-                raise failure
-            return original(source)
-
-        with mock.patch.object(Path, "read_text", read):
-            with self.assertRaises(PermissionError) as refused:
-                _ = rules.load_rules(repo)
-        self.assertIs(refused.exception, failure)
+        manifest = repo.resolve() / "Cargo.toml"
+        # Bytes that are not UTF-8 are unreadable for each user, also for root.
+        _ = manifest.write_bytes(b"\xff")
+        with self.assertRaises(OSError) as refused:
+            _ = rules.load_rules(repo)
+        self.assertEqual(str(refused.exception), f'cannot read catalog path "{manifest}"')
 
     def test_loads_each_tier_and_preserves_scheduling_metadata(self) -> None:
         _ = self.write_rule("tool", "tier: A\nmechanism: clippy\n")
@@ -139,10 +133,6 @@ class RuleTests(unittest.TestCase):
         path = self.write_rule(
             "invalid", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: item\n"
         )
-        spec = read_candidates_spec(path)
-        if spec is None:
-            self.fail("The candidates block was not read")
-        self.assertEqual(spec.surface, "unclassified")
         with self.assertRaises(rules.RuleValidationError) as missing_surface:
             _ = rules.load_rules(None)
         self.assertIn(str(path), str(missing_surface.exception))
@@ -160,22 +150,15 @@ class RuleTests(unittest.TestCase):
         for declaration, reason in declarations:
             with self.subTest(declaration=declaration):
                 path = self.write_rule("invalid", f"tier: B\nfamily: names\ncandidates:\n  {declaration}\n")
-                with self.assertRaises(CandidatesSpecError) as raised:
-                    _ = read_candidates_spec(path)
-                self.assertIn(str(path), str(raised.exception))
-                self.assertIn(reason, str(raised.exception))
                 with self.assertRaises(rules.RuleValidationError) as raised_rule:
                     _ = rules.load_rules(None)
                 self.assertIn(str(path), str(raised_rule.exception))
+                self.assertIn(reason, str(raised_rule.exception))
 
     def test_top_level_surface_does_not_classify_candidate_block(self) -> None:
         path = self.write_rule(
             "invalid", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: item\nsurface: whole\n"
         )
-        spec = read_candidates_spec(path)
-        if spec is None:
-            self.fail("The candidates block was not read")
-        self.assertEqual(spec.surface, "unclassified")
 
         with self.assertRaises(rules.RuleValidationError) as raised:
             _ = rules.load_rules(None)
@@ -409,10 +392,10 @@ class RuleTests(unittest.TestCase):
         self.assertEqual([rule.reach for rule in loaded], [
             rules.MemberReach("root-package", Path(".")), rules.MemberReach("sample", Path(".")),
         ])
-        # Two member rule directories read the repository's manifests once.
-        with mock.patch.object(Path, "rglob", autospec=True, side_effect=Path.rglob) as searches:
+        # One request reads the manifests for both member rule directories.
+        with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as requests:
             self.assertEqual(rules.load_rules(repo), loaded)
-        self.assertEqual(searches.call_count, 1)
+        self.assertEqual(requests.call_count, 1)
 
     def test_member_rule_without_a_matching_workspace_member_names_the_error(self) -> None:
         repo = self.member_repo()
@@ -603,18 +586,29 @@ class RuleTests(unittest.TestCase):
         self.assertNotIn("Traceback", error.stderr)
 
 
+def load_fixture(repo: Path, origin: str) -> rules.Rule:
+    with mock.patch.object(style_rules, "NATE_STYLE_DIR", repo):
+        rule, = rules.load_rules(repo if origin == "local" else None)
+    return rule
+
+
 class JudgedRuleTextTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(private_ticket_reader())
+
     def assert_snapshot_comparison(self, before: bytes, after: bytes, *, unchanged: bool) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                  input=before, check=True, capture_output=True).stdout.decode().strip()
             _ = path.write_bytes(after)
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-            self.assertEqual(rules.judged_text_unchanged(old, current), unchanged)
-            self.assertEqual(rules.judged_text_unchanged(current.blob, current, compared_blob=old), unchanged)
+            current = load_fixture(repo, "local")
+            self.assertEqual(same_judgment(old, current), unchanged)
+            self.assertEqual(same_judgment(current.blob, current, compared_blob=old), unchanged)
 
     def test_unicode_line_separator_cannot_hide_scope_change(self) -> None:
         before = "---\ntier: C\nfamily: names\ntags: [one] # comment\u2028input_scope: file\n---\n# Body\n".encode()
@@ -630,7 +624,8 @@ class JudgedRuleTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             for content in (
                 "---\ntier: C\nfamily: names\ntags: [one] # comment\u2028input_scope: file\n---\n# Body\n",
                 "---\ntier: C\nfamily: names\n---\n# Body\u2028Unchanged\n",
@@ -641,8 +636,8 @@ class JudgedRuleTextTests(unittest.TestCase):
                     old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                          input=original, check=True, capture_output=True).stdout.decode().strip()
                     _ = path.write_bytes(b"---\ntier: C\nfamily: names\n---\n# Today\n")
-                    current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-                    self.assertFalse(rules.judged_text_unchanged(old, current, compared_blob=old))
+                    current = load_fixture(repo, "local")
+                    self.assertFalse(same_judgment(old, current, compared_blob=old))
 
     def test_tags_header_cannot_take_ownership_of_retained_list_items(self) -> None:
         for gap in (b"", b"# comment\n", b"\n  # comment\n\n"):
@@ -681,16 +676,17 @@ class JudgedRuleTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             for before, after in changes:
                 with self.subTest(before=before, after=after):
                     original = b"---\ntier: C\nfamily: names\n" + before + b"---\n# Body\n"
                     old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                          input=original, check=True, capture_output=True).stdout.decode().strip()
                     _ = path.write_bytes(original.replace(before, after))
-                    current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-                    self.assertFalse(rules.judged_text_unchanged(old, current))
-                    self.assertFalse(rules.judged_text_unchanged(current.blob, current, compared_blob=old))
+                    current = load_fixture(repo, "local")
+                    self.assertFalse(same_judgment(old, current))
+                    self.assertFalse(same_judgment(current.blob, current, compared_blob=old))
 
     def test_canonical_admin_edits_preserve_identical_remaining_lines(self) -> None:
         changes = (
@@ -705,40 +701,44 @@ class JudgedRuleTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             for before, after in changes:
                 with self.subTest(before=before, after=after):
                     original = b"---\ntier: C\nfamily: names\n" + before + b"---\n# Body\n"
                     old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                          input=original, check=True, capture_output=True).stdout.decode().strip()
                     _ = path.write_bytes(original.replace(before, after))
-                    current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-                    self.assertTrue(rules.judged_text_unchanged(old, current))
+                    current = load_fixture(repo, "local")
+                    self.assertTrue(same_judgment(old, current))
 
     def test_scope_changes_preserve_body_bytes_but_invalidate_judgment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(b"---\ntier: C\nfamily: names\ninput_scope: crate\n---\n# Rule\nKeep bytes.\n")
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
                                  check=True, capture_output=True, text=True).stdout.strip()
-            before = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            before = load_fixture(repo, "local")
             _ = path.write_bytes(path.read_bytes().replace(b"input_scope: crate", b"input_scope: file\napproval: always"))
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             self.assertNotEqual(current.blob, old)
             self.assertEqual(current.body_identity, before.body_identity)
-            self.assertFalse(rules.judged_text_unchanged(old, current))
-            self.assertTrue(rules.judged_text_unchanged(current.blob, current))
+            self.assertFalse(same_judgment(old, current))
+            self.assertTrue(same_judgment(current.blob, current))
 
     def test_closed_grammar_validates_both_operands_even_when_equal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             valid = b"---\ntier: C\nfamily: names\n---\n# Body\n"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(valid)
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             good = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=valid,
                                   check=True, capture_output=True).stdout.decode().strip()
             for extra in (b"other: - orphan", b"other: ? orphan", b"tags: [", b"tags: 'unclosed",
@@ -748,19 +748,20 @@ class JudgedRuleTextTests(unittest.TestCase):
                     content = valid.replace(b"---\n# Body", extra + b"\n---\n# Body")
                     bad = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=content,
                                          check=True, capture_output=True).stdout.decode().strip()
-                    self.assertFalse(rules.judged_text_unchanged(bad, current))
-                    self.assertFalse(rules.judged_text_unchanged(good, current, compared_blob=bad))
-                    self.assertFalse(rules.judged_text_unchanged(bad, current, compared_blob=bad))
+                    self.assertFalse(same_judgment(bad, current))
+                    self.assertFalse(same_judgment(good, current, compared_blob=bad))
+                    self.assertFalse(same_judgment(bad, current, compared_blob=bad))
                     _ = path.write_bytes(content)
                     with self.assertRaises(rules.RuleValidationError):
-                        _ = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-            self.assertFalse(rules.judged_text_unchanged("0" * 40, current, compared_blob="0" * 40))
+                        _ = load_fixture(repo, "local")
+            self.assertFalse(same_judgment("0" * 40, current, compared_blob="0" * 40))
 
     def test_only_administrative_metadata_preserves_judgments(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             valid = "---\ntier: C\nfamily: names\n---\n# Body\n"
             _ = path.write_text(valid)
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
@@ -774,29 +775,31 @@ class JudgedRuleTextTests(unittest.TestCase):
             for extra, expected in changes:
                 with self.subTest(extra=extra):
                     _ = path.write_text(valid.replace("---\n# Body", extra + "\n---\n# Body"))
-                    current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(rules.judged_text_unchanged(old, current), expected)
+                    current = load_fixture(repo, "local")
+                    self.assertEqual(same_judgment(old, current), expected)
 
     def test_historical_equivalence_is_independent_of_todays_body(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             pins: list[str] = []
             for extra in ("", "tags: [one]\n", "other: changed\n"):
                 content = f"---\ntier: C\nfamily: names\n{extra}---\n# Old\n".encode()
                 pins.append(subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=content,
                                            check=True, capture_output=True).stdout.decode().strip())
             _ = path.write_text("---\ntier: C\nfamily: names\n---\n# New\n")
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-            self.assertTrue(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
-            self.assertFalse(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[2]))
+            current = load_fixture(repo, "local")
+            self.assertTrue(same_judgment(pins[0], current, compared_blob=pins[1]))
+            self.assertFalse(same_judgment(pins[0], current, compared_blob=pins[2]))
 
     def test_frontmatter_and_body_bytes_both_control_equivalence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             original = b"---\ntier: C\nfamily: names\npre_filter: value\nother: value\n---\n# Body\n"
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=original,
                                  check=True, capture_output=True).stdout.decode().strip()
@@ -811,31 +814,33 @@ class JudgedRuleTextTests(unittest.TestCase):
             ):
                 with self.subTest(content=content):
                     _ = path.write_bytes(content)
-                    current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(rules.judged_text_unchanged(old, current), expected)
+                    current = load_fixture(repo, "local")
+                    self.assertEqual(same_judgment(old, current), expected)
 
     def test_body_edit_missing_blob_and_unterminated_frontmatter_are_stale(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(b"---\ntier: C\nfamily: names\n---\n# Body\n")
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             for content in (b"---\ntier: C\n---\n# Changed\n", b"---\n# Body\n",
                             b"---\n---\n# Body\r\n", b"---\n---\n\xff"):
                 blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=content,
                                       check=True, capture_output=True).stdout.decode().strip()
-                self.assertFalse(rules.judged_text_unchanged(blob, current), repr(content))
-            self.assertFalse(rules.judged_text_unchanged("0" * 40, current))
+                self.assertFalse(same_judgment(blob, current), repr(content))
+            self.assertFalse(same_judgment("0" * 40, current))
 
     def test_malformed_historical_frontmatter_is_stale_under_the_rule_loaders_validation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "rust/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             valid = b"---\ntier: C\nfamily: names\n---\n# Body\n"
             _ = path.write_bytes(valid)
-            current = rules._load_rule(path, "global", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "global")
             for metadata in (b"tags: [", b"tags: 'unterminated", b"tier: unknown", b"tier: C\nfamily: wrong",
                              b"tier: C\nfamily: names\n- orphan", b"tier: C\nfamily: names\nother: [",
                              b"tier: C\nfamily: names\ncandidates:\n  kind: [",
@@ -844,79 +849,84 @@ class JudgedRuleTextTests(unittest.TestCase):
                     content = b"---\n" + metadata + b"\n---\n# Body\n"
                     blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=content,
                                           check=True, capture_output=True).stdout.decode().strip()
-                    self.assertFalse(rules.judged_text_unchanged(blob, current))
+                    self.assertFalse(same_judgment(blob, current))
                     _ = path.write_bytes(content)
                     with self.assertRaises(rules.RuleValidationError):
-                        _ = rules._load_rule(path, "global", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+                        _ = load_fixture(repo, "global")
                     _ = path.write_bytes(valid)
 
     def test_inline_list_comment_loads_and_keeps_judgment_current(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text("---\ntier: C\nfamily: names\n---\n# Body\n")
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             _ = path.write_text("---\ntier: C\nfamily: names\ntags: [one] # comment\n---\n# Body\n")
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
                                  check=True, capture_output=True, text=True).stdout.strip()
-            self.assertTrue(rules.judged_text_unchanged(old, current))
-            edited = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            self.assertTrue(same_judgment(old, current))
+            edited = load_fixture(repo, "local")
             self.assertEqual(edited.body_identity, current.body_identity)
 
-    def test_index_activity_keeps_one_cat_file_process(self) -> None:
+    def test_index_activity_keeps_one_reader_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text("---\ntier: C\nfamily: names\n---\n# Body\n")
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
                                  check=True, capture_output=True, text=True).stdout.strip()
             _ = path.write_text("---\ntier: C\nfamily: names\napproval: always\n---\n# Body\n")
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-            with mock.patch("scripts.style.rules.subprocess.Popen", wraps=subprocess.Popen) as popen:
-                self.assertTrue(rules.judged_text_unchanged(old, current))
+            current = load_fixture(repo, "local")
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
+                self.assertTrue(same_judgment(old, current))
                 _ = subprocess.run(["git", "-C", str(repo), "read-tree", "--empty"], check=True)
-                self.assertTrue(rules.judged_text_unchanged(old, current))
-            batch_calls = [call for call in popen.call_args_list if "cat-file" in call.args[0]]
-            self.assertEqual(len(batch_calls), 1)
+                self.assertTrue(same_judgment(old, current))
+            self.assertEqual(request.call_count, 1)
 
     def test_replaced_rule_repository_cannot_reuse_the_previous_repositories_blob_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "rules"
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(b"---\ntier: C\nfamily: names\n---\n# Body\n")
             old = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", str(path)],
                                  check=True, capture_output=True, text=True).stdout.strip()
             valid = b"---\ntier: C\nfamily: names\napproval: always\n---\n# Body\n"
             _ = path.write_bytes(valid)
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
-            self.assertTrue(rules.judged_text_unchanged(old, current))
+            current = load_fixture(repo, "local")
+            self.assertTrue(same_judgment(old, current))
             _ = repo.rename(root / "previous-repository")
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(valid)
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             absent = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", old], capture_output=True)
             self.assertNotEqual(absent.returncode, 0)
-            self.assertFalse(rules.judged_text_unchanged(old, current))
+            self.assertFalse(same_judgment(old, current))
 
-    def test_many_judged_blobs_share_one_cat_file_process_and_cached_bodies(self) -> None:
+    def test_many_judged_blobs_share_one_reader_request_and_cached_bodies(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            path = repo / "rule.md"
+            path = repo / "docs/style/rule.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes(b"---\ntier: C\nfamily: names\n---\n# Body\n")
-            current = rules._load_rule(path, "local", repo, rules.RepoReach())  # pyright: ignore[reportPrivateUsage]
+            current = load_fixture(repo, "local")
             blobs = [subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
                                     input=f"---\ntier: C\nfamily: names\ndate_modified: '[[2026-01-{index + 1:02}]]'\n---\n# Body\n".encode(),
                                     check=True, capture_output=True).stdout.decode().strip() for index in range(20)]
-            with mock.patch("scripts.style.rules.subprocess.Popen", wraps=subprocess.Popen) as popen:
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
+                self.assertTrue(all(rules.historical_identities(set(blobs), current).values()))
                 for blob in blobs * 3:
-                    self.assertTrue(rules.judged_text_unchanged(blob, current))
-            self.assertEqual(popen.call_count, 1)
-            self.assertIn("--batch", cast(list[str], popen.call_args.args[0]))
+                    self.assertTrue(same_judgment(blob, current))
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(request.call_args.args[0], "rule_evaluation")
 
 
 if __name__ == "__main__":

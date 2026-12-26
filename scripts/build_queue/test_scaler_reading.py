@@ -232,10 +232,11 @@ class ScalerChildTests(unittest.TestCase):
                 return snapshot
 
             def check_with_peer(snapshot: ledger.GateSpendingSnapshot, settings_path: Path,
-                                request: ledger.GateReservation, *, ledger_locked: bool = False) -> str:
+                                request: ledger.GateReservation, *, ledger_locked: bool = False,
+                                added: tuple[ledger.GateReservation, ...] | None = None) -> str:
                 self.assertEqual(tuple(probe_existing_exclusive(path) for path in locks), held)
                 self.assertFalse(published.is_set())
-                return check(snapshot, settings_path, request, ledger_locked=ledger_locked)
+                return check(snapshot, settings_path, request, ledger_locked=ledger_locked, added=added)
 
             with mock.patch.dict(os.environ, {**config_environment(root), 'HOME': str(root)}):
                 source.stage_gate_start(aws, settings, now)
@@ -247,6 +248,36 @@ class ScalerChildTests(unittest.TestCase):
                     self.assertEqual(aws_gate_spending((), now, spending_reader=reader), placement.AllowedHost())
                     self.assertEqual(peer.result(timeout=5), held)
                 self.assertEqual((aws / 'spot-prices.json').read_text(), '{}\n')
+
+    def test_a_hana_step_needs_room_for_its_own_booking(self) -> None:
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        from scripts.aws_target import ledger
+        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, numeric_settings
+        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.lint.memory_test_support import config_environment
+
+        now = 1768471200
+        # A gate books 0.8 USD an hour for 20 minutes. A Hana step books 0.25 USD an hour for 157 minutes.
+        for daily_limit, hana in (('0.5', placement.TemporaryExclusion('daily_limit')), ('10', placement.AllowedHost())):
+            with self.subTest(daily_limit=daily_limit), TemporaryDirectory() as directory:
+                root = Path(directory)
+                settings = root / 'aws_target.conf'
+                install_aws_fixture_settings(root)
+                numeric_settings(settings, {'daily_limit_usd': daily_limit})
+                account = account_fixture_path(root)
+                account.parent.mkdir(parents=True)
+                _ = account.write_bytes(settings.read_bytes())
+                book = ledger.CostLedger(root / 'aws')
+                book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
+                book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
+                with mock.patch.dict(os.environ, {
+                        **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
+                    self.assertEqual(aws_gate_spending((), now), placement.AllowedHost())
+                    self.assertEqual(aws_gate_spending((), now, run=placement.SpendingRun.HANA), hana)
 
     def test_a_cost_file_change_during_the_check_gives_no_answer_and_keeps_the_limit(self) -> None:
         import os
@@ -280,11 +311,12 @@ class ScalerChildTests(unittest.TestCase):
 
             def write_during_check(self: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
                                    settings_path: Path, request: ledger.GateReservation, *,
-                                   ledger_locked: bool = False) -> str:
+                                   ledger_locked: bool = False,
+                                   added: tuple[ledger.GateReservation, ...] | None = None) -> str:
                 # Append a launch row without the journal lock to exercise the version guard.
                 store.append_line(book.launch_history_path, {'time': now, 'attempt': f'other-{len(writes)}'})
                 writes.append(now)
-                return check(self, snapshot, settings_path, request, ledger_locked=ledger_locked)
+                return check(self, snapshot, settings_path, request, ledger_locked=ledger_locked, added=added)
 
             with mock.patch.dict(os.environ, {
                     **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):

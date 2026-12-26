@@ -100,6 +100,26 @@ def watch_exit(pid: int) -> Generator[Callable[[float], bool]]:
         os.close(descriptor)
 
 
+class PrivateAccountsTests(unittest.TestCase):
+    def test_a_stopped_import_outside_a_test_run_leaves_no_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temporary = root / "tmp"
+        temporary.mkdir()
+        environment = {**config_environment(root / "config"), "HOME": str(root), "PATH": os.defpath,
+                       "TMPDIR": str(temporary)}
+        program = ("import sys\nfrom scripts.production import staff_test_support as support\n"
+                   "print(support.fixture_account_home(support._LOGIN_HOME / '.claude'), flush=True)\nsys.stdin.read()\n")
+        with subprocess.Popen([sys.executable, "-c", program], cwd=CHECKOUT, env=environment, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            try:
+                output = cast(TextIO, process.stdout)
+                self.assertTrue(select.select([output], [], [], OWNER_START_SECONDS)[0], "The import did not end")
+                self.assertTrue(Path(output.readline().strip()).is_relative_to(temporary))
+            finally:
+                process.kill()
+        self.assertEqual(list(temporary.iterdir()), [])
+
+
 @final
 class SharedStaffOwnerTests(unittest.TestCase):
     root: Path = Path()

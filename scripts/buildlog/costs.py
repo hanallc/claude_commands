@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import json
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -183,7 +183,7 @@ def indexed_monthly_sources(connection: sqlite3.Connection) -> tuple[IndexedMont
     """
     rows = cast(list[tuple[str, int]], connection.execute("SELECT path, offset FROM files").fetchall())
     cloud_gate_files = {path for (path,) in cast(list[tuple[str]], connection.execute(
-        "SELECT DISTINCT src FROM gate_runs WHERE source = ?", (store.CLOUD_GATE_SOURCE,)).fetchall())}
+        "SELECT DISTINCT src FROM gate_runs WHERE " + index.CLOUD_GATE_RUNS).fetchall())}
     sources: list[IndexedMonthlySource] = []
     legacy_hosts: dict[str, str] = {}
     for name, offset in rows:
@@ -205,7 +205,14 @@ def indexed_monthly_sources(connection: sqlite3.Connection) -> tuple[IndexedMont
     return tuple(sources)
 
 
-def first_source_times(connection: sqlite3.Connection, sources: Sequence[IndexedMonthlySource]) -> dict[str, float]:
+@dataclass
+class FirstSourceTimes:
+    """Keep the first event of each monthly log for one open index."""
+    by_path: dict[str, float] = field(default_factory=dict)
+
+
+def first_source_times(connection: sqlite3.Connection, sources: Sequence[IndexedMonthlySource],
+                       history: FirstSourceTimes) -> dict[str, float]:
     """Find each machine's first indexed event through the source indexes."""
     event_queries: list[str] = []
     for kind in index.ADDERS:
@@ -220,9 +227,13 @@ def first_source_times(connection: sqlite3.Connection, sources: Sequence[Indexed
     for source in sorted(sources, key=lambda item: item.start):
         if source.machine in first and source.start >= first[source.machine]:
             continue
-        row = cast(tuple[float | None], connection.execute(query, {"src": source.path}).fetchone())
-        if row[0] is not None:
-            first[source.machine] = min(first.get(source.machine, row[0]), row[0])
+        if source.path not in history.by_path:
+            row = cast(tuple[float | None], connection.execute(query, {"src": source.path}).fetchone())
+            if row[0] is None:
+                continue
+            history.by_path[source.path] = row[0]
+        at = history.by_path[source.path]
+        first[source.machine] = min(first.get(source.machine, at), at)
     return first
 
 
@@ -281,55 +292,70 @@ def sweep_idle(events: list[tuple[float, int, int, int, int]],
     return tuple(spans)
 
 
+def step_selection(boundary_context: bool) -> str:
+    """Define selected_steps: the window steps, and the earlier runs or later waits that affect them.
+
+    A full step row is large. Read the cost fields from the covering index.
+    Read only the few context keys from the table.
+    """
+    window_sql = " FROM steps WHERE " + moments.window_bounds("started_at")
+    fields_sql = "SELECT " + ",".join(index.COST_STEP_COLUMNS)
+    selected_sql = "selected_steps AS (" + fields_sql + window_sql
+    if not boundary_context:
+        return "WITH " + selected_sql + ")"
+    machine_sql = "coalesce(nullif(target,''), json_extract(:legacy_hosts, '$.' || json_quote(host)), host, 'unknown')"
+    outside_window = " EXCEPT SELECT table_row FROM window_steps"
+    return (
+        "WITH window_steps AS MATERIALIZED (SELECT rowid AS table_row,target,host,session,step" + window_sql + ")"
+        + ", seed_keys AS (SELECT DISTINCT session, " + machine_sql
+        + " AS machine FROM window_steps WHERE step='nextest' AND session IS NOT NULL)"
+        # The index of the step ends gives the row numbers. Read the start only for a row outside the window.
+        + ", later_ends AS (SELECT rowid AS table_row FROM steps WHERE duration_s > 0"
+        + " AND unixepoch(started_at,'subsec')+duration_s > :lower_epoch" + outside_window + ")"
+        + ", context_rows AS (SELECT (SELECT rowid FROM steps AS prior"
+        + " WHERE step='nextest' AND session=seed_keys.session AND started_at_us < :lower_us"
+        + " AND " + machine_sql + " = seed_keys.machine"
+        + " ORDER BY started_at_us DESC, id DESC LIMIT 1) AS table_row FROM seed_keys"
+        + " UNION SELECT rowid FROM steps WHERE rowid IN (SELECT table_row FROM later_ends)"
+        + " AND unixepoch(started_at,'subsec') < :lower_epoch"
+        + " UNION SELECT rowid FROM steps WHERE mem_wait_s > 0"
+        + " AND unixepoch(started_at,'subsec') >= :upper_epoch"
+        + " AND unixepoch(started_at,'subsec')-mem_wait_s < :upper_epoch" + outside_window + ")"
+        # The time and the id find the context rows in the covering index too.
+        + ", " + selected_sql + " UNION ALL " + fields_sql + " FROM steps WHERE (started_at, id) IN"
+        + " (SELECT started_at, id FROM steps WHERE rowid IN (SELECT table_row FROM context_rows)))"
+    )
+
+
 def read_costs(connection: sqlite3.Connection, start: datetime, end: datetime, *,
-               boundary_context: bool = False) -> CostReading:
+               boundary_context: bool = False, include_phases: bool = True,
+               history: FirstSourceTimes | None = None, step_index: sqlite3.Connection | None = None) -> CostReading:
     """Read and pair costs once; retain timestamps for either presentation."""
     if end <= start:
         raise ValueError("cost window must have positive duration")
+    sources = indexed_monthly_sources(connection)
+    first_sources = first_source_times(connection, sources, history or FirstSourceTimes())
     parameters: dict[str, str | int | float] = dict(moments.window_parameters(start, end))
     lower, upper = start.timestamp(), end.timestamp()
     parameters.update(lower_epoch=lower, upper_epoch=upper, lower_us=int(lower * 1_000_000))
     legacy_hosts: dict[str, str] = {}
-    context_sql = ""
-    selected_sql = "SELECT id FROM window_steps"
     if boundary_context:
         _ = machine_name(None, None, legacy_hosts)
         parameters["legacy_hosts"] = json.dumps(legacy_hosts)
-        machine_sql = "coalesce(nullif(target,''), json_extract(:legacy_hosts, '$.' || json_quote(host)), host, 'unknown')"
-        context_sql = (
-            ", seed_keys AS (SELECT DISTINCT session, " + machine_sql
-            + " AS machine FROM window_steps WHERE step='nextest' AND session IS NOT NULL)"
-            + ", context_ids AS MATERIALIZED (SELECT (SELECT id FROM steps AS prior"
-            + " WHERE step='nextest' AND session=seed_keys.session AND started_at_us < :lower_us"
-            + " AND " + machine_sql + " = seed_keys.machine"
-            + " ORDER BY started_at_us DESC, id DESC LIMIT 1) AS id FROM seed_keys)"
-        )
-        selected_sql += (
-            " UNION SELECT id FROM context_ids WHERE id IS NOT NULL"
-            + " UNION SELECT id FROM steps WHERE duration_s > 0"
-            + " AND unixepoch(started_at,'subsec')+duration_s > :lower_epoch"
-            + " AND unixepoch(started_at,'subsec') < :lower_epoch"
-            + " UNION SELECT id FROM steps WHERE mem_wait_s > 0"
-            + " AND unixepoch(started_at,'subsec') >= :upper_epoch"
-            + " AND unixepoch(started_at,'subsec')-mem_wait_s < :upper_epoch"
-        )
-    rows = cast(Sequence[tuple[str | None, str | None, str, float | None, float | None, int | None,
+    rows = cast(Iterable[tuple[str | None, str | None, str, float | None, float | None, int | None,
                                int | None, str | None, str | None, str | None, str | None,
                                str | None, float, int, str | None, str | None, str | None, float | None, str | None,
                                str | None]],
-        connection.execute(
-            "WITH window_steps AS MATERIALIZED (SELECT id,target,host,session,step FROM steps WHERE "
-            + moments.window_bounds("started_at") + ")" + context_sql
-            + ", selected_ids AS (" + selected_sql + ")"
+        (step_index or connection).execute(
+            step_selection(boundary_context)
             + " SELECT target, host, step, duration_s, mem_wait_s, status, crates_compiled, session,"
             + " worktree, repo, build_base, tree_key, unixepoch(started_at, 'subsec'),"
             + " CASE WHEN unixepoch(started_at,'subsec') >= :lower_epoch THEN (" + index.COUNTED_FAILURE + ") ELSE 0 END,"
             + " c.mac,c.mac_reason,c.local_reason,c.mac_s,c.outcome,repo_identity"
-            + " FROM steps LEFT JOIN"
+            + " FROM selected_steps AS steps LEFT JOIN"
             + " (SELECT id,mac,mac_reason,local_reason,mac_s,outcome FROM main.calls) c"
             + " ON c.id = steps.call_id AND unixepoch(started_at,'subsec') >= :lower_epoch"
-            + " WHERE steps.id IN (SELECT id FROM selected_ids)"
-            + " ORDER BY unixepoch(started_at, 'subsec'), steps.id", parameters).fetchall())
+            + " ORDER BY unixepoch(started_at, 'subsec'), steps.id", parameters))
     contributions: list[CostContribution] = []
     observations: list[SourceObservation] = []
     sessions: dict[tuple[str, str], tuple[moments.PreviousNextest, moments.RecordedBuildTree | moments.UnrecordedIdentity]] = {}
@@ -378,7 +404,6 @@ def read_costs(connection: sqlite3.Connection, start: datetime, end: datetime, *
         if conclusion in ("cancelled", "failure"):
             contributions.append(CostContribution(at, "CI", "Cancelled CI" if conclusion == "cancelled" else "Failed runs", max(0, seconds),
                                                  NoStep.VALUE))
-    sources = indexed_monthly_sources(connection)
     # A gate run is a recorded event of the place that holds its file; AWS records nothing else.
     source_machines = {source.path: source.machine for source in sources}
     gate_rows = cast(Sequence[tuple[str, int | None, float | None, float]], connection.execute(
@@ -390,9 +415,8 @@ def read_costs(connection: sqlite3.Connection, start: datetime, end: datetime, *
         if status:
             contributions.append(CostContribution(at, machine, "Failed runs", max(0.0, wall or 0.0), NoStep.VALUE))
     coverage = source_coverage(sources, observations)
-    first_sources = first_source_times(connection, sources)
     return CostReading(tuple(contributions), tuple(observations), sweep_idle(timeline, coverage),
-                       finished_phases(start, end), coverage,
+                       finished_phases(start, end) if include_phases else (), coverage,
                        first_sources)
 
 
