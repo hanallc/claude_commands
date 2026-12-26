@@ -1683,10 +1683,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
             # The browser repeats a press that lost its reply. The server does the move one time.
-            self.assertEqual(self.accounts_move_start(submission, press=press), (200, {**moving, "state": "ended"}))
+            waiting = {**moving, "state": "pending", "reason": "The fixture destination has not started."}
+            self.assertEqual(self.accounts_move_start(submission, press=press), (200, waiting))
             self.assertEqual(switches, 1)
-            self.assertEqual(self.accounts_move_data(self.port)["moves"], [
-                {**moving, "state": "pending", "reason": "The fixture destination has not started."}])
+            self.assertEqual(self.accounts_move_data(self.port)["moves"], [waiting])
 
     def test_accounts_move_reports_a_fault_and_no_refusal(self) -> None:
         from scripts.herdr.herdr_types import HerdrFailure
