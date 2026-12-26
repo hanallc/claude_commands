@@ -708,6 +708,9 @@ class Holds:
                     # This refusal has no line in the log yet.
                     continue
                 saved = self._existing(request)
+                if saved is not BadFile.UNREADABLE and saved["state"] == "released" and _refused(saved):
+                    # This refusal completed after the log read.
+                    continue
                 if saved is BadFile.UNREADABLE or saved.get("digest") != digest:
                     return request
         except OSError as error:
