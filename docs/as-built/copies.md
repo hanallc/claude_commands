@@ -228,7 +228,8 @@ Also name each commit in these groups that no shared ref reaches.
 The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
 After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
 The refusal names the short hashes and the unit that owns the copy.
-The owner can save these commits on a branch instead. The command refuses extra hashes. All other checks still apply.
+If the owner gives a hash that is not in this list, the refusal names only that extra hash.
+The owner can save these commits on a branch instead. All other checks still apply.
 The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
 Retired copies have a separate rescue procedure.
 The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
