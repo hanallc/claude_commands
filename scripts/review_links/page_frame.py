@@ -117,6 +117,11 @@ def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> 
     return "#" + urlencode(fields)
 
 
+def list_tag_fragment(tag: str) -> str:
+    """List 2517: show the List filtered for this tag."""
+    return "#" + urlencode({"tag": json.dumps([tag])})
+
+
 _snapshot_sequence = count(1)
 _snapshot_generation = secrets.token_hex(12)
 
