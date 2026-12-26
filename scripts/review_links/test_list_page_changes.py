@@ -30,7 +30,7 @@ from scripts.review_links import (
     console_paths, go_ledger, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
     new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
-    moved_saves, review_submissions, save_receipts, send_hold,
+    review_submissions,
 )
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf, file_lock
@@ -1240,19 +1240,18 @@ class ListPageTests(ListPageFixture):
         self.assertIn("change-verdict:" + delivery.attempt, [e.what.request for e in saved.log
                                                            if isinstance(e.what, list_records.PageRequest)])
 
-    def test_fault_reopens_a_closed_question_through_filing(self) -> None:
-        key = f"question/{OWNER.id}/filters.md"
-        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+    def file_filter_prompt(self, *prompts: list_exchange.Exchange) -> list_records.ListItem:
+        with the_list.lock_exchange_source(prompts[0].source_key) as source:
+            row = the_list.file_exchanges(source, prompts, prompts[0].question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        return list_records.load(row.keeper, f"L{row.number}")
+
+    def closed_filter_prompt(self) -> tuple[list_exchange.Exchange, list_records.ListItem, change_page.ReviewPage,
+                                            change_page.DeliveryStatus]:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/filters.md", "initial",
             list_exchange.Direction.QUESTION_TO_NATE, "Which filter?", NOW, OWNER.id, list_exchange.Nate.USER,
             list_exchange.QuestionWithoutAnswer.CLOSED)
-
-        def file_prompt() -> list_records.ListItem:
-            with the_list.lock_exchange_source(key) as source:
-                row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
-                                              owner=OWNER.id, members=staff.snapshot())
-            return list_records.load(row.keeper, f"L{row.number}")
-
-        item = file_prompt()
+        item = self.file_filter_prompt(prompt)
         self.assertIs(item.state, list_records.ItemState.CLOSED)
         _, page, status = self.linked_change_records(item)
         self.move_linked_changes(item, page)
@@ -1260,208 +1259,34 @@ class ListPageTests(ListPageFixture):
         thread = list_exchange.Conversation(list_exchange.ConversationOrigin.TO_NATE, first.id,
                                             list_exchange.ConversationTurn.CLOSED, (first,), frozenset({first.id}))
         item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, conversation=thread))
-        _ = self.press_change(item, status, 1, "not works", "The filter resets.")
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertIs(saved.state, list_records.ItemState.WORKING)
-        assert saved.conversation is not None
-        self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.NATE)
-        events = [e.what for e in saved.log]
-        self.assertEqual(events[events.index(list_records.Reopened()) + 1], list_records.WORKING_CHANGE)
-        self.assertIs(file_prompt().state, list_records.ItemState.WORKING)
-        state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
-        self.assertIn(">Working<", state.get("sequence_state_html", ""))
-        self.assertEqual(state["reply_pill"], "")
-        self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
+        return prompt, list_records.load(MORTY.id, item.id), page, status
 
-    def backfill_change(self, page: change_page.ReviewPage, row: str) -> None:
-        earlier = merge_records.EARLIER_VERDICT
-        with patch.object(change_review, "_commit"):
-            _ = change_review.record_verdict(page.review_list, row, earlier, NOW.date(), page.production)
-            change_review.record_review_log(page.review_list, row, f"closed: {earlier}", page.production,
-                                            who=change_review.BACKFILL_CLOSER)
-
-    def closed_backfill(self, prompt: list_records.ListItem | None = None
-                        ) -> tuple[list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
-        item, page, status = self.linked_change_records(prompt)
-        self.backfill_change(page, "C1")
-        self.move_linked_changes(item, page)
-        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
-            current, state=list_records.ItemState.CLOSED, closed=NOW - timedelta(minutes=1),
-            closing_words="Finished.", closed_by="nate"))
-        return list_records.load(MORTY.id, item.id), page, status
-
-    def ask_about_backfill(self, item: list_records.ListItem, status: change_page.DeliveryStatus) -> list_records.ListItem:
-        delivery = self.press_change(item, status, 1, "question", "Which filter?").delivery
-        assert isinstance(delivery, change_page.MessageDelivery)
-        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-            change_page.deliver(delivery, status)
-        send.assert_called_once()
-        return list_records.load(MORTY.id, item.id)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_closed_change_waits_until_read(self) -> None:
-        item, _, status = self.closed_backfill()
-        _ = self.ask_about_backfill(item, status)
-        with patch.object(settings_page, "studio_shows_closed", return_value=False), self.studio_review_server() as origin:
-            self.open_studio_review_fixture(origin)
-            self.studio_review_check(r"""
- check(!document.querySelector('#filter-show-closed'),'Show Closed is off.');
- check(!row(1).hidden && row(1).dataset.replyChip==='answering','The waiting row is visible.');
- check(document.querySelector('#filter-show-answering')?.dataset.filterCount==='1','The waiting chip counts the row.');
-""")
-            self.reply_to_work_question(item, "C1", "Use the blue filter.")
-            self.reload_studio()
-            self.check_studio_linked_changes(r"""
- check(!row(1).hidden && row(1).dataset.replyChip==='answered','The answer is visible.');
- const detail=await openRow(row(1));
- check(detail.textContent.includes('Use the blue filter.'),'The detail shows the answer.');
- itemRead().click();
- await ready(()=>!row(1) || row(1).dataset.unreadAnswer==='false','Mark read');
-""")
-            self.reload_studio()
-            self.studio_review_check("check(!row(1) || row(1).hidden,'The read row is hidden.');")
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertIs(saved.state, list_records.ItemState.CLOSED)
-        self.assertFalse(list_records.unread_answer_ids(saved))
-
-    def test_closed_question_with_an_earlier_answer_shows_the_new_answer(self) -> None:
-        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/checked.md",
-            "initial", list_exchange.Direction.QUESTION_TO_NATE, "Which width?", NOW - timedelta(hours=2),
-            OWNER.id, list_exchange.Nate.USER, list_exchange.ExchangeAnswer(
-                "Use 800 pixels.", NOW - timedelta(hours=1), list_exchange.AnswerRead.NOT_TRACKED))
-        with the_list.lock_exchange_source(prompt.source_key) as source:
-            row = the_list.file_exchanges(source, (prompt,), prompt.question, linked=the_list.NextNumber.AVAILABLE,
-                                          owner=OWNER.id, members=staff.snapshot())
-        item, page, status = self.closed_backfill(list_records.load(row.keeper, f"L{row.number}"))
-        first = list_exchange.Message("initial", OWNER.id, prompt.question, prompt.asked_at)
-        reply = list_exchange.Message("reply", list_exchange.Nate.USER, "Use 800 pixels.", NOW - timedelta(hours=1),
-                                      first.id, action=list_exchange.ConversationAction.REPLY)
-        thread = list_exchange.Conversation(list_exchange.ConversationOrigin.TO_NATE, first.id,
-                                            list_exchange.ConversationTurn.CLOSED, (first, reply))
-        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, conversation=thread))
-        _ = self.ask_about_backfill(item, status)
-        self.reply_to_work_question(item, "C1", "Use the blue filter.")
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertIs(saved.state, list_records.ItemState.CLOSED)
-        self.assertTrue(list_records.unread_answer_ids(saved))
-        state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True, read_closed_detail=True)
-        self.assertEqual(state["reply_chip"], "answered")
-        self.assertIn("Use the blue filter.", state.get("detail_html", ""))
-
-    def test_closed_change_ignores_questions_before_close(self) -> None:
-        item, page, status = self.closed_backfill()
-        asked = NOW - timedelta(hours=1)
-        old = list_exchange.Message("Q1", list_exchange.Nate.USER, "Old request?", asked,
-            request=list_question_delivery.work_request("sdlc/C2", "old"), local_question="Q1", recipient=OWNER.id)
-        thread = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, old.id,
-                                            list_exchange.ConversationTurn.CLOSED, (old,))
-        legacy = question_record.Question("Q2", asked.isoformat(), "Legacy question?", recipient=OWNER.id)
-        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
-            current, questions=(legacy,), conversation=thread))
-        store = list_records.item_store(MORTY.id)
-        before = list_records.load(MORTY.id, item.id)
-        with self.subTest(stage="before"):
-            self.assertFalse(the_list.has_open_question(before))
-        with self.subTest(stage="reminder"):
-            self.assertFalse(the_list.due_question_reminders(store, NOW + timedelta(days=1)))
-        saved = self.ask_about_backfill(before, status)
-        state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
-        with self.subTest(stage="new"):
-            self.assertEqual(state["waiting_for_answer"], "true")
-            self.assertEqual(state.get("detail_html", "").count("waiting for an answer"), 1)
-            due = the_list.due_question_reminders(store, NOW + timedelta(days=1))
-            self.assertEqual([q.words for _, q, _ in due], ["Which filter?"])
-        self.reply_to_work_question(item, "C1", "Use the blue filter.")
-        answered = list_records.load(MORTY.id, item.id)
-        self.assertFalse(the_list.has_open_question(answered))
-        shown = list_page.action_state(MORTY.id, answered, status=status, include_detail=True, read_closed_detail=True)
-        self.assertNotIn("waiting for an answer", shown.get("detail_html", ""))
-        self.assertNotIn('data-waiting-for-answer="true"', list_page.render(
-            status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode())
-
-    def test_closed_change_keeps_a_legacy_question_over(self) -> None:
-        item, page, status = self.closed_backfill()
-        legacy = question_record.Question("Q1", (NOW - timedelta(hours=1)).isoformat(), "Old question?", recipient=OWNER.id)
-        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
-            current, questions=(legacy,), conversation=None))
-        before = list_records.load(MORTY.id, item.id)
-        self.assertFalse(the_list.has_open_question(before))
-        saved = self.ask_about_backfill(before, status)
-        state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
-        self.assertEqual(state.get("detail_html", "").count("waiting for an answer"), 1)
-        self.reply_to_work_question(item, "C1", "Use the blue filter.")
-        answered = list_records.load(MORTY.id, item.id)
-        assert answered.conversation is not None
-        self.assertFalse(answered.conversation.waiting())
-        self.assertNotIn('data-waiting-for-answer="true"', list_page.render(
-            status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode())
-
-    def test_closed_change_question_waits_and_sends_once(self) -> None:
-        item, page, status = self.closed_backfill()
-        request = send_hold.new_hold_id()
-        token = change_page.studio_request.set(request)
-        try:
-            delivery = self.press_change(item, status, 1, "question", "Which filter?").delivery
-        finally:
-            change_page.studio_request.reset(token)
-        assert isinstance(delivery, change_page.MessageDelivery)
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertIs(saved.state, list_records.ItemState.CLOSED)
-        self.assertEqual((saved.closed, saved.closing_words, saved.closed_by), (item.closed, item.closing_words, item.closed_by))
-        holder = list_records.ScannedListRow(MORTY.id, saved)
-
-        def receipt() -> send_hold.Receipt:
-            return save_receipts.change_receipt(status.root, holder, page.review_list, "sdlc/C1", request, {"outcome": "question"})
-
-        self.assertIsInstance(receipt(), send_hold.Partly)
-        assert isinstance(delivery, change_page.PageQuestionSend)
-        assert isinstance(delivery.job, change_page.QuestionJob)
-        delivery.job.release()
-        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-            with patch.object(moved_saves, "destination", return_value=holder):
-                moved_saves.resume_original(status, "sdlc/C1", "", moved_saves.deliver_direct, request=request)
-            list_page.recover_pending(status.root)
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[0], OWNER.id)
-        self.assertIn("Which filter?", cast(str, send.call_args.args[1]))
-        self.assertIsInstance(receipt(), send_hold.Done)
-        due = the_list.due_question_reminders(list_records.item_store(MORTY.id), NOW + timedelta(days=1))
-        self.assertEqual([question.words for _, question, _ in due], ["Which filter?"])
-        state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
-        self.assertEqual(state["waiting_for_answer"], "true")
-        self.assertIn("Which filter?", state.get("detail_html", ""))
-        self.assertIn("waiting for an answer", state.get("detail_html", ""))
-        self.assertIn('data-waiting-for-answer="true"', list_page.render(
-            status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode())
-        self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', list_page.render_closed_rows(status.root).decode())
-
-    def test_change_answer_on_delivered_and_closed_items(self) -> None:
-        item, page, status = self.linked_change_records()
-        self.backfill_change(page, "C2")
-        self.move_linked_changes(item, page)
-        for number, state in enumerate((list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED), 1):
-            with self.subTest(state=state):
-                row = f"C{number}"
-                if state is list_records.ItemState.CLOSED:
-                    item_changes.edit_change(page.review_list, row, lambda current, _: replace(
-                        current, state=state, closed=NOW - timedelta(minutes=1), closing_words="Finished.", closed_by="nate"))
-                before = list_records.load(MORTY.id, item.id)
-                delivery = self.press_change(before, status, number, "question", "Which filter?").delivery
-                assert isinstance(delivery, change_page.MessageDelivery)
-                with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-                    change_page.deliver(delivery, status)
-                send.assert_called_once()
-                question = self.open_work_question(before, row)
-                answer = f"Use filter {number}."
-                self.reply_to_work_question(before, row, answer)
+    def test_fault_reopens_a_closed_question_through_filing(self) -> None:
+        prompt, item, page, status = self.closed_filter_prompt()
+        thread = item.conversation
+        assert thread is not None
+        answer = list_exchange.ExchangeAnswer("The blue filter.", NOW, list_exchange.AnswerRead.NOT_TRACKED)
+        reply = list_exchange.Message("reply", list_exchange.Nate.USER, answer.text, NOW, thread.first,
+                                      action=list_exchange.ConversationAction.REPLY)
+        answered = replace(item, conversation=replace(thread, messages=(*thread.messages, reply), cancelled=frozenset()),
+                           filed_exchanges=tuple(replace(e, answer=answer) if e.source_key == prompt.source_key else e
+                                                 for e in item.filed_exchanges))
+        for number, closed in enumerate((item, answered), 1):
+            with self.subTest(answered=number == 2):
+                item_changes.edit_change(page.review_list, f"C{number}", lambda _current, _: closed)
+                _ = self.press_change(closed, status, number, "not works", "The filter resets.")
                 saved = list_records.load(MORTY.id, item.id)
-                self.assertIs(saved.state, state)
-                self.assertEqual((saved.closed, saved.closing_words, saved.closed_by),
-                                 (before.closed, before.closing_words, before.closed_by))
-                self.assertIn(question.question_id, list_records.unread_answer_ids(saved))
-                shown = list_page.action_state(MORTY.id, saved, status=status, include_detail=True, read_closed_detail=True)
-                self.assertEqual(shown["reply_chip"], "answered")
-                self.assertIn(answer, shown.get("detail_html", ""))
+                self.assertIs(saved.state, list_records.ItemState.WORKING)
+                assert saved.conversation is not None
+                self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
+                events = [e.what for e in saved.log]
+                self.assertEqual(events[events.index(list_records.Reopened()) + 1], list_records.WORKING_CHANGE)
+                if closed is item:
+                    self.assertIs(self.file_filter_prompt(prompt).state, list_records.ItemState.WORKING)
+                state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
+                self.assertIn(">Working<", state.get("sequence_state_html", ""))
+                self.assertEqual(state["reply_pill"], "")
+                self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
 
     def test_item_counts_works_and_backfill_closures_and_shows_saved_verdicts(self) -> None:
         item, page, status = self.linked_change_records()

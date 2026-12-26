@@ -11,7 +11,7 @@ from pathlib import Path
 from scripts.production import list_records, workflow
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
-from scripts.review_links import change_page, list_draft, page_question, question_record, review_items
+from scripts.review_links import change_page, list_draft, page_question, question_record
 
 
 @dataclass(frozen=True)
@@ -28,7 +28,7 @@ def question_visibility(keeper: staff.StaffId, item: list_records.ListItem,
                         status: change_page.DeliveryStatus, *, answer_seen: bool | None = None
                         ) -> WaitingForAnswer | QuestionAttention:
     """Read the published state of each unanswered question."""
-    unanswered = tuple(question for question in the_list.active_questions(item) if question.answer is None)
+    unanswered = tuple(question for question in item.questions if question.answer is None)
     if not unanswered:
         return WaitingForAnswer() if the_list.native_answer_pending(item) else QuestionAttention()
     if answer_seen is None:
@@ -218,7 +218,7 @@ def ask_question(
 
 
 def work_questions(item: list_records.ListItem, key: str) -> tuple[question_record.Question, ...]:
-    return list_exchange.work_questions(the_list.active_questions(item), item.conversation, key)
+    return list_exchange.work_questions(item.questions, item.conversation, key)
 
 
 def work_request(key: str, attempt: str) -> str:
@@ -241,7 +241,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
                             and (q.words != words or q.recipient_id(keeper) != recipient))
         with the_list.lock_work_questions(keeper, identity, guarded) as locked:
             item = list_records.load(keeper, identity)
-            if item.state is list_records.ItemState.CLOSED and not review_items.change_key(key):
+            if item.state is list_records.ItemState.CLOSED:
                 raise the_list.ActionChanged("This List item is closed.")
             request = work_request(key, attempt)
             prior = saved_question(item, request)
@@ -289,9 +289,7 @@ def claim_saved_question(
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     intent = message.intent
     question = next((question for question in item.questions if question.question_id == message.local_question), None)
-    if (intent is None or question is None or question.answer is not None
-            or item.state is list_records.ItemState.CLOSED
-            and message.local_question not in the_list.waiting_work_questions(item.conversation, item.closed)):
+    if intent is None or question is None or question.answer is not None or item.state is list_records.ItemState.CLOSED:
         return change_page.NoMessageDelivery()
     saved = list_question_target(keeper, item, intent.recipient).saved(question)
     page = saved.page()
