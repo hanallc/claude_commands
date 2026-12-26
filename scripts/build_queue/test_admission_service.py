@@ -18967,15 +18967,32 @@ class MemoryTraceCaptureTests(unittest.TestCase):
     def test_placed_gate_records_one_trace_for_modules_in_separate_scopes(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
 
-        for step in ("gate", "test-affected"):
-            with self.subTest(step=step), PlacementFixture() as fixture:
+        gate = ("./scripts/lib/py", "scripts/production/gate.py", "--tests-only")
+        copied = ("copies.py", "run", "--repo", "/fixture", "--", *gate)
+        fast = ("fast_track.py", "check-gate", "/fixture", "head", "owner", "60", "--", *gate)
+        modules = StepJob("test-modules", modules=2)
+        cases = (
+            ("gate", GateJobNotRecorded(), ("gate",), "gate", ("gate",)),
+            ("test-affected", GateJobNotRecorded(), ("test-affected",), "test-affected", ("test-affected",)),
+            ("gate", modules, (*copied, "--module", "b.py", "--module=a.py"), "test-modules", ("a.py", "b.py")),
+            ("gate", modules, (*fast, "--module=a.py", "--module", "b.py"), "test-modules", ("a.py", "b.py")),
+            ("gate", modules, (*copied, "--module", "c.py", "--module=a.py"), "test-modules", ("a.py", "c.py")),
+            ("gate", StepJob("test-modules", modules=1), (*copied, "--module=-suite/test_a.py"),
+             "test-modules", ("-suite/test_a.py",)),
+            ("gate", modules, ("gate",), "test-modules", ("--module-count=2",)),
+            ("test-affected", StepJob("test-affected"), (*gate, "--affected"), "test-affected", ()),
+        )
+        for step, job, command, trace_step, selection in cases:
+            with self.subTest(step=step, command=command), PlacementFixture() as fixture:
                 request = placement_request(fixture)
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 sidecar = fixture.root / "placement.cgroup"
                 argv = (step,)
                 repo = "/fixture/.claude"
-                request = replace(request, profile=replace(request.profile, repo=repo, step=step),
-                                  constraints=replace(request.constraints, command=argv,
+                worktree = str(fixture.root / "copy")
+                request = replace(request, profile=replace(request.profile, repo=repo, step=step, worktree=worktree),
+                                  identity=replace(request.identity, job=job),
+                                  constraints=replace(request.constraints, command=command,
                                                       candidates=(local_candidate(fixture),)),
                                   local=replace(request.local, argv=argv, sidecar=str(sidecar),
                                                 trace_sampling=wire.ProcessTreeTraceSampling()))
@@ -19004,7 +19021,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 self.assertFalse(sidecar.exists())
                 trace = self.sealed(run)
                 self.assertEqual(trace.header.general, memory_trace.GeneralTraceShape(
-                    fixture.server.host, request.profile.worktree, step, argv))
+                    fixture.server.host, repo, trace_step, selection))
                 self.assertEqual([sample.elapsed_ms for sample in trace.compile_samples], [0, 2000, 4000])
                 self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [GIB, 6 * GIB, 6 * GIB])
                 self.assertEqual(trace.test_samples, ())

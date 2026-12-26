@@ -233,6 +233,8 @@ __PAGE_FRAME_STYLE__
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
+.tip dd.target-icons:has([data-badge], .machine-badge),
+.tip dt.target-icons:has(+ dd.target-icons :is([data-badge], .machine-badge)) { padding-bottom: 7px; }
 .tip dd.machine-waits { grid-column: 1 / -1; min-width: 0; padding: 0; text-align: left; }
 .machine-waits table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 .machine-waits :is(th, td) { padding: 0; border: 0; color: inherit; text-align: left; vertical-align: middle; }
@@ -293,6 +295,8 @@ __PAGE_FRAME_STYLE__
 .program-memory .program-phase-values { font-size: inherit; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .program-phase-values :is(th, td) { padding: 2px 0; color: inherit; border: 0; }
 .program-phase-values td, .program-phase-values thead th:not(:first-child) { text-align: right; padding-left: 8px; white-space: nowrap; }
+/* Keep the table height when the run has no reserve. */
+.program-phase-values tbody.no-reserve::after { display: table-cell; content: "\00a0"; padding: 2px 0; }
 .program-phase-values tbody th { text-align: left; font-weight: 400; }
 .program-phase-values thead { border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
@@ -3182,7 +3186,7 @@ function programRunChart(memory, memoryMax, width, viewTop = PROGRAM_CHART_TOP) 
   const now = ['sampling', 'no_samples'].includes(live[running].state) ? x[running](live[running].duration_ms) : null;
 
   // The Now label moves beside a part name that it would meet, but stays at its line. If it cannot, the name moves.
-  const names = [{text:'Compile', start:left + 4, end:split}, ...(testSpan ? [{text:'Test', start:split + 4, end:right}] : [])]
+  const names = [{text:memory.part_name, start:left + 4, end:split}, ...(testSpan ? [{text:'Test', start:split + 4, end:right}] : [])]
     .map(name => ({...name, size:programTextWidth(name.text, 600)}));
   const meets = (label, {start, size}) => now !== null && label - 14 < start + size && label + 14 > start;
   const nowAt = Math.max(left + 12, Math.min(now, right - 12));
@@ -3191,15 +3195,18 @@ function programRunChart(memory, memoryMax, width, viewTop = PROGRAM_CHART_TOP) 
   const partNames = names.flatMap(({text, size, end, ...name}) => {
     const start = meets(nowLabel, {...name, size}) ? nowLabel + 16 : name.start;
     if (start !== name.start && start + size > end) return [];
-    return [{box:[start - 2, 30, start + size + 2, 46], markup:`<text class="program-phase-name" x="${start}" y="38">${text}</text>`}];
+    return [{box:[start - 2, 30, start + size + 2, 46], markup:`<text class="program-phase-name" x="${start}" y="38">${esc(text)}</text>`}];
   });
 
   // Before the tests start, the line shows the test reserve of the peak run over the whole Test part.
-  const compileY = y(compileReserve.bytes);
-  const reservePath = [[left, compileY], [split, compileY]];
-  if (testSpan && testReserve) {
-    const testY = y(testReserve.bytes);
-    reservePath.push([split, testY], [testing ? x.test(live.test.duration_ms) : right, testY]);
+  const reservePath = [];
+  if (compileReserve) {
+    const compileY = y(compileReserve.bytes);
+    reservePath.push([left, compileY], [split, compileY]);
+    if (testSpan && testReserve) {
+      const testY = y(testReserve.bytes);
+      reservePath.push([split, testY], [testing ? x.test(live.test.duration_ms) : right, testY]);
+    }
   }
 
   const strokes = [
@@ -3220,10 +3227,10 @@ function programRunChart(memory, memoryMax, width, viewTop = PROGRAM_CHART_TOP) 
   if (peakMarks.abovePlot && viewTop > 0) return programRunChart(memory, memoryMax, width, 0);
   const bands = crateParts.map(([start, end]) => ({start:x.compile(start), end:x.compile(end), ms:end - start}));
   const tick = (cx, label, anchor) => `<text x="${cx}" y="${base + 12}" text-anchor="${anchor}">${label}</text>`;
-  return programChartSvg(width, viewTop, `${testSpan ? 'Compile and test' : 'Compile'} memory by elapsed time`, `
+  return programChartSvg(width, viewTop, `${esc(memory.part_name)}${testSpan ? ' and test' : ''} memory by elapsed time`, `
     ${bands.map(({start, end}) => `<rect class="program-crate" x="${start}" y="${top}" width="${end - start}" height="${base - top}"/>`).join('')}
     <line class="program-axis" x1="${left}" x2="${right}" y1="${base}" y2="${base}"/>${upright(left, 'program-axis')}
-    <polyline class="program-reserve" points="${reservePath.map(point => point.join(',')).join(' ')}"/>
+    ${reservePath.length ? `<polyline class="program-reserve" points="${reservePath.map(point => point.join(',')).join(' ')}"/>` : ''}
     ${testSpan ? upright(split, 'program-test-start') : ''}
     ${lines}${lastPoint ? dot(lastPoint, 'live', 3.5) : ''}
     ${now === null ? '' : upright(now, 'program-current-time') +
@@ -3256,11 +3263,11 @@ function programCalipers(bands, totalMs, compileEnd, y) {
     (bands[0].start + bands.at(-1).end) / 2, parted ? 1 : 0);
   return `<g class="program-caliper">${brackets.join('')}${total.markup}</g>`;
 }
-function programPhases({live, past, compile_reserve: compileReserve, test_reserve: testReserve}) {
+function programPhases({live, past, part_name: partName, compile_reserve: compileReserve, test_reserve: testReserve}) {
   return [
-    {name:'Compile', live:live.compile, past:past?.compile, hanaCompileMs:past?.hana_compile_ms, reserve:compileReserve},
+    {name:partName, live:live.compile, past:past?.compile, hanaCompileMs:past?.hana_compile_ms, reserve:compileReserve},
     // A step without tests has no Test part.
-    ...(live.test ? [{name:'Test', live:live.test, past:past?.test, reserve:testReserve}] : []),
+    ...(live.test ? [{name:'Test', live:live.test, past:past?.test, reserve:compileReserve && testReserve}] : []),
   ];
 }
 function programAmount(bytes) { return formatRamAmount(bytes, Math.round(bytes / GIB * 10)); }
@@ -3274,12 +3281,13 @@ const PROGRAM_VALUES = [
   ['Elapsed', ({live}) => live.state !== 'not_started' && programSeconds(live.duration_ms)],
   ['Now', programNow],
 ];
-// The table always has each row, so its height does not change.
 function programPhaseValues(phases) {
-  const rows = PROGRAM_VALUES.map(([label, valueFor]) => `<tr><th scope="row">${label}</th>` +
+  const noReserve = phases[0]?.reserve === null;
+  const values = noReserve ? PROGRAM_VALUES.slice(1) : PROGRAM_VALUES;
+  const rows = values.map(([label, valueFor]) => `<tr><th scope="row">${label}</th>` +
     phases.map(phase => `<td>${esc(valueFor(phase) || '—')}</td>`).join('') + '</tr>');
-  return `<table class="program-phase-values"><thead><tr><th></th>${phases.map(({name}) => `<th scope="col">${name}</th>`).join('')}</tr></thead>
-    <tbody>${rows.join('')}</tbody></table>`;
+  return `<table class="program-phase-values"><thead><tr><th></th>${phases.map(({name}) => `<th scope="col">${esc(name)}</th>`).join('')}</tr></thead>
+    <tbody${noReserve ? ' class="no-reserve"' : ''}>${rows.join('')}</tbody></table>`;
 }
 // "May 28" is the longest date form, so no peak run has a longer entry.
 const PROGRAM_LONGEST_START = new Date(Date.UTC(2026, 4, 28, 12));
@@ -3305,12 +3313,12 @@ function programMemoryHtml(memory) {
   if (cached?.width === width && cached.zone === awsZone) return cached.html;
   const {live, past, peak_run: peakRun, compile_reserve: compileReserve, test_reserve: testReserve} = memory;
   const peakStart = peakRun && new Date(peakRun.started_at_ms);
-  const memoryMax = GIB * Math.ceil(Math.max(GIB, compileReserve.bytes, testReserve?.bytes ?? 0,
+  const memoryMax = GIB * Math.ceil(Math.max(GIB, compileReserve?.bytes ?? 0, compileReserve && testReserve ? testReserve.bytes : 0,
     ...[live, past].flatMap(run => [run?.compile, run?.test]).map(phase => phase?.peak?.[1] ?? 0)) / GIB);
   const html = programKeysHtml([
     ...(peakStart ? [['past', `Peak run · <time datetime="${peakStart.toISOString()}">${programPeakStart(peakStart)}</time>`]] : []),
     ...(past ? [] : [['past', 'Past run · none recorded']]),
-    ['reserve', 'Reserved'],
+    ...(compileReserve ? [['reserve', 'Reserved']] : []),
   ]) + `<dd class="program-memory group"><section class="program-phase">
     ${programRunChart(memory, memoryMax, width)}
     ${programPhaseValues(programPhases(memory))}

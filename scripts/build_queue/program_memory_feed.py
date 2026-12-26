@@ -15,10 +15,13 @@ from scripts.buildlog.store import root as buildlog_root
 from scripts.build_queue import admission_records, memory_trace
 from scripts.build_queue.memory_files import CHART_FOLDER
 from scripts.lib.atomic_file import write_rebuildable_locked_atomic
-from scripts.lib.build_steps import MEMORY_CHART_STEPS
+from scripts.lib.build_steps import GATE_STEPS, MEMORY_CHART_STEPS
 
 
 type ReservationsByOwner = dict[str, list[tuple[admission_records.Reservation, admission_records.ExplainedRunningStep]]]
+
+
+GATE_CHART_JOBS = (admission_records.TEST_JOB_FAMILY - {"verify-test"}) | {"test-nightly", "integrate"}
 
 
 type ProgramMemoryPoint = tuple[int, int]
@@ -53,7 +56,8 @@ class ProgramMemoryView(TypedDict):
     live: ProgramMemoryRun
     past: ProgramMemoryRun | None
     peak_run: ProgramMemoryPeakRun | None
-    compile_reserve: ProgramMemoryReserve
+    part_name: Literal["Compile", "Test"]
+    compile_reserve: ProgramMemoryReserve | None
     test_reserve: ProgramMemoryReserve | None
 
 
@@ -241,7 +245,12 @@ class ProgramMemoryFeed:
                 continue
             reservation, entry = entries[0]
             reservation_id = reservation.get("reservation_id", "")
-            if (reservation["step"] not in MEMORY_CHART_STEPS or not reservation.get("scoped", False) or not reservation_id
+            step = reservation["step"]
+            job = reservation.get("job")
+            gate_test = step in GATE_STEPS and job is not None and job.step in GATE_CHART_JOBS
+            if step not in MEMORY_CHART_STEPS and not gate_test:
+                continue
+            if (not reservation.get("scoped", False) or not reservation_id
                     or admission_records.execution_host(entry.step, local_host) != local_host
                     or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
                 continue
@@ -261,7 +270,9 @@ class ProgramMemoryFeed:
                 "live": _program_memory_run(live, self.store.policy, now_ms),
                 "past": peak_run.run if peak_run is not None else None,
                 "peak_run": {"kind": "saved", "started_at_ms": peak_run.started_at_ms} if peak_run is not None else None,
-                "compile_reserve": {"bytes": reservation["need"], "source": "live"}, "test_reserve": test_reserve}
+                "part_name": "Test" if gate_test else "Compile",
+                "compile_reserve": {"bytes": reservation["need"], "source": "live"} if reservation["need"] else None,
+                "test_reserve": test_reserve}
             views.append((index, reservation_id, view))
         self.live = {key: value for key, value in self.live.items() if key in active}
         return views

@@ -99,7 +99,8 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import (GATE_SCRIPTS, GATE_STEPS, StepNames, command_program, gate_job_from_process,
+                                     gate_trace_arguments, read_step_names)
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -1600,7 +1601,8 @@ class OperatingSystemReader:
             return self.traces
         return None
 
-    def register_trace(self, record: ReservationRecord, argv: tuple[str, ...], host: str, wall: float) -> None:
+    def register_trace(self, record: ReservationRecord, argv: tuple[str, ...], host: str, wall: float,
+                       command: tuple[str, ...]) -> None:
         worker = self._trace_worker_for(record)
         if worker is None:
             return
@@ -1611,8 +1613,15 @@ class OperatingSystemReader:
             width = records.UnspecifiedTestWidth() if isinstance(record.test_width, records.NoTestWidth) else record.test_width
             shape = memory_trace.HanaTraceShape(host, record.repo_identity, argv, width)
         else:
-            shape = memory_trace.GeneralTraceShape(host, record.repo_identity or record.worktree or record.repo,
-                                                  record.step, argv)
+            step = record.step
+            if step in GATE_STEPS:
+                repo = record.repo_identity or gate_repository_name(step, record.repo, record.worktree)
+                if isinstance(record.gate_job, StepJob):
+                    step = record.gate_job.step
+                    argv = gate_trace_arguments(record.gate_job, command)
+            else:
+                repo = record.repo_identity or record.worktree or record.repo
+            shape = memory_trace.GeneralTraceShape(host, repo, step, argv)
         worker.start(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
                                              wall, self.clock.monotonic(), record.trace_sampling))
 
@@ -7074,7 +7083,9 @@ class AdmissionServer:
             request = waiting.request
             if isinstance(reply, wire.Admitted) and isinstance(request, wire.AdmitRequest) and isinstance(
                     self.system_reader, OperatingSystemReader):
-                self.system_reader.register_trace(self.reservations[request.episode], request.argv, self.host, now)
+                submitted = self.placement_requests.get(request.episode)
+                command = submitted.constraints.command if submitted is not None else ()
+                self.system_reader.register_trace(self.reservations[request.episode], request.argv, self.host, now, command)
             self._remove_waiter(waiting, reply)
 
     def _end(self, episode: str, ending: ReservationEnding) -> None:

@@ -9,6 +9,7 @@ from typing import IO, override
 from unittest import mock
 
 from scripts.build_queue import admission_records, memory_trace, program_memory_feed
+from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.queue_fixture import fixture_reservation
 
 
@@ -132,14 +133,26 @@ class ProgramMemoryFeedTests(unittest.TestCase):
     def test_program_memory_draws_a_test_part_only_for_general_steps_that_record_tests(self) -> None:
         store = self.trace_store()
         steps = ("clippy", "nextest", "gate", "run", "test", "bench", "miri", "hand-made", "node")
-        rows = self.trace_rows(*steps)
-        for identifier in steps:
-            reservation, entry = self.reservations[identifier][0]
-            self.reservations[identifier] = [({**reservation, "repo": "other", "step": identifier}, entry)]
-            shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", identifier, ("cargo", identifier))
+        jobs = ("test-modules", "test-affected", "test-all", "pre-merge-test", "test-nightly", "integrate")
+        rows = self.trace_rows(*steps, *jobs, "promote", "missing-job")
+        for identifier in rows:
+            reservation = self.reservations[identifier][0][0]
+            reservation["repo"] = "other"
+            if identifier in steps:
+                reservation["step"] = identifier
+                shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", identifier, ("cargo", identifier))
+            else:
+                job = "test-all" if identifier == "missing-job" else identifier
+                reservation["step"] = "test-affected" if job == "test-affected" else "gate"
+                if identifier != "missing-job":
+                    reservation["job"] = StepJob(job, modules=1 if job == "test-modules" else 0)
+                argv = ("a.py",) if job == "test-modules" else ()
+                shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", job, argv)
+            if identifier == "test-all":
+                reservation["need"] = 0
             for trace_id, start in ((f"past-{identifier}", TRACE_NOW - 60), (identifier, TRACE_NOW - 6)):
                 writer = store.start(memory_trace.TraceHeader(trace_id, memory_trace.shape_key(shape),
-                    start * 1000, store.policy.sample_interval_ms, 10, shape))
+                    start * 1000, store.policy.sample_interval_ms, reservation["need"], shape))
                 _ = writer.append(self.compile_trace_sample(2000, 3))
                 if identifier == "nextest" and trace_id == "nextest":
                     _ = writer.append(memory_trace.TestStarted(3000, memory_trace.TestReserveUnavailable()))
@@ -147,7 +160,15 @@ class ProgramMemoryFeedTests(unittest.TestCase):
                 if trace_id != identifier:
                     _ = writer.seal(memory_trace.TraceEnd((start + 4) * 1000, 4000, 0, memory_trace.WholeRun()))
         views = self.views(program_memory_feed.ProgramMemoryFeed(store), rows)
-        self.assertEqual(set(views), {0, 1})  # The other steps run tests or a program without a recorded start.
+        self.assertEqual({rows[index]: view["part_name"] for index, view in views.items()},
+                         {"clippy": "Compile", "nextest": "Compile", **dict.fromkeys(jobs, "Test")})
+        modules = views[rows.index("test-modules")]
+        previous = modules["past"]
+        assert previous is not None
+        for run in (modules["live"], previous):
+            self.assertEqual(run["compile"]["peak"], (2000, 3))
+            self.assertIsNone(run["test"])
+        self.assertIsNone(views[rows.index("test-all")]["compile_reserve"])
         clippy, nextest = views[0], views[1]
         past = clippy["past"]
         assert past is not None
