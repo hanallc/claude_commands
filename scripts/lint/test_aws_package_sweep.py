@@ -33,7 +33,7 @@ SETUP = START + """
 folder.mkdir(parents=True)
 inputs.mkdir()
 with trial.control_lock(trial.closure_cache_directory(folder)):
-    with build_folders.leased_build_folder(trial.trial_target("closure-cache")) as cache:
+    with build_folders.leased_build_folder(config.gpu_trial_target("closure-cache")) as cache:
         build_folders.mark_folder_use(cache)
 """
 CLOCK = """
@@ -44,7 +44,7 @@ def run() -> int:
 """
 RELEASE = """
 link = inputs / "closure.export"
-link.hardlink_to(build_folders.build_folder_path(trial.trial_target("closure-cache")) / ("b" * 64) / "closure.export")
+link.hardlink_to(build_folders.build_folder_path(config.gpu_trial_target("closure-cache")) / ("b" * 64) / "closure.export")
 link.unlink()
 """
 USE_AFTER_LIST = """

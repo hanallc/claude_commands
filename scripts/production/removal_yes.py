@@ -360,7 +360,7 @@ def approve(session: str, words: str, shown: Sequence[ShownList]) -> list[Path]:
 def report_broken() -> None:
     """Print each yes record that does not count now, and tell its producer one time for each new fault."""
     for kind in RemovalKind:
-        told = removal_approval.yes_path(kind).with_suffix(".told")
+        told = removal_approval.told_path(kind)
         state = removal_approval.approval(kind)
         try:
             if not isinstance(state, removal_approval.BrokenYes):

@@ -7135,11 +7135,11 @@ sys.exit(status)
     def test_assigned_runner_stops_preparation_before_it_removes_inputs(self) -> None:
         with self.assertRaisesRegex(ValueError, '32 hexadecimal digits'):
             trial.remove_unstarted_inputs(self.folder)
-        cache = build_folders.build_folder_path(trial.trial_target('closure-cache'))
+        cache = build_folders.build_folder_path(aws_config.gpu_trial_target('closure-cache'))
         self.assertTrue(cache.is_relative_to(self.root))
         cache.mkdir(parents=True)
         _ = (cache / 'closure.export').write_bytes(b'cached')
-        with build_folders.leased_build_folder(trial.trial_target('trial-' + 'f' * 32)) as other:
+        with build_folders.leased_build_folder(aws_config.gpu_trial_target('trial-' + 'f' * 32)) as other:
             _ = (other / 'source.tar').write_bytes(b'other')
 
         write_stdlib_tool(self.root / 'systemd-run', r"""
@@ -7255,7 +7255,7 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
         for index, (launch, case) in enumerate(cases, 1):
             with self.subTest(launch=launch, case=case):
                 folder = aws_config.gpu_trial_root() / f'{index:032x}'
-                inputs = build_folders.build_folder_path(trial.trial_target('trial-' + folder.name))
+                inputs = build_folders.build_folder_path(aws_config.gpu_trial_target('trial-' + folder.name))
                 for marker in ('started', 'ended', 'service', 'commands', 'stops'):
                     (self.root / marker).unlink(missing_ok=True)
                 result = subprocess.run([sys.executable, '-c', runner, str(self.root), str(folder), str(inputs), case, launch],
@@ -7390,9 +7390,9 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
             self.assertEqual(pending.result(timeout=TEST_HANG_GUARD_SECS), 0)
 
     def test_assigned_stop_during_upload_removes_only_its_own_inputs(self) -> None:
-        with build_folders.leased_build_folder(trial.trial_target('trial-' + 'b' * 32)) as other:
+        with build_folders.leased_build_folder(aws_config.gpu_trial_target('trial-' + 'b' * 32)) as other:
             _ = (other / 'source.tar').write_bytes(b'other')
-        cache = build_folders.build_folder_path(trial.trial_target('closure-cache'))
+        cache = build_folders.build_folder_path(aws_config.gpu_trial_target('closure-cache'))
         cached = cache / trial.closure_root_key(('/nix/store/fixture-system',)) / 'closure.export'
         cached.parent.mkdir(parents=True)
         cached.hardlink_to(self.folder / 'closure.export')
@@ -7407,7 +7407,7 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
         self.fake.manifest['schema'] = 3
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
         trial.write_json(self.folder / 'online.json', {'trial': claim, 'region': self.fake.region})
-        spec = trial.trial_target('trial-' + claim)
+        spec = aws_config.gpu_trial_target('trial-' + claim)
         self.assertTrue(spec.parent.is_relative_to(self.root))
         with build_folders.leased_build_folder(spec) as inputs:
             for name in trial.RUN_INPUT_NAMES:
