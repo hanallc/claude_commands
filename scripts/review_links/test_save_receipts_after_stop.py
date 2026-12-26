@@ -17,13 +17,15 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import list_records, queue_order, the_list, update_registration
+from scripts.production import list_records, list_settings, plan_press, queue_order, the_list, update_registration
+from scripts.production.test_plan_approval import line as plan_line
 from scripts.review_links import (
     change_page, go_ledger, image_store, images, list_page, new_item_dialog, review_actions, review_items, review_page,
     review_submissions, save_receipts, send_hold, serve, studio_page, test_images, test_review_submissions,
 )
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OWNER
 from scripts.review_links.save_receipts import Done, NotDone, Partly
+from scripts.review_links.test_list_page_plan_approval import form as approval_form
 
 
 class Stop(BaseException):
@@ -48,7 +50,7 @@ INTERRUPT_SERVER = """
 import os, signal, sys, threading, time
 from pathlib import Path
 from http.client import HTTPConnection
-from scripts.production import the_list, queue_order
+from scripts.production import plan_approval, the_list, queue_order
 from scripts.review_links import change_page, go_ledger, list_page, serve, send_hold, studio_page, settings_page
 from scripts.review_links.list_page_test_support import NOW
 from scripts.review_links.test_save_receipts_after_stop import record_message
@@ -106,6 +108,8 @@ with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
         interrupt_after(the_list, "save_feedback")
     elif step == "start":
         interrupt_after(the_list, "start_item")
+    elif step == "plan approved":
+        interrupt_after(plan_approval, "approve")
     elif step == "move":
         post(second, sys.stdin.read())
         interrupt_after(queue_order, "write")
@@ -117,17 +121,54 @@ with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
 
 
 class ListStopTests(ListPageFixture):
+    def interrupt_server(self, step: str, fields: dict[str, str], second: str = "", later: str = "") -> str:
+        root = self.root / "reviews"
+        request = send_hold.new_hold_id()
+        messages = root / "messages"
+        messages.unlink(missing_ok=True)
+        run = subprocess.run([sys.executable, "-c", INTERRUPT_SERVER, str(root), step, request,
+                              urlencode(fields), second], input=later, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        return request
+
+    def restart_server(self, request: str, second: str = "", *, stored: bool = False) -> Path:
+        root = self.root / "reviews"
+        messages = root / "messages"
+        port = int((root / "port").read_text())
+
+        with (patch.object(change_page, "send_message", partial(record_message, messages)),
+              serve.ReviewLinksServer(("127.0.0.1", port), root) as server):
+            server.verified_tailscale_address = server.bound_address
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                holds = server.send_holds
+                if stored:
+                    self.assertTrue(holds.send_now(request))
+                if second:
+                    self.assertTrue(holds.send_now(second))
+                for key in (request, second) if second else (request,):
+                    result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    self.assertEqual(result.status, 200, result.body[:500])
+                    holds.confirm(key)
+            finally:
+                server.shutdown()
+                worker.join()
+        return messages
+
     def test_server_recovers_after_sigkill(self) -> None:
         root = self.root / "reviews"
         for step in ("stored", "applying", "go", "go saved", "list", "message", "sent", "result", "start", "move"):
             with self.subTest(step=step):
                 item = self.add(step, list_records.ItemState.NEW if step in ("start", "move")
                                 else list_records.ItemState.WORKING)
-                request, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                second = ""
                 words = "Check the " + step + " layout."
                 other = item
                 later = ""
                 if step == "move":
+                    second = send_hold.new_hold_id()
                     other = self.add("Other", list_records.ItemState.NEW)
                     _ = the_list.queue_item(MORTY.id, other.id, top=False, source=list_records.PAGE_SOURCE)
                     fields = self.fields(item, "queue-top")
@@ -141,32 +182,8 @@ class ListStopTests(ListPageFixture):
                     fields = {"keeper": MORTY.id, "id": item.id, "ask": ask.ask_id, "token": token, "page": list_page.PAGE_PATH}
                 else:
                     fields = self.fields(item, "tell", words=words)
-                messages = root / "messages"
-                messages.unlink(missing_ok=True)
-                run = subprocess.run([sys.executable, "-c", INTERRUPT_SERVER, str(root), step, request,
-                                      urlencode(fields), second], input=later, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(run.returncode, -signal.SIGKILL)
-                port = int((root / "port").read_text())
-
-                with (patch.object(change_page, "send_message", partial(record_message, messages)),
-                      serve.ReviewLinksServer(("127.0.0.1", port), root) as server):
-                    server.verified_tailscale_address = server.bound_address
-                    worker = threading.Thread(target=server.serve_forever, daemon=True)
-                    worker.start()
-                    try:
-                        holds = server.send_holds
-                        if step == "stored":
-                            self.assertTrue(holds.send_now(request))
-                        if later:
-                            self.assertTrue(holds.send_now(second))
-                        for key in (request, second) if later else (request,):
-                            result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
-                            assert isinstance(result, send_hold.HeldResponse), result
-                            self.assertEqual(result.status, 200, result.body[:500])
-                            holds.confirm(key)
-                    finally:
-                        server.shutdown()
-                        worker.join()
+                request = self.interrupt_server(step, fields, second, later)
+                messages = self.restart_server(request, second, stored=step == "stored")
                 saved = list_records.load(MORTY.id, item.id)
                 if later:
                     self.assertEqual(queue_order.read(OWNER.id)[:2], (other.id, item.id))
@@ -184,6 +201,35 @@ class ListStopTests(ListPageFixture):
                     else:
                         self.assertEqual(notice.words, words)
                     self.assertEqual(len(messages.read_text().splitlines()), 1)
+
+    def test_plan_approval_recovers_after_sigkill(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        plan = self.add("Release", list_records.ItemState.NEW, item_type=list_records.ItemType.PLAN)
+        draft, = the_list.reserve_numbers(MORTY.id, 1)
+        text = plan_line(draft.number, "Draft", owner=OWNER.name) + "### Item — Publish\n**After:** none\n"
+        fields = approval_form(plan, text, root=self.root / "reviews")
+        request = self.interrupt_server("plan approved", fields)
+        press = plan_press.read(MORTY.id, plan.id)
+        assert isinstance(press, plan_press.CompletePress), press
+        self.assertEqual(press.request, fields["request"])
+        self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, plan.id)))
+
+        messages = self.restart_server(request)
+        saved = list_records.load(MORTY.id, plan.id)
+        notices = the_list.feedback_requests(saved)
+        self.assertEqual(list(notices), [fields["request"] + "-words"])
+        correction, = notices.values()
+        self.assertEqual(correction.state, "sent")
+        self.assertIn("Publish: No item number.", correction.words)
+        item = list_records.load(MORTY.id, f"L{draft.number}")
+        self.assertEqual(item.state, list_records.ItemState.WORKING)
+        start, = the_list.feedback_requests(item).values()
+        self.assertEqual(start.state, "sent")
+        producer_key = list_page.feedback_key(folder / f"{saved.id}.md", saved, correction)
+        start_key = list_page.feedback_key(folder / f"{item.id}.md", item, start)
+        self.assertCountEqual(messages.read_text().splitlines(),
+                              [f"{producer_key} {plan.producer}", f"{start_key} {OWNER.id}"])
 
     def test_sequence_receipt_owners(self) -> None:
         first = self.add("First")

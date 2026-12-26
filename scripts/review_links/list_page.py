@@ -1021,11 +1021,11 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.AgentQuestionAsked):
         asked_by = content.question.asker
         body = (names.html(asked_by, owner_name(names.members, asked_by))
-                + f" asked {content.question.question_id} · " + html.escape(content.question.words))
+                + " asked · " + html.escape(content.question.words))
     elif isinstance(content, list_records.AgentQuestionAnswered):
         response = content.question.status
         assert isinstance(response, list_records.AgentQuestionAnswer)
-        parts = [f"You answered {content.question.question_id}"]
+        parts = ["You answered"]
         if isinstance(response.answer, list_records.FoundWorkAnswer):
             parts.append(response.answer.label)
         if isinstance(response.number, int):
@@ -1036,9 +1036,9 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.AgentQuestionWithdrawn):
         withdrawal = content.question.status
         assert isinstance(withdrawal, list_records.AgentQuestionWithdrawal)
-        body = f"Withdrew {content.question.question_id} · " + html.escape(withdrawal.reason)
+        body = "Question withdrawn · " + html.escape(withdrawal.reason)
     elif isinstance(content, list_records.AskWithdrawn):
-        body = f"Ask {html.escape(content.ask.ask_id)} withdrawn" + by + " " + html.escape(content.reason)
+        body = "Ask withdrawn" + by + " " + html.escape(content.reason)
     elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
@@ -1058,7 +1058,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = label + " not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
     elif isinstance(content, (list_records.GoStateChanged, list_records.GoReturned)):
         ask = content.ask
-        body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
+        body = f"Go request is {html.escape(ask.state.replace('_', ' '))}" + by
         if isinstance(content, list_records.GoReturned):
             body += ": " + item_text_html(content.reason)
         elif isinstance(ask.status, list_records.GoResult):
@@ -2513,7 +2513,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
             + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
-            + f'aria-label="Your words for {question.question_id}"></textarea>'
+            + 'aria-label="Your words"></textarea>'
             + page_frame.SAVE_WAIT + buttons + '<span role="alert" hidden></span></form></section>')
 
 
@@ -5241,14 +5241,14 @@ class StoppedAnswerRead(Enum):
 
 
 def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, shown: list_records.ListItem | None,
-                            shown_read: ShownReplyRead) -> list_records.ListItem | StoppedAnswerRead | None:
+                            shown_read: ShownReplyRead, *, tell: bool = False) -> list_records.ListItem | StoppedAnswerRead | None:
     """Read what the page showed after the save of the action. A failure never refuses the action."""
     replies_shown = isinstance(shown_read.cutoff, datetime)
     if not replies_shown and (shown is None or not isinstance(shown.unread_at, datetime)):
         return None
     try:
         if not replies_shown:
-            return the_list.mark_read_after_action(keeper, identity, shown)
+            return the_list.mark_read_after_action(keeper, identity, shown, tell=tell)
         item = list_records.load(keeper, identity)
         _read_list_before_lock(item)
         # Also read the answers of the linked Changes that the page showed.
@@ -5256,7 +5256,7 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
         with (the_list.start_notices_after_locks(),
               change_review.linked_answer_read_lock(root) if item.reviews else nullcontext()):
             return the_list.mark_read_after_action(
-                keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
+                keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read), tell=tell)
     except LinkedAnswerChanged:
         print(f"review-links answer read {identity}: a reply that the page did not show keeps the answers unread",
               file=sys.stderr)
@@ -6157,7 +6157,7 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
     # A refused Top does not save its words, so it reads nothing. It can have started the item.
-    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read)
+    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read, tell=action == "tell")
             if reads and delivery is not RefusedPriorityWords.NOT_SAVED else None)
     if isinstance(read, list_records.ListItem):
         changed_item = read

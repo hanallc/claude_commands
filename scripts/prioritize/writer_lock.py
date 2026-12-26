@@ -9,13 +9,9 @@ import os
 import sys
 import time
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
-
-
-# One release only: programs of the old version hold this lock. The next change removes it.
-OLD_LOCK_PATH = Path("/tmp/hanadocs-prioritize/writer.lock")
 
 
 class WriterLockError(RuntimeError):
@@ -43,20 +39,6 @@ def _wait_for_lock(descriptor: int, path: Path, deadline: float) -> None:
 
 
 @contextmanager
-def _old_writer_lock(deadline: float) -> Generator[None]:
-    """Hold the old lock if its file exists. Create nothing."""
-
-    try:
-        stream = OLD_LOCK_PATH.open("rb")
-    except FileNotFoundError:
-        yield
-        return
-    with stream:
-        _wait_for_lock(stream.fileno(), OLD_LOCK_PATH, deadline)
-        yield
-
-
-@contextmanager
 def acquire_writer_lock(
     path: Path | None = None,
     *,
@@ -68,16 +50,7 @@ def acquire_writer_lock(
     """
 
     deadline = time.monotonic() + timeout_seconds
-    with ExitStack() as locks:
-        if path is None:
-            locks.enter_context(_old_writer_lock(deadline))
-            path = default_lock_path()
-        locks.enter_context(_writer_lock(path, deadline))
-        yield
-
-
-@contextmanager
-def _writer_lock(path: Path, deadline: float) -> Generator[None]:
+    path = path or default_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -105,22 +78,10 @@ def _descriptor_is_locked(descriptor: int) -> bool:
     return False
 
 
-def _old_lock_is_held() -> bool:
-    try:
-        stream = OLD_LOCK_PATH.open("rb")
-    except FileNotFoundError:
-        return False
-    with stream:
-        return _descriptor_is_locked(stream.fileno())
-
-
 def lock_is_held(path: Path | None = None) -> bool:
     """Return whether another process holds the lock at the path, or the default lock."""
 
-    if path is None:
-        if _old_lock_is_held():
-            return True
-        path = default_lock_path()
+    path = path or default_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:

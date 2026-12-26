@@ -33,7 +33,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
 - **Invariants:**
   - Start no gate and no focused test before the word of workqueue. Source: workqueue, Dec 22 21:07 +07.
   - The model switch stays off on the real List until step 31. With `Model.OLD`, no phase changes a record, a page or a send. Source: plan version 7, section 5, Stage 4.
-  - A proof writes only to a fresh sealed copy (`docs/as-built/list-copy.md`). Use no `--parent` option until the change of bashful in `list_copy.py` is on main. That change makes the folder on `/build`. Source: `unit-rules.md`; workqueue, Dec 22 21:20 +07.
+  - A proof writes only to a fresh sealed copy (`docs/as-built/list-copy.md`). Source: `unit-rules.md`; workqueue, Dec 22 21:20 +07.
   - Add no check, guard or refusal without the yes of nate. The scan refuses no write. Source: `unit-rules.md` and `brief-dopey.md`.
   - New code goes into a new module. A shared file gets only the connection. Source: `unit-rules.md`.
   - A new record field needs a format release. Report it to workqueue. Do not add it. Source: `split.md`, section 4.

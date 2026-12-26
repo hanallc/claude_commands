@@ -139,7 +139,8 @@ If the field changes later in the same send and nothing was sent, `send.py` rele
 If the holder of a worker must get the message and is transferred, the holder gets the text with the heading that names the worker.
 
 The command has `--id`, `--to`, `--timeout`, and `--from` when the caller names a sender. Urgent mail has `--urgent`. Mail that the user wrote has `--human`.
-The text goes to standard input. `send.py` stops the program after the larger of `--timeout` and the urgent time limit of `cargo-courier`, plus 5 seconds.
+The text goes to standard input. `send.py` stops the program after the larger of `--timeout` and the urgent time limit of `cargo-courier`, plus 10 seconds.
+The program itself ends at most 5 seconds after that limit. The other 5 seconds are for its start, its exit and a slow disk write.
 A send with `--once-per-key` or `--recipient-key`, and a send to a test role with `--delivery-id`, holds its delivery lock during the call. Another such send then gets `RETRY`.
 Each other send holds no lock during the call. If two sends of one such key run at the same time, the second finds the claim of the first and follows the rules for a repeat.
 `cargo-courier` then makes one copy of the message.
