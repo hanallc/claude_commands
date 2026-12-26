@@ -26,7 +26,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 
 
-PRIVATE_DELIVERY = """import json, os, sys
+PRIVATE_DELIVERY = """import json, os, sys, traceback
 with open(os.environ["TEST_DETACHED_PACKAGE"] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
 from pathlib import Path
 from unittest.mock import patch
@@ -47,9 +47,24 @@ def deliver(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool
     messages.append(text.split("\\n", 1)[1])
     write_text_atomic(path, json.dumps({"messages": messages}))
 
-with (patch.object(review_hold, "request_kept_delivery"),
-      patch.object(send, "queue_run_result", side_effect=deliver)):
-    raise SystemExit(detached_runs.main(sys.argv[1:]))
+status = 1
+try:
+    with (patch.object(review_hold, "request_kept_delivery"),
+          patch.object(send, "queue_run_result", side_effect=deliver)):
+        status = detached_runs.main(sys.argv[1:])
+except SystemExit as error:
+    status = 0 if error.code is None else error.code
+    raise
+except BaseException:
+    # Write the traceback before the mark wakes the test.
+    traceback.print_exc()
+    sys.stderr.flush()
+    status = 1
+finally:
+    # The waiter can retry the finish step after either retry status.
+    if sys.argv[1] == "finish" and status not in (0, detached_runs.FINISH_RETRY, detached_runs.FINISH_WITHOUT_SCOPE):
+        Path(sys.argv[2]).with_suffix(".failed").touch()
+raise SystemExit(status)
 """
 
 
@@ -111,7 +126,13 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
             record = cast(dict[str, object], json.loads(path.read_text()))
-            return record.get("status") == "finished"
+            if record.get("status") == "finished":
+                return True
+            if path.with_suffix(".failed").exists():
+                log = path.with_suffix(".log").read_text(errors="replace")
+                supervisor = path.with_suffix(".supervisor").read_text(errors="replace")
+                self.fail(f"Finish failed.\n{log}\n{supervisor}")
+            return False
 
         # The finisher saves the message before it marks the run finished.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
