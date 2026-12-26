@@ -272,9 +272,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             # Stop after the server stores the action and before the handler applies it.
             with previous.send_holds.direct(for_you_page.CLEAR_PATH, headers, body, send_hold.new_hold_id()) as save:
                 self.assertIsInstance(save, send_hold.DirectSave)
+            self.assertEqual(store.get(action.key).status, "open")
+            self.assertTrue(previous.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
             # The stored action names this port. The next server takes the open socket, as in a restart.
             listener = os.dup(previous.socket.fileno())
-        self.assertEqual(store.get(action.key).status, "open")
         with (patch.dict(os.environ, {serve.LISTEN_FD: str(listener)}),
               patch.object(serve, "tailscale_ip", return_value=address[0]), started_review_server(address, root)):
             self.assertEqual(store.get(action.key).status, "done")
