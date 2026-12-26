@@ -646,6 +646,43 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse(os.path.lexists(tree))
         self.assert_ended(tree, branch)
 
+    def test_finish_removes_a_lint_copy_after_a_stopped_removal(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        folder = output / "package/verify-lint-copy"
+        _ = self.lint_file(folder, "old private text")
+
+        def stop(path: Path) -> None:
+            # Python removes the files of a folder before its child folders.
+            for entry in path.iterdir():
+                if entry.is_file():
+                    entry.unlink()
+            raise OSError("stopped")
+
+        with patch.object(shutil, "rmtree", stop):
+            result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"{tree} kept: the lint copy {folder} could not be removed: stopped\n")
+        self.assertTrue(folder.is_dir())
+
+        retry = self.finish_worktree(tree)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(output.exists())
+        self.assert_ended(tree, branch)
+
+    def test_finish_keeps_a_lint_copy_with_a_file_in_place_of_its_source_tree(self) -> None:
+        tree, _, output = self.landed_with_output()
+        folder = output / "package/verify-lint-copy"
+        file = self.lint_file(folder, "unchanged")
+        (folder / "sent.json").unlink()
+        file.unlink()
+        file.parent.rmdir()
+        _ = file.parent.write_text("unique text")
+        result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout,
+                         f"{tree} kept: the lint copy {folder} cannot be read: the lint copy has no real source tree\n")
+        self.assertEqual(file.parent.read_text(), "unique text")
+
     def test_finish_keeps_all_lint_copies_when_one_must_stay(self) -> None:
         tree, _, output = self.landed_with_output()
         package = output / "package"

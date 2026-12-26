@@ -913,11 +913,12 @@ def judge_lint_copy(root: Path, folder: Path) -> SavedLintCopy | KeptLintCopy:
             pid = 0
         if pid and process_alive(pid):
             return KeptLintCopy(f"the lint copy {folder} is in use: its process {pid} runs")
-        if (folder / TREE_NAME).is_symlink():
+        tree_mode = checkout_mode(folder, TREE_NAME)
+        if tree_mode and not stat.S_ISDIR(tree_mode):
             raise ValueError("the lint copy has no real source tree")
         missing = sorted(set(os.listdir(folder)) - LINT_COPY_NAMES)
         # make_copy writes the list before it starts the fix, and a removal deletes the list first.
-        if os.path.lexists(folder / SENT_NAME):
+        if checkout_mode(folder, SENT_NAME):
             missing += unsaved_files(root, folder / TREE_NAME, read_sent(folder))
         elif not pid:
             missing += unsaved_files(root, folder / TREE_NAME, {})
@@ -947,8 +948,12 @@ def remove_saved_copies(copies: Sequence[SavedLintCopy]) -> str:
             try:
                 if not os.path.samestat(copy.directory, copy.folder.lstat()):
                     raise ValueError("the folder changed")
-                # Without its list, a copy that a stopped removal leaves behind can still go.
+                # A copy with its owner file and without its list can still go after a stopped removal.
                 (copy.folder / SENT_NAME).unlink(missing_ok=True)
+                if os.path.lexists(copy.folder / TREE_NAME):
+                    shutil.rmtree(copy.folder / TREE_NAME)
+                for name in LINT_COPY_NAMES - {OWNER_NAME}:
+                    (copy.folder / name).unlink(missing_ok=True)
                 shutil.rmtree(copy.folder)
                 try:
                     _ = copy.folder.lstat()
