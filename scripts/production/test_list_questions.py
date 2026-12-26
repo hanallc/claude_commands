@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import timedelta
-from itertools import product
+from itertools import chain, product
 from multiprocessing.synchronize import Barrier
 from typing import override
 from unittest.mock import patch
@@ -333,11 +333,13 @@ done_when_length: "0"
 
         write = record_store.NumberedRecords.write
         choices = (r.FoundWorkAnswer.START, r.FoundWorkAnswer.QUEUE)
-        registrations = {"registered-answer": "Use the blue switch.", "registered-close": ""}
+        registrations = ("registered-answer", "registered-close")
         routes = (*registrations, "owner", "withdraw", "close", "same", "different", "restart", "locked-message")
-        for choice, child_saved, route in product(choices, (False, True), routes):
+        extra = ((r.FoundWorkAnswer.START, False, "rollback"), (r.FoundWorkAnswer.START, False, "two-answers"))
+        for choice, child_saved, route in chain(extra, product(choices, (False, True), routes)):
             with self.subTest(choice=choice, child_saved=child_saved, route=route):
-                if route in registrations:
+                registered_route = route in (*registrations, "rollback", "two-answers")
+                if registered_route:
                     members = staff.snapshot()
                     path = the_list.allocate_question(RUNNER.id, members)
                     fields = update_registration.OutstandingItem(
@@ -351,6 +353,9 @@ done_when_length: "0"
                     identity = self.fixture.add().id
                 key = KEEPER, identity
                 q = the_list.found_work(*key, RUNNER, WORK, request="ask")
+                questions = (q,)
+                if route == "two-answers":
+                    questions = (q, the_list.found_work(*key, RUNNER, WORK, request="second-ask"))
                 before = set(self.store.folder().glob("L*.md"))
                 claim = self.store.folder() / f".found-work-{identity}-{q.question_id}"
 
@@ -363,15 +368,48 @@ done_when_length: "0"
                     _ = the_list.answer_question(*key, q.question_id, choice, "Use Studio.", "original")
                 self.assertEqual(len(set(self.store.folder().glob("L*.md"))), len(before) + int(child_saved))
                 refusal_text = ""
-                if route in registrations:
+                if registered_route:
+                    pending = claim.read_bytes()
+                    if route == "two-answers":
+                        # Both writers checked for pending answers before either writer saved a claim.
+                        hidden = claim.rename(claim.with_suffix(".pending"))
+                        with patch.object(record_store.NumberedRecords, "write", interrupt), self.assertRaises(OSError):
+                            _ = the_list.answer_question(*key, "W2", choice, "Use Desk.", "second")
+                        _ = hidden.rename(claim)
                     registered = update_registration.read_question_record(self.store.path(identity))
                     outstanding = update_registration.outstanding_path_for_owner(registered.owner)
+                    closing = replace(registered, status="closed", closing_action="answer",
+                                      answer_words="Use the blue switch." if route == "registered-answer" else "")
                     with update_registration.outstanding_lock(outstanding):
-                        the_list.save_question_registration(replace(
-                            registered, status="closed", closing_action="answer", answer_words=registrations[route]))
-                    closed = r.load(*key)
-                    self.assertIs(closed.state, r.ItemState.CLOSED)
-                    self.assertIsInstance(closed.agent_questions[0].status, r.AgentQuestionAnswer)
+                        if route == "rollback":
+                            def fail_close(store: record_store.NumberedRecords, key: str,
+                                           fields: Mapping[str, str], body: str) -> None:
+                                write(store, key, fields, body)
+                                if key == identity and fields["state"] == r.ItemState.CLOSED:
+                                    raise OSError("Interrupted close")
+
+                            with (self.assertRaisesRegex(OSError, "Interrupted close"),
+                                  record_store.keep_file_on_error(registered.path),
+                                  patch.object(record_store.NumberedRecords, "write", fail_close)):
+                                the_list.save_question_registration(closing)
+                        else:
+                            the_list.save_question_registration(closing)
+                    current = r.load(*key)
+                    self.assertIs(current.state, r.ItemState.WORKING if route == "rollback" else r.ItemState.CLOSED)
+                    self.assertEqual(current.agent_questions, questions)
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
+                    if route == "two-answers":
+                        recovered = r.load(*key)
+                        self.assertIs(recovered.state, r.ItemState.CLOSED)
+                        first, second = (question.status for question in recovered.agent_questions)
+                        assert isinstance(first, r.AgentQuestionAnswer) and isinstance(second, r.AgentQuestionAnswer)
+                        self.assertEqual((first.words, second.words), ("Use Studio.", "Use Desk."))
+                        self.assertNotEqual(first.number, second.number)
+                        self.assertEqual({path.stem for path in set(self.store.folder().glob("L*.md")) - before},
+                                         {f"L{first.number}", f"L{second.number}"})
+                        self.assertFalse(list(self.store.folder().glob(f".found-work-{identity}-*")))
+                        continue
                 elif route == "owner":
                     self.assertTrue(the_list.move_owner(*key, RUNNER.id, BOB.id, source="nate"))
                     self.assertEqual(r.load(*key).owner, BOB.id)
