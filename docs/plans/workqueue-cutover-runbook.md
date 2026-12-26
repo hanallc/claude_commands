@@ -134,7 +134,13 @@ Step 3. About 3 minutes after the start, look in the copy of the part. A notice 
 ```sh
 # Give the run ID that step 2 printed.
 RUN_ID=
-COPIES=$(jq -r '"\(.temp_root)/\(.temp_name)/tmp"' "$RUN/detached_runs/$RUN_ID.json")
+COPIES=$(jq -r 'select(.temp_root) | "\(.temp_root)/\(.temp_name)/tmp"' "$RUN/detached_runs/$RUN_ID.json")
+echo "copies: $COPIES"
+```
+
+If the line shows no folder, the part ended. Its copy is removed, so this step cannot check it: go to step 4.
+
+```sh
 scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$COPIES"
 echo "$PART notices rc=$?"
 grep -H . "$COPIES"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
@@ -144,7 +150,6 @@ done
 ```
 
 Expect `rc=0`. With `rc=2`, the copy is not there yet: look again after one minute.
-If `$COPIES` is `null/null/tmp`, the part ended. Its copy is removed, so this step cannot check it.
 With `rc=1`, the copy took a waiting notice, and the compare of this part would show a false difference.
 Stop only that part and give the reason. Then move its report folder away, and do steps 1 to 4 for it again:
 

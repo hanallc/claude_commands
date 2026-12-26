@@ -234,7 +234,7 @@ def fresh_copy(settings: CopySettings, *, code: Path = CODE, with_library: bool 
     run = ExitStack()
     try:
         shared = run.enter_context(base.acquire(settings.base, copy_store, new_base=new_base))
-        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=os.environ.get("TMPDIR")))
+        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=os.environ.get("TMPDIR") or None))
         copy = SealedCopy(Path(name), code)
         for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
             folder.mkdir(parents=True)
