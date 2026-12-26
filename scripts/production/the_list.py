@@ -657,7 +657,7 @@ def save_message(
     if locked_store is not None and source_path == locked_store.guarded_source:
         targets -= locked_store.guarded_questions
     with (_question_locks(source_path, targets, wait=locked_store is None),
-          _item_question_lock(source_store, identity),
+          _item_question_lock(source_store, identity, finish_answers=locked_store is None),
           (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked):
         store = locked.records()
         item = list_records.load_from_store(store, identity, list_records.kept_zone())
@@ -1616,6 +1616,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 def save_item(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     """Save the item while the caller holds the store lock."""
     if item.agent_questions and item.log:
+        if item.state is ItemState.CLOSED:
+            _check_found_claims(store.owner, item)
         item = list_questions.settle(item, item.log[-1].time, item.log[-1].source)
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
@@ -4128,6 +4130,11 @@ def _native_prompt[Prompt: list_exchange.Exchange](exchanges: Sequence[Prompt]) 
                 exchanges[0])
 
 
+def question_filing_source(exchanges: Sequence[list_exchange.FiledExchange]) -> str:
+    asker = _native_prompt(exchanges).asker
+    return PAGE_SOURCE if asker is list_exchange.Nate.USER else asker
+
+
 def is_refusal_reopening(exchange: list_exchange.Exchange) -> bool:
     """Identify a new opening on a saved refusal question."""
     return (exchange.source is list_exchange.Source.STAFF_QUESTION
@@ -4389,10 +4396,10 @@ def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling
     waiting = (origin.kind is QuestionItemKind.TO_NATE
                and _native_prompt(exchanges).answer is list_exchange.QuestionWithoutAnswer.OPEN)
     target = item.state if model is list_settings.Model.OLD and waiting and item.state in MARKABLE_STATES else state
-    source = closing_source if target is ItemState.CLOSED else PAGE_SOURCE
+    source = closing_source if target is ItemState.CLOSED else question_filing_source(exchanges)
     item = _move_question(item, QuestionMove.FILE, target, moment, source, closing_words=words)
     if waiting:
-        return _record_marks(item, item.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+        return _record_marks(item, item.marks | {ItemMark.NEEDS_ME}, moment, source)
     return item
 
 
@@ -4506,8 +4513,9 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
             moment = now()
             move = QuestionMove.REOPEN if changed.state is ItemState.CLOSED else QuestionMove.FILE
             state = question_filing_state(native, filing, model=model)
-            changed = _move_question(changed, move, state, moment, PAGE_SOURCE)
-            return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+            source = question_filing_source(native)
+            changed = _move_question(changed, move, state, moment, source)
+            return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, source)
         if _waits_for_question_followup(changed):
             if (changed.state is ItemState.ANSWERED
                     or changed.state is ItemState.NEW and is_refusal_reopening(prompt)):
@@ -5051,7 +5059,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
         item = _save_linked_exchanges(store, row.item, changed.item, guarded)
     else:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
-                                   candidate, question_filing, members, closing_source=closing_source)
+                                   candidate, question_filing, members, source_name=question_filing_source(candidate),
+                                   closing_source=closing_source)
     saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
     confirmed = confirmed_exchanges(key, destination, saved)
     receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
@@ -5345,6 +5354,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             record.check_owner(item.owner)
         if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
             raise update_registration.RegistrationFailure(record.guard_action, reason)
+        if record.status == "closed":
+            _check_found_claims(keeper, item)
         pending = record.item.get("followup")
         if record.answer_words:
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
@@ -5378,8 +5389,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
-                    exchange: list_exchange.FiledExchange, *, assigned: staff.StaffId | None = None,
-                    planned: ReportRoute | None = None, evidence: str = "", source_name: str = PAGE_SOURCE) -> None:
+                    exchange: list_exchange.FiledExchange, *, source_name: str, assigned: staff.StaffId | None = None,
+                    planned: ReportRoute | None = None, evidence: str = "") -> None:
     store = list_records.question_store(record.path)
     if isinstance(store, list_records.UnallocatedQuestions):
         link = update_registration.question_link(record)
@@ -5391,7 +5402,8 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
             model_keeper = planned.keeper if planned else keeper.id if keeper else record.owner
             _ = _save_new_exchanges(store, int(record.path.stem[1:]), record.item["text"], record.owner,
                                     ReportRoute(model_keeper, record.owner, ""), (exchange,), QuestionFiling.LIVE,
-                                    members, closing_source="Review", registration=update_registration.question_metadata(record))
+                                    members, source_name=source_name, closing_source="Review",
+                                    registration=update_registration.question_metadata(record))
         return
     route = planned or report_route(record.asker, members)
     store = item_store(route.keeper)
@@ -5523,9 +5535,9 @@ def repair_question_receipt(record: update_registration.QuestionRecord) -> None:
 
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
                         route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
-                        members: staff.StaffSnapshot, *,
+                        members: staff.StaffSnapshot, *, source_name: str,
                         closing_source: str, registration: str = "", reviews: tuple[str, ...] = (),
-                        evidence: str = "", source_name: str = PAGE_SOURCE) -> ListItem:
+                        evidence: str = "") -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
     requested_by: ListRequester = RequestedBy.NATE
@@ -12926,6 +12938,11 @@ def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
             raise ListError(f"Retry the change after the saved answer for {item.id}.")
+
+
+def recover_item_answers(row: ScannedListRow) -> None:
+    """Finish saved answers on one item before the question save takes its locks."""
+    _finish_item_answers(row.keeper, row.item)
 
 
 def recover_found_answers() -> None:

@@ -231,8 +231,11 @@ def start_script(checkout_path: str, program: Program, placement: MacPlacement) 
     def refuse(reason: str) -> str:
         return f"{{ print -r -- {shlex.quote(REFUSED + reason)}; exit 1 }}"
 
-    from scripts.mac_test.offload import remote_home_path
+    from scripts.mac_test.offload import RunTempFailure, remote_home_path, run_temp_check, run_temp_environment
 
+    temporary = run_temp_environment()
+    if isinstance(temporary, RunTempFailure):
+        raise MachineFailed("cannot prepare the temporary folder: " + temporary.reason)
     lines = ["setopt no_equals",
              "cd -- " + remote_home_path(checkout_path) + " || exit 1",
              "system=(" + shlex.join(MAC_SYSTEM_FOLDERS) + ")",
@@ -270,7 +273,10 @@ def start_script(checkout_path: str, program: Program, placement: MacPlacement) 
     lines += [f"vars=(PATH=${{(j.:.)folders}} MAC_PLACEMENT={shlex.quote(mac_transport.placement_value(placement))})",
               f"for name in {' '.join(sorted(PROGRAM_VARIABLES - {'PATH'}))}; do "
               + '[[ -v $name ]] && vars+=("$name=${(P)name}"); done',
-              f"print -r -- {START}",
+              f"vars+=({temporary})"]
+    if check := run_temp_check():
+        lines.append(check + " || exit 1")
+    lines += [f"print -r -- {START}",
               'exec /usr/bin/env -i "${vars[@]}" "$start" ' + shlex.join(program.argv[1:])]
     return "\n".join(lines) + "\n"
 
@@ -303,6 +309,7 @@ class MacLines:
     # The time of the START line: the program starts just after it.
     started_at: float | None = None
     refusal: str = ""
+    failure: str = ""
     held: list[str] = field(default_factory=list[str])
 
     @property
@@ -316,6 +323,12 @@ class MacLines:
         if not self.started and line.startswith(REFUSED):
             self.refusal = line.removeprefix(REFUSED).strip()
             return
+        if not self.started:
+            from scripts.mac_test.offload import RUN_TEMP_CHANGED
+
+            if line == RUN_TEMP_CHANGED + "\n":
+                self.failure = RUN_TEMP_CHANGED
+                return
         if EXIT_LINE.fullmatch(line):
             self.held.append(line)
             return
@@ -369,7 +382,7 @@ class MacRun:
             raise Refused(f"the Mac connection ended before a start line or an exit status came, so the start is "
                           + f"unknown (ssh status {status})")
         if not lines.started:
-            raise MachineFailed(f"the Mac did not start the program (status {status})")
+            raise MachineFailed(lines.failure or f"the Mac did not start the program (status {status})")
         if not exited:
             # The program started, so the run does not go to another machine.
             raise Refused(f"the Mac returned no exit status (ssh status {status})")

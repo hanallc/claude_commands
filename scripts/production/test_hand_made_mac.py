@@ -481,6 +481,29 @@ class StartScriptTests(unittest.TestCase):
         self.assertEqual((values["PATH"], values["MAC_PLACEMENT"], values["HOME"]),
                          (f"{self.system}:{self.home}/user-bin", "fixture-episode/attempt-mac", str(self.home)))
 
+        folder = self.home / "temporary files"
+        folder.mkdir()
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(self.repo, folder))
+        self.addCleanup(offload.offload_fixed_folder.reset, token)
+        result = self.run_script(("env",))
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines()[1:])
+        self.assertEqual([values[key] for key in ("TMPDIR", "TMP", "TEMP")], [str(folder)] * 3)
+        moved = folder.rename(self.home / "moved")
+        for case in ("missing", "link"):
+            with self.subTest(case=case), ExitStack() as ssh:
+                if case == "link":
+                    folder.symlink_to(moved, target_is_directory=True)
+                result = self.run_script(("env",))
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(result.stderr, "mac_test: temporary folder changed\n")
+                mac = FakeMac(lines=(result.stderr,), exit=result.returncode)
+                run = hand_made_mac.MacRun(PLACEMENT, [], MacTransport(mac.stream), ssh)
+                with self.assertRaisesRegex(MachineFailed, "temporary folder changed"):
+                    _ = run.run(hand_made.OutputCopy(io.BytesIO(), None))
+        _ = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(self.repo, offload.RunTempFailure("disk full")))
+        with self.assertRaisesRegex(MachineFailed, "disk full"):
+            _ = self.run_script(("env",))
+
     def test_a_mac_file_that_differs_from_the_checked_file_is_refused_before_the_start(self) -> None:
         _ = (self.home / MIRROR / "check.py").write_text('print("other")\n')
         result = self.run_script(("env",))
