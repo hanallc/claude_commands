@@ -454,6 +454,31 @@ class ListPageTests(ListPageFixture):
                          "<section><h3>Validation result</h3><p>not works: Filters reset.</p></section>")
         self.assertEqual(page.review_list.read_bytes(), original)
 
+        key = "sdlc/C1"
+        change_move.save(MORTY.id, item.id, history, NOW)
+        holder = list_records.load(MORTY.id, item.id)
+        store = list_records.item_store(MORTY.id)
+        the_list.save_item(store, replace(holder, state=list_records.ItemState.CLOSED, closed=NOW,
+                                          closed_by="nate", closing_words="Done."))
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        assert isinstance(change.source, review_items.ChangeSource)
+        assigned = change_page.AssignedReviewPage(page.review_list, page.production, ("C1",), page.token,
+                                                   change.source.assignment.owner)
+        body = urlencode({"row": "C1", "token": page.token, "outcome": "validate", "feedback": "Check the window."})
+        with change_page.file_change_actions(review_actions.file_change_work):
+            delivery = change_page.submit(assigned, body, status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        status.record(delivery)
+        request, = the_list.records(MORTY.id)
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    the_list.save_item(store, replace(request, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                      closed_by="nate", closing_words="Checked."))
+                current = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+                card_item, = answer_sources.apply_review_handoffs([current], user_zone(), members=members)
+                self.assertEqual(card_item.moved_report, list_destination.ListDestination(MORTY.id, request.number))
+
     def test_moved_reports_from_one_request_link_to_their_own_items(self) -> None:
         first, page, _ = self.linked_change_records()
         second = self.add("Keep the color", list_records.ItemState.DELIVERED, owner=OTHER.id)

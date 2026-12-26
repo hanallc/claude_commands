@@ -206,13 +206,19 @@ class PublishedChangeTests(ListPageFixture):
         with self.assertRaisesRegex(list_records.ListError, the_list.NOT_FIXED_STATES):
             _ = the_list.not_fixed(MORTY.id, item.id, "It is red.", reason="The color is wrong.", source="nate")
 
-    def ask_for_a_check(self, item: ListItem) -> ListItem:
+    def ask_for_a_check(self, item: ListItem, words: str = "Check the color.") -> ListItem:
         """Send the change to another showrunner, as "Ask showrunner to check" does."""
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         key, = list_records.held_change_keys(item)
-        validation = ListReport(ReportKind.VALIDATION, key, "Check the color.", validation_log=ValidationLogStart(1))
+        validation = ListReport(ReportKind.VALIDATION, key, words, validation_log=ValidationLogStart(1))
         destination = the_list.file_report(MORTY.id, validation, item.title, owner=OTHER.id, producer=item.producer,
                                            unit=item.unit, source="nate", retry=the_list.ReportRetry.UPDATE)
+        if item.state is ItemState.CLOSED:
+            self.assertNotEqual(destination.number, item.number)
+            saved = list_records.load(destination.keeper, f"L{destination.number}")
+            self.assertEqual(list_records.item_reports(saved), (validation,))
+            the_list.verify_report_destination(destination, validation)
+            return saved
         self.assertEqual(destination, ListDestination(MORTY.id, item.number))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual(list_records.item_reports(saved), (item.report, validation))
@@ -233,11 +239,24 @@ class PublishedChangeTests(ListPageFixture):
         self.assertEqual((saved.state, saved.owner), (ItemState.QUEUED, OTHER.id))
         self.assertEqual((queue_order.read(OWNER.id), queue_order.read(OTHER.id)), ((), (item.id,)))
 
-    def test_check_of_a_closed_change_stays_closed(self) -> None:
+    def test_check_of_a_closed_change_reuses_only_an_open_request(self) -> None:
         item = self.store(replace(self.published(), state=ItemState.CLOSED, closed=the_list.now(), closed_by="nate",
                                   closing_words="Done."))
-        saved = self.ask_for_a_check(item)
-        self.assertEqual((saved.state, saved.owner), (ItemState.CLOSED, OWNER.id))
+        path = list_records.item_store(MORTY.id).path(item.id)
+        original = path.read_bytes()
+        first = self.ask_for_a_check(item)
+        self.assertEqual((first.title, first.owner, first.producer, first.unit, first.state),
+                         (item.title, OTHER.id, item.producer, item.unit, ItemState.WORKING))
+        self.assertEqual(first.reviews, ())
+        self.assertEqual(path.read_bytes(), original)
+        updated = self.ask_for_a_check(item, "Check the size.")
+        self.assertEqual(updated.id, first.id)
+        closed = self.store(replace(updated, state=ItemState.CLOSED, closed=the_list.now(), closed_by="nate",
+                                    closing_words="Checked."))
+        next_check = self.ask_for_a_check(item, "Check the label.")
+        self.assertNotEqual(next_check.id, closed.id)
+        self.assertEqual((next_check.state, next_check.owner, next_check.reviews), (ItemState.WORKING, OTHER.id, ()))
+        self.assertEqual(path.read_bytes(), original)
 
     def test_mistaken_report_closes_and_keeps_the_change(self) -> None:
         filed = the_list.add(MORTY.id, "Check the switch", owner=OWNER.id, source=OWNER.name, changes={"item_type": ItemType.TASK})

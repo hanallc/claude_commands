@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
 from functools import cache
 from heapq import merge
@@ -421,10 +421,14 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
+OWNER_MOVE_SOURCE = "Owner move"
+
+
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
     CLI = "CLI"
+    OWNER_MOVE = OWNER_MOVE_SOURCE
 
 
 class PriorityWordsSave(StrEnum):
@@ -481,6 +485,10 @@ class PageFeedback:
                 and not self.has_user_words and not self.form_words)
 
     @property
+    def automatic_message(self) -> bool:
+        return self.start_message or self.origin is PageNoticeOrigin.OWNER_MOVE
+
+    @property
     def goes_to_producer(self) -> bool:
         """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
         return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
@@ -488,7 +496,7 @@ class PageFeedback:
     @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
-        return self.typed_words or self.studio_save_notice or self.start_message or bool(self.failed_recipients)
+        return self.typed_words or self.studio_save_notice or self.automatic_message or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -1528,6 +1536,11 @@ def folder(keeper: staff.StaffId) -> Path:
 
 def list_folder_identity(keeper: staff.StaffId) -> Path:
     return record_store.folder_identity(folder(keeper))
+
+
+def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
+    local = moment.astimezone(zone)
+    return f"{local:%b} {local.day} {local:%H:%M %Z}"
 
 
 def time_value(text: str) -> Timestamp:
@@ -3767,8 +3780,10 @@ def staff_field_update(event: LogContent, source: str) -> bool:
 
 
 def own_page_entry(entry: ItemChange) -> bool:
-    """Find nate's own page entries. They do not change the unread update."""
+    """Find nate's own page entries and the messages of the owner move. They do not change the unread update."""
     if entry.source == IMAGE_ANSWER_SOURCE:
+        return True
+    if isinstance(entry.what, PageFeedback) and entry.what.origin is PageNoticeOrigin.OWNER_MOVE:
         return True
     if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
         return True
@@ -3954,6 +3969,10 @@ def shown_source(source: str) -> str:
 
 
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
+    if origin is PageNoticeOrigin.OWNER_MOVE:
+        if source != OWNER_MOVE_SOURCE:
+            raise ListError("an owner move message must use the Owner move source")
+        return
     if origin is PageNoticeOrigin.CLI and action == "unpause":
         return
     if origin is PageNoticeOrigin.CLI and action == "action-words" and source == TOP_PRIORITY_SOURCE:

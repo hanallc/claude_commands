@@ -725,6 +725,37 @@ const savedStudioTop=""", 1)
         self.check_go_kept_the_answer_unread(item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_item_link_waits_for_the_rows_that_still_load(self) -> None:
+        items = [self.add(f"Studio item {number}", number=number) for number in range(1, 42)]
+        self.add_after(items[0], 41)
+        # The rows below the first screen do not arrive before the press.
+        script = list_page.SCRIPT.replace("const savedStudioTop=", r"""
+ const rowsHeld=new Promise(resolve=>{window.releaseRows=resolve;}),fixtureFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  if(options?.headers?.['X-Studio-Rows']) await rowsHeld;
+  return fixtureFetch(path,options);
+ };
+const savedStudioTop=""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            for number, ending in ((41, "dialog.querySelector('[data-list-item][data-number=\"41\"]')"),
+                                   (99, "status()==='Item #99 is not on the List'")):
+                with self.subTest(number=number):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(f"const number={number},ended=()=>{ending};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const status=()=>dialog.querySelector('[data-list-linked-overlay] [role="status"]')?.textContent;
+ const link=(await openRow(row(1))).querySelector('[data-sequence-number="41"] [data-list-linked-card]');
+ link.href=link.href.replace('L41','L'+number);
+ check(!row(41),'The row is not loaded at the press.');
+ link.click();
+ await paint();
+ check(status()==='Loading the item…','The item says that it loads: '+status());
+ window.releaseRows();
+ await until(ended,late('the end of the wait'));
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_sequence_change_shows_the_reason_of_a_failed_read(self) -> None:
         item, other = self.answered_item("Check the menu"), self.add("Read the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")

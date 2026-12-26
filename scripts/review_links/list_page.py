@@ -38,6 +38,7 @@ from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import item_changes as change_store
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
+from scripts.production.list_records import short_list_time
 from scripts.production.the_list import list_time
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
@@ -676,11 +677,6 @@ def eta_text(eta: list_records.Eta | list_records.LegacyEtaWord, today: datetime
     return list_records.eta_text(eta)
 
 
-def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
-    local = moment.astimezone(zone)
-    return f"{local:%b} {local.day} {local:%H:%M %Z}"
-
-
 def item_created_text(opened: list_records.Timestamp, zone: tzinfo | None) -> str:
     if not isinstance(opened, datetime):
         return ""
@@ -984,7 +980,8 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 or (content.state == "sent" and (content.action == "follower-start" or the_list.question_picture(content)))):
             return ""
         label = ("Words for" if content.studio_save_notice else
-                 ("Start message" if content.start_message else "Feedback")
+                 ("Start message" if content.start_message else
+                  "Message" if content.origin is list_records.PageNoticeOrigin.OWNER_MOVE else "Feedback")
                  + {"pending": " for", "sent": " sent to", "alerted": " could not reach"}[content.state])
         if content.action_words_unconfirmed:
             label = "Feedback delivery unconfirmed to"
@@ -1515,7 +1512,7 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
     for notice in the_list.feedback_requests(item).values():
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
-        if notice.start_message or notice.state == "sent" and not notice.action_words_unconfirmed:
+        if notice.automatic_message or notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
         if notice.carries_action_words or notice.typed_words and notice.action != "action-words":
             yield notice.request, notice
@@ -10266,7 +10263,7 @@ async function readStudioBatches(){
  const height=studioTable(list).querySelector('.list-row')?.getBoundingClientRect().height || desktopRowHeight;
  const size=Math.max(1,Math.ceil(innerHeight/height));
  while(list===content && pendingStudioRows.size){
-  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key];
+  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key,activeDialogCard?.waitsFor];
   const batch=new Set(priority.map(key=>pendingStudioRows.get(key)).filter(Boolean));
   for(const item of studioQueue){
    if(!item.hidden && pendingStudioRows.has(item.dataset.key)) batch.add(item);
@@ -16209,6 +16206,15 @@ function focusAfterAsk(key){
  if(row && !row.hidden) visibleRowControl(row)?.focus({preventScroll:true});
  else focusAfterQuestion(row);
 }
+/** Wait until the batches load this row, or until all rows are loaded. */
+async function loadedListRow(key,wanted){
+ while(wanted()){
+  const row=rowIn(content,key);
+  if(row || !pendingStudioRows.size) return row;
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ return null;
+}
 async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
@@ -16239,13 +16245,16 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
  showListReviewDialog();
  if(ask) startAskBox(ask);
  reviewClose.focus({preventScroll:true});
- if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
+ const readItem=readMissing || closedKeys.has(resolveListKey(content,key));
+ if(!source && (readItem || pendingStudioRows.size)){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';
   listOverlay.append(status);
   const current=()=>activeDialogCard===card && status.isConnected;
-  source=await readUntilLoaded(()=>readListRow(key),current);
+  // The next batch reads the row of this item first.
+  card.waitsFor=resolveListKey(content,key);
+  source=await (readItem ? readUntilLoaded(()=>readListRow(key),current) : loadedListRow(key,current));
   if(!current()) return;
   status.remove();
  }
