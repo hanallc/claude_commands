@@ -3046,13 +3046,14 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .move-choice[hidden],.move-measure[hidden]{display:none}
 .move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex-direction:column;min-height:0}
-.move-dialog[data-profile-mode]{inset:8px;margin:auto;width:var(--move-next-width)}
+.move-dialog[data-profile-mode]{inset:8px;margin:auto;width:min(max(340px,42ch),calc(100vw - 16px))}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
-.move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
-.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
-/* The window keeps the height of its opening. The list of members takes the change of the other parts. */
+.move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px}
+.move-dialog[data-profile-mode] [data-move-capacity-note]{min-height:1lh}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);margin-top:auto;text-wrap:balance}
+/* The session list shrinks first when the window reaches the viewport limit. */
 .move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
 .move-dialog[data-profile-mode] form>*{flex-shrink:0}
 .move-dialog[data-profile-mode] form>[data-move-preview]:not([hidden]){flex-shrink:1;min-height:76px}
@@ -3062,10 +3063,14 @@ font:inherit;font-weight:600;cursor:pointer}
  height:calc(min(2,var(--sessions)) * var(--row-height));max-height:none;margin-bottom:0}
 [data-move-preview][data-sessions] .move-preview-status{min-height:1lh}
 [data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
-.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
+.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
-.move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
+.move-dialog[data-profile-mode] .move-hint[hidden]~.move-actions{margin-top:auto}
+.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+@media(max-height:840px){
+ .move-dialog[data-profile-mode] .move-choice{padding-block:3px}
+ .move-dialog[data-profile-mode] :is(.move-group,.move-current,.move-profile-fields,.move-hint){margin-bottom:8px}
+}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
 .move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
@@ -4541,9 +4546,21 @@ function showPilotReset(){
  moveReset.dataset.reset=reset ?? '';
  showMoveReset(label || 'the selected account',target?.[2] ?? '',text ?? '');
 }
+function pilotAccountChoices(targets,targetFamily,wire){
+ const {entry,scope,member,live,family}=pilotEntry;
+ const ready=moveEndpoint.capacity[targetFamily+':'+wire] ?? [];
+ const accounts=targets.filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
+ const worker=liveWorker(member) && targetFamily==='codex';
+ const available=worker ? workerChoices(member,accounts,ready) : accounts;
+ const hidden=entry==='remove' || Boolean(scope.profile_key);
+ const choices=hidden ? [] : available;
+ const keep=member && !worker && !hidden && (!live || targetFamily===family);
+ const options=keep ? [...choices,['','','','default']] : choices;
+ return {accounts,ready,worker,available,hidden,choices,options};
+}
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,account,member,live,role,family,targetFamily}=pilotEntry;
+ const {entry,scope,account,member,role,family,targetFamily}=pilotEntry;
  if(keepsPilotProfile(selectedPilotProfile())) pilotEntry.profileEdited=false;
  const profile=pilotTargetProfile();
  const groupTiming=Boolean(moveAccountButton && (family==='claude' && targetFamily==='claude' || role.role==='worker') &&
@@ -4568,7 +4585,8 @@ function refreshPilotMove(){
   pilotEntry.groupTiming=false;
   moveWhenChoice('now').checked=true;
  }
- moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
+ const {accounts,ready,worker,available,hidden,choices,options}=pilotAccountChoices(pilotMoveTargets(),targetFamily,pilotModelKey);
+ moveTargets=available;
  moveForm.querySelector('[data-move-unavailable]').hidden=true;
  moveForm.querySelector('[data-move-instructions]').hidden=false;
  if(!liveWorker(member)) moveWhen.hidden=Boolean(scope.profile_key);
@@ -4586,23 +4604,18 @@ function refreshPilotMove(){
  if(fableMeasure.disabled) moveForm.elements.namedItem('measure').value='all-models';
  const source=moveWhen.querySelector('[data-move-source]');
  source.textContent=sourceAccount || 'The current account';
- source.style.color=moveTargets.find(([label])=>label===sourceAccount)?.[2] ?? '';
- const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
+ source.style.color=accounts.find(([label])=>label===sourceAccount)?.[2] ?? '';
  const compatible=new Set(ready.map(choice=>choice.label));
  const scheduled=pilotEntry.timing!=='now';
- const worker=liveWorker(member) && targetFamily==='codex';
- if(worker) moveTargets=workerChoices(member,moveTargets,ready);
  const canRun=label=>member?.live ? compatible.has(label || member.account) :
   !profile || pilotEntry.retry?.target.account===label ||
   (scheduled ? pilotAccountFamily(label)===targetFamily : compatible.has(label));
- const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
  const preferred=profile ? undefined : ready.find(choice=>choice.picked)?.label;
  const selected=worker && !choices.some(([label])=>label===account) ? choices[0]?.[0] : account ?? preferred ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
- field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
- const options=member && !worker && !field.hidden && (!live || targetFamily===family) ? [...choices,['','','','default']] : choices;
+ field.hidden=hidden;field.disabled=hidden;
  moveChoices.replaceChildren(...options.map(choice=>{
   const label=choice[0], option=moveChoice(choice,selected,!canRun(label || member.account));
   if(!label) option.lastChild.textContent='Keep current account';
@@ -4974,12 +4987,30 @@ async function refreshMoveReceipts(version){
 function moveSessions(liveRole,role){
  return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
 }
-// The window opens with room for the sessions and the times that a choice can add, so its height stays the same.
+// Keep room for the longest account list in its own block, then measure the window with its optional lines and sessions.
 function fixMoveHeight(){
- moveDialog.style.height='';
+ const accountField=moveChoices.closest('fieldset');
+ moveDialog.style.height='';accountField.style.minHeight='';
  if(!pilotEntry) return;
  const {scope,member,liveRole,entry}=pilotEntry;
- const added=[...(liveRole ? [] : [movePreview]),
+ const note=moveForm.querySelector('[data-move-capacity-note]');
+ let longest=[];
+ if(pilotEntry.live && !accountField.hidden){
+  const targets=pilotMoveTargets();
+  for(const {family,words} of pilotModels()){
+   for(const wire of words.keys()){
+    const {options}=pilotAccountChoices(targets,family,wire);
+    if(options.length>longest.length) longest=options;
+   }
+  }
+ }
+ const extra=longest.slice(moveChoices.childElementCount).map(choice=>moveChoice(choice,null,true));
+ moveChoices.append(...extra);
+ const noteHidden=note.hidden;
+ note.hidden=true;
+ if(!accountField.hidden) accountField.style.minHeight=Math.ceil(accountField.getBoundingClientRect().height)+'px';
+ note.hidden=noteHidden;
+ const added=[note,...(liveRole ? [] : [movePreview]),
   ...(member?.live || scope.profile_key || entry==='remove' ? [] :
    [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
  const measureRow=added.includes(movePreview);
@@ -4991,7 +5022,19 @@ function fixMoveHeight(){
  const text=movePreviewCount.textContent;
  if(!liveRole) movePreviewCount.textContent='0';
  for(const part of added) part.hidden=false;
- const height=moveDialog.offsetHeight;
+ const instructions=moveHint.parentElement;
+ // A worker hint can also describe the account change for all four roles.
+ if(liveRole && pilotEntry.role.group==='workers') instructions.style.minHeight='calc(11px + 5*1.45em)';
+ const worker=liveWorker(member);
+ if(worker) showWorkerStart('now');
+ let height=moveDialog.offsetHeight;
+ if(worker){
+  showWorkerStart('next task');
+  height=Math.max(height,moveDialog.offsetHeight);
+  showWorkerStart();
+ }
+ instructions.style.minHeight='';
+ for(const row of extra) row.remove();
  for(const part of added) part.hidden=true;
  if(!liveRole) movePreviewCount.textContent=text;
  if(measureRow) movePreviewRows.replaceChildren(...rows);
