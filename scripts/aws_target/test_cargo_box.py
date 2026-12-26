@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import cargo_box, gate_box, gate_source, ledger
+from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 
 TOOL = r'''
 import os, sys
@@ -220,6 +221,12 @@ print(json.dumps(report))
 """
 
 
+def config_read_mounts() -> list[str]:
+    """Keep the folder of each config read log visible above a new /dev/shm."""
+    folders = {str(Path(log).parent) for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG) if (log := os.environ.get(name))}
+    return [word for folder in sorted(folders) for word in ('--bind', folder, folder)]
+
+
 def run_fixture(source: Path, task: dict[str, object]) -> dict[str, object]:
     case = source.parent.name
     log = source.parent / 'gate.log'
@@ -328,7 +335,8 @@ except RuntimeError as error:
         task = dict(cargo_commit='local', cargo_tree='tree', nextest_version='0.9.143',
                     arguments=['--workspace'], test_environment={})
         output = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(9 << 30), '--tmpfs', '/dev/shm',
-                                          '--bind', str(root), str(root), '--', sys.executable, '-c', CHILD_CASE, str(source)],
+                                          *config_read_mounts(), '--bind', str(root), str(root), '--',
+                                          sys.executable, '-c', CHILD_CASE, str(source)],
                                          cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True)
         report = ledger.mapping(cast(object, json.loads(output)))
         self.assertEqual(report['verdict'], 'error')
@@ -405,8 +413,9 @@ except RuntimeError as error:
                     task['test_environment'] = {'TEST_API_KEY': 'first-private\nsecond-private'}
                 # The size caps the mount. Only the pages that the tool writes use memory.
                 size = (1 if case == 'capacity' else 9) << 30
-                mount = (['--tmpfs', '/dev', '--dev-bind', '/dev/null', '/dev/null'] if case == 'absent'
-                         else ['--size', str(size), '--tmpfs', '/dev/shm'])
+                # A mounted log folder makes /dev/shm. The absent case must not have it.
+                mount = (['--tmpfs', '/dev', '--dev-bind', '/dev/null', '/dev/null', '--unsetenv', CONF_READ_LOG]
+                         if case == 'absent' else ['--size', str(size), '--tmpfs', '/dev/shm', *config_read_mounts()])
                 tools = Path('/dev') / root.name if case == 'absent' else root
                 child = subprocess.run([bwrap, '--bind', '/', '/', *mount, '--bind', str(root), str(tools),
                                         '--setenv', 'PATH', str(tools), '--', sys.executable, '-c',
