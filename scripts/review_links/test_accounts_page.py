@@ -1595,6 +1595,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_live_next_does_not_wait_for_pilot_data.__name__,
             self.test_default_accounts_render_includes_member_moves.__name__,
             self.test_live_member_move_on_the_normal_page.__name__,
+            self.test_document_role_move_sends_only_the_profile.__name__,
             self.test_live_role_move_sends_the_profile_and_the_account.__name__,
         ):
             _ = write_accounts_console_config(configuration)
@@ -7299,7 +7300,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
             content = accounts_page.page() if normal else accounts_page.page(document_jobs=staff.StaffSnapshot(roster), serve_move_form=True)
             html = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
-        roles = [dict(role=role, group=group, name=name, live=normal, editable=bool(group) or not normal,
+        roles = [dict(role=role, group=group, name=name, live=normal, editable=True,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
@@ -7576,7 +7577,7 @@ window.fetch=async(path,options)=>{
    'Show only the heading and the read failure before the first good reply.');
   await refresh(false);
   check(!card().innerText.includes(warning),'Clear the first read failure.');
-  check(!find('[data-pilot-role=designer] [data-move-profile-entry]') && !find('[data-pilot-role=reviewer] [data-move-profile-entry]') && !find('[data-role-toggle=designer]') &&
+  check(find('[data-pilot-role=designer] [data-move-profile-entry]') && find('[data-pilot-role=reviewer] [data-move-profile-entry]') && !find('[data-role-toggle=designer]') &&
    !find('[data-role-toggle=reviewer]') && !find('[data-role-toggle=showrunner]'),'Only roles with members expand.');
   check(visible(toggle()) && !visible(row()) && toggle().getAttribute('aria-expanded')==='false','Start closed.');
   toggle().click();
@@ -7885,6 +7886,47 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_document_role_move_sends_only_the_profile(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ try{
+  updateRoleDefault=true;
+  releaseMoveData();await flush();
+  for(const role of ['designer','reviewer']){
+   const row=()=>document.querySelector('[data-pilot-role='+role+']');
+   const button=row().querySelector('[data-move-profile-entry=role]');
+   check(button.innerText==='Move',role+' button');
+   button.click();await flush();
+   const pick=async value=>{
+    const model=field('[data-pilot-model]');
+    model.value=value;model.dispatchEvent(new Event('input',{bubbles:true}));
+    model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+   };
+   refusePreview='The model is unavailable.';
+   await pick('opus');
+   check(field('[data-move-submit]').disabled && dialog.innerText.includes(refusePreview),role+' refusal');
+   refusePreview='';
+   await pick('fable');
+   check(dialog.innerText.includes('The next '+role+' job uses this. A job that runs now keeps its model.'),role+' note');
+   check(field('[data-move-accounts]').hidden && !field('[name=target]') && field('[data-move-when]').hidden &&
+    field('[data-move-preview]').hidden,role+' choices');
+   field('[data-move-submit]').click();await flush();await flush();
+   const request=submits.at(-1);
+   check(JSON.stringify(request.scope)===JSON.stringify({role}) && !request.when &&
+    JSON.stringify(request.target)==='{"profile":"claude:fable:medium"}',role+' request');
+   check(!dialog.open && row().innerText.includes('fable') && row().innerText.includes('medium'),role+' result');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_live_role_move_sends_the_profile_and_the_account(self) -> None:
         probe = r"""<script>
 (async()=>{
@@ -7907,8 +7949,8 @@ window.fetch=async(path,options)=>{
    {...members.find(member=>member.id==='producer-1'),id:'producer-3',name:'dwight',override:true});
   releaseMoveData();await flush();
   check([...document.querySelectorAll('[data-pilot-role]')].filter(row=>row.querySelector('[data-move-profile-entry]'))
-   .map(row=>row.dataset.pilotRole).join()==='producer,showrunner,unit,impl,test,fix,review',
-   'Each role with a group has a Move button.');
+   .map(row=>row.dataset.pilotRole).join()==='producer,showrunner,unit,impl,test,fix,review,designer,reviewer',
+   'Each role has a Move button.');
   await open('producer');
   check(field('#move-title').textContent==='Move producers' &&
    field('[data-move-current]').textContent==='Current · claude3 · opus · high','Name the role and its current values.');

@@ -2473,7 +2473,7 @@ def role_move_history(entries: Sequence[RoleMove], zone: tzinfo, labels: dict[st
             clear = _clear_button(identity, end)
             result = ('<strong class="success">Moved</strong>' if entry.moved else
                       '<strong class="error">Not moved.</strong>')
-        if not entry.moved and entry.reason:
+        if entry.reason:
             result += " " + html.escape(entry.reason)
         values = (entry.name, profile(entry.before), profile(entry.after), entry.account)
         row = (f'<tr{marker}>' + _cell(end) + "".join(_cell(html.escape(value)) for value in values)
@@ -4392,8 +4392,9 @@ function configurePilotMove(button,accountRole){
  const profile=member?.profile ?? role.profile;
  const [profileFamily,model,effort]=profile.split(':');
  const family=member?.live ? member.family : profileFamily || member?.family;
- // A role on the installed registry. Save sends its profile and its account.
- const liveRole=!member && Boolean(role.live);
+ const documentRole=!member && !role.group;
+ const nextJob=documentRole || Boolean(key);
+ const liveRole=!member && !documentRole && Boolean(role.live);
  const profileMembers=member ? [member] : liveRole ? [] : moveEndpoint.members.filter(member=>
   !member.live && (role.role==='worker' ? member.group==='workers' : member.role===role.role && !member.override));
  const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
@@ -4408,7 +4409,7 @@ function configurePilotMove(button,accountRole){
  const nextAccountFamily=pilotAccountFamily(nextAccount);
  const queuedAccount=nextAccountFamily && (nextAccountFamily===family || role.group==='workers') ?
   nextAccount : undefined;
- pilotEntry={entry,member,liveRole,live:liveRole || Boolean(member?.live),currentAccount:account,role,profile,family,profileMembers,scope,
+ pilotEntry={entry,member,liveRole,nextJob,live:liveRole || Boolean(member?.live),currentAccount:account,role,profile,family,profileMembers,scope,
   targetFamily:profileFamily || family,account:queuedAccount,profileEdited:false,
   groupTiming:false,groupDraft:null,timing:'now',
   sessions:moveSessions(liveRole,role).length,hasSessionPreview:false};
@@ -4422,6 +4423,8 @@ function configurePilotMove(button,accountRole){
  const current=moveForm.querySelector('[data-move-current]');
  current.hidden=false;
  current.textContent='Current · '+profileLine(profile,account);
+ if(documentRole) showMoveNote('[data-move-task-note]',
+  'The next '+role.name+' job uses this. A job that runs now keeps its model.');
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
  if(!member?.live && queuedAccount && nextAccountFamily!==profileFamily) selectPilotFamily(nextAccountFamily);
  else selectPilotModel(model,effort);
@@ -4561,13 +4564,13 @@ function pilotSelection(){
   if(profile) target.profile=profile;
   // The controller selects the account-only role members from their live profiles.
   const roleAccountOnly=scope.role && role.group && !target.profile;
-  if(!scope.profile_key && account &&
+  if(!pilotEntry.nextJob && account &&
      (target.profile || roleAccountOnly || profileMembers.some(member=>member.account!==account))) target.account=account;
  }
  const validProfile=!pilotEntry.profileEdited || Boolean(selectedPilotProfile());
  let reason='';
  if(!validProfile) reason=pilotModelKey ? 'Select an effort.' : 'Select a model.';
- else if(target.profile && !scope.profile_key && !target.account)
+ else if(target.profile && !pilotEntry.nextJob && !target.account)
   reason=pilotEntry.capacityReason || 'Choose an account that can run this model.';
  else if(liveWorker(member) && pilotEntry.targetFamily==='codex' && selected===undefined)
   reason=pilotEntry.capacityReason || 'Select an account.';
@@ -4623,7 +4626,7 @@ function pilotStartAccount(choices,ready,profile,canRun){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,account,member,live,role,family,targetFamily}=pilotEntry;
+ const {entry,scope,account,member,live,role,family,targetFamily,nextJob}=pilotEntry;
  if(keepsPilotProfile(selectedPilotProfile())) pilotEntry.profileEdited=false;
  const profile=pilotTargetProfile();
  const groupTiming=Boolean(moveAccountButton && (family==='claude' && targetFamily==='claude' || role.role==='worker') &&
@@ -4649,9 +4652,9 @@ function refreshPilotMove(){
   moveWhenChoice('now').checked=true;
  }
  moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
- if(!liveWorker(member)) moveWhen.hidden=Boolean(scope.profile_key);
+ if(!liveWorker(member)) moveWhen.hidden=nextJob;
  moveWhen.disabled=false;
- const showTiming=!member?.live && !scope.profile_key && entry!=='remove' && Boolean(profile);
+ const showTiming=!member?.live && !nextJob && entry!=='remove' && Boolean(profile);
  if(!showTiming) moveWhenChoice('now').checked=true;
  pilotEntry.timing=moveWhen.querySelector('[name=when]:checked')?.value ?? 'now';
  moveReset.closest('label').hidden=moveReset.disabled=!showTiming;
@@ -4676,12 +4679,12 @@ function refreshPilotMove(){
   if(member?.live) return !pilotModelKey || (!label && !profile) || compatible.has(target);
   return !profile || (scheduled ? pilotAccountFamily(target)===targetFamily : compatible.has(target));
  };
- const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
+ const choices=entry==='remove' || nextJob ? [] : moveTargets;
  const selected=account ?? pilotStartAccount(choices,ready,profile,canRun);
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
- field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
+ field.hidden=entry==='remove' || nextJob;field.disabled=field.hidden;
  const options=member && !worker && !field.hidden && (!live || targetFamily===family) ? [...choices,['','','','default']] : choices;
  moveChoices.replaceChildren(...options.map(choice=>{
   const label=choice[0], option=moveChoice(choice,selected,!canRun(label));
@@ -4697,7 +4700,7 @@ function refreshPilotMove(){
 }
 
 function profileWhen(target){
- if(!target.profile || pilotEntry.scope.profile_key) return null;
+ if(!target.profile || pilotEntry.nextJob) return null;
  const when=moveWhen.querySelector('[name=when]:checked')?.value;
  if(when==='reset') return {reset:moveReset.dataset.reset};
  if(when==='percent') return {source:moveWhen.querySelector('[data-move-source]').textContent,
@@ -4751,7 +4754,7 @@ function describePilotMove(preview){
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
  const timing=when?.reset ? ' when '+account+' resets' :
   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
-  startsNow && target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
+  startsNow && target.profile && !pilotEntry.nextJob ? ' now' : '';
  const invalid=moveWhenFault(when);
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(members.length===1 && !eligible){
@@ -4840,7 +4843,7 @@ async function previewMove(){
  moveHint.classList.remove('error');moveHint.removeAttribute('title');
  const sequence=++movePreviewRequest;
  const selection=pilotSelection();
- const {profileMembers,scope,liveRole,sessions,capacityReason}=pilotEntry;
+ const {profileMembers,scope,liveRole,sessions,capacityReason,nextJob}=pilotEntry;
  const capacityInHint=!selection.unchanged && !selection.ready && selection.reason===capacityReason;
  showMoveNote('[data-move-capacity-note]',capacityInHint ? '' : capacityReason);
  moveDraft=null;movePending=null;moveError.hidden=true;
@@ -4850,7 +4853,7 @@ async function previewMove(){
   else if(!selection.ready || !pilotEntry.hasSessionPreview) clearSessionPreview('');
   movePreview.hidden=false;
  }else if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
- if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
+ if(!liveRole && !nextJob && !roleAccountMove(selection)){
   const count=profileMembers.length;
   renderPilotMembers(profileMembers,count+' '+(count===1 ? 'member moves' : 'members move'));
  }
@@ -4894,7 +4897,7 @@ async function previewMove(){
    movePreviewCount.textContent='Next job';
    movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
   }
-  movePreview.hidden=liveRole && !sessions && !rows.length;
+  movePreview.hidden=nextJob ? !scope.profile_key : liveRole && !sessions && !rows.length;
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
@@ -5038,9 +5041,9 @@ function moveSessions(liveRole,role){
 function fixMoveHeight(){
  moveDialog.style.height='';
  if(!pilotEntry) return;
- const {scope,member,liveRole,entry}=pilotEntry;
- const added=[...(liveRole ? [] : [movePreview]),
-  ...(member?.live || scope.profile_key || entry==='remove' ? [] :
+ const {nextJob,member,liveRole,entry}=pilotEntry;
+ const added=[...(liveRole || (nextJob && !member) ? [] : [movePreview]),
+  ...(member?.live || nextJob || entry==='remove' ? [] :
    [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
  const measureRow=added.includes(movePreview);
  const rows=measureRow ? [...movePreviewRows.children] : [];

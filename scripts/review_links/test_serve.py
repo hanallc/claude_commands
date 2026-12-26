@@ -2144,6 +2144,182 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 [proved] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
                 self.assertEqual((proved["state"], proved["operation_id"]), ("proved", pending["operation_id"]))
 
+    def test_document_role_save_matches_command_and_repeats_once(self) -> None:
+        from scripts.agents import set_model
+        from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed
+        from scripts.lib.test_models_registry import write_registry
+
+        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
+        registry = self.root / "models.conf"
+        _ = write_registry(registry, {"roles": {"design_reviewer": "codex:astra:xhigh"}},
+                           base_text=MODEL_CONFIG_FIXTURE)
+        before = registry.read_bytes()
+        env = {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+               "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1", moves.PROFILE_PILOT_REGISTRY_ENV: ""}
+
+        def submission(identity: str, role: str = "reviewer") -> console.AccountsMoveRequest:
+            fields = {"request_id": identity, "scope": {"role": role}, "target": {"profile": "claude:fable:high"}}
+            preview = console.accounts_move(console.accounts_move_request({**fields, "action": "preview"}))
+            return console.accounts_move_request({**fields, "action": "submit", "preview_id": preview["preview_id"]})
+
+        with (patch.dict(os.environ, env), patch.object(console, "_profile_capacity", return_value={}),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(set_model.run("reviewer", "fable", "high"), 0)
+            expected = registry.read_bytes()
+            self.assertNotEqual(before, expected)
+            _ = registry.write_bytes(before)
+            request = submission("reviewer-default")
+            with patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save:
+                result = console.accounts_move(request)
+                self.assertEqual(result["state"], "saved")
+                self.assertEqual(console.accounts_move(request), result)
+                save.assert_called_once()
+            self.assertEqual(registry.read_bytes(), expected)
+            data = console.accounts_move_data()
+            roles = cast(list[dict[str, object]], data["roles"])
+            self.assertEqual(next(row["profile"] for row in roles if row["role"] == "reviewer"), "claude:fable:high")
+            history = str(data["role_history"])
+            self.assertEqual(history.count("data-move-row="), 1)
+            for value in ("reviewer", "astra", "fable", ">Moved</strong>"):
+                self.assertIn(value, history)
+
+            _ = registry.write_bytes(before)
+            request = submission("failed-write")
+            with patch.object(models_registry, "write_text_atomic", side_effect=OSError("disk full")) as write:
+                result = console.accounts_move(request)
+                self.assertEqual(console.accounts_move(request), result)
+                write.assert_called_once()
+            self.assertIn("Not moved.</strong> Disk full.", str(console.accounts_move_data()["role_history"]))
+            self.assertEqual(registry.read_bytes(), before)
+
+            save_registry = models_registry.save_registry
+
+            def unconfirmed(path: Path, old: str, new: str, description: str, *,
+                            edit_latest: Callable[[str], str]) -> models_registry.SavedRegistry:
+                saved = save_registry(path, old, new, description, edit_latest=edit_latest)
+                return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="peer unavailable")
+
+            request = submission("failed-publication")
+            with patch.object(models_registry, "save_registry", side_effect=unconfirmed) as save:
+                result = console.accounts_move(request)
+                self.assertEqual(console.accounts_move(request), result)
+                save.assert_called_once()
+            self.assertEqual(registry.read_bytes(), expected)
+            self.assertIn("Saved locally. Publication to the other machine is unconfirmed. peer unavailable",
+                          str(console.accounts_move_data()["role_history"]))
+
+            def concurrent_save(path: Path, old: str, new: str, description: str, *,
+                                edit_latest: Callable[[str], str]) -> models_registry.SavedRegistry:
+                _ = path.write_bytes(before)
+                return save_registry(path, old, new, description, edit_latest=edit_latest)
+
+            request = submission("concurrent-save")
+            with patch.object(models_registry, "save_registry", side_effect=concurrent_save):
+                result = console.accounts_move(request)
+                self.assertEqual(result["reason"], "The role default changed after preview.")
+                self.assertEqual(registry.read_bytes(), before)
+
+            request = submission("interrupted")
+            with patch.object(moves, "record_document_save", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    _ = console.accounts_move(request)
+            self.assertIsNone(moves.profile_submission_for_request("interrupted"))
+            self.assertEqual(registry.read_bytes(), expected)
+            with patch.object(models_registry, "write_text_atomic") as write:
+                result = console.accounts_move(request)
+                self.assertEqual(console.accounts_move(request), result)
+                write.assert_not_called()
+            self.assertEqual(result["reason"], "Saved locally. Publication disabled.")
+
+            _ = registry.write_bytes(before)
+            mismatch = "The role default has a different value after the save."
+            restored = expected.replace(b"design_reviewer=claude:fable:high", b"design_reviewer=claude:opus:high")
+
+            def check_mismatch(request: console.AccountsMoveRequest) -> None:
+                result = console.accounts_move(request)
+                self.assertEqual(console.accounts_move(request), result)
+                self.assertEqual(result["reason"], mismatch)
+                [row] = cast(list[dict[str, object]], result["members"])
+                self.assertEqual(row["state"], "failed")
+
+            def replaced(path: Path, old: str, new: str, description: str, *,
+                         edit_latest: Callable[[str], str] | None = None) -> models_registry.SavedRegistry:
+                saved = save_registry(path, old, new, description, edit_latest=edit_latest)
+                self.assertEqual(path.read_bytes(), expected)
+                _ = path.write_bytes(restored)
+                return saved._replace(publication=models_registry.RegistryPublication.SHARED)
+
+            with patch.object(models_registry, "save_registry", side_effect=replaced) as save:
+                check_mismatch(submission("replaced-during-publication"))
+                save.assert_called_once()
+                _ = registry.write_bytes(before)
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(set_model.run("reviewer", "fable", "high"), 1)
+                self.assertIn(mismatch, err.getvalue())
+                self.assertNotIn("publication skipped", err.getvalue())
+            self.assertIn("Not moved.</strong> " + mismatch, str(console.accounts_move_data()["role_history"]))
+
+            # Journal restoration can replace the same file before the requested edit.
+            def restore_failed(path: Path, old: str, new: str, description: str, *,
+                               edit_latest: Callable[[str], str] | None = None) -> models_registry.SavedRegistry:
+                del old, new, description, edit_latest
+                _ = path.write_bytes(restored)
+                raise AtomicDurabilityUnconfirmed(5, "folder sync failed", str(path))
+
+            with patch.object(models_registry, "save_registry", side_effect=restore_failed) as save:
+                _ = registry.write_bytes(before)
+                check_mismatch(submission("journal-sync-failed"))
+                save.assert_called_once()
+                _ = registry.write_bytes(before)
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(set_model.run("reviewer", "fable", "high"), 1)
+                self.assertNotIn("100 percent", out.getvalue())
+                self.assertIn(mismatch, err.getvalue())
+            self.assertEqual(registry.read_bytes(), restored)
+
+            _ = registry.write_bytes(before.replace(b"design_reviewer=", b"design_reviewer=codex:astra:xhigh\nreviewer="))
+            check_mismatch(submission("duplicate-reviewer"))
+            _ = registry.write_bytes(before)
+
+            def deferred(path: Path, old: str, new: str, description: str, *,
+                         edit_latest: Callable[[str], str]) -> models_registry.SavedRegistry:
+                saved = save_registry(path, old, new, description, edit_latest=edit_latest)
+                return saved._replace(publication=models_registry.RegistryPublication.DEFERRED,
+                                      detail="the running merge adds the rows to main")
+
+            with patch.object(models_registry, "save_registry", side_effect=deferred):
+                result = console.accounts_move(submission("deferred"))
+            self.assertEqual(result["reason"], "Saved locally. Publication deferred. the running merge adds the rows to main")
+
+            def sync_failed(path: Path, text: str) -> None:
+                _ = path.write_text(text)
+                raise AtomicDurabilityUnconfirmed("folder sync failed")
+
+            _ = registry.write_bytes(before)
+            request = submission("sync-failed")
+            with patch.object(models_registry, "write_text_atomic", side_effect=sync_failed):
+                result = console.accounts_move(request)
+                self.assertEqual(console.accounts_move(request), result)
+                [row] = cast(list[dict[str, object]], result["members"])
+                self.assertEqual(row["state"], "saved")
+                self.assertIn("folder sync failed", str(result["reason"]))
+                self.assertEqual(registry.read_bytes(), expected)
+                _ = registry.write_bytes(before)
+                self.assertEqual(set_model.run("reviewer", "fable", "high"), 0)
+                self.assertEqual(registry.read_bytes(), expected)
+
+            with (patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}),
+                  patch.object(set_model, "_update_sessions") as update):
+                request = submission("pilot", "designer")
+                unrelated = before.replace(b"opus:medium", b"opus:high").replace(b"sonnet=medium", b"sonnet=xhigh")
+                _ = registry.write_bytes(unrelated)
+                result = console.accounts_move(request)
+                [row] = cast(list[dict[str, object]], result["members"])
+                self.assertEqual(row["state"], "saved")
+                update.assert_not_called()
+                self.assertIn("designer=claude:fable:high", registry.read_text())
+                self.assertIn("unit=claude:opus:high", registry.read_text())
+
     def test_accounts_role_defaults_are_editable_on_both_registries(self) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.lib.test_models_registry import write_registry
@@ -2176,7 +2352,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                       patch.object(models_registry, "DEFAULT_PATH", installed)):
                     roles = cast(list[dict[str, object]], self.accounts_move_data(self.port)["roles"])
                     self.assertEqual({row["role"] for row in roles if row["editable"]},
-                                     {row["role"] for row in roles if row["profile"] and row["group"]})
+                                     {row["role"] for row in roles if row["profile"]})
                     self.assertTrue(next(row for row in roles if row["role"] == "unit")["editable"])
                     self.assertTrue(all(row["live"] for row in roles))
 

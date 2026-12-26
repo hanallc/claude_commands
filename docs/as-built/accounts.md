@@ -2064,8 +2064,14 @@ A document job keeps its saved profile and has no member row.
 
 ### Role moves
 
+**Move** on the designer or reviewer row changes the model and effort for the next job.
+**Save** checks the preview and compares the role default under the registry lock.
+If the preview expires after a catalog change, select the model again.
+**Role moves** records only finished saves and failures. A repeat returns the recorded result.
+After an interruption without a receipt, **Save** checks the registry again.
+If the requested default already matches, **Save** reports publication without rewriting the row.
+
 **Move** on a producer, showrunner, unit or worker role changes the default of that role.
-The designer and reviewer rows have no button.
 The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
 It names each live session that restarts. A session with its own profile is not named and does not change.
 The window keeps its initial height. For a role with live sessions, it shows **0 sessions restart** until you make a change.

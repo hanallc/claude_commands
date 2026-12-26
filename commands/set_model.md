@@ -11,7 +11,8 @@ The command saves `family:model:effort` under `role` or `role.name` in `[roles]`
 A staff worker uses `worker.staff-id`. The command puts the requested family first and keeps the other family entry.
 `/set_model designer astra xhigh` saves the design default.
 `/set_model reviewer astra xhigh` saves the review default.
-The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
+**Move** on the Accounts page sets the same designer or reviewer default.
+The next job uses the new default. A running job keeps its model.
 The command reports each session that it cannot update.
 
 Use `--member NAME` to select one member, or a named test profile for design or review.

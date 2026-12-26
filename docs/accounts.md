@@ -83,7 +83,12 @@ Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/sc
 
 Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to change the defaults of test members only.
-With the installed registry, **Move** on a role row changes the live role and restarts each live session that uses the role default.
+On the designer or reviewer row, select **Move** to change the default model and effort.
+The model sets the family. The next job uses the new default. A running job keeps its model.
+**Role moves** shows the result and any publication warning.
+A pilot save changes only the pilot registry.
+
+For roles with a group, **Move** on the installed registry restarts each live session that uses the role default.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
 For a group of test members, both controls open the same form after the pilot data loads.
 When the roster has no group members, **Next** opens the account form.

@@ -595,7 +595,7 @@ def accounts_move_data() -> dict[str, object]:
                                 account=account, profile=profile.triple.value() if profile else "",
                                 role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
                                 family=family))
-        editable = bool(value) and (pilot_registry or bool(group))
+        editable = bool(value)
         needs_capacity |= bool(group) and editable
         role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable,
                                   live=not pilot_registry))

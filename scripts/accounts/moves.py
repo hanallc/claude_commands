@@ -1515,6 +1515,25 @@ def profile_submission_is_running(saved: ProfileSubmission) -> bool:
 
 
 @contextmanager
+def document_save_lock() -> Generator[None]:
+    """Serialize document saves through the receipt write without blocking member claims."""
+    folder = store_file().parent / "profile-move-requests"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / "documents.lock"):
+        yield
+
+
+def record_document_save(registry: Path, inputs: str, preview: ModelPreview, report: ModelPreview) -> None:
+    """Write only the final receipt under document_save_lock."""
+    assert "operation_id" in report
+    saved = ProfileSubmission(preview["request_id"], inputs, preview["preview_id"], report["operation_id"],
+                              json.dumps(preview, sort_keys=True), json.dumps(report, sort_keys=True),
+                              registry=str(registry.absolute()), pilot=is_profile_pilot_registry(registry),
+                              ended_ns=time.time_ns())
+    _write_profile_submission(saved)
+
+
+@contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
                              digest: bool = False, admission: AbstractContextManager[None] | None = None
                              ) -> Generator[ProfileSubmission]:

@@ -34,6 +34,7 @@ from scripts.agents.restart import (
 )
 from scripts.herdr import pane_reader, herdr
 from scripts.lib import codex_models_cache, conf, main_publish, models_registry, operation_deadline, registry_rows, session_footer
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
@@ -582,7 +583,35 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
     return results
 
 
+def _write_default(configuration: models_registry.RegistryEditBase, after: str, description: str,
+                   edit_latest: Callable[[str], str] | None = None) -> models_registry.SavedRegistry | str:
+    """Return a folder sync warning for the caller to check against the registry."""
+    path = configuration.path
+    try:
+        if edit_latest is None:
+            return models_registry.save_registry(path, configuration.text, after, description)
+        return models_registry.save_registry(path, configuration.text, after, description, edit_latest=edit_latest)
+    except AtomicDurabilityUnconfirmed as error:
+        filename = cast(str | Path | None, error.filename)
+        if filename and Path(filename).resolve() != path.resolve():
+            raise
+        return f"Saved locally. Publication skipped. {error}"
+
+
+def _check_saved_default(configuration: models_registry.RegistryEditBase,
+                         owners: tuple[models_registry.RoleDefaultOwner, ...], target: models_registry.LaunchSettings) -> None:
+    """Resolve the defaults from disk after publication or a folder sync failure."""
+    text = configuration.path.read_text(encoding="utf-8")
+    latest = configuration._replace(text=text, rows=registry_rows.configuration_rows(text))
+    cache: models_registry.ProfileSettingsCache = {}
+    for owner in owners:
+        actual = models_registry.resolve_owned_profile(owner, latest, cache=cache).settings
+        if _profile_values(actual) != _profile_values(target):
+            raise ValueError("The role default has a different value after the save.")
+
+
 def _save(configuration: models_registry.RegistryEditBase, changes: tuple[registry_rows.RowChange, ...],
+          owners: tuple[models_registry.RoleDefaultOwner, ...], target: models_registry.LaunchSettings,
           description: str, *, report_receipt: bool = True) -> bool:
     """Save the role default with ordinary publication."""
     before = configuration.text
@@ -591,11 +620,20 @@ def _save(configuration: models_registry.RegistryEditBase, changes: tuple[regist
         return True
     label = "role default"
     try:
-        saved = models_registry.save_registry(configuration.path, before, after, description)
+        saved = _write_default(configuration, after, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{label}: local save failed: {error}", file=sys.stderr)
         print(f"{label}: publication skipped", file=sys.stderr)
         return False
+    if isinstance(saved, str) or (len(owners) == 1 and owners[0].key in ("designer.model", "reviewer.model")):
+        try:
+            _check_saved_default(configuration, owners, target)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{label}: {error}", file=sys.stderr)
+            return False
+    if isinstance(saved, str):
+        print(f"{label}: {saved}", file=sys.stderr)
+        return True
     if report_receipt or saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
         return _report_default_save(saved)
     return True
@@ -646,7 +684,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
         if not registry_ok:
             return 1
     else:
-        registry_ok = _save(configuration, changes, f"Set {role_name} to {model} {target.effort}")
+        registry_ok = _save(configuration, changes, owners, target, f"Set {role_name} to {model} {target.effort}")
     saved_at = datetime.now(timezone.utc)
     results = _update_sessions(rows, target, _checks(conf.read("set_model")))
     moves_after_save: set[staff.StaffId] = set()
@@ -779,6 +817,8 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
         revision=configuration.revision, request_id=request.request_id, preview_id="")
     if actual_account:
         preview["actual_account"] = actual_account
+    if pilot and ad_hoc and isinstance(owner, models_registry.RoleDefaultOwner):
+        preview["revision"] = _document_revision(configuration.text, key)
     fields: list[object] = [preview, request.model, request.effort]
     if scheduled:
         fields.append("scheduled")
@@ -1990,6 +2030,75 @@ def _with_default_effort(target: ProfileMoveTarget) -> ProfileMoveTarget:
     return replace(target, effort=conf.read("set_model").text("default_effort"))
 
 
+def _document_revision(text: str, key: str) -> str:
+    value = registry_rows.values(text).get(("roles", key), "")
+    return sha256(value.encode()).hexdigest()
+
+
+def _save_document_default(prepared: PreparedProfileMove, target: ProfileMoveTarget, preview_id: str) -> str:
+    configuration = prepared.configuration
+    preview = prepared.preview
+    key = preview["key"]
+    value = f"{prepared.settings.kind}:{target.model}:{target.effort}"
+
+    def current(text: str) -> bool:
+        return registry_rows.values(text).get(("roles", key), "").partition(",")[0].strip() == value
+
+    if preview["preview_id"] != preview_id and not current(configuration.text):
+        raise moves.StaleProfilePreview()
+
+    owners, changes = _default_edit(prepared.role, target.model, prepared.settings, configuration)
+
+    def edit(latest: str) -> str:
+        if current(latest):
+            return latest
+        if _document_revision(latest, key) != preview["revision"]:
+            raise ValueError("The role default changed after preview.")
+        return registry_rows.replay(latest, list(changes), False)
+
+    description = f"Set {prepared.ad_hoc_role} to {target.model} {target.effort}"
+    saved = _write_default(configuration, configuration.text, description, edit)
+    _check_saved_default(configuration, owners, prepared.settings)
+    if isinstance(saved, str):
+        return saved
+    if saved.publication == models_registry.RegistryPublication.SHARED:
+        return ""
+    reason = f"Saved locally. Publication {saved.publication}."
+    if saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
+        reason = "Saved locally. Publication to the other machine is unconfirmed."
+    return f"{reason} {saved.detail}".rstrip()
+
+
+def _apply_document_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget,
+                         inputs: str, digest: bool, family: str) -> ProfileMoveResult:
+    with moves.document_save_lock():
+        saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest)
+        if saved and saved.result:
+            result = cast(ModelPreview, json.loads(saved.result))
+            return ProfileMoveResult(result, result.get("exit_code", 0))
+        target = _with_default_effort(target)
+        _validate_profile_target(scope, target)
+        prepared = _prepare_profile_move(scope, target, request_id, pilot=True)
+        preview = prepared.preview
+        if family and preview["profile"]["family"] != family:
+            raise ValueError("The selected model belongs to a different family.")
+        result = preview.copy()
+        result["operation_id"] = uuid4().hex
+        try:
+            result["reason"] = _save_document_default(prepared, target, preview_id)
+            result["status"] = "scheduled"
+            code = 0
+        except moves.StaleProfilePreview:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result.update(status="rolled back", reason=str(error))
+            code = 1
+        preview["preview_id"] = result["preview_id"] = preview_id
+        result["exit_code"] = code
+        moves.record_document_save(prepared.configuration.path, inputs, preview, result)
+        return ProfileMoveResult(result, code)
+
+
 def _save_pilot_role_default(prepared: PreparedProfileMove, target: ProfileMoveTarget,
                              preview: ModelPreview) -> None:
     configuration = models_registry.preview_snapshot()
@@ -2526,6 +2635,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     if not account_only and pilot and _is_live_role(scope):
         return _apply_role_move(preview_id, request_id, scope, target, digest=digest, family=family, admission=admission)
     inputs = profile_submission_inputs(scope, target)
+    if pilot and not scope.member and not account_only and _profile_role(scope.role)[1]:
+        return _apply_document_move(preview_id, request_id, scope, target, inputs, digest, family)
     saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest and not account_only)
     worker = scope.member if scope.role == "worker" else ""
     if worker and saved is None:
