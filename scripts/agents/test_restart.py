@@ -10,6 +10,7 @@ from scripts.herdr import herdr_types
 
 import errno
 import io
+import itertools
 import math
 import json
 import os
@@ -259,12 +260,49 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         with (patch.object(herdr, "reboot_lock", return_value=nullcontext()),
               patch.object(time, "sleep"),
               patch.object(client, "command_terminal", side_effect=("saved", "replacement")) as terminal,
+              patch.object(client, "result", side_effect=herdr_types.HerdrFailure("no agent", "agent_not_found")),
               patch.object(client, "start_command", return_value=busy) as start):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the switch terminal changed"):
                 _ = client.start_agent("fixture", "w1:p1", "codex", [], herdr.NoOpeningPrompt(), 1000,
                                        codex_switch_terminal="saved")
         self.assertEqual(terminal.call_args_list, [call("w1:p1"), call("w1:p1")])
         start.assert_called_once()
+
+    def test_codex_switch_waits_while_its_own_pane_holds_the_agent_name(self) -> None:
+        held = {"agent": {"pane_id": "w1:p1", "terminal_id": "saved", "agent": "claude"}}
+        other = {"agent": {"pane_id": "w1:p2", "terminal_id": "other", "agent": "claude"}}
+        free = herdr_types.HerdrFailure("no agent", "agent_not_found")
+        started = subprocess.CompletedProcess(["herdr"], 0, "", "")
+        clock = 0.0
+
+        def advance(seconds: float) -> None:
+            nonlocal clock
+            clock += seconds
+
+        for case, holders, starts, waited, outcome in (
+            ("the name becomes free", itertools.chain((held, held), itertools.repeat(free)), 1, 2 * herdr.PANE_POLL_SECONDS,
+             herdr.PromptSubmissionNotRequired()),
+            ("the name stays held", itertools.repeat(held), 0, 1,
+             herdr.AgentNotStarted("fixture: the stopped agent holds the name")),
+            ("another pane holds the name", itertools.repeat(other), 0, 0,
+             herdr.AgentNotStarted("fixture: agent name is taken")),
+        ):
+            with self.subTest(case):
+                clock = 0.0
+                client = herdr.Herdr("fixture")
+                with (patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+                      patch.object(time, "monotonic", side_effect=lambda: clock),
+                      patch.object(time, "sleep", side_effect=advance),
+                      patch.object(client, "command_terminal", return_value="saved"),
+                      patch.object(client, "result", side_effect=holders),
+                      patch.object(client, "start_command", return_value=started) as start,
+                      redirect_stderr(io.StringIO())):
+                    result = client.start_agent("fixture", "w1:p1", "codex", [], herdr.NoOpeningPrompt(), 1000,
+                                                publication=herdr.LaunchPublicationTiming.AFTER_FORK_CHECKS,
+                                                codex_switch_terminal="saved")
+                self.assertEqual(result, outcome)
+                self.assertEqual(start.call_count, starts)
+                self.assertAlmostEqual(clock, waited)
 
     def test_codex_switch_checks_the_rollout_when_the_footer_shows_no_model(self) -> None:
         client = herdr.Herdr("fixture")
