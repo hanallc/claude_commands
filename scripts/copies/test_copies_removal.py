@@ -198,6 +198,8 @@ class StandingTests(StandingCopyFixture):
                     _ = self.git(self.source, "branch", "saved", commit)
                     arguments: tuple[str, ...] = ()
                 else:
+                    # Two commits of one second have one hash, so the branch of the first way can hold this commit.
+                    _ = self.git(self.source, "branch", "-D", "saved")
                     arguments = ("--not-needed", commit)
                     refused = self.cli("remove", "--copy", str(tree), "--not-needed", commit[:12])
                     self.assertIn("is not a full commit hash", refused.stderr)
@@ -206,7 +208,6 @@ class StandingTests(StandingCopyFixture):
                     refused = self.cli("remove", *arguments)
                     self.assertIn("--not-needed applies to one copy", refused.stderr)
                     self.assertTrue(tree.is_dir())
-                    _ = self.git(self.source, "branch", "-D", "saved")
                 result = self.cli("remove", "--copy", str(tree), *arguments)
                 self.assertEqual((result.returncode, result.stdout), (0, f"removed {tree}: numbered copy\n"), result.stderr)
                 self.assertFalse(tree.exists())
