@@ -769,20 +769,63 @@ def plain_screen(screen: str) -> str:
     return _ESCAPE.sub("", screen)
 
 
-def _faint_after(parameters: str, faint: bool) -> bool:
-    """The faint state after one SGR sequence; colour arguments (38/48/58 ;5;n or ;2;r;g;b) are skipped."""
+def _sgr_commands(parameters: str) -> Iterator[str]:
+    """Keep color arguments separate from commands such as faint and reverse video."""
     values = parameters.split(";")
     index = 0
     while index < len(values):
         value = values[index]
+        index += 1
+        if value in {"38", "48", "58"}:
+            mode = values[index] if index < len(values) else ""
+            size = {"5": 2, "2": 4}.get(mode, 0)
+            arguments = values[index:index + size]
+            index += size
+            if not size or len(arguments) != size or not all(
+                    part.isdecimal() and len(part) <= 3 and int(part) <= 255 for part in arguments[1:]):
+                yield "unknown"
+                continue
+        yield value
+
+
+def _faint_after(parameters: str, faint: bool) -> bool:
+    for value in _sgr_commands(parameters):
         if value in {"", "0", "22"}:
             faint = False
         elif value == "2":
             faint = True
-        elif value in {"38", "48", "58"} and index + 1 < len(values):
-            index += {"5": 2, "2": 4}.get(values[index + 1], 0)
-        index += 1
     return faint
+
+
+def _safe_zsh_prefix(lines: list[str], mark_start: int) -> bool:
+    """Accept spaces, or text with no background below a line that shows one. A color can span lines."""
+    if not _SGR.sub("", lines[-1][:mark_start]).strip(" "):
+        return True
+    background = reverse = colored_above = False
+    for row, line in enumerate(lines):
+        position = 0
+        # The final reset lets the same loop check the last cells of each row.
+        for match in _SGR.finditer(line + "\x1b[0m"):
+            cells = line[position:match.start()]
+            if "\x1b" in cells or "\x9b" in cells:
+                return False
+            if row == len(lines) - 2 and cells and background:
+                colored_above = True
+            if row == len(lines) - 1 and position < mark_start and cells.strip(" ") and (background or reverse):
+                return False
+            if match.start() == len(line):
+                break
+            for value in _sgr_commands(match.group(1)):
+                if value in {"", "0"}:
+                    background = reverse = False
+                elif value in {"7", "27"}:
+                    reverse = value == "7"
+                elif re.fullmatch(r"4[0-9]|10[0-7]", value):
+                    background = value != "49"
+                elif not re.fullmatch(r"[1-689]|2[1-59]|3[0-9]|5[89]|9[0-7]", value):
+                    return False
+            position = match.end()
+    return colored_above
 
 
 def screen_without_faint(screen: str) -> str:
@@ -2929,11 +2972,12 @@ class Herdr(pane_reader.HerdrReader):
         empty = re.compile(r"[^>%$#❯]*(?<!\s)[%$#❯]")
         if empty.fullmatch(plain_screen(screen).rstrip().split("\n")[-1]):
             return
-        # zsh prints a bold reverse % and spaces after a partial line, then the prompt on the next row.
-        # A joined read puts both on one line. Typed text cannot have this mark at the line start.
-        line = screen.rstrip("\r\n ").split("\n")[-1]
-        mark = re.match(r"(?:\x1b\[[0-9;:]*m| )*\x1b\[1m\x1b\[7m%\x1b\[0m +", line)
-        if mark and empty.fullmatch(plain_screen(line[mark.end():])):
+        # Before the bold reverse zsh mark, accept spaces or status text without a background.
+        # Status text also needs a visible background on the row above it.
+        lines = screen.rstrip("\r\n ").split("\n")
+        mark = re.search(r"\x1b\[1m\x1b\[7m%\x1b\[0m +", lines[-1])
+        if (mark and empty.fullmatch(plain_screen(lines[-1][mark.end():]))
+                and _safe_zsh_prefix(lines, mark.start())):
             return
         raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
 
