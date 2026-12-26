@@ -785,6 +785,19 @@ def parking_notice_label(moment: datetime | list_records.ParkUntilDelivered, zon
     return f"until {label}" if isinstance(moment, datetime) else label.lower()
 
 
+def shown_list_text(value: str | list_records.PageFeedback) -> str:
+    """Omit local IDs from generated sources, status lines and notices. Keep the saved words for delivery."""
+    if isinstance(value, str):
+        return re.sub(r"^(Found work on L[1-9]\d*) W[1-9]\d*(\.?)\Z", r"\1\2", value)
+    if value.action == "go-no":
+        return re.sub(r"^(nate pressed No on the Go request) A[1-9]\d*(?= of L[1-9]\d* \()", r"\1", value.words)
+    if value.action == "action-words":
+        if picture := the_list.question_picture(value):
+            return value.words.partition("/")[0] + "\n" + picture[2]
+        return re.sub(r"^(L[1-9]\d*) W[1-9]\d*: ", r"\1: ", value.words)
+    return value.words
+
+
 def field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames,
                *, definition: workflow.Definition) -> str:
     if field == "marks":
@@ -811,6 +824,8 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if isinstance(value, list_records.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
+        if field == "latest_status":
+            value = shown_list_text(cast(str, value))
         # The latest status can have the words of nate after a label.
         return pasted_image.render_joined_words(cast(str, value) or "Not recorded", lambda words: item_text_html(words, paragraphs=True))
     if field == "unit":
@@ -938,7 +953,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                    link: Callable[[str], str], labels: history_links.LinkLabels) -> str:
     keeper = record.keeper
     content = change.what
-    by = log_source_html(the_list.source_without_clock(change.source), names)
+    by = log_source_html(shown_list_text(the_list.source_without_clock(change.source)), names)
     question: Literal["Question", "Answer"] | None = None
     answerer = ""
     if isinstance(content, list_records.FieldChange):
@@ -988,7 +1003,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         recipients = " and ".join(names.html(identity, owner_name(names.members, identity))
                                   for identity in (content.failed_recipients or content.recipient_ids(keeper)))
         body = label + " " + recipients + ("" if content.start_message else by)
-        body += item_text_html(content.words, paragraphs=True)
+        body += item_text_html(shown_list_text(content), paragraphs=True)
     elif isinstance(content, list_records.QuestionAnswered):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
@@ -5565,7 +5580,7 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
                        members: staff.StaffSnapshot, item: list_records.ListItem) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
     if notice.action == "action-words" and not words:
-        words = notice.form_words
+        words = shown_list_text(notice) if notice.form_words == notice.words else notice.form_words
     if notice.typed_words and notice.action in ("tell", list_records.ReportVerdict.NOT_FIXED):
         words = notice.words
     if notice.typed_words and notice.action == "read" and not words:
