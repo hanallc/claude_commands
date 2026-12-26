@@ -1954,6 +1954,8 @@ The publisher checks the saved mark and resumes at the saved byte offset when th
 A replacement, truncation, tail digest mismatch or missing mark causes a full read and an index rebuild.
 The publisher uses one SQLite read transaction for its launch queries.
 Spend days, measurement and billed hours share the saved account and overlapping bookings during a publication.
+The Spend card uses the ledger record and journal rows it reads, even when runs save new costs.
+If bills or Spot prices change, the page retries once. If they change again after calculation, the page shows the amounts without saving days.
 Settled bills supply the charges for counted gates that have no reserve or reconciliation adjustment to calculate.
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.

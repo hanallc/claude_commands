@@ -2304,7 +2304,7 @@ class DeliveryStatus:
             if isinstance(question, AnsweredQuestion):
                 return NO_ANSWER_TIME
             record = answer_row(page, row)
-            if not change_accepts_question_answer(record):
+            if not change_accepts_question_answer(record, question):
                 raise question_record.AnswerRefused("this row already has a saved answer")
             production = row_production(page, record)
             completed = AnsweredQuestion
@@ -2871,17 +2871,20 @@ def showrunner(page: ReviewPage) -> str:
 def row_production(page: ReviewPage, row: dict[str, str]) -> Path:
     """Resolve the row's Production cell for the existing feature-log closeout rule."""
     record = staff.snapshot()
-    if not row.get("Verdict"):
-        assignment = change_routing.StaffRouting(record, {}).owner_and_production(page.review_list, row)
-        if isinstance(assignment.production, Path):
-            return assignment.production
-        raise question_record.AnswerRefused(assignment.production.reason)
-    root = change_review.showrunner_of(page.production, record=record)
-    owner = row.get(change_review.PRODUCTION) or root
-    found = showrunners.owner_for(owner, record)
-    if isinstance(found.doc, (staff.LiveDoc, staff.WrappedDoc)):
-        return found.doc.path
-    raise question_record.AnswerRefused(f"unknown production {owner} for {row['#']}")
+    if row.get("Verdict") and (owner := row.get(change_review.PRODUCTION)):
+        try:
+            found = showrunners.owner_for(owner, record)
+        except ValueError:
+            # The cell can contain a unit ID or an old showrunner name.
+            pass
+        else:
+            if isinstance(found.doc, (staff.LiveDoc, staff.WrappedDoc)):
+                return found.doc.path
+            raise question_record.AnswerRefused(f"unknown production {owner} for {row['#']}")
+    assignment = change_routing.StaffRouting(record, {}).owner_and_production(page.review_list, row)
+    if isinstance(assignment.production, Path):
+        return assignment.production
+    raise question_record.AnswerRefused(assignment.production.reason)
 
 
 def route_owner(page: ReviewPage, row: dict[str, str]) -> change_routing.ChangeOwner:
@@ -3786,7 +3789,9 @@ def review_open_question(page: ReviewPage, slots: DeliverySlots, intent: Deliver
     return NoQuestion()
 
 
-def change_accepts_question_answer(row: dict[str, str]) -> bool:
+def change_accepts_question_answer(row: dict[str, str], question: OpenQuestion) -> bool:
+    if isinstance(question, OpenFeedback):
+        return True
     verdict = row.get("Verdict")
     return not verdict or (bool(row.get(change_review.ITEM)) and change_review.lands(verdict))
 
@@ -3829,7 +3834,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
                             or new_item_dialog.matches_reply_reference(submission, question.question_id)):
                         return
-        elif any(record["#"] == row and change_accepts_question_answer(record)
+        elif any(record["#"] == row and change_accepts_question_answer(record, question)
                  for record in change_review.review_rows(path)):
             return
     except FileNotFoundError:
@@ -4729,7 +4734,8 @@ def recover_pending(status: DeliveryStatus, *,
                             decoded = decoded.updated("verdict", NoDelivery())
                     intents = tuple(intent for intent in decoded.intents()
                                     if not row.get("Verdict") or intent.kind == "verdict"
-                                    or intent.kind == "question" and change_accepts_question_answer(row))
+                                    or intent.kind == "question" and isinstance(decoded.question, OpenQuestion)
+                                    and change_accepts_question_answer(row, decoded.question))
                     recovered_attempts = tuple(intent.attempt for intent in intents)
                     for attempt in recovered_attempts:
                         status.request_attempts[attempt] = AttemptOwnership(path, "claimed")

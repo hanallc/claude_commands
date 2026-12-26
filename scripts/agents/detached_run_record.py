@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
@@ -178,3 +179,25 @@ def read_detached_record(path: Path) -> RunRecord:
     if record is None:
         raise SystemExit(f"detached_runs: {path} is not a run record")
     return record
+
+
+@dataclass(frozen=True)
+class CompletedCommand:
+    code: int
+
+
+@dataclass(frozen=True)
+class SupervisorLost:
+    """The supervisor disappeared before it reported an exit status."""
+
+
+CommandResult = CompletedCommand | SupervisorLost
+
+
+def command_result(record: RunRecord) -> CommandResult:
+    code = record.get("exit_code")
+    return CompletedCommand(code) if isinstance(code, int) else SupervisorLost()
+
+
+def exit_words(result: CommandResult) -> str:
+    return f"exit {result.code}" if isinstance(result, CompletedCommand) else "no exit status"

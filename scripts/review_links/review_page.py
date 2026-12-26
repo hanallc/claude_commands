@@ -236,6 +236,7 @@ class ReviewIndexEntry(TypedDict):
     ownerName: str
     title: str
     state: ReviewState
+    # These are 0 and empty for a change with no date.
     filed: int
     updated: str
     hiddenUntil: float
@@ -371,7 +372,7 @@ class ReviewBodyInputs:
     names: staff_names.StaffNames
     view: ReviewBodyView = ReviewBodyView.TABLE
     linked_change: change_page.LinkedChange | None = None
-    item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS
 
 
 @dataclass(frozen=True)
@@ -400,7 +401,7 @@ class StudioReviewReads:
 
     publication: ref[ReviewCardRecords]
     links: dict[ListReviewKeys, dict[ListReviewKey, ReviewItem]] = field(default_factory=dict)
-    targets: dict[tuple[str, str], tuple[item_links.ItemLinkTarget, ...]] = field(default_factory=dict)
+    targets: dict[tuple[str, str], tuple[item_links.ItemLinkTarget | str, ...]] = field(default_factory=dict)
 
     def current(self, records: Mapping[str, ReviewItem]) -> bool:
         if not isinstance(records, ReviewCardRecords):
@@ -416,7 +417,7 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
     """Give the console the Review cards and a lookup for List detail."""
     cards: dict[str, ReviewItem]
     list_detail_records: Mapping[ListReviewKey, ReviewItem]
-    item_targets: Mapping[int, item_links.ItemLinkTarget]
+    item_targets: item_links.LinkTargets
     studio_reads: StudioReviewReads | None = None
 
     @override
@@ -434,21 +435,21 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
     def copy(self) -> ReviewCardRecords:
         return ReviewCardRecords(self.cards.copy(), self.list_detail_records, self.item_targets)
 
-    def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
-        """Give the targets used by the Review question on this Studio item."""
+    def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget | str, ...]:
+        """Give the items and the tags that the Review question on this Studio item links."""
         targets = self._question_targets(key, studio_item)
         if self.studio_reads is not None:
             self.studio_reads.targets[key, studio_item] = targets
         return targets
 
-    def _question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
+    def _question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget | str, ...]:
         item = self.cards.get(key)
-        if (not self.item_targets or item is None or not studio_question_at(item, studio_item)
+        if (item is None or not studio_question_at(item, studio_item)
                 or not isinstance(item.source, review_items.QuestionSource)):
             return ()
         markup = question_body(item.source.record.item, shown_filed_followups(item, studio_card=True))
-        numbers = sorted(set(item_links.reference_numbers(markup)))
-        return tuple(self.item_targets[number] for number in numbers if number in self.item_targets)
+        return item_links.named_targets(self.item_targets, sorted(set(item_links.reference_numbers(markup))),
+                                        sorted(set(item_links.reference_tags(markup))))
 
 
 def published_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys
@@ -503,7 +504,7 @@ def pick_list_review(copies: Iterable[ReviewItem], members: staff.StaffSnapshot,
     def order(item: ReviewItem) -> tuple[bool, datetime, str]:
         path = review_items.source_path(item)
         in_checkout = path.parent in checkout or any(path.is_relative_to(folder) for folder in archives)
-        return in_checkout, item.times.filed, str(path)
+        return in_checkout, review_items.order_date(item), str(path)
 
     return max(opened, key=order)
 
@@ -620,7 +621,7 @@ class ReviewSnapshot:
     list_detail_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
-    item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS
     saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
     list_view: record_store.ListView = field(default_factory=record_store.list_view)
 
@@ -739,7 +740,7 @@ class ReviewSnapshot:
         if not family_routes.is_moved(item.key):
             return ""
         number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
-        target = self.item_targets.get(int(number)) if number.isdecimal() else None
+        target = self.item_targets.target(int(number)) if number.isdecimal() else None
         return target.studio_url() if target is not None else ""
 
     def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
@@ -1067,7 +1068,7 @@ def report_url(destination: ListDestination) -> str:
 
 
 def studio_report_url(item: ReviewItem, *, view: StudioReportView = StudioReportView.PAGE,
-                      targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
+                      targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS) -> str:
     if view is StudioReportView.LINKED_CARD:
         return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key, 'view': view.value})
     destination = studio_report_destination(item)
@@ -1086,10 +1087,10 @@ def studio_report_destination(item: ReviewItem) -> ListDestination | investigati
 
 
 def filed_item_target(destination: ListDestination,
-                      targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
+                      targets: item_links.LinkTargets) -> item_links.ItemLinkTarget:
     """Keep the filed keeper even when another List has the same number."""
     keeper, number = destination.keeper, destination.number
-    shown = targets.get(number)
+    shown = targets.target(number)
     closed = shown is None or shown.keeper != keeper or shown.closed
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
@@ -1271,9 +1272,10 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
                zone: ZoneInfo) -> ReviewIndexEntry:
     owner = owner_name(item, members)
     source = review_items.name(item.source_unit, members)
+    filed = item.times.filed
     entry = ReviewIndexEntry(key=item.key, id=item.id, type=item.type, owner=str(item.owner),
         sourceOwner=str(item.source_unit), ownerName=owner, title=item.title, state=item.state,
-        filed=int(item.times.filed.timestamp()), updated=item.times.updated.isoformat(),
+        filed=int(filed.timestamp()) if isinstance(filed, datetime) else 0, updated=item.times.revision,
         hiddenUntil=item.times.later.timestamp()*1000 if isinstance(item.times.later, datetime) else 0,
         sourceName=source, urgency=item.urgency.level, ownerHtml=names.html(item.owner, owner),
         sourceHtml=names.html(item.source_unit, source))
@@ -1305,7 +1307,7 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
 
 
 def validate_body_inputs(item: ReviewItem, assets: Mapping[str, str]) -> None:
-    for event in item.log:
+    for event in chain(item.log, item.undated_log):
         validate_text(event.who)
         validate_text(event.words)
     for text in assets.values():
@@ -1348,7 +1350,7 @@ def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSn
                      snapshot.card_motion, snapshot.zone.key, snapshot.notices,
                      sorted(snapshot.unavailable_cards), snapshot.later, snapshot.title_limit,
                      snapshot.delivery_window_seconds, snapshot.names.colors, snapshot.log_max_height_rem,
-                     snapshot.undo_enabled, snapshot.item_targets))
+                     snapshot.undo_enabled, snapshot.item_targets.items, sorted(snapshot.item_targets.tags)))
     version = hashlib.sha256((index+retained).encode()).hexdigest()[:20]
     return pack_snapshot(replace(snapshot, version=version), index, started)
 
@@ -1576,7 +1578,7 @@ class PublishedListRecords:
     saved_links: Mapping[str, str]
     details: dict[ListReviewKey, ReviewItem]
     sources: frozenset[Path]
-    item_targets: Mapping[int, item_links.ItemLinkTarget]
+    item_targets: item_links.LinkTargets
 
 
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
@@ -1625,7 +1627,10 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     published.update(zip(pending, items, strict=True))
     return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
-                                item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
+                                item_links.LinkTargets(
+                                    item_links.item_link_targets(map(item_links.row_target, publication.rows), members,
+                                                                 folder_aliases=publication.aliases),
+                                    frozenset(tag.text for row in publication.rows for tag in row.item.tags)))
 
 
 def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[ListReviewKey, ReviewItem],
@@ -2847,7 +2852,7 @@ def waiting_items(request: console.NewsRequest, *, snapshot: ReviewSnapshot | No
     else:
         now = datetime.now(snapshot.zone)
         records = (item for item in snapshot.records.values() if item.for_you(now))
-    return frozenset(item.key+'/'+item.times.updated.isoformat() for item in records
+    return frozenset(item.key+'/'+item.times.revision for item in records
                      if listed_in_review(item))
 
 
@@ -3022,7 +3027,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
          names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE,
          linked: change_page.LinkedChange | None = None,
-         item_targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
          item_link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG,
          list_action: str = '', list_item: str = '') -> str:
     if view is ReviewBodyView.LIST_HISTORY:
@@ -3219,26 +3224,36 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
     response = item.response
     handoff = item.exchange_handoff
     filed_copies = item.filed_followup_log_indices
+
+    def staff_html(who: str) -> str:
+        label = owner if response is not None and who == item.owner else who
+        if inputs.linked_change is not None:
+            label = review_items.name(staff.StaffId(who), inputs.members)
+        return inputs.names.html(who, label)
+
+    def line_html(index: int | str, stamp: str, words: str, actor: str) -> str:
+        return (f'<li data-log-index="{index}">'+stamp+'<span>'+pasted_image.render_joined_words(words, html.escape)
+                +(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+
     for index, entry in enumerate(item.log):
         if index in filed_copies:
             continue
-        time = entry.time.isoformat()
         words = entry.words
         if isinstance(handoff, review_items.FiledReviewExchange) and index in handoff.answer_events:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
             words = 'Answered'
-        actor_label = owner if response is not None and entry.who == item.owner else entry.who
-        if inputs.linked_change is not None:
-            actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
         actor = (change_page.command_filing_source_html(filing, inputs.names)
                  if index == 0 and isinstance(filing, new_item_dialog.CommandFiling)
-                 else inputs.names.html(entry.who, actor_label))
-        rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
-                       +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                       +pasted_image.render_joined_words(words, html.escape)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+                 else staff_html(entry.who))
+        stamp = (f'<time datetime="{entry.time.isoformat()}">'
+                 +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time>')
+        rows[index] = line_html(index, stamp, words, actor)
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        return ''.join(reversed(rows.values()))
+        # An empty first cell keeps the words of an undated line in their column.
+        undated = [line_html(f'undated-{index}', '<span></span>', line.words, staff_html(line.who))
+                   for index, line in enumerate(item.undated_log)]
+        return ''.join((*reversed(rows.values()), *reversed(undated)))
     asks = change_page.native_asks(item.log)
     display_copies = {copy.log_index for copy in item.followup_log_copies}
     replies: dict[int, list[str]] = {}
@@ -3650,7 +3665,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
                   heading: str = "Question", read_only: bool = False,
-                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
     body_question = question.copy()
@@ -3660,8 +3675,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     text = question.get('question', '')
     if (refusal := update_registration.refusal_card(question)) is not None:
         followups = change_browser.followup_sections(body_question)
-        if targets:
-            followups = item_links.link_html(followups, targets.get, location)
+        followups = item_links.link_html(followups, targets, location)
         return refusal_content(question['text'], refusal, targets=targets, link_location=location) + followups
     if ('permission_refusals' in question
             and (refused := update_registration.refused_command_text(text, refusal=True)) is not None):
@@ -3670,8 +3684,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
                 + page_frame.refused_command_detail(refused.command, tool=refused.tool)
                 + change_browser.question_paragraphs(refused.after)
                 + change_browser.followup_sections(body_question))
-        if targets:
-            body = item_links.link_html(body, targets.get, location)
+        body = item_links.link_html(body, targets, location)
         return f'<section><h3>{html.escape(heading)}</h3>' + body + '</section>'
     ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
     if 'parts' in question:
@@ -3679,9 +3692,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
     if read_only:
         choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
-    lead = change_page.review_text_html(ask, inline=True)
-    if targets:
-        lead = item_links.link_html(lead, targets.get, location)
+    lead = item_links.link_html(change_page.review_text_html(ask, inline=True), targets, location)
     return f'<section><h3>{heading}</h3>'+lead+content+choices+'</section>'
 
 
@@ -3776,10 +3787,9 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                 +inputs.assets[item.key]+'</div></section>')
     else:
         body = section('Proposal', item.title)
-    if inputs.item_targets and (response is not None or isinstance(source, (review_items.ChangeSource,
-                                                                            review_items.InvestigationSource))):
-        body = item_links.link_html(body, inputs.item_targets.get, link_location)
-        exchange = item_links.link_html(exchange, inputs.item_targets.get, link_location)
+    if response is not None or isinstance(source, (review_items.ChangeSource, review_items.InvestigationSource)):
+        body = item_links.link_html(body, inputs.item_targets, link_location)
+        exchange = item_links.link_html(exchange, inputs.item_targets, link_location)
     if isinstance(source, review_items.QuestionSource) and question_route is change_browser.QuestionRouteReading.RESOLVE:
         question_route = change_browser.shown_question_route(source.record, inputs.members)
     studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
@@ -3800,8 +3810,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
                                  if index not in filed_followups]
         body = change_browser.followup_sections(question)
-        if inputs.item_targets:
-            body = item_links.link_html(body, inputs.item_targets.get, question_location)
+        body = item_links.link_html(body, inputs.item_targets, question_location)
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
     submission = inputs.assets.get('submission:'+item.key, '')
@@ -3819,14 +3828,18 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     fallback = '<section data-title-fallback hidden><h3>Item</h3><p>'+html.escape(item.title)+'</p></section>'
     log_id = html.escape('review-log-'+item.key.replace('/', '-'), quote=True)
     if linked is not None:
-        age = max(0, int((the_list.now() - item.times.filed).total_seconds() // 60))
-        age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
+        filed_at = item.times.filed
+        age_html = ''
+        if isinstance(filed_at, datetime):
+            age = max(0, int((the_list.now() - filed_at).total_seconds() // 60))
+            age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
+            age_html = f'<time datetime="{filed_at.isoformat()}">{age_label}</time>'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
         waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = ('<div class="review-box-meta"><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
-                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
+                + age_html + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner, filing))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
@@ -5815,7 +5828,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
      if(!index.has(item.dataset.key) || !matches(item,filters)) continue;
      const entry=item.dataset;
      yield [entry.id,entry.type,entry.ownerName,entry.sourceName,entry.title,reviewShownState(entry),
-      new Date(entry.filed*1000).toISOString()];
+      entry.filed ? new Date(entry.filed*1000).toISOString() : ''];
     }
    })()
   });

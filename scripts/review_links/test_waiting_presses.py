@@ -296,6 +296,11 @@ class SavedAnswerTests(ListPageFixture):
                     self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
                     shown = self.shown()
                     self.assertEqual((shown["saved"], shown["buttons"], shown["open"], shown["chip"]), ([NOT_SAVED], [], 0, "0"))
+                    # The page shows the other changes while this answer is not saved. The answer keeps its text and gets no button.
+                    other = self.add("Read the plan")
+                    self.studio_wait(f"document.querySelector('[data-list-item][data-number=\"{other.number}\"]')")
+                    self.assertEqual(self.shown(), shown)
+                    _ = the_list.close(MORTY.id, other.id, "The test is complete.", source="nate")
                     _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
                     self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
                     self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
