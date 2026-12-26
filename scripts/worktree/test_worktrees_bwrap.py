@@ -209,6 +209,24 @@ assert command("finish", "--discard", trees / "trial") == 0
 """
 
 
+YARD_LINT = """
+trial = make("trial")
+linked = make("linked")
+neighbor = outputs / "other/package/verify-lint-copy/tree"
+neighbor.mkdir(parents=True)
+(neighbor / "code.txt").write_text("neighbor fix")
+link = outputs / "linked/package/.verify-lint-copy/tree/outside"
+link.parent.mkdir(parents=True)
+link.symlink_to(neighbor, target_is_directory=True)
+assert command("finish", linked) == 1
+copy = outputs / "trial/package/verify-lint-copy"
+(copy / "tree").mkdir(parents=True)
+(copy / "tree/code.txt").write_text("partial copy")
+(copy / "owner").write_text("2147483647")
+assert command("finish", trial) == 0
+"""
+
+
 # Each finish here ends with a build folder that stays.
 YARD_KEEPS = """
 # This record names the folder of another worktree.
@@ -303,6 +321,22 @@ class RecordedUnitNameProofTests(unittest.TestCase):
         self.assertEqual({path.relative_to(build) for path in build.rglob(".rustc_info.json")},
                          {Path("yard/other/.rustc_info.json"), Path("unit/other/.rustc_info.json")})
         self.assertFalse((build / "yard/trial").exists())
+
+    def test_finish_removes_only_the_output_with_a_saved_lint_copy(self) -> None:
+        sandbox = self.sandbox()
+        printed = self.run_yard(sandbox, YARD_LINT)
+        yard = sandbox.build / "proof/yard"
+        self.assertIn(f"removed {yard}/trial/package/verify-lint-copy: lint copy", printed.splitlines())
+        self.assertFalse(sandbox.host_path(yard / "trial").exists())
+        self.assertFalse(sandbox.host_path(sandbox.home / "worktrees/proof/yard/trial").exists())
+        self.assertIn(f"the lint copy {yard}/linked/package/.verify-lint-copy holds changes "
+                      + "that are in no other place: outside", printed)
+        self.assertTrue(sandbox.host_path(sandbox.home / "worktrees/proof/yard/linked").is_dir())
+        link = sandbox.host_path(yard / "linked/package/.verify-lint-copy/tree/outside")
+        neighbor = yard / "other/package/verify-lint-copy/tree"
+        self.assertEqual(link.readlink(), neighbor)
+        self.assertEqual(sandbox.host_path(neighbor / "code.txt").read_text(), "neighbor fix")
+        self.assertEqual(self.artifact(sandbox, "yard/linked"), "linked")
 
     def test_finish_keeps_each_folder_that_is_not_the_output_of_its_worktree(self) -> None:
         sandbox = self.sandbox()

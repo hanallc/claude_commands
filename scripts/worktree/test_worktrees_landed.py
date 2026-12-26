@@ -10,18 +10,20 @@ import shutil
 import sys
 import socket
 import subprocess
+import tempfile
 from types import SimpleNamespace
 from typing import cast, override
 import unittest
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from dataclasses import replace
 from scripts.direct import phase_reservation, plan_history
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 from scripts.agents import pane_record, remote
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, process_start, removal_guard, scratch
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test import fix_return
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, settings_template, worktree_records, worktrees
 from scripts.worktree.settings_template_test_support import copy_settings_template
@@ -600,6 +602,131 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse(output.exists())
         self.assert_ended(tree, branch)
 
+    def lint_file(self, folder: Path, text: str, name: str = "code.txt") -> Path:
+        source = self.root / name
+        _ = source.write_text(text)
+        file = folder / "tree" / name
+        file.parent.mkdir(parents=True)
+        _ = shutil.copy2(source, file)
+        _ = (folder / "owner").write_text("2147483647")
+        _ = (folder / "sent.json").write_text(json.dumps({name: fix_return.file_stat(source)}))
+        return file
+
+    def test_finish_removes_saved_lint_copies(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        current = (tree / "code.txt").read_text()
+        package = output / "package"
+        cases = ("unchanged", "current", "history", "untouched", "partial", "deleted")
+        for case in cases:
+            with self.subTest(case=case):
+                folder = package / f"verify-lint-copy-{case}"
+                name = "gone.txt" if case == "deleted" else "code.txt"
+                file = self.lint_file(folder, current if case == "unchanged" else "old private text", name)
+                if case == "current":
+                    _ = file.write_text(current)
+                elif case == "history":
+                    _ = file.write_text("base\n")
+                elif case == "partial":
+                    (folder / "sent.json").unlink()
+                    _ = file.write_text("unfinished copy")
+                elif case == "deleted":
+                    file.unlink()
+
+        result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for case in cases:
+            with self.subTest(case=case):
+                folder = package / f"verify-lint-copy-{case}"
+                self.assertIn(f"removed {folder}: lint copy", result.stdout.splitlines())
+        self.assertFalse(os.path.lexists(output))
+        self.assertFalse(os.path.lexists(tree))
+        self.assert_ended(tree, branch)
+
+    def test_finish_keeps_all_lint_copies_when_one_must_stay(self) -> None:
+        tree, _, output = self.landed_with_output()
+        package = output / "package"
+        saved = self.lint_file(package / ".verify-lint-copy-first", "untouched")
+        before = self.repository_state()
+        unsaved = "holds changes that are in no other place: "
+        unreadable = "cannot be read: "
+        for case in ("changed", "deleted", "live", "unreadable", "damaged", "legacy", "late", "git"):
+            with self.subTest(case=case), ExitStack() as stack:
+                folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=package, prefix="verify-lint-copy-")))
+                file = self.lint_file(folder, "original")
+                sent = folder / "sent.json"
+                owner = folder / "owner"
+                reason = unsaved + "code.txt"
+                if case == "changed":
+                    _ = file.write_text("unique fix")
+                    _ = (file.parent / "new.txt").write_text("new file")
+                    reason += ", new.txt"
+                elif case == "deleted":
+                    file.unlink()
+                elif case == "live":
+                    _ = owner.write_text(str(os.getpid()))
+                    reason = f"is in use: its process {os.getpid()} runs"
+                elif case == "unreadable":
+                    _ = file.write_text("unique fix")
+                    reason = unreadable + f"[Errno 13] Permission denied: '{file}'"
+                elif case == "damaged":
+                    _ = sent.write_text("[]")
+                    reason = unreadable + "the lint copy snapshot is invalid"
+                elif case == "legacy":
+                    sent.unlink()
+                    owner.unlink()
+                elif case == "late":
+                    def release(*_arguments: object, **_options: object) -> list[str]:
+                        _ = file.write_text("late fix")
+                        return []
+
+                    _ = stack.enter_context(patch.object(phase_reservation, "release_before_removal", release))
+                elif case == "git":
+                    _ = file.write_text("base\n")
+                    git = shutil.which("git")
+                    assert git is not None
+                    wrapper = self.root / "unconfigured/git"
+                    _ = wrapper.write_text(
+                        '#!/bin/sh\ncase " $* " in *" log "*) echo "history failed" >&2; exit 1;; esac\n'
+                        + f'exec {shlex.quote(git)} "$@"\n')
+                    wrapper.chmod(0o755)
+                    _ = stack.callback(wrapper.unlink)
+                    reason = unreadable + "history failed"
+
+                expected = {path: path.read_bytes() for path in package.rglob("*") if path.is_file()}
+                if case == "late":
+                    expected[file] = b"late fix"
+                if case == "unreadable":
+                    file.chmod(0)
+                result = self.finish_worktree(tree)
+                if case == "unreadable":
+                    file.chmod(0o600)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"{tree} kept: the lint copy {folder} {reason}\n")
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(saved.read_text(), "untouched")
+                self.assertTrue(file.parent.is_dir())
+                self.assertEqual({path: path.read_bytes() for path in package.rglob("*") if path.is_file()}, expected)
+                self.assertEqual((output / ".rustc_info.json").read_text(), "build output")
+
+    def test_discard_and_timed_cleanup_keep_a_saved_lint_copy(self) -> None:
+        tree, _, output = self.landed_with_output()
+        file = self.lint_file(output / "package/verify-lint-copy", "unchanged")
+        before = self.repository_state()
+        for mode in ("discard", "timed"):
+            with self.subTest(mode=mode):
+                if mode == "discard":
+                    result = self.finish_worktree(tree, discard=True)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, f"{tree} kept: {finished_output.LINT_COPY_REASON}\n")
+                else:
+                    with patch.dict(os.environ, self.environment, clear=True), patch.object(
+                            checkout_safety, "process_directories", return_value=checkout_safety.ProcessDirectoriesRead(())):
+                        kept = finished_worktrees.finish(tree, accept_equal_changes=False,
+                                                         recheck=Mock(spec=finished_worktrees.RemovalRecheck))
+                    self.assertEqual(kept, worktrees.Kept(tree, finished_output.LINT_COPY_REASON))
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(file.read_text(), "unchanged")
+
     def test_finish_removes_nothing_when_a_lint_copy_is_in_the_worktree_or_its_output(self) -> None:
         tree, branch, output = self.landed_with_output()
         saved = self.record_path(tree).read_bytes()
@@ -614,7 +741,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 copy.mkdir(parents=True)
                 result = self.finish_worktree(tree, discard=discard)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(result.stdout, f"{tree} kept: {finished_output.LINT_COPY_REASON}\n")
+                reason = finished_output.LINT_COPY_REASON
+                if folder == output and not discard:
+                    reason = f"the lint copy {copy} cannot be read: [Errno 2] No such file or directory: '{copy / 'tree'}'"
+                self.assertEqual(result.stdout, f"{tree} kept: {reason}\n")
                 self.assertTrue(copy.is_dir())
                 self.assertEqual(self.record_path(tree).read_bytes(), saved)
                 self.assertEqual(self.repository_state(), before)

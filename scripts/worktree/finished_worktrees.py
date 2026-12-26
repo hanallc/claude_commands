@@ -18,6 +18,7 @@ from typing import Protocol, cast
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
+from scripts.mac_test import fix_return
 from scripts.production import production_doc, staff
 from scripts.production.development_roles import base_kind
 from scripts.worktree import settings_template, worktree_records, worktrees
@@ -491,13 +492,33 @@ def ignored_work(path: Path) -> UncommittedWork | None:
     return UncommittedWork(path, ignored.reason) if isinstance(ignored, worktrees.Kept) else None
 
 
+def finish_lint_copies(path: Path, output: Path | None, *, remove: bool) -> str:
+    """Check every copy before a manual finish removes any copy."""
+    if reason := finished_output.checkout_lint_copy_keep(path):
+        return reason
+    if output is None:
+        return ""
+    try:
+        folders = finished_output.lint_copy_folders(output)
+    except OSError as error:
+        return f"cannot look for a lint copy: {removal_guard.single_line(error)}"
+    saved: list[fix_return.SavedLintCopy] = []
+    for folder in folders:
+        result = fix_return.judge_lint_copy(path, folder)
+        if isinstance(result, fix_return.KeptLintCopy):
+            return result.reason
+        saved.append(result)
+    return fix_return.remove_saved_copies(saved) if remove else ""
+
+
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_equal_changes: bool,
-                 discard: bool = False, timeout: float | None = None,
+                 discard: bool = False, timeout: float | None = None, manual: bool = False,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
     It saves the commits under hidden refs as the last step.
+    A manual finish accepts a lint copy when each change in it is saved. For the sweep, a lint copy keeps the checkout.
     """
     if not discard:
         dirty = worktrees.dirty_check(path, all_untracked=True)
@@ -524,7 +545,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_
         return worktrees.Kept(path, reason)
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
-    if copy := worktree_lint_copy_keep(path):
+    copy = finish_lint_copies(path, output, remove=False) if manual and not discard else worktree_lint_copy_keep(path)
+    if copy:
         return worktrees.Kept(path, copy)
     if output is not None and (reason := finished_output.unknown_names_keep(output)):
         return worktrees.Kept(path, output_next_step(f"the build output {output} stays: {reason}", path, discard=discard))
@@ -593,6 +615,9 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
             # Git removes ignored files without a check, so read them again directly before the removal.
             if not discard and (ignored := ignored_work(path)) is not None:
                 return ignored
+            if recheck is None and not discard:
+                if reason := finish_lint_copies(path, worktrees.output_folder(record), remove=True):
+                    return worktrees.Kept(path, reason)
             failed = git_remove_checkout(path, repository, discard=discard)
             if not os.path.lexists(path):
                 if recheck is not None:
@@ -693,7 +718,7 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
             return worktrees.Kept(path, reason)
         else:
             adopted = record
-        checked = check_finish(path, adopted, discard=discard, timeout=timeout,
+        checked = check_finish(path, adopted, discard=discard, timeout=timeout, manual=recheck is None,
                                accept_equal_changes=accept_equal_changes)
         if not isinstance(checked, CheckedFinish):
             return checked

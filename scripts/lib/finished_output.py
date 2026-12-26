@@ -1085,20 +1085,24 @@ def verify_owner_use(checked: removal_guard.CheckedEntry, lease: build_folders.F
     return "" if owner is build_folders.LeaseOwnerState.ENDED else f"the owner in the folder lease is {owner.value}"
 
 
-def lint_copy_keep(output: Path) -> str:
-    """Give the reason that a lint copy keeps an output: it can hold source text that is in no other place.
+def lint_copy_folders(output: Path) -> list[Path]:
+    """Find each lint copy once, even when output/target/package matches both search paths."""
+    if not removal_guard.is_real_directory(output):
+        return []
+    copies: set[Path] = set()
+    for folder in (output, *output.iterdir()):
+        for package in (folder / "package", folder / "target/package"):
+            if all(map(removal_guard.is_real_directory, (folder, package.parent, package))):
+                copies.update(path for path in package.iterdir()
+                              if path.name.removeprefix(".").startswith(LINT_COPY_FOLDER_STEM))
+    return sorted(copies)
 
-    fix_return.copy_parent makes the copies in package or target/package of a Cargo target folder. That folder can be
-    the output or a folder directly in it. This look follows no link.
-    """
+
+def lint_copy_keep(output: Path) -> str:
+    """Keep output that can hold the only copy of source text."""
     try:
-        if not removal_guard.is_real_directory(output):
-            return ""
-        for folder in (output, *output.iterdir()):
-            for package in (folder / "package", folder / "target/package"):
-                if (all(map(removal_guard.is_real_directory, (folder, package.parent, package)))
-                        and any(name.removeprefix(".").startswith(LINT_COPY_FOLDER_STEM) for name in os.listdir(package))):
-                    return LINT_COPY_REASON
+        if lint_copy_folders(output):
+            return LINT_COPY_REASON
     except OSError as error:
         return f"cannot look for a lint copy: {removal_guard.single_line(error)}"
     return ""

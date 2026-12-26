@@ -598,8 +598,9 @@ A lint copy can hold source text that is in no other place. `fix_return.copy_par
 For a worktree or a numbered copy, `finished_output.checkout_lint_copy_keep` looks from the checkout and from its real `target` folder.
 Such an output stays with the reason `the folder holds a lint copy`. If the check cannot read one of these folders, the output stays also.
 The hand check and the Mac rows use the same check. A person removes the lint copy first, with its own yes ([Removal by hand](removal-by-hand.md)). Then the output can go.
+A person who runs [finish](worktrees.md#finish) without `--discard` on an existing checkout also removes its lint copies, when each change in them is saved in another place.
 The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree`, `finished-worktree-equal` and `idle-copy`, and to each target folder part (`old-unit` included).
-A finished worktree stays with its output when the copy is in the output or in the worktree itself.
+The sweep keeps a finished worktree and its output if either holds a lint copy.
 The check runs when the sweep makes the list and again before the removal. For a whole output, the last check comes after the last walk, immediately before the rename.
 A numbered copy gets the check with its Git checks, at the list and before the rename. A started delete continues.
 
@@ -800,7 +801,7 @@ A worktree is finished when all of these are true:
    With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
-5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
+5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). Only [finish](worktrees.md#finish) that a person starts without `--discard` can remove safe copies from the output of an existing checkout.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
    A phase that is claimed in the unit home has a `phase_baseline` file and no `worktree` file. It keeps only the unit home.
    An open phase can have no phase folder, or none of these two files in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.

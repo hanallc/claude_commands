@@ -44,7 +44,7 @@ except FileNotFoundError:
 import argparse
 import difflib
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import filecmp
@@ -61,7 +61,7 @@ import sys
 from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.buildlog import repository, store
-from scripts.lib import berth_board
+from scripts.lib import berth_board, build_folders, removal_guard
 
 
 @dataclass(frozen=True)
@@ -610,8 +610,10 @@ def owner_alive(folder: Path, owner: int) -> bool:
         pid = int((folder / OWNER_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    if pid == owner:
-        return False
+    return pid != owner and process_alive(pid)
+
+
+def process_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -765,6 +767,195 @@ def copy_changes(repo_root: Path, tree: Path, sent: dict[str, FileStat]) -> Mirr
             if relative not in sent and path.is_file() and not path.is_symlink():
                 changed.append(relative)
     return MirrorChanges(tuple(sorted(changed)), tuple(sorted(removed)))
+
+
+@dataclass(frozen=True)
+class SavedLintCopy:
+    folder: Path
+    directory: os.stat_result
+
+
+@dataclass(frozen=True)
+class KeptLintCopy:
+    reason: str
+
+
+def copy_owner(folder: Path) -> int:
+    """Read a positive PID. Only a missing owner file means that the copy has no owner."""
+    descriptor = os.open(folder / OWNER_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("the owner is not a regular file")
+        pid = int(stream.read())
+        if pid <= 0:
+            raise ValueError("invalid owner PID")
+        return pid
+
+
+def checkout_mode(root: Path, relative: str) -> int:
+    """Return zero for a missing path. Never follow a link in a parent folder."""
+    path = root
+    try:
+        for name in Path(relative).parts[:-1]:
+            path /= name
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                return 0
+        return (root / relative).lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def blob_ids(path: Path) -> tuple[bytes, bytes]:
+    """Compute both Git blob IDs without a separate query for the repository format."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        header = f"blob {before.st_size}\0".encode()
+        short, long = hashlib.sha1(header), hashlib.sha256(header)
+        while chunk := stream.read(1024 * 1024):
+            short.update(chunk)
+            long.update(chunk)
+        if stream.tell() != before.st_size or os.fstat(descriptor).st_mtime_ns != before.st_mtime_ns:
+            raise ValueError(f"{path} changed during the read")
+        return short.hexdigest().encode(), long.hexdigest().encode()
+
+
+def history_groups(paths: Sequence[str]) -> Generator[list[str]]:
+    """Leave space for the environment and argument pointers."""
+    group: list[str] = []
+    size = 0
+    for path in paths:
+        cost = len(os.fsencode(path)) + 24
+        if size + cost > 65536 and group:
+            yield group
+            group = []
+            size = 0
+        group.append(f":(literal){path}")
+        size += cost
+    if group:
+        yield group
+
+
+def absent_from_history(root: Path, pending: dict[str, tuple[bytes, bytes]]) -> set[str]:
+    missing = set(pending)
+    for group in history_groups(list(pending)):
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "log", "HEAD", "--raw", "--no-abbrev",
+             "-m", "--no-renames", "--format=", "-z", "--full-history", "--", *group],
+            capture_output=True, timeout=build_folders.repository_git_timeout())
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors="replace").strip() or "git log failed")
+        fields = result.stdout.split(b"\0")
+        if fields.pop() or len(fields) % 2:
+            raise ValueError("incomplete git log result")
+        for index in range(0, len(fields), 2):
+            record = fields[index]
+            relative = os.fsdecode(fields[index + 1])
+            if not relative or not re.fullmatch(
+                    rb":[0-7]{6} [0-7]{6} [0-9a-f]{40}(?:[0-9a-f]{24})? [0-9a-f]{40}(?:[0-9a-f]{24})? [ADMT]",
+                    record):
+                raise ValueError("invalid git log result")
+            old_mode, mode, old, new, _ = record.split()
+            if relative in missing and ((mode.startswith(b"100") and new in pending[relative])
+                                        or (old_mode.startswith(b":100") and old in pending[relative])):
+                missing.remove(relative)
+    return missing
+
+
+def copy_entries(tree: Path) -> Generator[tuple[Path, os.stat_result]]:
+    for path in tree.iterdir():
+        status = path.lstat()
+        if stat.S_ISDIR(status.st_mode):
+            yield from copy_entries(path)
+        else:
+            yield path, status
+
+
+def unsaved_files(root: Path, tree: Path, sent: dict[str, FileStat]) -> list[str]:
+    missing: set[str] = set()
+    pending: dict[str, tuple[bytes, bytes]] = {}
+    deleted = set(sent)
+    for path, status in copy_entries(tree):
+        name = str(path.relative_to(tree))
+        deleted.discard(name)
+        before = sent.get(name)
+        if (before and before[:2] == (status.st_size, status.st_mtime_ns)
+                and stat.S_IFMT(before[3]) == stat.S_IFMT(status.st_mode)):
+            continue
+        mode = checkout_mode(root, name)
+        if stat.S_ISREG(status.st_mode):
+            ids = blob_ids(path)
+            if not stat.S_ISREG(mode) or ids != blob_ids(root / name):
+                pending[name] = ids
+        elif not (stat.S_ISLNK(status.st_mode) and stat.S_ISLNK(mode)
+                  and os.readlink(path) == os.readlink(root / name)):
+            missing.add(name)
+    missing.update(name for name in deleted if checkout_mode(root, name))
+    return sorted(missing | absent_from_history(root, pending))
+
+
+def unreadable_copy(folder: Path, cause: Exception) -> KeptLintCopy:
+    return KeptLintCopy(f"the lint copy {folder} cannot be read: {removal_guard.single_line(cause)}")
+
+
+def judge_lint_copy(root: Path, folder: Path) -> SavedLintCopy | KeptLintCopy:
+    try:
+        directory = folder.lstat()
+        if not stat.S_ISDIR(directory.st_mode):
+            raise ValueError("the copy is not a real folder")
+        try:
+            pid = copy_owner(folder)
+        except FileNotFoundError:
+            pid = 0
+        if pid and process_alive(pid):
+            return KeptLintCopy(f"the lint copy {folder} is in use: its process {pid} runs")
+        tree = folder / TREE_NAME
+        try:
+            sent = read_sent(folder)
+        except FileNotFoundError:
+            # make_copy writes the list before it starts the fix.
+            if pid:
+                return SavedLintCopy(folder, directory)
+            sent = {}
+        missing = unsaved_files(root, tree, sent)
+        if missing:
+            names = ", ".join(missing[:10])
+            if len(missing) > 10:
+                names += f" and {len(missing) - 10} more"
+            return KeptLintCopy(f"the lint copy {folder} holds changes that are in no other place: {names}")
+        return SavedLintCopy(folder, directory)
+    except (OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError) as error:
+        return unreadable_copy(folder, error)
+
+
+def remove_saved_copies(copies: Sequence[SavedLintCopy]) -> str:
+    """Lock all copies before the first removal. Check each identity again before its removal."""
+    with ExitStack() as locks:
+        for copy in copies:
+            try:
+                descriptor = os.open(copy.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                _ = locks.callback(os.close, descriptor)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(copy.directory, os.fstat(descriptor)):
+                    raise ValueError("the folder changed")
+            except (OSError, ValueError) as error:
+                return unreadable_copy(copy.folder, error).reason
+        for copy in copies:
+            try:
+                if not os.path.samestat(copy.directory, copy.folder.lstat()):
+                    raise ValueError("the folder changed")
+                shutil.rmtree(copy.folder)
+                try:
+                    _ = copy.folder.lstat()
+                except FileNotFoundError:
+                    print(f"removed {copy.folder}: lint copy")
+                else:
+                    raise OSError("the folder remains")
+            except (OSError, ValueError) as error:
+                return f"the lint copy {copy.folder} could not be removed: {removal_guard.single_line(error)}"
+    return ""
 
 
 def recorded_allocation_id(folder: Path) -> str:

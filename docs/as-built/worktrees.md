@@ -95,7 +95,14 @@ Before it removes the checkout, it checks these conditions.
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free;
-- no lint copy is in the checkout or in its build output, also with `--discard`;
+- no lint copy is in the checkout. For the sweep and for `--discard`, no lint copy is in the build output.
+  Only a person who runs `finish` without `--discard` while the checkout exists can remove lint copies from the output.
+  Each copy must have a real `tree` folder. A live owner or a read error keeps all copies and the checkout.
+  With `sent.json`, the command checks new files and changes in size, modification time or file type.
+  With only an owner record, no fix could start. Without either record, the command checks every file.
+  The checkout or its HEAD history must contain the same file content at the same path.
+  A link must match the checkout link. Other special files keep the copy.
+  If a fix deleted a file, the checkout must also lack that path.
 - the build output has only [names that a build tool makes](build-folders.md), also with `--discard`. Else the line names the other files. Move them out, then run the command again.
 
 If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
@@ -120,7 +127,10 @@ When both conditions apply, `finish` reports the first refusal that it finds.
 In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
 After the checks pass, `finish` takes the checkout publication names and the checkout lock, and releases the reservations.
-Then it takes the move lock, checks the ignored files again and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
+Then it takes the move lock and checks the ignored files again.
+A manual `finish` without `--discard` checks all lint copies again and locks each copy before it removes any.
+It verifies each folder identity and removes the copies before it runs `git worktree remove` under all three locks.
+A removal error keeps the checkout. The command waits for no lock while it holds another lock.
 When the checkout is gone, it deletes `<checkout>.lease.json` and `<checkout>.lock` before it removes the build output.
 If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
