@@ -13,7 +13,7 @@ PIN_ENVIRONMENT = "FIXTURE_MACHINE_PIN"
 FIXTURE_PRODUCER = "fixture producer"
 _MACHINES = {"--mac": "mac", "--local": "natedev"}
 # The verify.sh functions that a shell test copies to read routing words and the run's pin.
-PARSER_FUNCTIONS = ("verify_option_takes_value", "apply_machine_pin", "parse_routing_arguments")
+PARSER_FUNCTIONS = ("verify_option_takes_value", "apply_machine_pin", "require_machine_pin_answer", "parse_routing_arguments")
 # A shell test's answer in place of the queue question: the pin that the test set.
 FIXTURE_PIN_READER = f'\nread_machine_pin() {{ MACHINE_PIN=${{{PIN_ENVIRONMENT}-}}; }}\n'
 # The refusal of --env or --fetch in a run that no producer pinned to the Mac.

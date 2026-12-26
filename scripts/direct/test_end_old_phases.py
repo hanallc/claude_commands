@@ -5,9 +5,11 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, final, override
@@ -18,6 +20,7 @@ from scripts.direct.assign_launcher_test_support import AssignLauncherFixture, r
 from scripts.lib import session_folder, unit_runs
 from scripts.lint import ended_work
 from scripts.production import staff
+from scripts.style import style_ledger
 
 
 def after_the_keep_time() -> float:
@@ -135,6 +138,50 @@ class EndOldPhasesTests(AssignLauncherFixture):
         record = work_record.read(phase_paths.phase_directory(self.session_dir, "none"))
         assert isinstance(record, work_record.WorkRecord)
         self.assertEqual(record.end, "")
+
+    def test_a_style_phase_ends_as_its_ticket(self) -> None:
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {"STYLE_LEDGER_STATE_DIR": str(self.home / "style-state")})))
+        _ = self.git("init", "-q", str(self.project))
+        for phase, ticket in (("1", "501"), ("2", "502"), ("3", "503"), ("4", "504")):
+            self.record("start-phase", "--phase-id", phase, "--phase-title", ticket, "--kind", "style")
+        # The state of an old phase has no kind. Its work record has the kind.
+        self.start("505", "current")
+        state = self.state()
+        old = next(phase for phase in recorder_state.open_phases(state) if phase["id"] == "505")
+        del old["kind"]
+        _ = (self.session_dir / unit_runs.STATE_FILE).write_text(json.dumps(state))
+        folder = phase_paths.phase_directory(self.session_dir, "505")
+        record = work_record.read(folder)
+        assert isinstance(record, work_record.WorkRecord)
+        work_record.write(folder, replace(record, kind=work_record.WorkKind.STYLE))
+
+        unknown = "stays open: the style ledger cannot tell the state of ticket"
+        self.assertEqual([line.split("  ", 2)[2] for line in self.answers("--dry-run")[:-1]],
+                         [*(f"{unknown} {ticket}" for ticket in range(501, 506)), "stays open: it is the newest open phase"])
+
+        database = style_ledger.ledger_location(self.project).database
+        database.parent.mkdir(parents=True)
+        commit = self.commits["main"]
+        with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+            _ = connection.execute("CREATE TABLE tickets (id TEXT, state TEXT, checkpoint TEXT)")
+            _ = connection.executemany("INSERT INTO tickets VALUES (?,?,?)", [
+                ("501", "merged", commit), ("502", "dropped", ""), ("503", "checkpointed", commit), ("505", "merged", commit)])
+        with mock.patch.object(style_ledger, "ticket_ends", wraps=style_ledger.ticket_ends) as reads:
+            answers = self.answers()
+        reads.assert_called_once()
+        self.assertEqual([line.split("  ", 2)[-1] for line in answers], [
+            f"ends as completed: ticket 501 is merged: commit {commit[:10]}",
+            "ends as dropped: ticket 502 is dropped in the style ledger",
+            "stays open: ticket 503 is checkpointed in the style ledger",
+            f"{unknown} 504",
+            f"ends as completed: ticket 505 is merged: commit {commit[:10]}",
+            "stays open: it is the newest open phase",
+            "3 stays open; 2 ends as completed; 1 ends as dropped"])
+        finished = {event["phase_id"]: event["status"] for event in self.recorded() if event["event_type"] == "phase_finished"}
+        self.assertEqual(finished, {"1": "completed", "2": "stopped", "505": "completed"})
+        self.assertEqual([(event["phase_id"], event["reason"]) for event in self.recorded() if event["event_type"] == "phase_dropped"],
+                         [("2", "ticket 502 is dropped in the style ledger")])
 
     def test_a_phase_with_recent_work_gets_no_answer(self) -> None:
         self.start("old", "recent", "current")

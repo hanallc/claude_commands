@@ -24,7 +24,13 @@ The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folde
 If the claim fails, the step prints one line and ends with exit 2.
 Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
 The background sweep can outlive the run, so it claims its own `lint-run` folder below its stamp folder.
-Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder. Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder. After a KILL, these early and late files stay. The `verify-tree` tool folder has the same parent.
+Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder.
+Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder.
+Each name holds the process id of the run (`verify-exit.<process id>.<random>`).
+A run removes its files at its end, also when it only starts a detached run or refuses its arguments.
+After a KILL, the next run with the same parent removes the files whose process does not run, with the `.signal` file of the helper.
+Without a next run with that parent, the files stay.
+The `verify-tree` tool folder has the same parent.
 
 AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
 The `cpu-gate-image` tool folder lasts for the upload scope.
@@ -757,7 +763,7 @@ Each removal checks the guard, the locks and the use again, and keeps a folder u
 Its numbered copy test in bubblewrap uses the real process check.
 `removal_guard.remove_list` checks the path template of a build row before it opens a folder. `scripts/lint/test_removal_bwrap.py` proves the refusal of a hash-valid row in `/build` and under `~/rust`.
 
-In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
+In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals. It needs nate's approval of `idle-copy` and the proof record `idle-copy-removal-proof.json` (`sweep.IDLE_COPY_RULE`). Without one of them, the sweep only lists the copies.
 Numbered copies use the Git and process checks of `checkout_safety` before listing and under the removal claim.
 The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
@@ -938,6 +944,7 @@ writes `session-removal-proof.json` in the sweep state folder. It names the thre
 `sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
 `sweep.py prove idle-worktree-output <list> <list> <list>` writes `idle-worktree-output-removal-proof.json` the same way. Each list must hold an `idle-worktree-output` row.
 `sweep.py prove cargo-berth-output <list> <list> <list>` writes `cargo-berth-output-removal-proof.json` the same way. Each list must hold a `cargo-berth-output` row.
+`sweep.py prove idle-copy <list> <list> <list>` writes `idle-copy-removal-proof.json` the same way. Each list must hold a row with a reason of this kind.
 `sweep.py prove finished-worktree <list> <list> <list>` and `sweep.py prove finished-worktree-equal <list> <list> <list>` write the records of these kinds the same way. Each list must hold a row of the kind.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
@@ -952,7 +959,7 @@ A folder removal (`removal_guard.remove_session_folder`) removes `.git` last in 
 The `.holds` record and lock stay. The build log records the cause `ended session folder` or `session clone target`.
 
 Report mode prints `kept for a manual removal list: <copy> (sweep, <reason>)` for each idle numbered copy and puts it on the manual list.
-Remove mode prints `listed for removal: <copy> (sweep, <reason>)` instead, with no manual row. It then uses the numbered copy claim to check and remove the copy.
+Remove mode with the approval and the proof record prints `listed for removal: <copy> (sweep, <reason>)` instead, with no manual row. It then uses the numbered copy claim to check and remove the copy.
 A copy gets one verdict: never "kept" and also removed.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
@@ -1062,13 +1069,13 @@ The worktree, session and Mac sweeps print `... sweep: report only. <that text>.
 Inside a user namespace root cannot be checked. There the root record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
 `sweep.py first-run <kind>` prints the rows of one kind from the removal list of the newest full sweep that judged the session folders: path, size and reason, the total, and `first_run_sha256`.
-The sweep does not measure each row. Such a row has size 0 in the list, and `first-run` prints `not measured`.
+The sweep does not measure each row. Such a row has size 0 in the list, and `first-run` prints `not measured`, except for the kinds that it measures itself.
 `sweep.UNMEASURED_ZERO_REASONS` holds the reasons of these rows. For each other reason, 0 is a measured size, for example of an empty scratch folder.
 For `finished-worktree` and `finished-worktree-equal`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
 For a checkout that exists, `first-run` runs the check that the sweep runs before the removal (`sweep.WorktreeEndCheck.keep_reason`).
 For a checkout that is gone, `first-run` reads the marker of the started end. Without a marker of the kind of the row, the worktree stays.
 A worktree that is now of the other kind, or that is no longer finished, gets the line `stays: <reason>`. It does not count in the worktrees that go or in the size.
-Only these two kinds measure at `first-run`: they measure the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
+These two kinds measure the build folder of each worktree that goes, and `idle-copy` measures each copy that exists (List 1161). A copy whose folder is not at its own path, because it is gone or renamed for its removal, is `not measured`. No other kind measures at `first-run`. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
 `first-run` runs all checks of `finish` for each worktree (`finished_worktrees.check_finish`), also of the branch here and on origin. A worktree that the removal keeps counts as one that stays. The sweep checks each worktree again before the removal.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
@@ -1086,18 +1093,33 @@ It is for one cleanup of the reviewed folders outside the folder model. A review
 The program checks each path again. A path stays when one of these checks fails:
 
 1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
-2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running session, or a mount point. It is not directly in the home folder. Neither its name nor the name of an entry in it has the id of a running session. The session folder of a staff row is the folder with the name of the row, and each folder with a record in `.holds` that names the row or its present session. A record that the program cannot read keeps its folder.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
-5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
-6. No process of this user that the scan can read uses it.
+5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review file. The summary names this time. The check reads the change time (ctime), which a copy or a move with an old time also sets. No entry is a link into `/nix`, because such a link can keep a built system. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it, and no process names it, or a path in it, in its command line. The check does not find a relative path, a variable other than `HOME`, a pattern (`*`), or a path with a space in the text of a shell command.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
 If the process scan is not complete, the program writes no list.
 
 The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
 The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
-No code removes a path of this kind yet, also after a yes.
+
+`scripts/lint/outside_sweep.py remove` removes the paths of the approved list on natedev, and no other path. The sweep timer does not start it.
+It needs `removal.mode = remove`, the proof record of `outside`, and nate's yes. The yes must be newer than each stop of the kind.
+The yes holds the rows of one list. A new yes for `outside` replaces the earlier yes, so finish the first list before a second one.
+Each path gets all checks again immediately before its removal, and two more checks:
+
+1. Its fingerprint is the same as in the list. So no entry in the path changed after the list.
+2. No program holds an `flock` lock on it, if it is a file. The program holds the lock itself while it removes the file.
+
+The removal takes only the entries that the last check read. A new or changed entry stops the removal of that path.
+The program reads the permission again before each removal.
+It reads the folders that must stay and the files in use again when the last read is older than the time that it took, about 1.4 seconds.
+Two paths of the list can hold the same file (a hard link). The removal of the first path changes that file, so the second path stays and needs a new list.
+It prints `removed`, or `stays` with the reason, for each path that exists. The totals at the end also count the paths that were gone.
+`sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
+If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
@@ -1122,7 +1144,8 @@ A folder with no proof gets no record and stays. The command prints its reason.
 `end_old_phases.py` ends the open phases that had no event for `work_folder.keep_days` days, because an open phase keeps its folder.
 `scripts/direct/end_old_phases.py <unit> --dry-run` prints each such phase with its answer. `--all` covers each unit. Without `--dry-run`, the command ends the phases. It removes no file.
 - A pass, a wait, a file claim, an open List item or a commit that is not on main keeps the phase open. The newest open phase of a unit stays open.
-- A Closed item or a commit on main ends the phase as completed. A phase with no item and no commit ends as dropped.
+- A Closed item or a commit on main ends the phase as completed. A phase with no item, no commit and no style ticket ends as dropped.
+- The style ledger gives the answer for the phase of a style ticket with no item and no commit. A merged ticket ends the phase as completed, and a dropped ticket ends it as dropped. For each other answer, the phase stays open.
 - The work record ends at the time of the command, so the folder stays for `work_folder.keep_days` more days.
 `tmp_sweep.py --work <List item or id>` prints the same judgment for the folders of one piece of work. It removes nothing.
 Remove mode requires `ended-work-folder-removal-proof.json` and nate's approval of `ended-work-folder`.

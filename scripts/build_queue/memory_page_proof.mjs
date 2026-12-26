@@ -48,37 +48,18 @@
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
-import {accessSync, constants, statSync, writeSync} from 'node:fs';
+import {writeSync} from 'node:fs';
 import {copyFile, cp, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {inflateSync} from 'node:zlib';
-import {delimiter, join, dirname, resolve} from 'node:path';
+import {join, dirname, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 
 const memoryTenths = text => text.startsWith("<") ? 1 : Math.round(parseFloat(text) * 10);
 
-function chromeExecutable() {
-  if (process.env.CHROME) return process.env.CHROME;
-  const directories = (process.env.PATH ?? '').split(delimiter);
-  for (const name of ['google-chrome-stable', 'google-chrome', 'chromium']) {
-    for (const directory of directories) {
-      const path = resolve(directory, name);
-      try {
-        if (!statSync(path, {throwIfNoEntry:false})?.isFile()) continue;
-        accessSync(path, constants.X_OK);
-        return path;
-      } catch (error) {
-        if (!['EACCES', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error;
-      }
-    }
-  }
-  throw new Error('No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.');
-}
-
-const chromePath = chromeExecutable();
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 const gateMode = args[0] === '--gate';
@@ -1151,8 +1132,23 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
+// CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
+// Otherwise one process holds the run folder and Chrome. It ends both when this proof ends, also after a SIGKILL.
+const sharedDebugger = process.env.CHROME_DEBUGGER;
+const browser = sharedDebugger ? undefined : spawn(process.env.PYTHON || 'python3', ['-c',
+  'from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()'],
+  {cwd:repo, detached:true, stdio:['pipe','pipe','inherit']});
+const browserEnded = browser && new Promise(resolve => {
+  browser.once('exit', resolve);
+  browser.once('error', resolve);
+});
+const [temporaryFolder, endpoint] = sharedDebugger ? [tmpdir(), sharedDebugger]
+  : JSON.parse(await Promise.race([
+    new Promise(resolve => browser.stdout.once('data', resolve)),
+    browserEnded.then(() => { throw new Error('The browser of the proof did not start.'); }),
+  ]));
 const folder = callerFolder && !runningCardShots && !runningHeaderShot ? resolve(callerFolder)
-  : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+  : await mkdtemp(join(temporaryFolder, 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
@@ -1165,15 +1161,9 @@ try {
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
   const runningFixtures = runningCardShots
     ? 'from scripts.build_queue.test_memory_hover import write_running_card_fixture; write_running_card_fixture(Path(sys.argv[1])); ' : '';
-  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
-  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
-  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
-    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
-    : sharedFixture && process.env.CHROME_DEBUGGER && process.env.PAGE_PROOF_SOCKET_SETTINGS
-    ? JSON.parse(process.env.PAGE_PROOF_SOCKET_SETTINGS)
-    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
-      'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
-      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
+  if (!liveAwsCostSource && (fixtureBuild || runningFixtures)) execFileSync(process.env.PYTHON || 'python3', ['-c',
+    'from pathlib import Path; import sys; ' + fixtureBuild + runningFixtures, folder],
+    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, stdio:['ignore','ignore','inherit']});
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -1616,22 +1606,7 @@ try {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
     try {
-      const temporary = join(profile, chromeTemp);
-      await mkdir(temporary);
-      // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
-      const sharedDebugger = process.env.CHROME_DEBUGGER;
-      const chrome = sharedDebugger ? undefined : spawn(chromePath, [
-        '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-        '--no-first-run', '--disable-extensions', '--disable-background-networking',
-        '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
-      const exited = new Promise(resolve => {
-        chrome?.once('exit', resolve);
-        chrome?.once('error', resolve);
-      });
       let targetId;
       let ws;
       let debuggerError;
@@ -1646,8 +1621,6 @@ try {
         pending.clear();
         events.clear();
       };
-      chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
-      chrome?.once('error', rejectPending);
       // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
       process.once('SIGTERM', () => {
         const opened = Date.now();
@@ -1666,19 +1639,13 @@ try {
           error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
       });
       browserProof: try {
-        const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
-          let output = '';
-          chrome.stderr.on('data', chunk => {
-            output += chunk;
-            const match = output.match(/DevTools listening on (ws:\/\/\S+)/);
-            if (match) resolve(match[1]);
-          });
-          chrome.once('error', reject);
-          chrome.once('exit', () => reject(new Error('Chrome closed before its debugger started.\n' + output.trim())));
-        });
         ws = new WebSocket(endpoint);
-        ws.addEventListener('close', () => rejectPending(new Error('Chrome debugger connection closed.')));
-        await Promise.race([once(ws, 'open'), exited.then(() => { throw debuggerError; })]);
+        ws.addEventListener('close', ({code, reason}) => rejectPending(
+          new Error(`Chrome debugger connection closed. Code ${code}.${reason && ` ${reason}`}`)));
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve);
+          ws.addEventListener('close', () => reject(debuggerError));
+        });
         let id = 0;
         ws.addEventListener('message', event => {
           const message = JSON.parse(event.data);
@@ -4137,20 +4104,10 @@ try {
           await checkPage(navigate, evaluate, call);
         }
       } finally {
-        if (!chrome) {
-          // A tab left open would keep its page timers running in the shared Chrome.
-          // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
-          if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
-          ws?.close();
-        } else {
-          if (killProof && ws?.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({id:0,method:'Browser.close'}));
-          } else {
-            if (ws) ws.close();
-            chrome.kill('SIGTERM');
-          }
-          await exited;
-        }
+        // A tab left open would keep its page timers running in the shared Chrome.
+        // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
+        if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+        ws?.close();
       }
 
       async function checkSwapFocus(navigate, evaluate) {
@@ -6043,7 +6000,8 @@ try {
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
                 machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
-                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
+                spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'},
+                download:{size_bytes:10415295693,usd:'0.20830591386'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
             ];
             tokenReview.tokens={kind:'TokenPool',total:31,free:4,memory_floor_bytes:12*2**30,paused:false};
@@ -6160,7 +6118,7 @@ try {
                   [cell.textContent,cell.nextElementSibling.textContent]);
                 const regionIndex=costFields.findIndex(([label])=>label==='AWS region');
                 const costHover={ownTip:cost.hasAttribute('data-tip'),key:tips.key(),
-                  awsFields:costFields.slice(regionIndex,regionIndex+2),
+                  awsFields:costFields.slice(regionIndex,regionIndex+3),
                   priceLines:costFields.filter(([label])=>label==='Spot price').length};
                 const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
@@ -6339,7 +6297,7 @@ try {
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
-              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr']],priceLines:1});
+              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr'],['Download','9.7 GiB · $0.21']],priceLines:1});
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
@@ -8289,7 +8247,8 @@ try {
               rows:tooltipRows(${JSON.stringify(key)},latest)};
           })()`);
           const {rows, labels, values} = shape;
-          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,2,1,true,true],name);
+          // The box of a running row has a third column for its status. The other boxes have two columns.
+          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,name==='running' ? 3 : 2,1,true,true],name);
           assert.ok(labels.every(([align,left])=>align==='left' && left===labels[0][1]),name);
           assert.ok(values.every(([align,right])=>align==='right' && right===values[0][1]),name);
           assert.ok(rows.every(({label,value})=>!label.includes(':') && !/[.!?]$/.test(value)),name);
@@ -8555,7 +8514,8 @@ try {
         console.log(JSON.stringify({pass:true,views:themes.length*widths.length,...(callerFolder ? {output:folder} : {})}));
       }
     } finally {
-      await rm(profile,{recursive:true,force:true,maxRetries:3});
+      browser?.stdin.end();
+      await browserEnded;
     }
   } finally {
     // A shared Chrome keeps its connections to this server open after its tab closes, and they keep node running.

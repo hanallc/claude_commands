@@ -9,6 +9,7 @@ from typing import cast
 import unittest
 
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory
+from scripts.lint import sweep
 
 
 SETUP = r"""
@@ -114,6 +115,7 @@ class NumberedCopyRemovalProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="copy-removal-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        sandbox.write_proof(sweep.IDLE_COPY_RULE.record)
         result = sandbox.python("-c", SETUP, str(LINUX_CHECKOUT))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
