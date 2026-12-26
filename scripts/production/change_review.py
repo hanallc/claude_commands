@@ -2343,10 +2343,17 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         if item_changes.moved():
             existing = [r for r in existing if item_changes.row_key(path, r["#"]) not in item_changes.index().holders]
             entries = [r for r in entries if not _unlinked(r)]
+        if on_hold is not None:
+            existing = [row for row in existing if not _unlinked(row)]
         # A change from a table has no saved entry number. Its words or its producer show which line it covers.
         legacy = existing + [r for r in entries if _from_table(path, r)] if item_changes.moved() else existing
         existing.extend(entries)
-        covered_rows = _merge_covered(legacy, merge_changes, repo, merged)
+        manual = _manual_cover(existing, merge_changes, merged) if on_hold is not None else {}
+        if manual:
+            # A manual row that covers a picture cannot also take another line by producer.
+            reserved = {row["#"] for row in manual.values()}
+            legacy = [row for row in legacy if row["#"] not in reserved]
+        covered_rows = _merge_covered(legacy, merge_changes, repo, merged, manual)
         selected: list[int] = []
         # Two commits of one merge can carry the same line for one item; the first one takes the row.
         # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
@@ -2373,6 +2380,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             if isinstance(change, PublicationChange):
                 line = _line_identity(change)
                 if line in lines_taken and (not plan or not change.entry and lines_taken[line] != change.checkpoint):
+                    settled_indices.append(index)
+                    continue
+                if change in manual:
                     settled_indices.append(index)
                     continue
                 if change.pair_source:
@@ -2774,8 +2784,35 @@ def _from_table(path: Path, row: Mapping[str, str]) -> bool:
     return "entry" not in index.items[index.holders[key]].item.record_details[key]
 
 
+def _manual_cover(rows: Sequence[dict[str, str]], changes: Sequence[PublicationChange],
+                  merged: str) -> dict[PublicationChange, dict[str, str]]:
+    """A manual add can cover several changes on this list, even across merges."""
+    def words(text: str) -> str:
+        return text.strip().removesuffix(".").rstrip().casefold()
+
+    pictures: dict[str, dict[str, str]] = {}
+    titles: dict[tuple[str, str], dict[str, str]] = {}
+    for row in rows:
+        if not any(re.fullmatch(r"[0-9a-f]{32}", request) for request in row.get(ADD_REQUEST, "").split(", ")):
+            continue
+        same_merge = _of_merge(row.get("Merged", ""), merged)
+        if _withdrawn(row) and not same_merge:
+            continue
+        if picture := row.get(IMAGE, ""):
+            pictures[picture] = row
+        if same_merge and (item := row.get(ITEM, "")):
+            titles[item, words(row["Change"])] = row
+    covered: dict[PublicationChange, dict[str, str]] = {}
+    for change in changes:
+        key = _named_work_item(change.item), words(change.item.change)
+        if row := pictures.get(change.item.image) or titles.get(key):
+            covered[change] = row
+    return covered
+
+
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
-                   repo: Path, merged: str) -> dict[PublicationChange, dict[str, str]]:
+                   repo: Path, merged: str,
+                   manual: Mapping[PublicationChange, dict[str, str]]) -> dict[PublicationChange, dict[str, str]]:
     """Use text matches first, then pair merge rows with changes from the same known producer.
 
     For each producer, pair ready changes in commit order before held changes that all wait on one step.
@@ -2798,7 +2835,10 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
         if line in matched:
             covered[change] = matched[line]
             continue
-        for index, row in enumerate(rows):
+        candidates = [(index, row) for index, row in enumerate(rows) if row.get("Change") == change.item.change]
+        picture = change.item.image
+        candidates.sort(key=lambda pair: (pair[0] in used, pair[1].get(IMAGE, "") != picture))
+        for index, row in candidates:
             native = item_changes.native(row["#"])
             if native:
                 target = change.item.work_item
@@ -2811,6 +2851,8 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
                 covered[change] = row
                 used.add(index)
                 break
+    # Keep each text match reserved even when a manual row also covers the change.
+    covered.update(manual)
     producers: dict[str, list[PublicationChange]] = {}
     for change in changes:
         if (change not in covered and not change.item.from_record
@@ -4057,6 +4099,8 @@ def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
     with ExitStack() as locks:
         if eligible and item_changes.moved():
             try:
+                change_routing.review_root().mkdir(parents=True, exist_ok=True)
+                _ = locks.enter_context(review_delivery_lock(change_routing.review_root()))
                 _ = locks.enter_context(item_changes.take_back_batch(eligible))
             except (ChangeReviewError, OSError, ValueError) as error:
                 return [f"change review: {merge[:SHORT]} did not reach main; its entries stay: {error}" for merge in eligible]
@@ -7753,6 +7797,15 @@ def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> 
         yield path
 
 
+def _readiness_branch(repo: Path, production: Path, merge_branch: str, record: staff.StaffSnapshot) -> str:
+    """Follow main only when it continues the first-parent history of a root production."""
+    if merge_branch == "main" or isinstance(unit_lookup.doc_owner(production, record).parent, staff.ReportsTo):
+        return merge_branch
+    tip = _git(repo, "rev-parse", f"origin/{merge_branch}").strip()
+    chain = _git(repo, "rev-list", "--first-parent", "origin/main", "--").splitlines()
+    return "main" if tip in chain else merge_branch
+
+
 def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_list: Path | None,
                      record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits,
@@ -7776,19 +7829,21 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             if limit is not None:
                 limit.incomplete.append("git fetch origin main failed")
             return []
+    record = staff.snapshot() if record is None else record
+    scan_branch = merge_branch
     if isinstance(selection, AddBeforePush):
         merges = [_git(repo, "log", "-1", "--format=%H%x09%s", merge, "--").strip() for merge in selection.merges]
     elif isinstance(selection, CompletedStep):
         _require_main(repo, selection.merged)
         merges = _git(repo, "log", "-1", "--format=%H%x09%s", selection.merged, "--").splitlines()
     else:
+        scan_branch = _readiness_branch(repo, production, merge_branch, record)
         merges = _git(repo, "log", "--reverse", "--first-parent", "--merges", f"--since={READY_FROM}T00:00:00Z",
-                      "--format=%H%x09%s", f"origin/{merge_branch}", "--").splitlines()
+                      "--format=%H%x09%s", f"origin/{scan_branch}", "--").splitlines()
     if scanned is not None:
         merges = [entry for entry in merges if not scanned.skips(entry.split("\t", 1)[0])]
     waiting: set[str] = set()
     refusals = _ImageRefusals(production, merge_branch, keep=rehearsal is None) if scanned is not None else None
-    record = staff.snapshot() if record is None else record
     own_list = _line_value(production)
     scoped: set[Path] = set()
     for doc in _publication_docs(production, record):
@@ -7806,12 +7861,19 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     adding_only = isinstance(selection, AddBeforePush)
     outside = {} if adding_only else _reviewed_merge_refs_by_doc(repo, lambda: outside_docs, record=record)
     outside_refs = set(outside.values())
-    foreign = frozenset[str]() if adding_only else _foreign_merges(repo, outside, production, merge_branch, record)
+    foreign = frozenset[str]() if adding_only else _foreign_merges(repo, outside, production, scan_branch, record)
+    if merges and scan_branch != merge_branch and scoped - {production}:
+        children = _reviewed_merge_refs_by_doc(repo, lambda: scoped - {production}, record=record)
+        for ref in set(children.values()) - {"origin/main", f"origin/{merge_branch}"}:
+            history = _git(repo, "log", "--first-parent", "--merges", "--format=%H%x09%s",
+                           ref, f"^origin/{merge_branch}", "--")
+            foreign = foreign.union(line.split("\t", 1)[0] for line in history.splitlines()
+                                    if line.endswith(f" into {ref.removeprefix('origin/')}"))
     rows: list[WrittenReviewRow] = []
     matched_step = False
     exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)
     facts = _MergeFacts(repo, [entry.split("\t", 1)[0] for entry in merges],
-                        merge_branch if isinstance(selection, ReadinessScan) else None)
+                        scan_branch if isinstance(selection, ReadinessScan) else None)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     if limit is not None:
@@ -7829,8 +7891,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 continue
             limit.read += 1
         if any(subject.endswith(f" into {ref.removeprefix('origin/')}") for ref in outside_refs) or merge in foreign:
-            # Another production reviews this merge, so this scan has nothing to write for it.
-            if scanned is not None:
+            # When main replaces the merge branch, that branch can receive the excluded merge later.
+            if scanned is not None and scan_branch == merge_branch:
                 scanned.finished.append((merge, merge[:SHORT], ()))
             continue
         adding = isinstance(selection, AddBeforePush)
@@ -8000,6 +8062,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     problem_text = f"{short}: cannot read the List to check entries: {error}"
                     print(f"change review: {problem_text}", file=sys.stderr)
                     limit.incomplete.append(problem_text)
+                waiting.add(merge)
                 listed = None
             missing = [] if listed is None else missing_pairs(pairs, sources, settled, listed)
             if missing and listed is not None:

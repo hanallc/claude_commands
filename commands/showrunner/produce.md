@@ -667,18 +667,19 @@ notice to the unit director before any merge command runs:
    With no repair item, assign one first and do not ask nate (nate, 2026-12-06 16:48).
 
 <ChangeReviewFeatureLog>
-Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
+Run after `merge_checkpoint.py` accepts a merge or `promote-main` promotes it for the `hana` or `claude` project.
 Find the production folder through the showrunner's staff document.
 Other projects close work through `/validate_and_push`. Their merges add change review rows.
 
 For each distinct user-visible result:
 
 1. Check the project's live log for entries it replaces.
-2. Read every `change review: ok` line from `merge_checkpoint.py`.
+2. Read every `change review: ok` line from `merge_checkpoint.py` or `promote-main`.
    Identify each `C<n>` row by the list path on its report line. A name that starts with `change/` is complete.
    The script checks the `Change-Review:` line on each incoming non-merge commit.
    A commit can omit the line if every changed file is Markdown or matches a test path.
-   On a `change review: failed` line, add the missing rows to the named list.
+   If `promote-main` reports `change review: failed`, correct the cause and repeat the same command.
+   If `merge_checkpoint.py` reports `change review: failed`, add the missing rows to the named list.
    On a `change review: drift` line, add the missing rows for the named merge.
 3. Run `~/.claude/scripts/lib/py
    ~/.claude/scripts/feature_log/feature_log.py propose --review <row>` with
@@ -903,7 +904,10 @@ Promote the exact sha pushed by <CIPoint/> after these checks:
    Then run `~/.claude/scripts/lib/py ~/.claude/scripts/production/production_lifecycle.py
    promote-main --production <showrunner name> --ci-green <sha>
    --smoke-passed <sha>`. The command checks that main is not dirty, pushes
-   and promotes the doc's **Promote:** destinations. A held main is a topic in
+   and promotes the doc's **Promote:** destinations.
+   After the command releases the main push lock, it scans for review rows.
+   It repeats the scan even when main already has the tip.
+   A held main is a topic in
    the next status report. The push is never forced. It starts one more CI run on
    the same sha. Each main push goes through `scripts/lib/land_main.py`, which
    then runs the repository's `.claude/config/post_push.sh`. So hana's public
@@ -917,8 +921,9 @@ Promote the exact sha pushed by <CIPoint/> after these checks:
    say why in the log line.
 
 When CI does not apply, run the command with `--no-ci` in place of both
-verdict flags. It reports the skipped CI, smoke-launch and Mac-run steps and
-still promotes the declared destinations, including the Mac pull.
+verdict flags. The command reports the skipped CI, smoke-launch and Mac-run steps.
+It promotes the local destinations and ignores any `mac` entry.
+The Mac runs its own `claude-sync` job.
 
 Log `- HH:MM <zone>: main promoted to <short sha> (<n> commits)`, or
 `- HH:MM <zone>: main not promoted at <short sha>: <reason>`.

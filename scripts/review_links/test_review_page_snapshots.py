@@ -2,8 +2,8 @@
 from __future__ import annotations
 from scripts.review_links import list_page, review_save_bug
 from scripts.production import (
-    list_destination, list_records, change_review, change_routing, investigation, record_store, staff,
-    update_registration,
+    list_destination, list_records, list_settings, change_review, change_routing, investigation, record_store, staff,
+    the_list, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
 import shutil
@@ -43,6 +43,77 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewPageTests(ReviewPageFixture):
+    def test_one_report_reads_only_its_list_item(self) -> None:
+        from scripts.review_links.list_page_test_support import ListPageFixture
+
+        keeper = self.prepare_list_handoff()
+        list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
+        report = self.investigation(False)
+        _ = investigation.write_record(self.fixture.unit.id, "Other report", "Why?", waiting_why="Check the other report.")
+        key = review_items.investigation_record_key(report)
+        ListPageFixture.clear_list_memory()
+        with patch.object(list_records, "read_item", wraps=list_records.read_item) as reads, list_records.held_list_items():
+            item, = review_items.records_by_key(self.root, key, staff.snapshot())
+        self.assertEqual(item.key, key)
+        self.assertEqual([call.args[1] for call in reads.call_args_list], [report.id])
+
+    def test_early_card_reads_a_completed_report_once(self) -> None:
+        report = self.legacy_investigation()
+        _ = investigation.mark_read(report.owner, report.id)
+        key = review_items.investigation_record_key(report)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as reads:
+            early = cache.for_card(key)
+            body = early.studio_report(self.root, key, view=review_page.StudioReportView.LINKED_CARD)
+        self.assertNotIn(review_page.CARD_ERROR, body)
+        self.assertIn(report.title.encode(), body)
+        self.assertEqual(reads.call_count, 1)
+
+    def test_invalid_later_time_delays_only_its_own_question(self) -> None:
+        key = self.question()
+        invalid = self.question("Which font should the page use?")
+        _ = review_later.path().write_text(json.dumps({invalid: "bad"}))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        with self.assertRaises(review_page.SnapshotNotReady):
+            _ = cache.for_card(invalid)
+        early = cache.for_card(key)
+        before = early.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+        self.assertNotIn(review_page.CARD_ERROR, before)
+        cache.start()
+        published = cache.get()
+        self.assertNotIn(invalid, published.records)
+        self.assertEqual(before, published.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION))
+
+    def test_completed_report_keeps_its_destination_with_an_invalid_later_time(self) -> None:
+        keeper = self.prepare_list_handoff()
+        list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
+        report = self.investigation(False)
+        key = review_items.investigation_record_key(report)
+        _ = the_list.close(keeper, report.id, "The investigation ended.", source="nate")
+        _ = review_later.path().write_text(json.dumps({key: "bad"}))
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].state, review_items.ReviewState.DONE)
+        self.assertEqual(snapshot.records[key].moved_report, report.list_destination)
+
+    def test_early_change_uses_the_current_handoff_after_the_file_changes(self) -> None:
+        keeper = self.prepare_list_handoff("C1", "C2")
+        path = self.file_list_handoff(keeper)
+        first = review_page.build_snapshot(self.root)
+        key = "page-owner/C2"
+        self.assertFalse(review_items.on_list(first.records[key]))
+        atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b"page-owner/C1", key.encode()))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        early = cache.for_card(key)
+        self.assertTrue(review_items.on_list(early.records[key]))
+        before = early.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+        self.assertNotIn(review_page.CARD_ERROR, before)
+        cache.start()
+        after = cache.get().linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+        self.assertEqual(before, after)
+
     def test_snapshot_names_a_skipped_change_list(self) -> None:
         path = self.fixture.review_list
         listing = path.read_text()
@@ -976,21 +1047,32 @@ class ReviewPageTests(ReviewPageFixture):
     def test_snapshot_captures_the_change_list_stamp_before_the_read(self) -> None:
         target = self.fixture.review_list
         read = change_review.review_snapshot
-        before = review_page.source_stamp(target)
 
         def read_then_edit(path: Path, *, include_reviewed: bool = False, collect_owners: bool = False,
-                           skipped_row: Callable[[str, change_review.ChangeReviewError], None] | None = None
+                           skipped_row: Callable[[str, change_review.ChangeReviewError], None] | None = None,
+                           selected_rows: frozenset[str] = change_review.ALL_REVIEW_ROWS
                            ) -> change_review.ReviewListSnapshot:
-            listing = read(path, include_reviewed=include_reviewed, collect_owners=collect_owners, skipped_row=skipped_row)
+            listing = read(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
+                           skipped_row=skipped_row, selected_rows=selected_rows)
             if path == target and review_page.source_stamp(target) == before:
                 with target.open('a') as stream:
                     _ = stream.write('\n')
             return listing
 
-        with patch.object(change_review, 'review_snapshot', side_effect=read_then_edit):
-            snapshot = review_page.build_snapshot(self.root)
-        self.assertNotEqual(review_page.source_stamp(target), before)
-        self.assertEqual(snapshot.source_stamps[target], before, 'F018: the read keeps the old stamp.')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        for kind in ("proposal", "efficiency"):
+            key = f"{kind}/page-owner/L1"
+            with self.subTest(key=key), patch.object(review_items, "records_by_key", wraps=review_items.records_by_key) as reads:
+                with self.assertRaises(review_page.SnapshotNotReady):
+                    _ = cache.for_card(key)
+                reads.assert_not_called()
+        for early in (False, True):
+            before = review_page.source_stamp(target)
+            with self.subTest(early=early), patch.object(change_review, 'review_snapshot', side_effect=read_then_edit):
+                snapshot = cache.for_card("page-owner/C1") if early else review_page.build_snapshot(self.root)
+                self.assertNotEqual(review_page.source_stamp(target), before)
+                self.assertEqual(snapshot.source_stamps[target], before, 'F018: the read keeps the old stamp.')
 
     def test_snapshot_version_includes_the_words_rows_setting(self) -> None:
         key = self.question()

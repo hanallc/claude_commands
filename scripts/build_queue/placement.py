@@ -751,6 +751,19 @@ def candidate_reason_words(reason: str) -> str:
     return PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
 
 
+def placement_end_text(reason: str, targets: GateTargets | None) -> str:
+    """Explain each known gate refusal once. Keep other messages as the queue sent them."""
+    if targets is None:
+        return reason
+    extra = {"no_tests": "no test matched on the target", "local_flag": "the command requires a local run"}
+    parts = reason.split("; ")
+    causes = [extra.get(part, candidate_reason_words(part)) for part in parts]
+    if causes == parts:
+        return reason
+    return ("The queue cannot place the gate because " + " and ".join(dict.fromkeys(causes))
+            + ". Check the command and target settings before you retry the gate.")
+
+
 @dataclass(frozen=True)
 class TargetExclusion:
     target: str

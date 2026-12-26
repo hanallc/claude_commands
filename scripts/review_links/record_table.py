@@ -968,6 +968,8 @@ function queueItemUpdate(item,update){
 function installItemRevision(revision,render){
  return (row,detail)=>{
   render(row,detail);
+  // Review can install the form after the table draws the row.
+  if(!options.detailInstalled && latestActionFailure?.key===row.dataset.key) showHiddenActionResults();
   shownRevision=revision;
   savedDisplayFailed=false;
  };
@@ -1339,6 +1341,7 @@ function animateRow(table,item,showRow,previousItem=item){
   if(trackedRecordRow) recordScrolled();
   const tracked=trackedRecordRow;
   stopMotion(item);
+  if(showRow && item===openItem) showHiddenActionResults();
   if(table.closest('[data-linked-item]')) apply(false,{animate:true});
   else scheduleWindow();
   if(tracked && tracked.row===visibleRecordRow(openItem))
@@ -1348,29 +1351,43 @@ function animateRow(table,item,showRow,previousItem=item){
   previous?.sortValues ?? sortValues(item.dataset)});
 }
 const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
+// An item window can restore the row's form after the table shows the result.
+const noticeObserver=new MutationObserver(()=>showHiddenActionResults());
 function showHiddenActionResults(items){
+ noticeObserver.disconnect();
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=(key,questionKey)=>{
-  const item=items ? items.find(item=>item.dataset.key===key) :
-   content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
- };
- // The last action can also have a hidden message. Show each reason once.
+ const normalize=text=>text.replace(/\s+/g,' ').trim();
+ let visibleLines;
+ function itemShows(key,reason){
+  if(!openItem || openItem.dataset.key!==key || openItem.hidden ||
+     !(items ? items.includes(openItem) : content.contains(openItem))) return false;
+  // Read the visible notices once per draw. The history can repeat an old reason.
+  const visibleItem=rowMotion.get(openItem)?.copy ?? openItem;
+  visibleLines??=[...visibleItem.querySelectorAll('[role=status],[role=alert],[data-closed-note],[data-waiting-note],.unapplied-save')]
+   .filter(line=>line.checkVisibility()).map(line=>normalize(line.dataset.unappliedReason ?? line.innerText));
+  const text=normalize(reason);
+  // A tag, action or Go notice can include a quote. Match the full notice or its reason before the quote.
+  return visibleLines.some(line=>line===text || line.split(' You wrote: “',1)[0].includes(text));
+ }
  const messages=new Set();
- // The page computes these reasons at each draw, so an item needs no loaded row and no text stays after the save.
- for(const {key,message} of options.unsavedReasons?.() ?? []) if(hidden(key)) messages.add(message);
- for(const {key,questionKey,hiddenMessage} of actionNotices.values())
-  if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
-  messages.add(latestActionFailure.message);
+ function addIfHidden({key,reason,hiddenMessage}){
+  if(hiddenMessage && reason && !itemShows(key,reason)) messages.add(hiddenMessage);
+ }
+ for(const notice of options.unsavedReasons?.() ?? []) addIfHidden(notice);
+ for(const notice of actionNotices.values()) addIfHidden(notice);
+ if(latestActionFailure) addIfHidden(latestActionFailure);
  showActionFailure(status,[...messages].join(' '));
+ // Watch only the open row while it has a reason that can appear above the rows.
+ if(visibleLines!==undefined) noticeObserver.observe(openItem,{
+  subtree:true,childList:true,characterData:true,attributeFilter:['hidden','class','style','open','data-saved-answer']
+ });
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string, action?:string, onSaved?:()=>void}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey,action,onSaved}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, reason?:string, hiddenMessage?:string, questionKey?:string, action?:string, onSaved?:()=>void}} result */
+function showActionResult(item,submission,label,{kind,message,reason=message,hiddenMessage,questionKey,action,onSaved}){
  const key=item.dataset.key;
- actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage,action,onSaved});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,reason,hiddenMessage,action,onSaved});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,reason,hiddenMessage:label+': '+message};
  const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
@@ -1378,6 +1395,7 @@ function showActionResult(item,submission,label,{kind,message,hiddenMessage,ques
  // A refused or undone send brings its departing row back.
  if(kind!=='success' && restored && rowMotion.has(item)){
   animateRow(content.querySelector('table'),restored,true,item);
+  if(restored===openItem) showHiddenActionResults();
  }
 }
 function canRevealLinked(item,selection){
