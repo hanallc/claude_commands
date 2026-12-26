@@ -1644,11 +1644,17 @@ def _queued_workers_entries(entries: tuple[next_moves.NextMove, ...]) -> list[ne
 
 
 def _workers_head_blocked(entry: next_moves.WorkersMove, reason: BlockedHeadReason,
-                          now: datetime) -> None:
-    _workers_move_blocked(next_moves.target_label(entry), entry.id, reason, now)
+                          now: datetime, source: str = "") -> None:
+    _workers_move_blocked(next_moves.target_label(entry), entry.id, reason, now, source)
 
 
-def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason, now: datetime) -> None:
+def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason, now: datetime,
+                          source: str = "", happened: str = "the queued move did not start.") -> None:
+    left_out = ""
+    if source.startswith("claude"):
+        send_fault = cast(Callable[[str, str, str, BlockedHeadReason, str], str],
+                          import_module("scripts.accounts.refusal_watch").workers_move_fault)
+        left_out = send_fault(source, target, entry_id, reason, happened)
     fingerprint = blocked_next_move_reason_key(reason)
     with state_file() as state:
         notices = state.setdefault("workers_move_notices", {})
@@ -1656,7 +1662,7 @@ def _workers_move_blocked(target: str, entry_id: str, reason: BlockedHeadReason,
             return
         _ = notices.pop(entry_id, None)
     print(blocked_next_move_line("workers", target, entry_id, reason))
-    if notify_blocked_next_move("workers", target, entry_id, reason, now):
+    if notify_blocked_next_move("workers", target, entry_id, reason, now, left_out=left_out):
         with state_file() as state:
             state.setdefault("workers_move_notices", {})[entry_id] = fingerprint
 
@@ -1775,6 +1781,24 @@ def _worker_family() -> str:
     return profiles[0].family if profiles else ""
 
 
+@dataclass(frozen=True)
+class CodexWorkersTrigger:
+    codex_default: bool
+
+
+def workers_move_trigger(now: datetime) -> role_map.NamedWorkersClaudeAccount | CodexWorkersTrigger:
+    """Use the current named Claude account only for a Claude default."""
+    try:
+        family = _worker_family()
+    except ValueError:
+        return CodexWorkersTrigger(False)
+    if family == "claude":
+        route = role_map.read_role_map().workers_claude
+        if isinstance(route, role_map.NamedWorkersClaudeAccount) and route.until > now:
+            return route
+    return CodexWorkersTrigger(family == "codex")
+
+
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
     if _worker_family() == family:
         return None
@@ -1831,8 +1855,26 @@ class QueuedClaudeWorkersMoveFailed(ValueError):
     """The move recorded its failure and attempted the blocked notice."""
 
 
+def request_refused_workers_move(source: str, target: str, why: str, window: refusals.RefusalWindowName,
+                                 now: datetime) -> bool:
+    """Save one refusal request while the watch holds the queue lock."""
+    with state_file() as state:
+        if "pending_claude_workers_move" in state:
+            return False
+        request = moves.RequestedMove(kind="requested", scope="group", at=now.isoformat(), tool="claude",
+                                      subject="workers", move_id=uuid.uuid4().hex, cause="refusal", why=why,
+                                      window=window, **{"from": source, "to": target})
+        state["pending_claude_workers_move"] = PendingClaudeWorkersMove(request=request, phase="preparing")
+    return True
+
+
+@dataclass(frozen=True)
+class WorkerRefusalHandled:
+    """The quota pass must leave the workers queue for the next pass."""
+
+
 def _complete_claude_workers_move(*, superseded_by: str = "",
-                                 notice_at: datetime | None = None) -> moves.FailedMove | WorkerFamilyKept | None:
+                                 notice_at: datetime | None = None) -> moves.FailedMove | WorkerFamilyKept | WorkerRefusalHandled | None:
     from scripts.accounts import accounts
 
     with state_file() as state:
@@ -1841,6 +1883,17 @@ def _complete_claude_workers_move(*, superseded_by: str = "",
             return None
         request = pending["request"]
         label = str(request["to"])
+        cause = request.get("cause", "by hand")
+        if cause == "refusal" and pending["phase"] != "recording":
+            route = role_map.read_role_map(fresh=True).workers_claude
+            # An interrupted move can have the new route while workers still run on the old account.
+            expected = (request["from"], request["to"]) if pending["phase"] == "routing" else (request["from"],)
+            if (not isinstance(route, role_map.NamedWorkersClaudeAccount) or route.label not in expected
+                    or route.until <= (notice_at or datetime.now(timezone.utc))):
+                del state["pending_claude_workers_move"]
+                return WorkerRefusalHandled()
+            # The worker mover saves the route. Keep the default profiles.
+            pending["phase"] = "routing"
         if superseded_by and pending["phase"] != "recording":
             pending["failure"] = _claude_workers_failure(request, f"superseded by {superseded_by}", retire_entry=True)
             pending["phase"] = "recording"
@@ -1859,13 +1912,15 @@ def _complete_claude_workers_move(*, superseded_by: str = "",
     # The pane mover takes the workers run lock. Release quota state first.
     if pending["phase"] == "routing" and label != "claude":
         try:
-            result = accounts.move_workers(label, why=request["why"], follow_role=True, cause="by hand",
-                                           user_command=True)
+            result = accounts.move_workers(label, why=request["why"], follow_role=cause != "refusal",
+                                           cause=cause, user_command=cause == "by hand")
             if isinstance(result, accounts.MoveRefused):
                 raise accounts.AccountsError(result.reason)
-            if isinstance(result, accounts.GroupMoveStartFailed):
-                pending["unmoved_workers"] = list(accounts.unmoved_members(result.outcomes))
-                raise accounts.AccountsError(result.stderr or "Claude workers could not move")
+            if isinstance(result, (accounts.GroupMoveStarted, accounts.GroupMoveStartFailed)):
+                unmoved = list(accounts.unmoved_members(result.outcomes))
+                if isinstance(result, accounts.GroupMoveStartFailed) or cause == "refusal" and unmoved:
+                    pending["unmoved_workers"] = unmoved
+                    raise accounts.AccountsError(result.stderr or "Claude workers could not move")
         except Exception as error:
             _ = pending.setdefault("unmoved_workers", [])
             pending["failure"] = _claude_workers_failure(request, str(error) or type(error).__name__, retire_entry=True)
@@ -1880,13 +1935,20 @@ def _complete_claude_workers_move(*, superseded_by: str = "",
         moves.append_move(failure if failure is not None else moves.ConfirmedMove(
             kind="confirmed", at=request["at"], tool="claude", subject="workers", move_id=request["move_id"]))
     if failure is not None and notice_at is not None and not failure["reason"].startswith("superseded by "):
-        if "unmoved_workers" in pending or "request_id" in failure:
+        if cause == "refusal":
+            names = ", ".join(pending.get("unmoved_workers", []))
+            reason = TargetPreparationRefused(failure["reason"] + (f" ({names})" if names else ""))
+        elif "unmoved_workers" in pending or "request_id" in failure:
             reason = ClaudePaneMoveFailed(tuple(pending.get("unmoved_workers", [])))
         else:
             reason = TargetPreparationRefused(failure["reason"])
-        _workers_move_blocked(label, request.get("request_id", request["move_id"]), reason, notice_at)
+        _workers_move_blocked(label, request.get("request_id", request["move_id"]), reason, notice_at, str(request["from"]),
+                              "the Claude workers did not all move after a refusal." if cause == "refusal"
+                              else "the queued move did not start.")
     with state_file() as state:
         del state["pending_claude_workers_move"]
+    if cause == "refusal":
+        return WorkerRefusalHandled()
     return failure
 
 
@@ -1905,7 +1967,8 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
         _ = accounts.claude_workers_account(label)
     routes = role_map.read_role_map()
     source = (queue.source if queue is not None else routes.workers) or "workers"
-    if queue is None and _worker_family() == "claude" and isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount):
+    previous_family = _worker_family()
+    if queue is None and previous_family == "claude" and isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount):
         source = routes.workers_claude.label
     cause = "auto" if queue is not None and family == "codex" else "by hand"
     request = moves.RequestedMove(kind="requested", scope="group", at=now.isoformat(), tool=family, subject="workers",
@@ -1921,7 +1984,7 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
                 pending["previous_route"] = role_map.WorkersClaudeRouteDocument(label=route.label, until=route.until.isoformat())
             state["pending_claude_workers_move"] = pending
         result = _complete_claude_workers_move(notice_at=queue.now if queue is not None else None)
-        if isinstance(result, WorkerFamilyKept):
+        if isinstance(result, (WorkerFamilyKept, WorkerRefusalHandled)):
             return False
         if result is not None:
             if queue is not None:
@@ -1929,7 +1992,6 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
             raise accounts.AccountsError(result["reason"])
         return True
 
-    previous_family = _worker_family()
     kept = _worker_default_kept("codex")
     if kept is not None:
         print(kept.notice)
@@ -1997,6 +2059,7 @@ def _finish_workers_entry(kept: tuple[next_moves.NextMove, ...], entry_id: str) 
     next_moves.write_next_moves(tuple(saved for saved in kept if saved.id != entry_id))
     with state_file() as state:
         _ = state.get("workers_move_notices", {}).pop(entry_id, None)
+        _ = state.get("waiting_move_faults", {}).pop(entry_id, None)
 
 
 def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> WorkersNextMovePass:
@@ -2014,7 +2077,7 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
     try:
         with next_moves.next_moves_lock():
             failure = _complete_claude_workers_move(notice_at=now)
-            if failure is not None and not isinstance(failure, WorkerFamilyKept):
+            if failure is not None and not isinstance(failure, (WorkerFamilyKept, WorkerRefusalHandled)):
                 print(f"account moves: workers move failed: {failure['reason']}")
             with state_file() as state:
                 journal_ready = _retry_pending_move_journal(state)
@@ -2026,13 +2089,26 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             history = evidence.history
             journal = list(evidence.entries)
             history, pending_requests = _workers_request_replay(history, journal)
+            if isinstance(failure, WorkerRefusalHandled):
+                return WorkersNextMovePass(readings, history, journal)
             entries = next_moves.read_next_moves()
             workers = _queued_workers_entries(entries)
+            cut = pending_requests.get(workers[0].id) if workers else None
+            trigger = workers_move_trigger(now) if workers else CodexWorkersTrigger(False)
+            # A matching role can predate the request. Finish the program change before starting panes.
+            resume = cut is None or isinstance(trigger, CodexWorkersTrigger) and trigger.codex_default
+            if resume and cut is not None and role_map.read_role_map().workers == cut["to"]:
+                # An interruption can leave the Claude route after the program change.
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                    role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, cut["why"], now.isoformat()))
             try:
-                _resume_quota_worker_moves(journal)
+                if resume:
+                    _resume_quota_worker_moves(journal)
             except accounts.WorkerMovesStartFailed as error:
                 if workers:
-                    _workers_head_blocked(workers[0], TargetPreparationRefused(str(error)), now)
+                    source = str(cut["from"]) if cut else (
+                        trigger.label if isinstance(trigger, role_map.NamedWorkersClaudeAccount) else "")
+                    _workers_head_blocked(workers[0], TargetPreparationRefused(str(error)), now, source)
                 else:
                     print(f"account moves: workers pass failed: {error}")
                 return WorkersNextMovePass(readings, history, journal)
@@ -2048,36 +2124,29 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             kept = tuple(entry for entry in entries if entry.id not in recorded_workers)
             if kept != entries:
                 next_moves.write_next_moves(kept)
-            if head.id in history.entry_ids:
                 with state_file() as state:
-                    _ = state.get("workers_move_notices", {}).pop(head.id, None)
+                    for finished in recorded_workers:
+                        _ = state.get("workers_move_notices", {}).pop(finished, None)
+                        _ = state.get("waiting_move_faults", {}).pop(finished, None)
+            if head.id in history.entry_ids:
                 return WorkersNextMovePass(readings, history, journal)
-            cut = pending_requests.get(head.id)
-            if cut is not None and role_map.read_role_map().workers == cut["to"]:
+            if resume and cut is not None and role_map.read_role_map().workers == cut["to"]:
                 return WorkersNextMovePass(readings, history, journal)
             unchanged = WorkersNextMovePass(readings, history, journal)
-            family = _worker_family()
-            route = (role_map.read_role_map().workers_claude if family == "claude"
-                     else role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+            stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+            route = trigger
             threshold = head.at_percent
-            if isinstance(route, role_map.NamedWorkersClaudeAccount) and route.until > now:
+            if cut is not None:
+                source_label = str(cut["from"])
+            elif isinstance(route, role_map.NamedWorkersClaudeAccount):
                 source_label = route.label
                 if next_moves.target_label(head) == source_label:
                     _finish_workers_entry(kept, head.id)
                     return unchanged
-                stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
                 login = accounts.claude_login(accounts.claude_account_dir(source_label))
                 source = refusals.stored_reading_with_age("claude", login, now, stale_after)
                 if not isinstance(source, refusals.FreshReading) or source.weekly.left > threshold:
                     return unchanged
-                if isinstance(head.to, next_moves.WorkersToClaude) and isinstance(head.to.account, next_moves.ClaudeWorkersTarget):
-                    result = check_claude_move_target(
-                        head.to.account.label, accounts.group_model_families("workers"), threshold,
-                        next_moves.QuotaMeasure.ALL_MODELS, now, stale_after, refusals.load(),
-                        clock=lambda: datetime.now(timezone.utc))
-                    if not isinstance(result, accounts.TargetCanWork):
-                        _workers_head_blocked(head, result, now)
-                        return unchanged
             else:
                 owner = readings.selected_account
                 report = selected_codex_report(readings, now)
@@ -2087,22 +2156,30 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                         or not math.isfinite(report.weekly_remaining) or report.weekly_remaining > threshold):
                     return unchanged
                 source_label = owner.label
-                if next_moves.target_label(head) == source_label and family == "codex":
-                    _workers_head_blocked(head, TargetIsCurrentAccount(), now)
+                if next_moves.target_label(head) == source_label and route.codex_default:
+                    _workers_head_blocked(head, TargetIsCurrentAccount(), now, source_label)
                     return unchanged
                 if isinstance(head.to, next_moves.WorkersToClaude):
                     reset = report.weekly_reset
                     if reset is None or reset.tzinfo is None or reset <= now:
                         return unchanged
+            held_refusals = refusals.load()
             target_readings = readings
-            if isinstance(head.to, next_moves.CodexWorkersTarget):
-                if isinstance(readings.workers, NoWorkersHome):
-                    return unchanged
-                held_refusals = refusals.load()
+            if isinstance(head.to, next_moves.WorkersToClaude):
+                if isinstance(route, role_map.NamedWorkersClaudeAccount) and isinstance(head.to.account, next_moves.ClaudeWorkersTarget):
+                    result = check_claude_move_target(
+                        head.to.account.label, accounts.group_model_families("workers"), threshold,
+                        next_moves.QuotaMeasure.ALL_MODELS, now, stale_after, held_refusals,
+                        clock=lambda: datetime.now(timezone.utc))
+                    if not isinstance(result, accounts.TargetCanWork):
+                        _workers_head_blocked(head, result, now, source_label)
+                        return unchanged
+            else:
+                home = readings.workers.home if isinstance(readings.workers, accounts.CodexWorkersAccount) else accounts.accounts_home() / ".codex"
                 try:
-                    target = accounts.check_codex_target(head.to.label, readings.workers.home, repair=False)
+                    target = accounts.check_codex_target(head.to.label, home, repair=False)
                 except (accounts.AccountsError, OSError) as error:
-                    _workers_head_blocked(head, TargetAccountUnavailable(str(error)), now)
+                    _workers_head_blocked(head, TargetAccountUnavailable(str(error)), now, source_label)
                     return unchanged
                 identity = agent_accounts.KnownCodexAccount(target.home, target.login, target.label)
                 target_readings = CodexAlertPassReadings(accounts.CodexWorkersAccount(target.label, target.home),
@@ -2115,16 +2192,17 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                     stored = _reading_for_account(readings, identity, now)
                     last_read = (stored.weekly.at if isinstance(stored, (refusals.FreshReading, refusals.StaleReading))
                                  and isinstance(stored.weekly, refusals.ReadingWindow) else NoTargetReading())
-                    _workers_head_blocked(head, TargetReadingUnavailable(last_read), now)
+                    _workers_head_blocked(head, TargetReadingUnavailable(last_read), now, source_label)
                     return unchanged
                 # The same account uses one reading for the trigger and the destination.
                 # The swap checks its live capacity before it starts.
-                if left <= threshold and target.label != source_label:
-                    _workers_head_blocked(head, TargetAtOrBelowThreshold(left, threshold), now)
+                if left <= threshold and not (isinstance(readings.workers, accounts.CodexWorkersAccount)
+                                              and target.label == readings.workers.label):
+                    _workers_head_blocked(head, TargetAtOrBelowThreshold(left, threshold), now, source_label)
                     return unchanged
                 refusal = held_refusals.get(refusals.key("codex", target.login))
                 if refusal is not None and not refusals.resolved(refusal, _reading_for_account(readings, identity, now), now):
-                    _workers_head_blocked(head, TargetUnresolvedRefusal(), now)
+                    _workers_head_blocked(head, TargetUnresolvedRefusal(), now, source_label)
                     return unchanged
             try:
                 if not _move_workers_now(head.to, ScheduledWorkersMove(head.id, now, source_label, journal, pending_requests)):
@@ -2132,7 +2210,7 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
             except QueuedClaudeWorkersMoveFailed:
                 return unchanged
             except (accounts.AccountsError, ValueError) as error:
-                _workers_head_blocked(head, TargetPreparationRefused(str(error)), now)
+                _workers_head_blocked(head, TargetPreparationRefused(str(error)), now, source_label)
                 return unchanged
             except OSError:
                 return WorkersNextMovePass(readings, moves.UnreadableMoveJournal(), journal)

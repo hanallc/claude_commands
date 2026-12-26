@@ -3862,7 +3862,7 @@ class NoGroupTransition:
 
 
 @dataclass(frozen=True)
-class UnitsResetSoonest:
+class EarliestWeeklyReset:
     """Spend the allowance with the earliest weekly renewal first."""
 
 
@@ -3879,10 +3879,10 @@ class GroupNoRoom:
 
 @dataclass(frozen=True)
 class GroupPlacement:
-    group: ClaudeGroup
+    group: ClaudeGroup | Literal["workers"]
     label: str | GroupNotConfigured
     dir: Path | GroupNotConfigured
-    reason: UnitsResetSoonest | MostWeeklyQuotaLeft | GroupNoRoom
+    reason: EarliestWeeklyReset | MostWeeklyQuotaLeft | GroupNoRoom
     reasons: tuple[PickReason, ...] = ()
 
 
@@ -4132,7 +4132,7 @@ def account_labels_for_logins(logins: frozenset[str]) -> frozenset[str]:
     return frozenset(labels)
 
 
-def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS,
+def placement(group: ClaudeGroup | Literal["workers"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS,
               reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
               family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY) -> GroupPlacement:
     """Rank Claude accounts with room for a group's model family using the picker's reading rules."""
@@ -4143,7 +4143,11 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
                   family=family, require_fable_weekly=refusals.FABLE_FAMILY in group_model_families(group))
     if isinstance(chosen, NoAccountWithRoom):
         routes = read_role_map()
-        label = group_label(_group_accounts(routes.groups), group)
+        if group == "workers":
+            route = routes.workers_claude
+            label = route.label if isinstance(route, role_map.NamedWorkersClaudeAccount) else GROUP_NOT_CONFIGURED
+        else:
+            label = group_label(_group_accounts(routes.groups), group)
         directory = claude_account_dir(label) if isinstance(label, str) and _label_is(label, "claude") else GROUP_NOT_CONFIGURED
         return GroupPlacement(group, label, directory, GroupNoRoom(chosen), chosen.reasons)
     eligible: list[PickedAccount] = []
@@ -4163,12 +4167,16 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
     def order(candidate: PickedAccount) -> tuple[datetime, float, str]:
         reset = candidate.weekly_reset.at if isinstance(candidate.weekly_reset, KnownReset) else datetime.max.replace(tzinfo=timezone.utc)
         return (reset, -candidate.weekly_left, f"{_label_number(candidate.label):020d}")
-    selected = min(eligible, key=order) if group == "units" else min(eligible, key=lambda item: (-item.weekly_left, *order(item)))
-    reason = UnitsResetSoonest() if group == "units" else MostWeeklyQuotaLeft()
+    if group in ("units", "workers"):
+        selected = min(eligible, key=order)
+        reason = EarliestWeeklyReset()
+    else:
+        selected = min(eligible, key=lambda item: (-item.weekly_left, *order(item)))
+        reason = MostWeeklyQuotaLeft()
     return GroupPlacement(group, selected.label, selected.dir, reason, chosen.reasons)
 
 
-def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
+def group_family(group: ClaudeGroup | Literal["workers"]) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
     An unreadable setting gives an unknown family.
@@ -4195,10 +4203,13 @@ def group_model_families(group: ClaudeGroup | Literal["workers"]) -> frozenset[r
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profiles(value)[0]
+            profiles = models_registry.parse_role_profiles(value)
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:
+            # A worker can run on its Claude profile while the default profile is Codex.
+            profile = (next((item for item in profiles if item.family == "claude"), profiles[0])
+                       if group == "workers" else profiles[0])
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
     if ("roles", f"{role}.model") not in roles:
@@ -4570,7 +4581,7 @@ def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, 
             excluded |= account_labels_for_logins(frozenset({identity.login.casefold()}))
         chosen = placement(group, at, exclude=excluded, account_config=account_config, family=group_family(group))
         reason_text = (no_room_line("claude", chosen.reason.outcome) if isinstance(chosen.reason, GroupNoRoom) else
-                       "soonest weekly reset" if isinstance(chosen.reason, UnitsResetSoonest) else "most weekly left")
+                       "soonest weekly reset" if isinstance(chosen.reason, EarliestWeeklyReset) else "most weekly left")
         lines.append(f"{group} on refusal: {chosen.label}; {reason_text}")
     return "\n".join(lines)
 

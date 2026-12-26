@@ -51,7 +51,7 @@ from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsag
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
                          codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
-                         StoppedWorker, StoppedWorkerUnknown)
+                         StoppedWorker, StoppedWorkerUnknown, CodexWorkersTrigger, workers_move_trigger)
 from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
                                     claude_credit_spend, decode_claude_spend, publish_page_history)
 from scripts.whoami import usage_store
@@ -457,19 +457,26 @@ def next_move_needs_usage(notes: list[Note], workers: KnownCodexAccount | Unknow
         if not moves:
             return False
         groups = accounts.group_note_labels() if any(isinstance(m, next_moves.ClaudeGroupMove) for m in moves) else {}
-    except (next_moves.NextMoveError, accounts.AccountsError):
+        worker_trigger = (workers_move_trigger(now) if any(isinstance(m, next_moves.WorkersMove) for m in moves)
+                          else CodexWorkersTrigger(False))
+    except (OSError, next_moves.NextMoveError, accounts.AccountsError, role_map.RoleMapUnavailable):
         return True
     by_label = {note.label: note for note in notes}
     for move in moves:
-        if isinstance(move, next_moves.WorkersMove):
+        if isinstance(move, next_moves.WorkersMove) and isinstance(worker_trigger, CodexWorkersTrigger):
             if not isinstance(workers, KnownCodexAccount):
                 return True
             note = by_label.get(workers.label)
             source = next((r for r in reports if r.source == CodexHomeSource(workers.home)), None)
         else:
-            if isinstance(move.at_reset, next_moves.TargetReset) and move.at_reset.at <= now:
-                return True
-            note = by_label.get(groups.get(move.group, ""))
+            if isinstance(move, next_moves.ClaudeGroupMove):
+                if isinstance(move.at_reset, next_moves.TargetReset) and move.at_reset.at <= now:
+                    return True
+                label = groups.get(move.group, "")
+            else:
+                assert isinstance(worker_trigger, role_map.NamedWorkersClaudeAccount)
+                label = worker_trigger.label
+            note = by_label.get(label)
             if note is None or not (login := note.get("login")):
                 return True
             source = next((r for r in reports if r.tool == "Claude"

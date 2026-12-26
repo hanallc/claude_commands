@@ -385,9 +385,9 @@ Unscoped Claude launches retain a valid caller account; otherwise, they use the 
 Claude print requests with neither a matching staff session nor `STAFF_ID` keep their launch settings and skip the worktree lookup.
 A Claude worker uses its saved account first, then the active worker route, then the showrunner account.
 
-`GroupNotConfigured`, `UnitsResetSoonest`, `ShowrunnersMostLeft`, and `GroupNoRoom` preserve the selection result's meaning.
+`GroupNotConfigured`, `EarliestWeeklyReset`, `MostWeeklyQuotaLeft`, and `GroupNoRoom` preserve the selection result's meaning.
 Readings rank eligible destinations; they do not silently replace a configured launch account.
-Units prefer the earliest weekly reset, then the most weekly allowance left.
+Units and workers prefer the earliest weekly reset, then the most weekly allowance left.
 Showrunners prefer the most weekly allowance left.
 Labels provide a stable final ordering.
 Recorded provider refusals block a destination until the refusal resolves.
@@ -395,7 +395,7 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-It reads the `producer`, `unit`, and `showrunner` rows in `[roles]`.
+It reads the `producer`, `unit`, `showrunner` and `worker` rows in `[roles]`. A worker row uses its first Claude profile.
 A named role row uses `role.name`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
@@ -583,7 +583,8 @@ Each member resumes after its own source process exits.
 Each session resumes its own conversation on the target account.
 A selected caller delegates the batch to a detached process before any signal.
 The notes timer delegates its moves through the same boundary before its part deadline can kill them.
-For workers, the notes job writes the role and starts the moves in their own process.
+The quota pass itself moves the Claude workers and waits for the result.
+For Codex workers, the notes job writes the role and starts the moves in their own process.
 The request stays pending until the detached process ends.
 A later notes pass starts an unfinished move again; workers already on the target stay unchanged.
 The detached process confirms registered requests for its final target, with the target home.
@@ -654,6 +655,7 @@ Retry of a worker starts `accounts.py console-move-worker`, which runs the move 
 For a Claude worker that is not paused or exited, with a Claude target and no open switch, Retry and `agents move` use the session move.
 The session move, also a detached one, checks the pause and the exit after it locks the row. If the worker paused or exited before that, the session move continues with the worker move.
 The group record stays confirmed and saves each member that did not move, with its reason, in `unmoved`. `accounts.py --detail` prints them as `not moved: <name> (<reason>)`.
+After a refusal, the group record of the Claude workers fails if a worker did not move.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
 The swap preview shares the worker preview helper and can show a new target without changing the role.
@@ -903,11 +905,42 @@ An incomplete final journal row is distinct from corruption between complete row
 Queue edits and execution share locks on natedev.
 The Mac forwards edits instead of maintaining a second queue.
 
-Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
+On natedev, the first refusal of a live Claude worker can move all Claude workers to another Claude account.
+The process must use the current named Claude account of the workers.
+The refusal must follow the process start and the last known move to that account.
+The watcher skips test workers, paused workers and exited workers.
+Workers without a named Claude account follow the showrunners.
+
+When the named Claude account determines the first workers entry, the watcher leaves the move to that entry.
+The quota pass runs the entry at its weekly percentage.
+A Codex entry that uses the Codex account for its trigger stays in the queue during a Claude refusal move.
+The same rule applies to a Claude target with a Codex trigger.
+
+The short five-hour wait holds all Claude workers until the continuation succeeds.
+The watcher selects the Claude account with room for the worker models and the earliest weekly reset.
+It excludes accounts with the refused login from the worker selection.
+If no account has room, the watcher sends alert 82 once per route and refusal window.
+Clearing move history does not repeat the alert.
+
+The watcher tries the queue lock without waiting.
+A busy queue delays only the worker request.
+The watcher keeps an existing pending move.
+It saves a new request in `pending_claude_workers_move` before it marks the refusal as handled.
+The quota pass runs every 120 seconds.
+It discards the request without an alert if the named route expires or changes account.
+An interrupted move whose route already names the selected account continues.
+Otherwise, it moves the Claude workers with cause `refusal` and initiator `automatic`.
+The move saves the route and clears individual Claude pins.
+It preserves worker programs, default profiles and queue entries.
+A refused target, a failed start or a worker that could not move triggers alert 82.
+The watcher does not repeat the group move for the same refusal.
+A worker that missed the move uses the saved route for its next task.
+
+Without a queued workers move, a Codex refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
 The quota policy can move workers to another Codex account.
 An operator can change the worker family and account now or queue the move.
-The move journal records either operator action as a move by hand.
+The move journal records a move now and a queued move to Claude as `by hand`. It records a queued move to Codex as `auto`.
 An owned workers refusal checks `codex_can_work` before it selects another Codex account.
 Remaining allowance or a positive balance with credits on keeps the current account working.
 Login faults and refusals from other homes cannot start no-worker mode.
@@ -1505,7 +1538,8 @@ The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
 A reset entry adds a muted `at reset`; the hover text gives the reset time.
-A selected Codex workers line shows its first target, or `auto`, without a button.
+The selected Codex workers row shows its first target or `auto`.
+Its arrow button opens the move dialog.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.
 `background.codex-pair` in `config/statusline.conf` tints the pair rows on the Accounts page.
 Other assignments show a minus icon.
@@ -1546,7 +1580,7 @@ On the Mac, the job forwards the same command to natedev.
 On natedev, the job skips the refusal pass if another job holds the schedule lock.
 Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
 The watcher checks the transcript and the group account before it starts a move.
-The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+For units, showrunners and producers, the first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
 The watcher starts the group batch before it records the next member’s refusal.
 Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
@@ -2065,6 +2099,10 @@ The first workers entry uses the weekly quota of the named Claude account when b
 2. The workers have a named Claude account with an end time after the current time.
 
 Otherwise, the entry uses the weekly quota of the selected Codex account.
+Only a Codex trigger requires a future weekly reset for a move to Claude.
+The notes timer checks the same trigger account.
+When a Claude trigger has a blocked target, the duty holder receives alert 82 once per cause.
+Other recipients receive the usual notice.
 The profile queue can schedule either family for a pilot group.
 
 The pilot role preview shows live members in muted text. Only test members count and move.

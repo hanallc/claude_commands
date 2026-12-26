@@ -12492,7 +12492,7 @@ class PickerTests(unittest.TestCase):
         self.reading("Claude", "third@example.invalid", 0, 2, five_left=0)
         result = accounts.placement("units", self.now, exclude=frozenset())
         self.assertEqual(result.label, "claude1")
-        self.assertIsInstance(result.reason, accounts.UnitsResetSoonest)
+        self.assertIsInstance(result.reason, accounts.EarliestWeeklyReset)
 
     def test_placement_unresolved_refusal_excludes_positive_room(self) -> None:
         refusals.write_refusal(refusals.AccountRefusal("claude", "third@example.invalid",
