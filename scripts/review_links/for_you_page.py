@@ -5,9 +5,10 @@ import hashlib
 import html
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -82,18 +83,34 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) 
     return ActionDetails(facts, reason)
 
 
+def _linked_texts(row: ForYouRow) -> Iterator[str]:
+    """Give the HTML of each text of a row that can name items and tags. A command is not one of them."""
+    texts = [row.title, row.waits, *(request.reason for request in row.requests)]
+    if (decision := row.decision) is not None:
+        texts.extend((decision.approves, decision.after_go, decision.if_nothing))
+    if row.refusal is not None:
+        texts.extend((row.refusal.context, *(answer.effect for answer in row.refusal.answers)))
+    else:
+        # A Go row and a rebuild row show the reason in one paragraph. A question and an action row split it.
+        texts.append(row.reason)
+        yield _refusal_body(row.reason).reason if row.is_question_card else change_browser.question_paragraphs(row.reason)
+    yield from (f'<p>{html.escape(text)}</p>' for text in texts)
+
+
 def _item_targets(rows: tuple[ForYouRow, ...],
-                  members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
-    """Read only the List items that the open actions name."""
+                  members: staff.StaffSnapshot) -> item_links.LinkTargets:
+    """Read only the List items that the rows name. Read the known tags only when a text has a #word."""
+    # Read each text apart, so an open code fence in one text does not hide the links of a different text.
+    texts = [text for row in rows for text in _linked_texts(row)]
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem) and row.question_target is None}
-    numbers.update(number for row in rows if row.key.startswith("question/")
-                   for number in item_links.reference_numbers(_refusal_body(row.reason).reason))
-    identities = frozenset(f"L{number}" for number in numbers)
-    if not identities:
+    numbers.update(number for text in texts for number in item_links.reference_numbers(text))
+    tags = the_list.known_tags() if any(True for text in texts for _ in item_links.reference_tags(text)) else frozenset[str]()
+    if not numbers and not tags:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
-    return item_links.item_link_targets(items, members, folder_aliases=aliases)
+    items = the_list.display_list_references(numbers, aliases=aliases)
+    found = (item_links.item_target(keeper, item) for keeper, item in items)
+    return item_links.LinkTargets(item_links.item_link_targets(found, members, folder_aliases=aliases), tags)
 
 
 def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:
@@ -162,11 +179,11 @@ class RefusalParts(NamedTuple):
 
 def refusal_parts(refusal: update_registration.RefusalCard, *,
                   receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                   link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
     """Render the context, the answer buttons, and the command detail of one refusal."""
     def link_prose(markup: str) -> str:
-        return item_links.link_html(markup, targets.get, link_location) if targets else markup
+        return item_links.link_html(markup, targets, link_location)
 
     choices: list[RefusalChoice] = []
     for index, answer in enumerate(refusal.answers):
@@ -190,13 +207,11 @@ def refusal_parts(refusal: update_registration.RefusalCard, *,
 
 def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
                     receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                    targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                     link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
     """Render the shared refusal card in Review."""
     parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, targets=targets, link_location=link_location)
-    heading = html.escape(title)
-    if targets:
-        heading = item_links.link_html(heading, targets.get, link_location)
+    heading = item_links.link_html(html.escape(title), targets, link_location)
     answers = ''.join(f'<div>{choice.control}<p>{choice.effect}</p></div>' for choice in parts.choices)
     return (f'<div class="refusal-card"><h2>{heading}</h2><div class="refusal-context"><p>{parts.context}</p></div>'
             + f'<div class="refusal-answers">{answers}</div>'
@@ -260,25 +275,26 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
              waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False,
-             action_facts: str = "") -> str:
-    """Place the controls beside the facts. The reason, controls, number, requester, waits and action facts contain HTML."""
-    heading = html.escape(title)
+             action_facts: str = "", targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS) -> str:
+    """Place the controls beside the facts. The title, stops and outcome label are plain text. The other texts contain HTML."""
+    heading = item_links.link_html(html.escape(title), targets, item_links.ItemLinkLocation.REVIEW_DIALOG)
     if title_button:
         heading = f'<button type="button" data-wait-title>{heading}</button>'
-    blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
+    stops_text = item_links.link_html(html.escape(stops), targets, item_links.ItemLinkLocation.REVIEW_DIALOG)
+    blocked = f'<dt>Stops</dt><dd>{stops_text}</dd>' if stops and stops != "Not recorded" else ''
     return ('<div class="stop-main"><div class="stop-heading">'
             + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
-            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd>'
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{outcome}</dd>'
             + action_facts + '</dl>')
 
 
-def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
+def _number(row: ForYouRow, targets: item_links.LinkTargets) -> str:
     if not isinstance(row.item, ActionListItem):
         return NO_ITEM
     label = f"#{row.item.number}"
-    target = row.question_target or targets.get(row.item.number)
+    target = row.question_target or targets.target(row.item.number)
     if target is None:
         return label
     href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
@@ -303,7 +319,7 @@ def go_controls(row: ForYouRow, fields: str) -> str:
 
 def card(row: ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
-         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
          requesters: Requesters | None = None, zone: tzinfo | None = None, today: datetime | None = None,
          go_fields: str = "") -> str:
     """Show one thing that stops work as a Needs me row: sender, item, kind, what stops, and its controls."""
@@ -332,6 +348,7 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
+    link = partial(item_links.link_html, links=targets, location=item_links.ItemLinkLocation.REVIEW_DIALOG)
     requester = stop_requester(row.requester_chain, names)
     kind = stop_kind(row)
     action_facts = ""
@@ -354,13 +371,13 @@ def card(row: ForYouRow, *,
         group = f'<div class="stop-answers">{answers}</div>' if answers else ''
         controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
-        reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+        reason = link(f'<p>{html.escape(row.reason)}</p>') if row.reason else ''
         if (target := row.question_target) is not None:
             reason += unapplied_saves.note_html(target.keeper, f"L{target.number}")
         controls = go_controls(row, go_fields)
     elif row.is_question_card:
         legacy = _refusal_body(row.reason)
-        reason = item_links.link_html(legacy.reason, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        reason = link(legacy.reason)
         controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
         shared = action_details(row, names, zone)
@@ -376,7 +393,7 @@ def card(row: ForYouRow, *,
             details = change_browser.question_paragraphs(row.reason)
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-        reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
+        reason = link(details) + f'<p class="for-you-instruction">{html.escape(where)}</p>'
         if kind == REBUILD_KIND and row.completion == "automatic":
             outcome = "The row closes by itself"
         elif row.completion == "automatic" and not row.card_kind.check:
@@ -396,7 +413,7 @@ def card(row: ForYouRow, *,
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
     content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
                        requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
-                       outcome_label=outcome_label, outcome=outcome, action_facts=action_facts)
+                       outcome_label=outcome_label, outcome=html.escape(outcome), action_facts=action_facts, targets=targets)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
                   + f' data-card-revision="{revision}"')

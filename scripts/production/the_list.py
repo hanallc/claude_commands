@@ -1760,6 +1760,8 @@ class StudioRowFacts(TypedDict):
     question_review_key: str
     prose_numbers: list[int]
     prose_tags: list[str]
+    # Only a row from an older index version has this mark, and only until the repair makes it again.
+    waits_for_repair: NotRequired[bool]
     picture_urls: tuple[str, ...]
     question_updates: tuple[tuple[str, str], ...]
     question_read_updates: list[str]
@@ -1864,7 +1866,15 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 14
+_LIST_PROJECTION_VERSION = 16
+# Later versions add only targets that refresh a card, so a page can show each row from this version on.
+# The first page after a new version then does not wait for the new index.
+_SHOWN_PROJECTION_VERSION = 14
+# These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
+# A closed card shows the words of a linked investigation, which are not in the record.
+_ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
+# These words can name a tag in a saved record. JSON can write a letter as an escape.
+_TAG_WORDS = re.compile(rb'(?i)investigation/|#(?:[a-z\x80-\xff]|\\u)')
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1915,33 +1925,39 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             index_stamp = record_store.file_stamp(entry)
             saved = _kept_projection(store, path, index_stamp, limit)
         if (saved is None or saved.stamp != stamp or saved.zone != zone
-                or saved.allowance_stamp not in (record_store.MISSING_STAMP, allowance_stamp)):
+                or saved.allowance_stamp not in (record_store.MISSING_STAMP, allowance_stamp)
+                or repair and saved.publication is ProjectionPublication.OLDER):
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
             turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
-            if not allowed or older or not turn_known or tuple(data["stamp"]) != stamp:
+            # A saved unread mark must agree with the Studio unread time.
+            unread = data["fields"]["unread_since"]
+            unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
+            unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
+            if unchanged and unread_agrees and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
+                publication = ProjectionPublication.OLDER
+                data["studio_facts"]["waits_for_repair"] = True
+            elif older or not unchanged:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
-                # A saved unread mark must agree with the Studio unread time.
-                unread = data["fields"]["unread_since"]
                 # Version 13 reads an answer by its time and names a Tell that waits for the producer.
                 reply_can_change = data["version"] < 13 and (
                     bool(data["studio_facts"]["replies"])
                     or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
                 if (allowed and turn_known and not reply_can_change
                         and revision == data["studio_facts"]["revision"]
-                        and (not unread or unread == data["studio_facts"]["unread_at"])
+                        and unread_agrees
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], content))):
+                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
                     if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
                             step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
@@ -1971,8 +1987,19 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
     return saved.row, saved.pending
 
 
-def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
+def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 16 names the tags in each text of the card.
+    if _TAG_WORDS.search(content):
+        return False
+    if version >= 15:
+        return True
+    # Version 15 names the items in each text of the card. A record that names only its own item has none.
+    own = identity.removeprefix("L").encode()
+    if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
+        return False
+    if version >= 14:
+        return True
     # Version 14 names the published changes. Only an item with record details has them.
     if b"\nrecord_details:" in content:
         return False
@@ -2006,6 +2033,7 @@ def _compatible_delivery_fields(content: bytes) -> bool:
 
 class ProjectionPublication(Enum):
     CURRENT = "the disk entry matches the record stamp"
+    OLDER = "the disk entry has an older version, and the next repair makes it again"
 
 
 @dataclass(frozen=True)
@@ -9047,8 +9075,10 @@ class _FolderIndex:
     rows: Mapping[Path, _FolderRow]
 
 
-# Increase this number when the fields of a saved row or their meaning change.
-_LINK_ROWS_VERSION = 3
+# Increase the first number when the fields of a saved row or their meaning change.
+# The second number stays 14, so a new server can use the file of the server before this change.
+# A new index version keeps these rows, so the first item after a restart does not wait for the new index.
+_LINK_ROWS_VERSION = 3, 14
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -9056,7 +9086,7 @@ _after_indexes: dict[Path, _FolderIndex] = {}
 
 
 def _link_settings(zone: ZoneInfo | None, allowance: record_store.FileStamp) -> stamped_rows.RowsHead:
-    return {"version": [_LINK_ROWS_VERSION, _LIST_PROJECTION_VERSION],
+    return {"version": list(_LINK_ROWS_VERSION),
             "zone": zone.key if zone is not None else None, "allowance_stamp": list(allowance)}
 
 
@@ -9110,7 +9140,8 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
     """Read only the links, change keys and Plan facts of a current index entry. The complete row costs several times as much."""
     try:
         data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
-        if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
+        if (data["version"] not in range(_SHOWN_PROJECTION_VERSION, _LIST_PROJECTION_VERSION + 1)
+                or data["zone"] != zone or tuple(data["stamp"]) != stamp
                 or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
             return None
         fields = data["fields"]
@@ -9182,6 +9213,11 @@ def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
     return frozenset(tag for row in _folder_rows(keeper) for tag in row.tags)
 
 
+def known_tags() -> frozenset[str]:
+    """Give each tag in all the List folders."""
+    return frozenset(_display_list_folders(lambda keeper: list(folder_tags(keeper))))
+
+
 def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
     """Give the After numbers of each item that has any."""
     return {row.number: row.befores for row in _folder_rows(keeper) if row.befores}
@@ -9233,14 +9269,24 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
 
 
 class _FolderReferences(Mapping[int, ListItem | ListSummary]):
-    """Read an item of the folder only when a link shows it."""
+    """Read an item of the folder only when a link shows it, and read it one time.
+
+    A change in the folder makes new references, so a kept item agrees with its index.
+    """
 
     def __init__(self, keeper: staff.StaffId, numbers: Iterable[int]) -> None:
         self._store: record_store.NumberedRecords = item_store(keeper)
         self._numbers: dict[int, None] = dict.fromkeys(numbers)
+        self._cache_limit: int = _projection_cache_limit()
+        self._found: dict[int, ListItem | ListSummary] = {}
 
     @override
     def __getitem__(self, number: int) -> ListItem | ListSummary:
+        if (found := self._found.get(number)) is None:
+            found = self._found[number] = self._read(number)
+        return found
+
+    def _read(self, number: int) -> ListItem | ListSummary:
         if number not in self._numbers:
             raise KeyError(number)
         path = record_store.folder_identity(self._store.folder()) / f"{self._store.prefix}{number}.md"
@@ -9248,11 +9294,11 @@ class _FolderReferences(Mapping[int, ListItem | ListSummary]):
         try:
             if zone is not None:
                 row, _ = _read_list_projection(self._store, path, _projection_allowance_stamp(), zone.key,
-                                               _projection_cache_limit(), None)
+                                               self._cache_limit, None)
                 if isinstance(row, ListProjection):
                     return row.summary
             return _load(self._store, path.stem, zone, retain=False)
-        except (OSError, ListError, UnicodeError) as error:
+        except (OSError, ListError, RecursionError, UnicodeError) as error:
             raise KeyError(number) from error
 
     @override
@@ -9262,6 +9308,16 @@ class _FolderReferences(Mapping[int, ListItem | ListSummary]):
     @override
     def __len__(self) -> int:
         return len(self._numbers)
+
+
+def display_list_references(numbers: Collection[int], *, aliases: dict[Path, list[staff.StaffId]]
+                            ) -> list[tuple[staff.StaffId, ListItem | ListSummary]]:
+    """Find the named items in all the List folders. An unchanged item needs no record read."""
+    def read(keeper: staff.StaffId) -> list[tuple[staff.StaffId, ListItem | ListSummary]]:
+        references = _FolderReferences(keeper, numbers)
+        return [(keeper, item) for number in numbers if (item := references.get(number)) is not None]
+
+    return _display_list_folders(read, aliases=aliases)
 
 
 def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks, ListLinkVersion | None]:
