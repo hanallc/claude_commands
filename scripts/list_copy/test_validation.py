@@ -1620,7 +1620,7 @@ class RunTests(unittest.TestCase):
         parts = tuple(Part(name, (), tuple(Operation(f"{name}.{index}", (), NotBuilt("")) for index in (1, 2)))
                       for name in ("slow", "fast"))
         script = """
-import os, sys, time
+import os, signal, sys, time
 from pathlib import Path
 work, meeting, name, status = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
 observation = f"{os.getpid()} {work.parent}"
@@ -1637,15 +1637,15 @@ marker = meeting / f"{name}.tmp"
 marker.write_text(observation)
 marker.rename(meeting / name)
 if status == 99:
+    os.kill(os.getppid(), signal.SIGUSR1)
     time.sleep(50)
 raise SystemExit(status)
 """
-        real_sleep = time.sleep
+        def stop(number: int, frame: object) -> None:
+            del number, frame
+            cancellation.stop(SystemExit(15))
 
-        def stop(seconds: float) -> None:
-            real_sleep(seconds)
-            if (meeting / "fast").exists():
-                raise SystemExit(15)
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, stop))
 
         for name, count, status, expected_status, detail in (
             ("complete", 2, 0, 0, ""),
@@ -1675,7 +1675,6 @@ raise SystemExit(status)
 
             with (self.subTest(name=name), patch.object(subprocess, "check_output", return_value="revision"),
                   patch.object(validation, "PARTS", parts), patch.object(SealedCopy, "validation_command", command),
-                  patch.object(time, "sleep", stop if name == "stop" else real_sleep),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
                 try:
                     result = validation.validate(copy, folder)
@@ -1712,12 +1711,17 @@ raise SystemExit(status)
 
             @contextmanager
             def start(source: SealedCopy, moment: str = moment, copies: list[SealedCopy] = copies,
-                      stop: Callable[[], None] = stop) -> Generator[SealedCopy]:
+                      stop: Callable[[], None] = stop, folder: Path = folder) -> Generator[SealedCopy]:
                 with same_start(source) as own:
                     copies.append(own)
                     if moment == "copy" and len(copies) == 2:
                         stop()
                     yield own
+                    if moment == "save":
+                        saved = cast(JoinedReport, read_report(folder))
+                        self.assertEqual([row["name"] for row in saved["operations"]], ["done"] * len(copies))
+                        self.assertEqual([(row["name"], row["count"]) for row in saved["parts"]],
+                                         [("first", 1), ("second", len(copies) - 1)])
 
             def read(path: Path, moment: str = moment, events: list[str] = events,
                      stop: Callable[[], None] = stop) -> Report:
@@ -1760,30 +1764,37 @@ raise SystemExit(status)
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
 
+        limit = 7200
+
         class Clock:
-            def __init__(self, moment: str) -> None:
-                self.moment: str = moment
-                self.now: float = 0.0
+            now: float = 0.0
+            expire_on_start: bool = False
 
             def monotonic(self) -> float:
                 return self.now
 
-            def sleep(self, seconds: float) -> None:
-                if self.moment == "during":
-                    self.now = 1.0
-                else:
-                    time.sleep(seconds)
-
             def read(self, path: Path) -> Report:
-                self.now = 1.0
+                self.now = limit
                 return read_report(path)
 
         for moment, script, expected in (("during", "import signal; signal.pause()", -9), ("between", "pass", 1)):
-            clock = Clock(moment)
+            clock = Clock()
+
+            def command(own: SealedCopy, arguments: Sequence[str], start: datetime, clock: Clock = clock,
+                        moment: str = moment, script: str = script) -> list[str]:
+                del own, arguments, start
+                clock.expire_on_start = moment == "during"
+                return [sys.executable, "-c", script]
+
+            def enter(process: subprocess.Popen[bytes], clock: Clock = clock) -> subprocess.Popen[bytes]:
+                if clock.expire_on_start:
+                    clock.now = limit
+                return process
+
             with (self.subTest(moment=moment), patch.object(subprocess, "check_output", return_value="revision"),
-                  patch.object(validation, "PARTS", parts), patch.object(conf.ConfigRead, "number", return_value=1),
+                  patch.object(validation, "PARTS", parts), patch.object(conf.ConfigRead, "number", return_value=limit),
                   patch.object(validation, "time", clock), patch.object(validation, "read_report", clock.read),
-                  patch.object(SealedCopy, "validation_command", return_value=[sys.executable, "-c", script]),
+                  patch.object(SealedCopy, "validation_command", command), patch.object(subprocess.Popen, "__enter__", enter),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
                 result = validation.validate(copy, folder)
                 report = cast(JoinedReport, read_report(folder))

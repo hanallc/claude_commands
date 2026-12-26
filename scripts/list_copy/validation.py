@@ -45,8 +45,7 @@ from scripts.list_copy.validation_actions import (
 )
 from scripts.list_copy.validation_list import PARTS
 from scripts.list_copy.validation_result import (
-    Names, NotBuilt, OperationResult, PartResult, empty_report, item_numbers, read_report, write_joined_report,
-    write_report,
+    Names, NotBuilt, OperationResult, PartResult, item_numbers, read_report, write_joined_report, write_report,
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
@@ -68,9 +67,10 @@ def clear_report(folder: Path) -> None:
     (folder / "report.json").unlink(missing_ok=True)
 
 
-def run_part(copy: SealedCopy, part: Part, revision: str, first: int, deadline: float,
-             results: list[PartResult]) -> bool:
-    """Save the result even on a stop. Return True if the time limit ended the run."""
+def run_part(copy: SealedCopy, folder: Path, revision: str, first: int, deadline: float,
+             results: list[PartResult], index: int) -> bool:
+    """Save the report before removing the copy. Return True if the time limit ended the run."""
+    part = results[index]
     with ExitStack() as resources:
         own = cancellation.interruptible(partial(resources.enter_context, same_start(copy)))
         command = own.validation_command([
@@ -81,18 +81,16 @@ def run_part(copy: SealedCopy, part: Part, revision: str, first: int, deadline: 
             return True
         with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
             start = time.monotonic()
+            _ = resources.callback(write_joined_report, folder, revision, results)
             try:
-                while process.poll() is None:
-                    if time.monotonic() >= deadline:
-                        return True
-                    cancellation.interruptible(partial(time.sleep, 0.2))
+                _ = cancellation.interruptible(partial(process.wait, max(0, deadline - time.monotonic())))
                 return False
+            except subprocess.TimeoutExpired:
+                return True
             finally:
                 process.kill()
-                result = PartResult(part.name, process.wait(), len(first_operations(part, first)),
-                                    time.monotonic() - start, empty_report())
-                results.append(result)
-                results[-1] = replace(result, report=read_report(own.work / REPORT.name))
+                results[index] = replace(part, started=True, exit_code=process.wait(), seconds=time.monotonic() - start)
+                results[index] = replace(results[index], report=read_report(own.work / REPORT.name))
 
 
 def print_results(results: Sequence[PartResult]) -> None:
@@ -114,18 +112,15 @@ def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int =
     parts = selected_parts(part)
     limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
     deadline = time.monotonic() + limit
-    results: list[PartResult] = []
+    results = [PartResult.not_started(entry.name, len(first_operations(entry, first))) for entry in parts]
     with cancellation.deferred_stops():
         try:
-            for entry in parts:
+            for index in range(len(results)):
                 cancellation.check()
-                if time.monotonic() >= deadline or run_part(copy, entry, revision, first, deadline, results):
+                if time.monotonic() >= deadline or run_part(copy, folder, revision, first, deadline, results, index):
                     print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
                     break
         finally:
-            results.extend(PartResult.not_started(entry.name, len(first_operations(entry, first)))
-                           for entry in parts[len(results):])
-            write_joined_report(folder, revision, results)
             print_results(results)
     return next((result.exit_code for result in results if result.exit_code),
                 int(any(result.incomplete for result in results)))

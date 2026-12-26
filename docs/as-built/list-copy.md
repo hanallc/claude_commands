@@ -278,6 +278,7 @@ The producer uses the reply command from Studio. The browser presses Mark read o
 The browser also presses Not fixed, Works and Close.
 Each part sets the new List model in its copy. The setting of the real List does not change.
 
+The command saves the joined report after each part, before it removes the copy of that part.
 The report joins the results in the order `base`, `work`, `plans`, `flow`.
 It gives the Git revision, operation count, failures and each missing feature.
 `count` is the number of operations with a result. `expected_count` is the number of operations that the run selected.
