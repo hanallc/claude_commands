@@ -4926,17 +4926,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.root, review_page.ListReviewLink(key, review_page.ListReviewCopy(copy)))
             else:
                 item = snapshot.records.get(key)
-                if item is not None and key.startswith("question/") and route.path == review_page.SAVED_ATTACHMENT_PATH:
-                    item = snapshot.refresh_linked_review(server.review_cache.root, item)
                 if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
                         and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
                     item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
                 if item is None:
                     raise FileNotFoundError()
+            image_id = fields["id"][0]
             origin = review_items.submission_origin(item)
+            # A List refresh can update the file stamp and keep an older Question.
+            if ("list-copy" not in fields and route.path == review_page.SAVED_ATTACHMENT_PATH and key.startswith("question/")
+                    and re.fullmatch(r"[0-9a-f]{12}", image_id)
+                    and isinstance(origin, new_item_dialog.ReviewSubmission)
+                    and not any(image.id == image_id for image in origin.images)):
+                current = review_items.read_current(server.review_cache.root, item, snapshot.members, include_filed=True)
+                origin = review_items.submission_origin(current)
             if not isinstance(origin, new_item_dialog.ReviewSubmission):
                 raise FileNotFoundError()
-            image = next((image for image in origin.images if image.id == fields["id"][0]), None)
+            image = next((image for image in origin.images if image.id == image_id), None)
             if image is None:
                 raise FileNotFoundError()
             folder = review_submissions.image_folder(origin)

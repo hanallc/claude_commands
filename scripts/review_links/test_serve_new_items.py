@@ -5239,6 +5239,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_question_attachments_in_item_detail(self) -> None:
         from scripts.review_links import moved_saves
+        from scripts.review_links.test_pasted_image import PNG as preview
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
 
         _, cache, request = self.page_bug_fixture()
@@ -5261,8 +5262,8 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image),
               patch.object(shutil, "which", side_effect=fake_firefox),
-              patch.object(serve, "page_screenshot", return_value=image)):
-            for case in ("none", "ready", "pasted", "late", "message"):
+              patch.object(serve, "page_screenshot", return_value=preview)):
+            for case in ("none", "ready", "pasted", "late", "message", "damaged"):
                 with self.subTest(case=case):
                     draft = replace(request, kind=new_item_dialog.SubmissionKind.QUESTION, request_id="r6-" + uuid4().hex,
                                     page_recipient=new_item_dialog.PageRecipient.PRODUCER,
@@ -5273,15 +5274,27 @@ addEventListener('DOMContentLoaded', async () => {
                     headers = {send_hold.REQUEST_HEADER: hold}
                     if case in ("late", "message"):
                         headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: draft.request_id + uuid4().hex})
-                    elif case in ("ready", "pasted"):
+                    elif case in ("ready", "pasted", "damaged"):
                         key = self.start_page_capture()
-                        self.assertEqual(self.page_capture_preview(key).body, image)
+                        self.assertEqual(self.page_capture_preview(key).body, preview)
                         fields["capture_key"] = key
                     status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(), headers=headers)
                     self.assertEqual(status, 200, reply)
                     if case != "ready":
                         _ = cache.get()
                     identity = f"{keeper.id}/L{reply['list_number']}"
+                    if case == "damaged":
+                        store = list_records.item_store(keeper.id)
+                        item_id = f"L{reply['list_number']}"
+                        header, body = store.read(item_id)
+                        header["question_registration"] = header["question_registration"].replace("image.png", "bad.png")
+                        store.write(item_id, header, body)
+                        with redirect_stderr(StringIO()) as errors:
+                            content = self.studio_detail(keeper.id, list_records.load(keeper.id, item_id)).body.decode()
+                        self.assertIn(draft.words, content)
+                        self.assertNotIn("<h3>Attachments</h3>", content)
+                        self.assertEqual(errors.getvalue().count(f"{item_id}: Question attachments"), 1)
+                        continue
                     if case == "none":
                         self.assertNotIn("<h3>Attachments</h3>", detail(identity))
                         continue
@@ -5298,6 +5311,13 @@ addEventListener('DOMContentLoaded', async () => {
                             self.assertIn(prefix + " Your browser did not send a copy of the page.", missing)
                         status, _, result = self.held_http("POST", path, image, headers=options)
                         self.assertEqual((status, result["result"]), (200, "stored"))
+                        # Publish the current List stamp with the earlier Review copy.
+                        snapshot = cache.retained()
+                        question = snapshot.records[str(reply["key"])]
+                        source = review_items.source_path(question)
+                        refreshed = review_page.refresh_list_handoffs(
+                            snapshot, {source: record_store.file_stamp(source)}, review_root=cache.root)
+                        _ = cache.publish_item(refreshed, question.key, question, refreshed.members)
                     if case == "message":
                         picture = review_submissions.save_picture_bytes("image/png", image)
                         target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
@@ -5309,9 +5329,11 @@ addEventListener('DOMContentLoaded', async () => {
                     sources = attachments.split('src="')[1:]
                     self.assertEqual(len(sources), 2 if case == "pasted" else 1)
                     self.assertEqual(content.count("<img "), len(sources))
-                    for source in sources:
-                        url = html.unescape(source.partition('"')[0])
-                        self.assertEqual(self.request(url), HttpReply(200, "image/png", image))
+                    expected = [preview] if case == "ready" else [image]
+                    if case == "pasted":
+                        expected.append(preview)
+                    pictures = [self.request(html.unescape(tag.partition('"')[0])) for tag in sources]
+                    self.assertCountEqual(pictures, [HttpReply(200, "image/png", data) for data in expected])
 
     def test_page_screenshot_failure_in_item_detail(self) -> None:
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image

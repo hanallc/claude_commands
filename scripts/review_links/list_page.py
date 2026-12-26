@@ -4137,12 +4137,17 @@ def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
     native = item.native_question
     if (isinstance(native, list_records.NativeQuestionItem) and item.question_kind is list_records.QuestionItemKind.FROM_NATE
             and item.question_registration):
-        registration = update_registration.read_question_metadata(item.id, item.question_registration)
-        if "review_submission" in registration.fields:
+        try:
+            registration = update_registration.read_question_metadata(item.id, item.question_registration)
+            if "review_submission" not in registration.fields:
+                return ""
             submission = new_item_dialog.read_submission(registration.fields["review_submission"])
-            key = f"question/{registration.owner}/{item.id}.md"
-            return review_page.submission_assets(key, submission, failure=item_details.screenshot_failure(native.source_key),
-                                                 screenshot_url=question_screenshot(item, submission))
+        except (list_records.ListError, record_store.SubmissionError) as error:
+            print(f"list_page: {item.id}: Question attachments: {error}", file=sys.stderr)
+            return ""
+        key = f"question/{registration.owner}/{item.id}.md"
+        return review_page.submission_assets(key, submission, failure=item_details.screenshot_failure(native.source_key),
+                                             screenshot_url=question_screenshot(item, submission))
     report = list_records.ask_report(item)
     if isinstance(report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
         if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
