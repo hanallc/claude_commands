@@ -616,7 +616,7 @@ def save_message(
     if locked_store is not None and source_path == locked_store.guarded_source:
         targets -= locked_store.guarded_questions
     with (_question_locks(source_path, targets, wait=locked_store is None),
-          _item_question_lock(source_store, identity),
+          _item_question_lock(source_store, identity, finish_answers=locked_store is None),
           (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked):
         store = locked.records()
         item = list_records.load_from_store(store, identity, list_records.kept_zone())

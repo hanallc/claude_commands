@@ -14,6 +14,7 @@ from typing import override
 from unittest.mock import patch
 from uuid import uuid4
 
+from scripts.lib import file_lock
 from scripts.production import list_exchange, list_questions, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
 from scripts.production.staff_rows_test_support import RUNNER
@@ -331,7 +332,7 @@ done_when_length: "0"
 
         write = record_store.NumberedRecords.write
         choices = (r.FoundWorkAnswer.START, r.FoundWorkAnswer.QUEUE)
-        routes = ("owner", "withdraw", "close", "same", "different", "restart")
+        routes = ("owner", "withdraw", "close", "same", "different", "restart", "locked-message")
         for choice, child_saved, route in product(choices, (False, True), routes):
             with self.subTest(choice=choice, child_saved=child_saved, route=route):
                 identity = self.fixture.add().id
@@ -360,6 +361,19 @@ done_when_length: "0"
                     args = *key, q.question_id, choice, "", "repeat"
                     saved = the_list.answer_question(*args)
                     self.assertEqual(the_list.answer_question(*args), saved)
+                elif route == "locked-message":
+                    pending = claim.read_bytes()
+                    with file_lock.wait_limit(1), the_list.locked_store(KEEPER) as locked:
+                        saved_message = the_list.save_message(
+                            *key, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                            words="Which link?", request="link", recipient=RUNNER.id, locked_store=locked)
+                    assert saved_message is not None
+                    current = r.load(*key)
+                    assert current.conversation is not None
+                    self.assertIn(saved_message.message, current.conversation.messages)
+                    self.assertEqual(current.agent_questions, (q,))
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
                 elif route == "restart":
                     deliveries: list[list_page.ListFeedbackDelivery] = []
                     broken = claim.with_name(".found-work-L999-W1")
