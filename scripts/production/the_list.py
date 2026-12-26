@@ -3955,7 +3955,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.CLOSE, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.CLOSE, ItemState.CLOSED),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED) for state in ItemState),
-    (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
+    *((kind, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING) for kind in QuestionItemKind),
     # List 2495: Mark read on the last open answer ends the question.
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.NEW),
@@ -3963,7 +3963,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.ANSWERED),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.FOLLOW_UP, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
-    (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED),
+    *((kind, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
@@ -4454,8 +4454,10 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         if (answer is list_exchange.QuestionWithoutAnswer.CLOSED and not studio_refusal_close
                 and not _reopened_closed_question(item)):
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
-    if returns and (item.state is ItemState.WORKING or
-                    item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
+    # A question that nate closed on a refusal card stays Closed.
+    if returns and (item.state is ItemState.WORKING or item.state is ItemState.CLOSED and (
+            origin.kind is QuestionItemKind.FROM_NATE
+            or not studio_refusal_close and unread_answer_ids(changed) - unread_answer_ids(item))):
         return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
     if not studio_refusal_close and closed_question_left_working(changed):
         return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now(), closing_source)
@@ -6133,17 +6135,18 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
             refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
-            closer: str = "") -> ListEdit:
+            closer: str = "", keep_changes_open: bool = False) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     `closer` names the staff member that closes the item. Its source can be a sentence.
+    `keep_changes_open` closes the item without a verdict for its linked changes.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
-                            closer=closer)
+                            closer=closer, keep_changes_open=keep_changes_open)
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6207,7 +6210,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
-                   closer: str = "") -> ListEdit:
+                   closer: str = "", keep_changes_open: bool = False) -> ListEdit:
     store = item_store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
@@ -6283,11 +6286,14 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 review_links.reserve(keeper, changed, review_keys)
             _save(store, changed, previous_producer=item.producer)
             return SavedEdit(item, changed)
+        if isinstance(what, MarkedRead) and changed.state is not item.state:
+            question_move = QuestionMove.READ
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
                     and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
-                    and conversation.turn is list_exchange.ConversationTurn.NATE)):
+                    and conversation.turn is list_exchange.ConversationTurn.NATE
+                    and not list_questions.open_questions(changed))):
             changed = _close_conversation(changed)
         _require_question_move(item, question_move, changed.state,
                                working_prompt=changed.state is ItemState.CLOSED and working_question_to_nate(keeper, item))
@@ -6453,7 +6459,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _record_cleared_question_updates(item, changed, moment)
             if _new_model(keeper):
                 changed = step_events.transition(item, changed, moment, source)
-            changed = _close_changes(store, item, changed, closer)
+            if not keep_changes_open:
+                changed = _close_changes(store, item, changed, closer)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
@@ -12915,11 +12922,21 @@ def _is_page_change(change: ItemChange) -> bool:
             and change.what.fields.keys() <= {"title", "description"})
 
 
+def _filed_question_waits_for_reply(exchanges: Iterable[list_exchange.FiledExchange]) -> bool:
+    return any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in exchanges)
+
+
+def _close_read_question(item: ListItem, moment: datetime, source: str) -> ListItem:
+    return _move_question(item, QuestionMove.READ, ItemState.CLOSED, moment, source, closing_words="Read by nate")
+
+
 def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem | None,
-                           prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None) -> ListItem | None:
+                           prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None, *,
+                           tell: bool = False) -> ListItem | None:
     """Mark the answers and changes that the page showed as read after an action of nate.
 
-    `shown` is the item as the page showed it, or None when the item changed after that. The question state does not move.
+    `shown` is the item as the page showed it, or None when the item changed after that.
     An answer that the page did not show stays unread. A different change that it did not show stays unread too,
     but it does not keep the shown answers unread.
     `prepare_reply_read` gives the receipts of the linked Changes. They are saved with the List write lock held.
@@ -12932,7 +12949,7 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
     seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET) if shown is not None else NoTimestamp.UNSET
     cutoff: Timestamp = NoTimestamp.UNSET
 
-    def edit(item: ListItem, _moment: datetime) -> ListItem:
+    def edit(item: ListItem, moment: datetime) -> ListItem:
         nonlocal cutoff
         later = True
         if prepare_reply_read is not None:
@@ -12943,15 +12960,25 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
             if prepared.shown:
                 # This write reads only the replies that the page showed.
                 cutoff = prepared.cutoff
-        if not unread(item):
+        replies_known = not later if prepare_reply_read is not None else not item.reviews
+        can_close = (tell and replies_known and item.question_kind is not NoQuestionItem.ORDINARY
+                     and item.state is ItemState.ANSWERED)
+        if not unread(item) and not (can_close and isinstance(cutoff, datetime)):
             return item
         if shown is None or set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
                 change not in shown.log and not _is_page_change(change) for change in unread_changes(item)):
             return item if later else with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         cutoff = seen
+        if (can_close and shown.state is ItemState.ANSWERED and not list_questions.open_questions(item)
+                and not has_open_question_to_nate(item) and not open_asks(item)
+                and not has_open_question(item) and not parking_active(item.parked_until, moment)
+                and not _filed_question_waits_for_reply(displayed_exchanges(item))):
+            return _close_read_question(item, moment, PAGE_SOURCE)
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 
-    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
+    # Only feedback closes the item here. The feedback can say that a linked change does not work.
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff,
+                   keep_changes_open=True).item
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -13029,20 +13056,14 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if question:
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
-            # List 2495: a question to nate stays Working only while work is open: an agent's
-            # question waits for nate, or Mark read sends words to the agent.
-            # A follow-up of nate that still waits for its answer also keeps the item open.
             work_open = (has_open_question_to_nate(item)
                          or any(question.answer is None for question in item.questions)
-                         or any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
-                                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                                for exchange in item.filed_exchanges)
+                         or _filed_question_waits_for_reply(item.filed_exchanges)
                          or (isinstance(read_event, MarkedReadKeepingUpdates)
-                             and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item))))
-                         or (isinstance(page_request, PageRequest) and bool(page_request.words)))
-            state = (ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE and work_open
-                     else ItemState.CLOSED)
-            return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
+                             and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item)))))
+            if list_questions.open_questions(item) or (item.question_kind is QuestionItemKind.TO_NATE and work_open):
+                return _move_question(item, QuestionMove.READ, ItemState.WORKING, moment, source)
+            return _close_read_question(item, moment, source)
         if later or (changed and (prepared is None or not shown)):
             return item
         if changed:

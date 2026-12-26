@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    change_move, followers, delivery_state, family_move, investigation, item_changes, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
@@ -9499,11 +9499,15 @@ window.fetch=()=>new Promise(resolve=>{
                 **fields, "action": "read", "words": "Use that layout.", "until": "",
             }), status)
             item = list_records.load(MORTY.id, item.id)
+            self.assertIs(item.state, list_records.ItemState.CLOSED)
+            item = the_list.reopen(MORTY.id, item.id, source="nate")
             _, fields = self.cut_question_form(item, status)
             _ = list_page.submit(status.root, urlencode({
                 **{name: value for name, value in fields.items() if name != "change_read"}, "action": "tell", "words": "Keep the spacing.", "until": "",
             }), status)
             item = list_records.load(MORTY.id, item.id)
+            self.assertIs(item.state, list_records.ItemState.CLOSED)
+            item = the_list.reopen(MORTY.id, item.id, source="nate")
             _, fields = self.cut_question_form(item, status)
             list_page.deliver(list_page.submit(status.root, urlencode({
                 **{name: value for name, value in fields.items() if name != "change_read"}, "action": "question", "words": "Does the menu fit too?", "until": "",
@@ -9574,6 +9578,171 @@ window.fetch=()=>new Promise(resolve=>{
                 card = detail.split(f'data-question="{question.question_id}">', 1)[1].split("</section>", 1)[0]
                 self.assertIn(f'<h3>Question from nate · <time datetime="{time}">', card)
                 self.assertEqual(detail.count(f'<time datetime="{time}">'), 1)
+
+    def test_feedback_closes_the_question_and_keeps_the_notice(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        list_settings.write_routes(store.folder(), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        kind = new_item_dialog.SubmissionKind.QUESTION
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        words = "Use the wide layout."
+        for case in ("reply", "agent question", "to nate", "approval", "waiting", "park", "active park",
+                     "expired park", "later reply", "linked reply", "no change_read", "filed follow-up"):
+            with self.subTest(case=case):
+                request = new_item_dialog.NewItemRequest(f"r1-{uuid4().hex}-{kind}-{MORTY.id}", kind, MORTY.id,
+                    "Which layout fits?", new_item_dialog.NoEvidence(), page="studio",
+                    page_recipient=new_item_dialog.PageRecipient.SELECTED)
+                question = review_submissions.submit(request)
+                item = list_records.load_question_item(question.path)
+                with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                    self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question", question.id,
+                                                   "--text", "The wide layout fits."]), 0)
+                item = list_records.load(MORTY.id, item.id)
+                self.assertIs(item.state, list_records.ItemState.ANSWERED)
+                if case == "agent question":
+                    _ = the_list.ask_question(MORTY.id, item.id, MORTY, "Which color?", waits=False, request="color")
+                elif case == "approval":
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                        what="Approve the layout.", why="The layout fits.", config=False, requester=MORTY.id, source=MORTY.name)
+                elif case in ("to nate", "waiting"):
+                    sender = OWNER.id if case == "to nate" else list_exchange.Nate.USER
+                    message = list_exchange.Message("next", sender, "Which font?", NOW,
+                                                    recipient=OWNER.id if case == "waiting" else None)
+                    origin = (list_exchange.ConversationOrigin.TO_NATE if case == "to nate"
+                              else list_exchange.ConversationOrigin.FROM_NATE)
+                    turn = list_exchange.ConversationTurn.NATE if case == "to nate" else OWNER.id
+                    conversation = list_exchange.Conversation(origin, message.id, turn, (message,))
+                    with store.locked():
+                        the_list.save_item(store, replace(item, conversation=conversation))
+                elif case == "filed follow-up":
+                    first, = the_list.displayed_exchanges(item)
+                    pending = replace(first, exchange_id="followup:2", question="Which font?",
+                                      answer=list_exchange.QuestionWithoutAnswer.OPEN)
+                    ask = list_exchange.Message("sdlc/C1/first", list_exchange.Nate.USER, "Does it fit?", NOW, recipient=OWNER.id)
+                    reply = list_exchange.Message("sdlc/C1/reply", OWNER.id, "Yes.", NOW, reply_to=ask.id,
+                                                  action=list_exchange.ConversationAction.REPLY)
+                    conversation = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, ask.id,
+                                                              list_exchange.ConversationTurn.NATE, (ask, reply))
+                    with store.locked():
+                        the_list.save_item(store, replace(item, filed_exchanges=(first, pending), conversation=conversation))
+                elif case in ("active park", "expired park"):
+                    until = NOW + timedelta(hours=1 if case == "active park" else -1)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, parked_until=until))
+                if case in ("linked reply", "no change_read"):
+                    _, page, status = self.linked_change_records(item)
+                    _, fields = self.cut_question_form(list_records.load(MORTY.id, item.id), status)
+                    if case == "no change_read":
+                        _ = fields.pop("change_read", None)
+                    change_review.record_review_log(page.review_list, "C1", "Answer: The labels fit.",
+                        page.production, OWNER.id, event_time=NOW + timedelta(minutes=1))
+                else:
+                    _, fields = self.cut_question_form(list_records.load(MORTY.id, item.id), status)
+                if case == "later reply":
+                    entry = list_records.ItemChange(NOW + timedelta(minutes=1), list_records.ReturnedAnswer(
+                        list_records.ReturnedAnswerId("submission/question/extra", "followup:1"), "The labels fit."), OWNER.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, log=(*item.log, entry), unread_since=entry.time))
+                park = case == "park"
+                delivery = list_page.submit(status.root, urlencode({
+                    **fields, "action": "park" if park else "tell", "words": "" if park else words,
+                    "until": "delivered" if park else "",
+                }), status)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    list_page.deliver(delivery)
+                saved = list_records.load(MORTY.id, item.id)
+                if case in ("reply", "expired park"):
+                    self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
+                    state = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                    self.assertEqual((state["reply_chip"], state["reply_pill"]), ("closed", "closed"))
+                else:
+                    self.assertIs(saved.state, list_records.ItemState.ANSWERED)
+                if park:
+                    self.assertIs(saved.parked_until, list_records.ParkUntilDelivered.DELIVERED)
+                else:
+                    self.assertEqual([(note.words, note.state) for note in the_list.feedback_requests(saved).values()
+                                      if note.action == "tell"], [(words, "sent")])
+                self.assertEqual(bool(list_records.unread_answer_ids(saved)), case == "later reply")
+                if case == "agent question":
+                    read = the_list.mark_read(MORTY.id, item.id, source=list_records.PAGE_SOURCE)
+                    self.assertIs(read.state, list_records.ItemState.WORKING)
+                    self.assertIsInstance(read.agent_questions[0].status, list_records.AgentQuestionOpen)
+                    state = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                    self.assertEqual((state["reply_chip"], state["reply_pill"]), ("answering", "answering"))
+                if case in ("linked reply", "no change_read"):
+                    self.assertIs(saved.unread_since, list_records.NoTimestamp.UNSET)
+                    change = review_page.read_linked_changes(status.root, {"sdlc/C1"}, staff.snapshot(), zone=user_zone())
+                    self.assertIsNotNone(review_page.linked_change_answer(change["sdlc/C1"]))
+
+    def test_only_mark_read_gives_works_to_the_linked_changes_of_a_question(self) -> None:
+        answered = self.answered_list_question()
+        store = list_records.item_store(MORTY.id)
+        cases = (("tell", "The menu is too wide.", change_review.ChangeVerdictKind.NONE),
+                 ("read", "", change_review.ChangeVerdictKind.WORKS),
+                 ("read", "The menu fits.", change_review.ChangeVerdictKind.WORKS))
+        for route, (action, words, verdict) in product(list_settings.Route, cases):
+            with self.subTest(route=route, action=action, words=words):
+                routes = {list_settings.Family.CHANGES: list_settings.Route.SOURCE}
+                list_settings.write_routes(list_records.folder(MORTY.id), routes)
+                with store.locked():
+                    the_list.save_item(store, answered)
+                item, page, status = self.linked_change_records(answered)
+                if route is list_settings.Route.MOVED:
+                    # The item itself keeps the change and its verdict.
+                    details = change_move.read("sdlc/C1", page.review_list, item, staff.snapshot()).changes[0].details
+                    list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: route})
+                    for number in range(1, 6):
+                        _ = item_changes.save(page.review_list, item.id, f"Check the window {number}", details.copy(),
+                                              False, key=f"sdlc/C{number}")
+                item = list_records.load(MORTY.id, answered.id)
+                self.assertTrue(item.reviews)
+                _, fields = self.cut_question_form(item, status)
+                with (patch.object(change_review, "_commit"),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                    list_page.deliver(list_page.submit(status.root, urlencode({
+                        **fields, "action": action, "words": words, "until": ""}), status))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
+                rows = {"sdlc/" + row["#"]: row for row in change_review.review_rows(page.review_list)}
+                if route is list_settings.Route.MOVED:
+                    rows = {key: item_changes.cells(saved, key) for key in item.reviews}
+                self.assertEqual({key: change_review.current_verdict(rows[key]).kind for key in item.reviews},
+                                 dict.fromkeys(item.reviews, verdict))
+
+    def test_a_later_reply_reopens_a_read_question(self) -> None:
+        for item in (self.answered_team_question(), self.answered_list_question()):
+            with self.subTest(kind=item.question_kind):
+                closed = the_list.mark_read(MORTY.id, item.id, source=list_records.PAGE_SOURCE)
+                self.assertIs(closed.state, list_records.ItemState.CLOSED)
+                exchanges = the_list.question_item_exchanges(closed)
+                previous = exchanges[-1]
+                reply = list_exchange.Exchange(previous.source, previous.source_key, "followup:2",
+                    list_exchange.Direction.ANSWER_TO_NATE, "Does it fit on a phone?", NOW, list_exchange.Nate.USER,
+                    OWNER.id, list_exchange.ExchangeAnswer("Yes.", NOW + timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+                destination = list_destination.ListDestination(MORTY.id, item.number)
+                if item.question_kind is list_records.QuestionItemKind.TO_NATE:
+                    store = list_records.item_store(MORTY.id)
+                    entry = list_records.ItemChange(NOW, list_records.ReturnedAnswer(
+                        list_records.ReturnedAnswerId("submission/question/extra", "followup:1"), "It fits."), OWNER.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(closed, log=(*closed.log, entry)))
+                    earlier = replace(reply, exchange_id="followup:3", answer=list_exchange.ExchangeAnswer(
+                        "It fits.", NOW - timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+                    with the_list.lock_exchange_source(previous.source_key) as source:
+                        _ = the_list.file_exchanges(source, (*exchanges, earlier), item.title,
+                            linked=destination, owner=OWNER.id, members=staff.snapshot())
+                    imported = list_records.load(MORTY.id, item.id)
+                    self.assertTrue(list_records.unread_answer_ids(imported))
+                    self.assertIs(imported.state, list_records.ItemState.CLOSED)
+                with the_list.lock_exchange_source(previous.source_key) as source:
+                    _ = the_list.file_exchanges(source, (*exchanges, reply), item.title,
+                        linked=destination, owner=OWNER.id, members=staff.snapshot())
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, list_records.ItemState.ANSWERED)
+                page = list_page.render(self.root / "reviews", rows_from=list_page.StudioRows.PUBLISHED).decode()
+                row = page.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0]
+                self.assertIn('data-reply-chip="answered"', row)
+                self.assertIn('<small data-new-answer>', row)
 
     def test_followup_button_stays_in_the_row_until_mark_read_closes(self) -> None:
         item = self.answered_team_question()
