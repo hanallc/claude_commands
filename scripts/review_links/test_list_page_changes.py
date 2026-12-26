@@ -44,6 +44,27 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 
 class ListPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_phone_list_border_fits_with_the_card_open_and_closed(self) -> None:
+        _ = self.add("Check the phone layout")
+        browser = self.chrome()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                {"width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+            self.studio_review_check(r"""
+ const item=row(1);
+ const fits=()=>{
+  const page=document.documentElement,box=item.getBoundingClientRect();
+  const table=item.closest('.list-table').getBoundingClientRect();
+  return box.width>0 && box.right<=table.right && box.left===page.clientWidth-box.right &&
+   page.scrollWidth===page.clientWidth && parseFloat(getComputedStyle(item).borderRightWidth)>0;
+ };
+ check(fits(),'The closed row fits inside the page.');
+ const detail=(await openRow(item)).getBoundingClientRect();
+ check(detail.width>0 && detail.right<item.getBoundingClientRect().right && fits(),'The open card fits inside the row.');
+""")
+
     def test_a_late_picture_keeps_the_revision_of_the_change_card(self) -> None:
         item, _, status = self.linked_change_records()
         self.save_linked_change_request(item, status, "C1", "question", "Image:")
