@@ -2715,7 +2715,10 @@ class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_verdict_stays_in_place_during_the_save(self) -> None:
         # List 5921: a pressed change went away until its slow save ended.
-        with self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries):
+        setup = "window.openCopy=key=>showListCard(key,'Item',{key,restore:()=>{}});"
+        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+        with (patch.object(list_page, 'SCRIPT', script),
+              self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries)):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const shown=(number,action)=>Boolean(change(number)?.getClientRects().length) &&
@@ -2771,15 +2774,32 @@ class ListPageTests(ListPageFixture):
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
             self.check_studio_linked_changes(r"""
  await openChange(1);
- const badge=()=>change(1).querySelector('.review-box-meta .list-state');
- thumb(1,'not works').click();
- const pending=window.fixturePendingChange;
+ const original=change(1);
+ const copy=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const down=card=>card.querySelector('[data-change-verdict="not works"]');
+ const badge=card=>card.querySelector('.review-box-meta .list-state');
  const undo=()=>document.querySelector('[data-send-undo] button');
- await ready(undo,'the Undo button',null);
- check(badge().textContent==='Open' && badge().classList.contains('change-open'),'Does not work shows Open.');
- undo().click();
- check(badge().textContent==='Done' && !badge().classList.contains('change-open'),'Undo restores Done.');
- await ready(()=>!thumb(1,'not works').disabled,'the cancelled verdict',pending);
+ for(const fromDialog of [false,true,false]){
+  const card=fromDialog ? copy() : original;
+  down(card).click();
+  const pending=window.fixturePendingChange;
+  check(!!pending,'Each copy accepts a verdict after Undo.');
+  if(!pending) break;
+  await ready(undo,'the Undo button',null);
+  if(!dialog.open) await window.openCopy(row(1).dataset.key);
+  for(const shown of [original,copy()]){
+   check(badge(shown).textContent==='Open' && badge(shown).classList.contains('change-open'),'Does not work shows Open.');
+   check(down(shown).disabled && shown.querySelector('[data-change-verdict="works"]').disabled,
+         'Neither copy accepts another verdict during the save.');
+  }
+  undo().click();
+  for(const shown of [original,copy()]){
+   check(badge(shown).textContent==='Done' && !badge(shown).classList.contains('change-open'),'Undo restores Done.');
+   check(shown.querySelector('.change-closed') && shown.querySelector('[data-change-verdict="works"][aria-pressed=true]'),
+         'Undo restores the title and the Works verdict on both copies.');
+  }
+  await ready(()=>!down(original).disabled && !down(copy()).disabled,'the cancelled verdict',pending);
+ }
 """)
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
