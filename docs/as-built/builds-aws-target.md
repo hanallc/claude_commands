@@ -1540,7 +1540,13 @@ The month breakdown shows the amount outside the daily limit in the warning colo
 The monthly limit counts spend inside and outside the daily limit.
 Alert 21 on the Alerts page says until what time the daily or monthly limit applies.
 The run count includes each launch attempt once.
-Each tile with runs divides the unrounded total by its run count.
+Today counts gate runs that started after 00:00:00 UTC today and finished by the page time.
+It divides their machine cost by their count.
+It includes runs inside and outside the daily limit.
+For a past day, the page uses the machine cost from the bill so far, the settled bill or the estimate.
+It divides that cost by the larger of the total run count and the count outside the daily limit.
+Month to date adds the unrounded machine costs and divides by the sum of the corresponding run counts.
+The page omits the cost per run when the divisor is zero.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
 Both charts include Cost Explorer fees.
 The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
