@@ -15,7 +15,7 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, list_settings, staff, the_list
-from scripts.review_links import change_page, send_hold, serve
+from scripts.review_links import change_page, save_log, send_hold, serve
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 
@@ -88,7 +88,7 @@ class SaveOrderTests(ListPageFixture):
             def fail(self, action: str) -> bool:
                 """Lose each save of the outage, or each older save of the first tab until the newer save arrives."""
                 if fault == "damaged" and action == first:
-                    # The real server reads this file and refuses the save.
+                    # The real server cannot read this file or the save log. It refuses the save.
                     folder = cast(serve.ReviewLinksServer, self.server).root / send_hold.HOLD_FOLDER
                     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                     _ = (folder / f"{self.headers[send_hold.REQUEST_HEADER]}.json").write_text('{"state": "pending"}')
@@ -211,8 +211,9 @@ class SaveOrderTests(ListPageFixture):
             if fault == "damaged":
                 # Each failed event starts the outage check of the page.
                 self.assertEqual(self.studio_evaluate(f"failed.filter(action=>action==='{second}').length"), 3)
+                # The early release keeps the damaged file and says that it sent nothing.
                 self.assertEqual(self.studio_evaluate(
-                    "fetch('/send-hold/'+saveOutbox.waiting()[0].id+'/send',{method:'POST'}).then(reply=>reply.status)"), 503)
+                    "fetch('/send-hold/'+saveOutbox.waiting()[0].id+'/send',{method:'POST'}).then(reply=>reply.status)"), 409)
                 return list(dict.fromkeys(received)), list_records.load(MORTY.id, item.id)
             _ = browser.command("Page.bringToFront", {}, first_session)
             with patch.object(browser, "session", first_session):
@@ -391,7 +392,9 @@ class SaveOrderTests(ListPageFixture):
         self.assertEqual(producer.top_item.number, newer.number)
 
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
-        received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)
+        # The server refuses a press over a damaged file only while it cannot read the save log.
+        with patch.object(save_log, "last_records", side_effect=PermissionError("The log is closed.")):
+            received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)
         self.assertEqual(received, ["park", "work-on-now", "send"])
         self.assertIs(item.state, list_records.ItemState.WORKING)
         self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
