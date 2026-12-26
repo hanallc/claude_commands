@@ -436,18 +436,15 @@ def message_conversation(
     if history is None:
         return None
     messages = list(history)
-    ended = {entry.what.question.question_id for entry in item.log if isinstance(entry.what, QuestionClosed)}
     for question in item.questions:
         if question.answer is not None:
             # Keep the answer in the List record. It has no sender for a message.
-            if item.state is ItemState.CLOSED or question.question_id in ended:
-                continue
-            return None
+            continue
         identity = question.question_id
         messages.append(list_exchange.Message(identity, list_exchange.Nate.USER, question.words,
                         datetime.fromisoformat(question.asked_at), local_question=identity,
                         recipient=question.recipient_id(keeper)))
-    if native and item.questions:
+    if native and len(messages) > len(history):
         if any(isinstance(message.time, list_exchange.TimeNotRecorded) for message in messages):
             return None
         messages.sort(key=lambda message: cast(datetime, message.time))
