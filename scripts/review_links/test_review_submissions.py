@@ -33,6 +33,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock, urgency
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -96,6 +97,8 @@ class ReviewSubmissionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
+        # The fixture files are disposable; on a loaded disk the syncs of one test wait for minutes.
+        _ = self.enterContext(fsync_skipped())
         _ = self.enterContext(patch("scripts.review_links.decision_items.file_proposal"))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.checkout = self.root / "checkout"
@@ -1113,7 +1116,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         environment = {**os.environ, **fixture_git_environment(self.root)}
 
         def git(*arguments: str) -> None:
-            result = subprocess.run(("git", "-C", str(self.issues), *arguments), env=environment,
+            result = subprocess.run(("git", "-C", str(self.issues), "-c", "core.fsync=none", *arguments), env=environment,
                                     capture_output=True, check=False)
             self.assertEqual(result.returncode, 0)
 
@@ -2542,7 +2545,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *arguments), check=True)
         active = self.root / 'new-issues'
         active.mkdir()
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(active)))
@@ -2775,7 +2778,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                            'style_rule: rule\nstyle_crate: crate\nstyle_rule_blob: blob\n---\n')
         for args in (('add', self.doc.name),
                      ('-c', 'user.name=Review', '-c', 'user.email=review@example.invalid', 'commit', '-qm', 'Record the folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *args), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *args), check=True)
         current = self.root / 'new-issues'
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(current)))
         locations: list[Path] = []
@@ -2817,7 +2820,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *arguments), check=True)
         unrelated = self.root / 'unrelated'
         unrelated.mkdir()
         _ = (unrelated / path.name).write_text(path.read_text().replace('Q1', 'Q99'))
