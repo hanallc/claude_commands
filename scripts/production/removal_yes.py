@@ -6,8 +6,9 @@ a yes record. The record alone proves nothing. The approve command and each late
 1. The transcript is in the project folder of a producer's worktree. A unit, showrunner or subagent does not count.
 2. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate.
 3. The words are a plain yes: only the words in `YES_WORDS` and `OTHER_WORDS` (`plain_yes_problem`).
-4. The last text of the producer before the yes shows the list mark of the kind (`last_text`). nate's turn before the yes
-   ends the search. The time of a prompt from the queue is the time when nate typed it (`turn_times`).
+4. The last producer text before the yes must show the list mark (`last_text`). The previous human turn ends the search.
+   Each human user row uses `sentAtMs` when present, even without `promptSource`. Otherwise, a queued prompt uses
+   the newest matching `enqueue` row. All turns with the same delivery time must agree on one valid time of typing.
 
 The record holds the list rows, so a changed list or a changed record approves nothing. It also holds the byte range
 of the producer's text and the yes, because a producer transcript can have more than 1 GB.
@@ -20,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from itertools import chain
 import json
@@ -179,15 +180,24 @@ def find_yes(source: Path, shown: Sequence[ShownList], wanted: Callable[[Transcr
     """Give the newest wanted prompt that is nate's yes for each list, or raise YesRefused."""
     recorded = tuple(transcript_quotes.recorded_prompts(source, refresh_queued=refresh_queued, part=part))
     turns = turn_times(source, part)
-    prompts = [replace(prompt, time=turns.get(prompt.time) or prompt.time) for prompt in recorded]
-    found = sorted((prompt for prompt in prompts if wanted(prompt)), key=lambda prompt: prompt.time, reverse=True)
+    by_delivery: dict[datetime, datetime | None] = {}
+    for turn in turns:
+        if by_delivery.setdefault(turn.delivered, turn.typed) != turn.typed:
+            by_delivery[turn.delivered] = None
+    found: list[tuple[TranscriptPrompt, bool]] = []
+    for prompt in recorded:
+        moment = by_delivery.get(prompt.time, prompt.time)
+        candidate = replace(prompt, time=moment or prompt.time)
+        if wanted(candidate):
+            found.append((candidate, moment is not None))
+    found.sort(key=lambda entry: entry[0].time, reverse=True)
     if not found:
         raise YesRefused("The transcript has no prompt that nate typed with these words.")
     texts = tuple(public_yes.assistant_texts(source, part))
-    typed = [moment or delivered for delivered, moment in turns.items()]
+    typed = [turn.typed or turn.delivered for turn in turns]
     problems: list[str] = []
-    for prompt in found:
-        if turns.get(prompt.time, prompt.time) is None:
+    for prompt, known_time in found:
+        if not known_time:
             problems.append("The yes waited in the queue, and no row shows when nate typed it: nate must type the yes again.")
             continue
         previous = max((moment for moment in typed if moment < prompt.time), default=None)
@@ -205,12 +215,31 @@ def last_text(texts: Sequence[tuple[datetime, str]]) -> str:
     return max(reversed(said), key=itemgetter(0))[1] if said else ""
 
 
-def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]:
-    """Give the time when nate typed each turn, by the time of its row. None: no queue row shows when nate typed it.
+_EPOCH = datetime.fromtimestamp(0, UTC)
 
-    A command, a paste and a prompt that the prompt record does not hold are also turns.
+
+def _sent_time(sent: object, delivered: datetime) -> datetime | None:
+    """Accept only whole Unix milliseconds from the epoch through delivery."""
+    if type(sent) is int and 0 <= sent <= (delivered - _EPOCH) // timedelta(milliseconds=1):
+        return _EPOCH + timedelta(milliseconds=sent)
+    return None
+
+
+@dataclass(frozen=True)
+class _Turn:
+    delivered: datetime
+    typed: datetime | None
+
+
+def turn_times(source: Path, part: ByteRange) -> list[_Turn]:
+    """Keep one turn per row, even when several rows have the same delivery time.
+
+    Each human user row uses `sentAtMs` when present, regardless of `promptSource`.
+    Each delivery consumes the newest matching `enqueue` row. Only queued prompts without `sentAtMs`
+    use that row for the time of typing. Commands and pastes without `sentAtMs` keep their row time.
+    None means the time of typing is missing or invalid.
     """
-    turns: dict[datetime, datetime | None] = {}
+    turns: list[_Turn] = []
     waiting: dict[str, list[datetime]] = {}
 
     def take(words: str, end: datetime) -> datetime | None:
@@ -236,11 +265,14 @@ def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]
         turn = row if human_user_prompt(row) else human_queue_attachment(row)
         if turn is None or not (moment := row_time(turn) or row_time(row)):
             continue
-        turns[moment] = moment
+        typed: datetime | None = moment
         for prompt in typed_turn(row):
             queued = take(prompt.full_text, moment)
             if row.get("promptSource") == "queued":
-                turns[moment] = queued
+                typed = queued
+        if turn is row and "sentAtMs" in row:
+            typed = _sent_time(row["sentAtMs"], moment)
+        turns.append(_Turn(moment, typed))
     return turns
 
 
@@ -270,7 +302,7 @@ def yes_place(source: Path, prompt: TranscriptPrompt, shown: Sequence[ShownList]
     """Give the lines from the last text before the yes, which shows each list, to the last row that proves the yes."""
     marks = [item.mark for item in shown]
     first = marks[0].encode()
-    delivered = {moment for moment, typed in turn_times(source, WHOLE_FILE).items() if typed == prompt.time}
+    delivered = {turn.delivered for turn in turn_times(source, WHOLE_FILE) if turn.typed == prompt.time}
     lists: list[tuple[datetime, ByteRange]] = []
     proof: list[ByteRange] = []
     absorbed: dict[str, ByteRange] = {}
