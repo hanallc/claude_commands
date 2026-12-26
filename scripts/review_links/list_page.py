@@ -11174,19 +11174,18 @@ function bindLinkedChange(card,view){
    pendingChangeVerdicts.set(key,action);
    for(const shown of changeCards(key)) showPendingVerdict(shown,action);
   };
+  const restoreVerdict=()=>{
+   if(!action.stored) return;
+   for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
+   action.stored=false;
+  };
   const endPending=()=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
-   // A new verdict changes the revision. Keep every old copy disabled until its replacement arrives.
-   if(saved && action.before.pressed!==action.outcome) return;
-   for(const shown of changeCards(key)){
-    if(!saved && action.stored) showChangeVerdict(shown,action,true);
-    const controls=setChangeSaving(shown,false);
-    if(controls!==form) controls.syncSendLabels?.();
-   }
+   if(!saved) restoreVerdict();
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
-   answer.undo();endPending();
+   answer.undo();restoreVerdict();
    return ()=>{answer.repeat();showAll();};
   }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
@@ -11224,7 +11223,10 @@ function bindLinkedChange(card,view){
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
     endPending();
-    if(!form.dataset.sending){
+    // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
+    const newVerdict=saved && action.before.pressed!==action.outcome;
+    if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){
+     const form=setChangeSaving(shown,false);
      form.syncSendLabels?.();
     }
     refreshAfterListSave(refresh);

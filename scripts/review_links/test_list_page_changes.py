@@ -2779,6 +2779,7 @@ class ListPageTests(ListPageFixture):
  const down=card=>card.querySelector('[data-change-verdict="not works"]');
  const badge=card=>card.querySelector('.review-box-meta .list-state');
  const undo=()=>document.querySelector('[data-send-undo] button');
+ const locked=card=>down(card).disabled && card.querySelector('[data-change-verdict="works"]').disabled;
  for(const fromDialog of [false,true,false]){
   const card=fromDialog ? copy() : original;
   down(card).click();
@@ -2789,17 +2790,44 @@ class ListPageTests(ListPageFixture):
   if(!dialog.open) await window.openCopy(row(1).dataset.key);
   for(const shown of [original,copy()]){
    check(badge(shown).textContent==='Open' && badge(shown).classList.contains('change-open'),'Does not work shows Open.');
-   check(down(shown).disabled && shown.querySelector('[data-change-verdict="works"]').disabled,
-         'Neither copy accepts another verdict during the save.');
+   check(locked(shown),'Neither copy accepts another verdict during the save.');
   }
   undo().click();
   for(const shown of [original,copy()]){
+   check(locked(shown),'Both copies stay disabled until the server confirms Undo.');
    check(badge(shown).textContent==='Done' && !badge(shown).classList.contains('change-open'),'Undo restores Done.');
    check(shown.querySelector('.change-closed') && shown.querySelector('[data-change-verdict="works"][aria-pressed=true]'),
          'Undo restores the title and the Works verdict on both copies.');
   }
   await ready(()=>!down(original).disabled && !down(copy()).disabled,'the cancelled verdict',pending);
  }
+ // The server refuses Undo before it returns the result of the send.
+ const post=window.fetch,hold='a'.repeat(24),result=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  if(url==='/console/studio/card' && options?.method==='POST')
+   return Response.json({hold,seconds:10},{status:202,headers:{'X-Send-Hold':'held'}});
+  if(url==='/send-hold/'+hold+'/undo') return Response.json({},{status:409});
+  if(url==='/send-hold/'+hold) return result.promise;
+  if(url==='/send-hold/'+hold+'/confirm') return Response.json({});
+  return post(url,options);
+ };
+ try{
+  down(original).click();
+  const pending=window.fixturePendingChange;
+  await ready(undo,'Undo for the late request',null);
+  undo().click();
+  for(const shown of [original,copy()])
+   check(locked(shown) && badge(shown).textContent==='Done','Undo keeps the restored verdict locked before a late reply.');
+  await ready(()=>down(original).getAttribute('aria-pressed')==='true','the repeated verdict',null);
+  for(const shown of [original,copy()])
+   check(locked(shown) && badge(shown).textContent==='Open' && down(shown).getAttribute('aria-pressed')==='true',
+         'A failed Undo restores the pending verdict and keeps both copies disabled.');
+  result.resolve(Response.json({reason:'The send failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}}));
+  await ready(()=>!down(original).disabled && !down(copy()).disabled,'the end of the failed send',pending);
+ }finally{window.fetch=post;}
+ const third=dialog.querySelector('[data-studio-change="sdlc/C3"]');
+ third.querySelector('summary').click();
+ await ready(()=>third.querySelector('[data-review-form]'),'the open form before refusal',null);
 """)
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
@@ -2812,13 +2840,25 @@ class ListPageTests(ListPageFixture):
  const revision=card=>JSON.parse(card.querySelector('[data-change-quick]').dataset.changeQuick).revision;
  const stale=copy(3);
  const post=window.fetch;
- window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST'
-  ? Promise.resolve(Response.json({reason:'The verdict changed.'},{status:400})) : post(url,options);
+ const form=stale.querySelector('[data-review-form]');
+ let checkedRefresh=false;
+ window.fetch=(url,options)=>{
+  if(url==='/console/studio/card' && options?.method==='POST')
+   return Promise.resolve(Response.json({reason:'The verdict changed.'},{status:400}));
+  if(new URL(url,location.href).searchParams.has('item-state')){
+   checkedRefresh=true;
+   check(!form.elements.feedback.value,'The form has no words.');
+   for(const action of ['feedback','question'])
+    check(form.querySelector('[value="'+action+'"]').disabled,action+' stays disabled during the refusal refresh.');
+  }
+  return post(url,options);
+ };
  try{
   stale.querySelector('[data-change-verdict="not works"]').click();
   await ready(()=>copy(3)!==stale && copy(3)?.querySelector('[data-change-notice]').textContent==='The verdict changed.',
               'the refreshed dialog after refusal');
  }finally{window.fetch=post;}
+ check(checkedRefresh,'The dialog requested the item after the refusal.');
  check(works(copy(3)).getAttribute('aria-pressed')==='true','The refreshed dialog shows the server verdict.');
  check(dialog.querySelector('.list-changes>h3').textContent==='Changes · 2 of 5 closed','The count includes the server verdict.');
  const oldRow=change(5),oldRevision=revision(oldRow);
