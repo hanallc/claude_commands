@@ -6612,7 +6612,7 @@ An Ask closes the item at the press. If you open it again before the reply, the 
 A question card in a List item shows the line only for a typed answer that differs from the selected choice.
 A picture alone shows no line. A separate Studio question page shows no line.
 Go, Approve, choices in `[data-go-form]` and the rows at the top of Needs me leave at the press without a line.
-After a failed attempt, the reason replaces the line.
+When the page reports a failure, the reason replaces the line. The first lost connection gives no report.
 The final reply or Undo removes the line from each copy. A refusal restores the words and buttons and shows its reason.
 A save that the browser stores shows no line.
 In Review and Mockups, the text goes away when you press Undo, before the reply.

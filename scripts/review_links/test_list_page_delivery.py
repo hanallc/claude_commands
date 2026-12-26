@@ -4502,7 +4502,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   const data=new URLSearchParams(options.body),id=action==='tell' ? 'id' : 'row';
   if(data.get(id)!==form.elements[id].value || data.get(action==='tell' ? 'action' : 'outcome')!==action)
    return send(url,options);
-  listFrame.fetch=send;
   sent.push(data.get(action==='tell' ? 'words' : 'feedback'));
   return Response.json({reason:'Press refused.'},{status:400});
  };
