@@ -9,7 +9,7 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from scripts.production import list_records, staff, the_list
+from scripts.production import list_records, list_settings, plan_document, staff, the_list
 from scripts.review_links import (
     change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
     waiting_presses,
@@ -578,6 +578,39 @@ class SavedAnswerTests(ListPageFixture):
             self.assertIn(page_frame.UNREADABLE_SAVE, str(self.studio_evaluate("document.body.innerText")))
             self.assertEqual(self.studio_evaluate("document.querySelector('[data-feedback-form] textarea[name=words]').value"),
                              "Check the dates.")
+
+        # A failed approval must leave the later Tell for the next page.
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        plan = self.add("Prepare the build", list_records.ItemState.NEW, item_type=list_records.ItemType.PLAN)
+        path = self.root / "plan.md"
+        _ = path.write_text("### Item 3 — Draft\n**After:** none\n", encoding="utf-8")
+        _ = plan_document.save_document(MORTY.id, plan.id, path, "draft")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const detail=await openRow(row(NUMBER)),form=detail.querySelector('[data-feedback-form]');
+ const read=window.fetch,approval=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('action')==='approve-plan') return approval.promise;
+  if(fields.get('action')==='tell'){
+   sessionStorage.tellId=new Headers(options.headers).get('X-Undo-Request');
+   return Response.json({hold:sessionStorage.tellId,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  if(sessionStorage.tellId && String(url).endsWith('/'+sessionStorage.tellId)) return new Promise(()=>{});
+  return read(url,options);
+ };
+ form.elements.words.value='Check the dates.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ detail.querySelector('[data-choice="Add to queue"]').click();
+ form.querySelector('[value="tell"]').click();
+ window.refusePlan=()=>approval.resolve(Response.json({reason:'The plan changed.'},{status:400}));
+""".replace("NUMBER", str(plan.number)))
+            self.studio_wait("sessionStorage.tellId && JSON.parse(localStorage.getItem('console-save:'+sessionStorage.tellId))?.hold")
+            _ = self.studio_evaluate("refusePlan()")
+            self.studio_wait("!document.querySelector('[data-plan-running]')")
+            self.assertIs(self.studio_evaluate("""
+ Boolean(JSON.parse(localStorage.getItem('console-save:'+sessionStorage.tellId)).refusalRead)"""), False)
 
     def test_two_items_keep_the_same_reason_until_each_page_receives_it(self) -> None:
         items = [self.add(title) for title in ("Read the plan", "Check the dates")]

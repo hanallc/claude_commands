@@ -10669,10 +10669,18 @@ function returnRefusals(){
  for(const path of refusedPressPaths) for(const refusal of saveOutbox.refusals(path)){
   const press=waitingPress(refusal);
   if(!press || saveOutbox.handlesRefusal(refusal.id) || saveOutbox.handlesRefusal(refusal.hold)) continue;
-  if(!studioCardHost && sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  const index=sentWords.findIndex(([,sent])=>sent.requestId===refusal.id);
+  if(!studioCardHost && index>=0) continue;
   if(studioCardHost && resolveListKey(content,press.item)!==card.dataset.key) continue;
   saveOutbox.readHere(refusal.id,window)(refusal.response);
-  showRefusal(press,refusal,refusal.reason || reviewUnreadableSave);
+  const reason=refusal.reason || reviewUnreadableSave;
+  if(index>=0){
+   const [key,sent,kind]=sentWords[index];
+   const returned=waitingPressPaths.go.includes(path) &&
+    ('\n\n'+(drafts.get(key)?.words ?? '').trim()+'\n\n').includes('\n\n'+sent.words.trim()+'\n\n');
+   giveBackWords(returned ? [key,{...sent,words:''},kind] : sentWords[index],reason);
+   sentWords.splice(index,1);
+  }else showRefusal(press,refusal,reason);
  }
 }
 function showRefusal(press,{path,body},reason){
@@ -10895,7 +10903,7 @@ const repairRequests=(()=>{
     complete(key,payload.request,false);
     const reason=response.headers.get('X-Send-Hold-Outcome')==='undone' ? new SendUndone().message :
      result?.reason || reviewUnreadableSave;
-    const words=drafts.get(key)?.words?.includes(payload.words) ? '' : payload.words;
+    const words=drafts.get(key)?.words?.includes(normalizeRepairWords(payload.words)) ? '' : payload.words;
     giveBackWords([key,{words,requestId:hold},'words'],reason);
     syncOpenForm();
    })();
@@ -13358,6 +13366,7 @@ function bindFeedbackForm(form,view=tableView){
    const priorityWithWords=action==='top' && Boolean(carriesActionWords);
    if(priorityWithWords) rememberPriorityWords(data);
    const stampAtSubmit=draftStamp;
+   let submittedRequestId;
    const clearConfirmedDraft=()=>{
     const clearSchedule=scheduleWrite || Boolean(schedule?.scope);
     const remove=action==='remove' || bugWorks;
@@ -13728,6 +13737,7 @@ function bindFeedbackForm(form,view=tableView){
     const options={method:'POST',body:data,onRequestId:id=>{
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
+     submittedRequestId=id;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
      else if(data.get('words') && data.get('words')===draft.words) draft.requestId=id;
     }};
@@ -14090,11 +14100,11 @@ function bindFeedbackForm(form,view=tableView){
     listedHold?.restore();
     if(asksQuestion) void stops.askEnded(key,saved && !notApplied);
     const submitted=drafts.get(key);
-    if(submitted?.stamp===stampAtSubmit){
-     if(!saved) saveOutbox.refusalShown(action==='schedule' ? submitted.schedule?.requestId : submitted.requestId);
-     if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
+    const target=action==='schedule' ? submitted?.schedule : submitted;
+    if(submittedRequestId && submitted?.stamp===stampAtSubmit && target?.requestId===submittedRequestId){
+     if(!saved) saveOutbox.refusalShown(submittedRequestId);
      // A reload must still follow a Tell that waits for its delivery.
-     else if(!saved || !typedTell) delete submitted.requestId;
+     if(!saved || !typedTell) delete target.requestId;
     }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     if(!applied) endedPictures?.restore();

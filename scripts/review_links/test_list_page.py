@@ -42,7 +42,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, go_ledger, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, question_record, reply_proofs, review_events, review_items,
     review_link, review_page, review_submissions, staff_names,
 )
@@ -6728,14 +6728,14 @@ addEventListener('load',async()=>{
 """.replace('KEEPER', MORTY.id)
         script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
         script = script.replace(' void loadStudioRows(savedStudioTop)', ' test.done=loadStudioRows(savedStudioTop)', 1)
-        script = script.replace('restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
+        script = script.replace('if(!studioCardHost) restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
  const refreshPage=pageRefresh.refresh;
  pageRefresh.refresh=(...args)=>{
   const request=refreshPage(...args);
   test.requests.push(request);
   return request;
  };
- restorePictureDeletes();
+ if(!studioCardHost) restorePictureDeletes();
 function refreshAfterNewItem""", 1)
         adjust = r"""
  check(recordIsOpen(row(4)),'Studio opens the saved card.');
@@ -7151,8 +7151,47 @@ function refreshAfterNewItem""", 1)
  check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
  studioCard.release();
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+ for(const [draft,tell,expected] of [
+  ['ship','','ship'],
+  ['Check shipping dates.','','Check shipping dates.\n\nship'],
+  ['ship','Check the dates.','ship\n\nCheck the dates.'],
+ ]){
+  const sent=[[__KEY__,{requestId:'go',words:'ship'},'words']];
+  if(tell) sent.push([__KEY__,{requestId:'tell',words:tell},'words']);
+  sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words:draft,stamp:1}]],sent}));
+  for(const [,request] of sent){
+   const go=request.requestId==='go',fields=go ? {ask:'A1'} : {action:'tell'};
+   localStorage.setItem('console-refused:'+request.requestId,JSON.stringify({path:go ? __GO__ : __PATH__,
+    body:String(new URLSearchParams({keeper,id,...fields,words:request.words})),
+    reply:{status:400,body:JSON.stringify({reason:go ? 'The Go failed.' : 'The Tell failed.'})}}));
+  }
+  studioCard.open(__KEY__,opener);
+  const card=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument?.querySelector('[data-list-linked-overlay]');
+  await wait(()=>card()?.innerText.includes('The Go failed.'),'The item did not show the Go refusal.');
+  const actual=card().querySelector('[data-feedback-form]').elements.words.value;
+  check(actual===expected,'Expected '+expected+' but got '+actual);
+  studioCard.release();
+  check(!JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__)).sent.length,'Studio must not follow the refused messages again.');
+ }
+ const words='Check the dates.';
+ sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words,requestId:'tell'}]]}));
+ localStorage.setItem('console-refused:tell',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'tell',words})),
+  reply:{status:400,body:JSON.stringify({reason:'The message changed.'})}}));
+ studioCard.open(__KEY__,opener);
+ const feedback=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument
+  ?.querySelector('[data-list-linked-overlay] [data-feedback-form]')?.elements.words.value;
+ await wait(()=>feedback()===words,'The item did not show the refused feedback.');
+ studioCard.release();
+ const saved=JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__));
+ check(!saved.sent.length,'Studio must not follow the returned feedback again.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__GO__", json.dumps(go_ledger.GO_PATH))
                 .replace("__PATH__", json.dumps(studio_page.PAGE_PATH)).replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const form=(await openRow(row(2626))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Check the dates.','Studio must show the feedback once. Got '+form.elements.words.value);
+""")
             # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
             self.chrome().navigate(origin + "/console/?page=builds")
             page = "document.querySelector('iframe[data-console-page=\"%s\"]')"
