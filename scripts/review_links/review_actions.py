@@ -221,12 +221,9 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             route = the_list.report_route(staff.StaffId(owner), members)
             retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                      else the_list.ReportRetry.KEEP)
-            # Before the move, file_report needs this flag to skip Closed reports without a change link.
-            repeat_check = (kind is list_records.ReportKind.VALIDATION and not item_changes.moved()
-                            and review_items.validation_fault_after_move(row))
             destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
                                                unit=route.unit, source='nate via Review', retry=retry,
-                                               requires_closed_link=outcome == 'not works' or repeat_check)
+                                               requires_closed_link=outcome == 'not works')
             item_id = f'L{destination.number}'
             if (identity and item_id != identity and isinstance(assignment.production, Path)
                     and key in list_records.load(destination.keeper, item_id).reviews):

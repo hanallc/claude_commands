@@ -1790,8 +1790,10 @@ def change_on_list(row: dict[str, str]) -> bool:
     return any(list_move_event(event) for event in review_events.decode(row.get('Review log', '')))
 
 
-def validation_fault_after_move(row: dict[str, str]) -> bool:
-    """Check for a fault after the last move to the List."""
+def can_repeat_validation(row: dict[str, str]) -> bool:
+    """Only a moved change can receive another check after a fault."""
+    if not item_changes.moved():
+        return False
     fault = False
     for event in reversed(review_events.decode(row.get('Review log', ''))):
         if list_move_event(event):

@@ -4221,7 +4221,7 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
         studio_open = studio_question_open(current) and outcome in ('answer', 'question', 'later')
         if review_items.on_list(current) and not studio_open and not (
                 outcome == 'validate' and isinstance(current.source, review_items.ChangeSource)
-                and review_items.validation_fault_after_move(current.source.row)):
+                and review_items.can_repeat_validation(current.source.row)):
             raise review_actions.ReviewActionChanged('Open the report on the List.')
         if current.state == ReviewState.DONE:
             raise review_actions.ReviewActionChanged('This item is already Done.')

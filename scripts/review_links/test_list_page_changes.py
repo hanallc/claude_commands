@@ -30,7 +30,7 @@ from scripts.review_links import (
     console_paths, go_ledger, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
     new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
-    review_submissions,
+    review_submissions, save_receipts, send_hold,
 )
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf, file_lock
@@ -425,7 +425,7 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(review_page.linked_change_answers(change.source, change.log), [])
         self.assertEqual(page.review_list.read_bytes(), original)
 
-    def test_review_repeats_a_check_after_a_fault_on_a_closed_item(self) -> None:
+    def test_review_refuses_a_repeat_check_before_the_move(self) -> None:
         item, page, status = self.linked_change_records()
         holder = list_records.load(MORTY.id, item.id)
         the_list.save_item(list_records.item_store(MORTY.id), replace(
@@ -447,23 +447,12 @@ class ListPageTests(ListPageFixture):
         result = change_review.save_verdict(page.review_list, "C1", "not works: Filters reset.", page.production,
                                             validation_id=first.attempt)
         self.assertIsInstance(result, change_review.VerdictSaved)
-        second = check()
-        self.assertNotEqual(first.attempt, second.attempt)
-        self.assertEqual(second.recipients, (OWNER.id,))
+        with self.assertRaisesRegex(review_actions.ReviewActionChanged, "Open the report on the List"):
+            _ = check()
         request, = the_list.records(MORTY.id)
         self.assertEqual(request.title, 'Check the change "Keep the List filters and scroll position"')
         assert isinstance(request.report, list_records.ListReport)
         self.assertEqual(request.report.words, "Keep the List filters and scroll position")
-        result = change_review.save_verdict(page.review_list, "C1", "not works: The tag resets.", page.production,
-                                            validation_id=second.attempt)
-        self.assertIsInstance(result, change_review.VerdictSaved)
-        the_list.save_item(list_records.item_store(MORTY.id), replace(
-            request, state=list_records.ItemState.CLOSED, closed=NOW, closed_by="nate", closing_words="Checked."))
-        again = check()
-        self.assertIn(f"Validation id: {again.attempt}", again.message)
-        fresh, = the_list.records(MORTY.id)
-        self.assertNotEqual(fresh.id, request.id)
-        self.assertEqual(fresh.title, request.title)
 
     def test_moved_reports_keep_the_change_key_and_validation_result(self) -> None:
         item, page, status = self.linked_change_records()
@@ -527,6 +516,11 @@ class ListPageTests(ListPageFixture):
                 result = change_review.save_verdict(page.review_list, "C1", "not works: The window closes.",
                                                     page.production, validation_id=delivery.attempt)
                 self.assertIsInstance(result, change_review.VerdictSaved)
+                press = urlencode({"row": key, "token": change_browser.row_token(browser, key),
+                                   "outcome": "validate", "feedback": "Check the window."}).encode()
+                for path in (review_page.PAGE_PATH, "/console/changes.html"):
+                    receipt = save_receipts.check(path, {}, press, delivery.attempt)
+                    self.assertIsInstance(receipt, send_hold.Done, path)
                 with change_page.file_change_actions(review_actions.file_change_work):
                     second = change_page.submit(assigned, body, status)
                     assert isinstance(second, change_page.MessageDelivery)
