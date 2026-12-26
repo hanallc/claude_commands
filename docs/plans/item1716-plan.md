@@ -481,7 +481,7 @@ The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner
 
 Phase 5 connects the endpoint and its recovery. This phase changes the live page form. The mockup is `mockup/mockup_5c.png` in the phase 5 run folder.
 
-List 6250 (gomez) finishes this phase. Its commit `c2edbfd360` has all of the open rest: the words of the preview, the Cancel outline, "Before move" in a receipt, and the removal of `NextJobProfileRevision`. It is not on main yet (December 26).
+List 6250 (gomez) finishes this phase. Its commit `c2edbfd360` has all of the open rest: the words of the preview, the Cancel outline, "Before move" in a receipt, and the removal of `NextJobProfileRevision`. It is on main since December 26 (merge `837e1d52bd`).
 
 #### State on main (December 24)
 
