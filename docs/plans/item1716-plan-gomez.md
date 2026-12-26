@@ -173,7 +173,9 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Ruled out:** hardening the claim path for every role (set aside at `refs/gomez/phase4-set-aside`), because development must not change how live roles work.
 
-### Phase 5 — Remove the test-role gate  · status: todo
+### Phase 5 — Remove the test-role gate  · status: done
+
+**Closed on 2026-12-26 by List 2400** (merge `ddba331721`). brain decided that this phase has no open work. A live member keeps no planned move, because a move starts at once. `is_test_role` stays in `staff.py` and `stop_resume.py`; it finds test members by name.
 
 **Depends on:** Phase 2, Phase 3
 **Waits for:** morticia phase 7 on `familyplan-worktree` (the switch proved in the pilot windows) and nate's word that the family switch goes to all roles.
