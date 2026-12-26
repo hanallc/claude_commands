@@ -455,7 +455,7 @@ def failed(reason: str) -> HeldResponse:
     return HeldResponse(503, "application/json; charset=utf-8", json.dumps({"reason": reason}).encode("utf-8"))
 
 
-def _digest(path: str, body: bytes) -> str:
+def form_digest(path: str, body: bytes) -> str:
     return hashlib.sha256(path.encode() + b"\0" + body).hexdigest()
 
 
@@ -837,20 +837,20 @@ class Holds:
         if previous == digest:
             return True
         # Main hashed the complete body. Only an unfinished hold still has its original token.
-        if path in self.new_item_paths and previous == _digest(path, body):
+        if path in self.new_item_paths and previous == form_digest(path, body):
             return True
         if existing["state"] == "pending" or existing["state"] == "applying":
             original = base64.b64decode(existing["body"])
             if existing["path"] == path and path in self.new_item_paths:
-                if _digest(path, draft_identity(original)) == digest:
+                if form_digest(path, draft_identity(original)) == digest:
                     return True
             if not previous:
-                previous = _digest(existing["path"], original)
+                previous = form_digest(existing["path"], original)
         return not previous or previous == digest
 
     def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
         """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
-        digest = _digest(path, body)
+        digest = form_digest(path, body)
         named = (items | {save_log.target(path, body).item}) - {""}
         try:
             for request in save_log.sends(self._folder.parent, named):
@@ -887,7 +887,7 @@ class Holds:
         existing = active or self._existing(request)
         if isinstance(existing, NoHold) or existing["state"] in ("closing", "joined"):
             return request
-        digest = _digest(path, identity or body)
+        digest = form_digest(path, identity or body)
         if not self._matches_request(existing, path, body, digest):
             return hashlib.sha256((request + digest).encode()).hexdigest()[:24]
         return request
@@ -971,7 +971,7 @@ class Holds:
             saved["token_checked"] = True
         if accepted_list:
             saved["accepted_list"] = True
-        digest = _digest(path, identity or body)
+        digest = form_digest(path, identity or body)
         saved["digest"] = digest
         while True:
             with self._turn(hold_id):
@@ -1608,9 +1608,9 @@ class Holds:
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
-            if not digest or digest == _digest(saved["path"], original):
-                digest = _digest(saved["path"], draft_identity(original))
-        released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
+            if not digest or digest == form_digest(saved["path"], original):
+                digest = form_digest(saved["path"], draft_identity(original))
+        released["digest"] = digest or form_digest(saved["path"], base64.b64decode(saved["body"]))
         with self._lock:
             self._track_pictures(hold_id, released)
             self._track_replaced(hold_id, released)

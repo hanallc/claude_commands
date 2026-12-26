@@ -906,7 +906,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def test_damaged_hold_recovers_the_saved_question_after_restart(self) -> None:
         self.check_damaged_moved_save(Family.QUESTIONS)
 
-    def check_damaged_moved_save(self, family: Family) -> None:
+    def test_damaged_moved_change_waits_for_the_original_words(self) -> None:
+        self.check_damaged_moved_save(Family.CHANGES, other_words="Keep the title.")
+
+    def check_damaged_moved_save(self, family: Family, *, other_words: str = "") -> None:
         words = "Keep the filters."
         if family is Family.QUESTIONS:
             case, key, row = self.filed_studio_team_question()
@@ -947,6 +950,16 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 restarted.recover()
                 path = f"{send_hold.HOLD_PATH}/{hold}"
                 self.assertEqual(self.held_http("GET", path)[0], 404)
+                if other_words:
+                    receipt = attempts.folder / hold[:2] / f"{hold}.json"
+                    before = receipt.read_bytes()
+                    changed = urlencode([(name, other_words if name == "feedback" else value)
+                                         for name, value in parse_qsl(form, keep_blank_values=True)])
+                    self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, changed.encode(), headers=headers),
+                                     (202, "held", {"hold": hold, "seconds": 0}))
+                    self.assertEqual(receipt.read_bytes(), before)
+                    self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
+                    send.assert_called_once()
                 status, _, result = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
                 self.assertEqual((status, result.get("outcome"), result.get("studio_url")), (200, "saved", url), result)
                 self.assertEqual(notice.action, "moved-form")

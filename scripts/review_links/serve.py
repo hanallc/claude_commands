@@ -1526,10 +1526,15 @@ class ReservedResponseSave:
                                   ReviewDeliveryInProgress(self.failure_attempt))
 
 
+class FormDigestAbsent(Enum):
+    UNRECORDED = "no recorded form digest"
+
+
 @dataclass(frozen=True)
 class InterruptedReviewSave:
     since: datetime
     hold_id: str | ReviewHoldAbsent
+    digest: str | FormDigestAbsent
 
 
 class HoldOriginAttemptAbsent(Enum):
@@ -1544,6 +1549,7 @@ type HeldReviewReplayState = Literal[ReviewSaveAttemptState.PENDING, ReviewSaveA
 class HeldReviewSave:
     hold_id: str
     origin_attempt: str | HoldOriginAttemptAbsent
+    digest: str | FormDigestAbsent
     replay_started: bool = False
     replay_state: HeldReviewReplayState = ReviewSaveAttemptState.PENDING
 
@@ -1629,11 +1635,12 @@ class ReviewSaveAttempts:
             case {"hold": str(hold_id), "replay_started": bool(started)} if send_hold.valid_hold_id(hold_id):
                 held = cast(dict[str, object], fields)
                 origin = held.get('origin_attempt')
+                digest = held.get('digest')
                 replay_state = (ReviewSaveAttemptState.REPLAY_INTERRUPTED if held.get('replay_interrupted') is True
                                 else ReviewSaveAttemptState.UNKNOWN if held.get('replay_unconfirmed') is True
                                 else ReviewSaveAttemptState.PENDING)
                 return HeldReviewSave(hold_id, origin if isinstance(origin, str) else HoldOriginAttemptAbsent.LEGACY_HOLD,
-                                      started, replay_state)
+                                      digest if isinstance(digest, str) else FormDigestAbsent.UNRECORDED, started, replay_state)
             case {"hold_reference": str(hold_id)} if send_hold.valid_hold_id(hold_id):
                 return ReviewAttemptHoldReference(hold_id)
             case str(state):
@@ -1660,8 +1667,10 @@ class ReviewSaveAttempts:
                 fields = {'hold_reference': hold_id}
                 if isinstance(own, RefusedReviewSave):
                     fields.update(own.receipt_fields())
-            case HeldReviewSave(hold_id, origin_attempt, replay_started, replay_state):
+            case HeldReviewSave(hold_id, origin_attempt, digest, replay_started, replay_state):
                 fields = {'hold': hold_id, 'replay_started': replay_started}
+                if isinstance(digest, str):
+                    fields['digest'] = digest
                 if isinstance(origin_attempt, str):
                     fields['origin_attempt'] = origin_attempt
                 if replay_state is not ReviewSaveAttemptState.PENDING:
@@ -1742,7 +1751,8 @@ class ReviewSaveAttempts:
                     if self._active.get(record) is lease:
                         del self._active[record]
 
-    def link_direct(self, attempt: str, key: str, *, first: bool, list_read: bool = False) -> None:
+    def link_direct(self, attempt: str, key: str, *, first: bool, list_read: bool = False,
+                    digest: str | FormDigestAbsent = FormDigestAbsent.UNRECORDED) -> None:
         """Use one receipt for all browser attempts of this direct request."""
         def remember(identity: str, receipt: HeldReviewSave | ReviewAttemptHoldReference |
                      Literal[ReviewSaveAttemptState.PENDING]) -> None:
@@ -1756,7 +1766,8 @@ class ReviewSaveAttempts:
             if self._read(attempt) is not ReviewSaveAdmission.UNRECORDED:
                 return
             if self._read(key) is ReviewSaveAdmission.UNRECORDED:
-                remember(key, HeldReviewSave(key, attempt) if list_read or not first else ReviewSaveAttemptState.PENDING)
+                remember(key, HeldReviewSave(key, attempt, digest) if list_read or not first
+                         else ReviewSaveAttemptState.PENDING)
             remember(attempt, ReviewAttemptHoldReference(key))
 
     def original_request(self, attempt: str) -> str:
@@ -1791,8 +1802,9 @@ class ReviewSaveAttempts:
                 return ReviewSaveNotInterrupted.ACTIVE_OR_RECORDED
             # The start of the save is the last write of the receipt.
             since = datetime.fromtimestamp(int(self._path(record).stat().st_mtime), UTC)
-            return InterruptedReviewSave(since, receipt.hold_id if isinstance(receipt, HeldReviewSave)
-                                         else ReviewHoldAbsent.DIRECT_SAVE)
+            if isinstance(receipt, HeldReviewSave):
+                return InterruptedReviewSave(since, receipt.hold_id, receipt.digest)
+            return InterruptedReviewSave(since, ReviewHoldAbsent.DIRECT_SAVE, FormDigestAbsent.UNRECORDED)
 
     def finish(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
         if attempt:
@@ -1864,7 +1876,8 @@ class ReviewSaveAttempts:
                 with self._lock:
                     del self._active[record]
 
-    def hold(self, attempt: str, request_id: str, submit: Callable[[str], send_hold.HeldFields]
+    def hold(self, attempt: str, request_id: str, submit: Callable[[str], send_hold.HeldFields], *,
+             digest: str | FormDigestAbsent = FormDigestAbsent.UNRECORDED
              ) -> send_hold.HeldFields | ReviewSaveOutcome:
         if not attempt:
             return submit(request_id)
@@ -1877,7 +1890,7 @@ class ReviewSaveAttempts:
                     # The hold has a record only after its first attempt refers to it.
                     self._persist_pending(attempt, ReviewAttemptHoldReference(hold_id))
                     if receipt is ReviewSaveAdmission.UNRECORDED:
-                        receipt = HeldReviewSave(hold_id, attempt)
+                        receipt = HeldReviewSave(hold_id, attempt, digest)
                         self._persist_pending(hold_id, receipt)
             except OSError as error:
                 raise ReviewHoldReceiptFailed(str(error)) from error
@@ -7783,8 +7796,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             direct.repeats_failure = direct.follow_hold or bool(request)
                         if request and (list_read or route.path in CARD_SAVE_PATHS) and (attempt := self.review_save_attempt()):
                             try:
-                                server.review_attempts.link_direct(attempt, key, first=isinstance(direct, send_hold.DirectSave),
-                                                                   list_read=list_read)
+                                server.review_attempts.link_direct(
+                                    attempt, key, first=isinstance(direct, send_hold.DirectSave), list_read=list_read,
+                                    digest=send_hold.form_digest(self.path, original_body or body))
                             except OSError as error:
                                 print(f"review-links direct save {key}: {error}", file=sys.stderr)
                 except OSError:
@@ -8100,13 +8114,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             self.confirmed_reply(key)
                             return
                         headers = dict(self.headers.items())
-                        if review_attempt and server.send_holds.reported_damage(key):
-                            server.send_holds.recover_damaged_hold(route.path, headers, body, key, review_attempt)
+                        digest = (send_hold.form_digest(route.path, original or body) if review_attempt
+                                  else FormDigestAbsent.UNRECORDED)
+                        if isinstance(digest, str) and server.send_holds.reported_damage(key):
+                            server.send_holds.recover_damaged_hold(route.path, headers, body, key, review_attempt, digest)
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
                                 self.review_attempt_reply(admission, hold_admission=True)
                                 return
-                            held = server.review_attempts.hold(review_attempt, key, submit)
+                            held = server.review_attempts.hold(review_attempt, key, submit, digest=digest)
                     if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                         self.review_attempt_reply(held, hold_admission=True)
                     else:
@@ -8369,11 +8385,13 @@ class StudioSendHolds(send_hold.Holds):
         self._attempts: ReviewSaveAttempts = records
         self._check_receipt: Callable[[str, Mapping[str, str], bytes, str, str], send_hold.Receipt] = check
 
-    def recover_damaged_hold(self, path: str, headers: Mapping[str, str], body: bytes, hold: str, attempt: str) -> None:
+    def recover_damaged_hold(self, path: str, headers: Mapping[str, str], body: bytes, hold: str, attempt: str,
+                             digest: str) -> None:
         """Confirm a saved press without sending a message or starting an action."""
         try:
             interrupted = self._attempts.interrupted(attempt)
-            if isinstance(interrupted, InterruptedReviewSave) and interrupted.hold_id == hold and self.damaged_hold(hold):
+            if (isinstance(interrupted, InterruptedReviewSave) and interrupted.hold_id == hold
+                    and interrupted.digest == digest and self.damaged_hold(hold)):
                 _ = self._check_receipt(path, headers, body, hold, attempt)
         except Exception as error:
             # A read or form error leaves the started receipt pending.

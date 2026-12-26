@@ -4470,17 +4470,41 @@ return [new URL(location.href).searchParams.get('page'),
         restarted.recover()
         return restarted
 
+    def test_damaged_hold_without_a_form_digest_stays_pending(self) -> None:
+        self.check_damaged_list_mark_read(legacy=True)
+
+    def test_damaged_list_mark_read_waits_for_the_original_words(self) -> None:
+        self.check_damaged_list_mark_read(other_words="Keep the title.")
+
     def test_damaged_hold_recovers_list_mark_read_after_restart(self) -> None:
+        self.check_damaged_list_mark_read()
+
+    def check_damaged_list_mark_read(self, *, other_words: str = "", legacy: bool = False) -> None:
         keeper, _, item, _, _ = self.go_fixture()
         self.answer_list_question(keeper, item.id, "The menu is ready.")
         signed = list_page.signed_tag_request(self.root, keeper.id, item.id)
         form = urlencode({"keeper": keeper.id, "id": item.id, "action": "read", "words": "", "until": "", **signed})
         headers = self.interrupt_review_hold(form, studio_page.PAGE_PATH)
-        hold = headers[send_hold.REQUEST_HEADER]
         saved = the_list.mark_read(keeper.id, item.id, source=list_records.PAGE_SOURCE,
                                    page_request=list_records.PageRequest(signed["request"], "read", ""))
+        hold = headers[send_hold.REQUEST_HEADER]
+        receipt = self.server.review_attempts.folder / hold[:2] / f"{hold}.json"
+        if legacy:
+            fields = cast(dict[str, object], json.loads(receipt.read_bytes()))
+            _ = fields.pop("digest")
+            _ = receipt.write_text(json.dumps(fields))
         restarted = self.restart_with_damaged_hold(hold)
         with patch.object(restarted, "hold", wraps=restarted.hold) as submit:
+            if legacy or other_words:
+                before = receipt.read_bytes()
+                repeated = form.replace("words=", urlencode({"words": other_words}))
+                self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, repeated.encode(), headers=headers),
+                                 (202, "held", {"hold": hold, "seconds": 0}))
+                self.assertEqual(receipt.read_bytes(), before)
+                self.assertEqual(list_records.load(keeper.id, item.id), saved)
+                submit.assert_not_called()
+                if legacy:
+                    return
             self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, form.encode(), headers=headers),
                              (200, "", {"outcome": "saved", "words_saved": True, "hold": hold}))
             submit.assert_not_called()
