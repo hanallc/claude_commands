@@ -2762,7 +2762,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                             self.assertIsInstance(claim, moves.MemberMoveClaim)
                         [current] = [row for row in cast(list[dict[str, object]], self.accounts_move_data(self.port)["members"])
                                      if row["id"] == worker.id]
-                        self.assertEqual(current["account"], "claude2")
+                        self.assertEqual((current["account"], current["profile"]), ("claude2", "claude:opus:high"))
                         with redirect_stderr(StringIO()) as errors:
                             page = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
                         self.assertEqual(page.status, 200, errors.getvalue())
@@ -2778,20 +2778,23 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  const current=state=>document.querySelector('[data-move-result-rows] > [data-move-member-id="'+MEMBER+'"][data-move-state="'+state+'"]');
  await until(()=>current('pending'),'The worker move is missing after reload.');
  document.querySelector('[data-move-profile-entry="change"][data-move-selected-member="'+MEMBER+'"]').click();
- const summary=document.querySelector('[data-move-hint]');
- await until(()=>summary.textContent.includes('claude2'),'The pending destination is missing.');
- const submit=document.querySelector('[data-move-submit]');
- await until(()=>!submit.disabled,'The saved request did not load.');
- submit.click();
- await until(()=>current('proved'),'The retry did not prove the worker move.');
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ await until(()=>dialog.open,'The worker window did not open.');
+ if(!field('[data-pilot-model]').value.includes('opus') || field('[data-pilot-effort]').value!=='high' ||
+    field('[name=target]:checked')?.value!=='' || !field('[name=when][value=now]').checked)
+  throw new Error('The window does not show the current worker settings.');
+ const send=window.fetch;
+ let posts=0;
+ window.fetch=(path,options)=>{posts+=options?.method==='POST';return send(path,options);};
+ field('[data-move-submit]').click();
+ for(let frame=0;frame<2;frame++) await new Promise(resolve=>requestAnimationFrame(resolve));
+ if(dialog.open || posts || !current('pending')) throw new Error('Save must close the window and leave the move pending.');
 })();
 """.replace("MEMBER", json.dumps(worker.id))}, browser.session)
                             if "exceptionDetails" in result:
                                 self.fail(str((result, self.accounts_move_data(self.port)["receipts"], finishes)))
-                            apply.assert_called_once_with(submission["preview_id"], submission["request_id"],
-                                                          scope=moves.ProfileMoveScope("worker", worker.id),
-                                                          target=moves.ProfileMoveTarget("opus", "high", "claude2"), digest=True,
-                                                          family="claude", pilot=True)
+                            apply.assert_not_called()
+                        self.assertEqual(len(finishes), 2)
                     status, saved = self.accounts_move_post(submission)
                     self.assertEqual((status, saved["state"]), (200, "saved"), saved)
                     [result] = cast(list[dict[str, object]], saved["members"])

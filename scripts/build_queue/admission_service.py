@@ -11578,7 +11578,7 @@ done
             # The permitted machine is no Mac, so the step keeps the Mac and the permission stays for the next run.
             # A step that already waits with the pin keeps it, because its first constraints exclude the Mac.
             return placing
-        if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
+        if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned, request.route):
             # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
             if kept is None and held is not None:
                 self._note_permission_without_place(held[0], pinned)
@@ -11603,7 +11603,7 @@ done
 
         The run keeps its episode and its arrival time, so it keeps its place. A permission that no run took is free again.
         """
-        if (not isinstance(kept.constraints.selection, placement.PinnedHost) or not self._machine_takes_no_run(kept)
+        if (not isinstance(kept.constraints.selection, placement.PinnedHost) or not self._machine_takes_no_run(kept, sent.route)
                 or not self._placement_waiting(kept)):
             return kept
         made = self._unpinned_request(sent, peer)
@@ -11624,12 +11624,18 @@ done
         self.persist()
         return free
 
-    def _machine_takes_no_run(self, pinned: wire.PlacementRequest) -> bool:
+    def _machine_takes_no_run(self, pinned: wire.PlacementRequest, original_route: target_config.StepRoute) -> bool:
         """True for a gate or a hand command whose pinned machine is off or has no open lane for it.
 
-        A verify step keeps its pin: verify.sh reads the same permission, and both must name one machine.
-        A configuration read error proves nothing, so the pin stays.
+        A gate cannot run on the Mac, even with an open lane.
+        A local hand command cannot use a Mac permission.
+        A verify step keeps the pin that verify.sh reads.
+        A configuration error cannot prove that a lane is closed.
         """
+        local_hand = (pinned.constraints.command_kind == placement.HAND_MADE_KIND
+                      and isinstance(original_route, target_config.LocalRequired))
+        if (pinned.identity.gate_targets is not None or local_hand) and named_machines.offers_mac(pinned):
+            return True
         if pinned.identity.gate_targets is None and pinned.constraints.command_kind != placement.HAND_MADE_KIND:
             return False
         try:
