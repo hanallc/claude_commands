@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -90,8 +90,10 @@ def report_removal(path: Path, size: int, extent: Literal["whole", "partial"], m
     try:
         print(message, flush=True)
     except (OSError, ValueError) as error:
-        print(f"picture sweep: could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}",
-              file=sys.stderr)
+        # The build log has the record. A closed error output must not end the sweep.
+        with suppress(OSError, ValueError):
+            print(f"picture sweep: could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}",
+                  file=sys.stderr)
         return 1
     return int(not recorded or extent == "partial")
 
