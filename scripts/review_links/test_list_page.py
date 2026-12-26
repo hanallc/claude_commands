@@ -314,7 +314,7 @@ class ListPageTests(ListPageFixture):
                 move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
                 detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
                 log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
-                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                rows: list[str] = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
                 self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
                                  ["Updated — Owner move State Queued"])
                 for word in ("plan conversion", "owner-move-plan-", "design-ready"):
@@ -9635,6 +9635,7 @@ window.fetch=()=>new Promise(resolve=>{
  const detail=()=>recordDetails(row(1));
  await ready(()=>detail().querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'),
              'the stale read message');
+ check(document.body.innerText.split('A new answer arrived').length===2,'Show the stale read reason once.');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)
             fresh = self.rendered_list_read(item, status)

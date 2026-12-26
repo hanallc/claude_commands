@@ -893,6 +893,29 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  }}
 """)
 
+    def test_a_failed_read_of_the_current_detail_restores_the_refusal_above_the_rows(self) -> None:
+        item = self.add("Check the change")
+        page = self.root / "cached.html"
+        _ = page.write_bytes(self.render_card_fixture(self.root / "reviews", include_counts=False))
+        record = {"path": studio_page.PAGE_PATH,
+                  "body": urlencode({"keeper": MORTY.id, "id": item.id, "action": "retry-words"}),
+                  "reply": {"status": 400, "body": json.dumps({"reason": "Retry refused."})}}
+        self.chrome().navigate(page.as_uri() + "#show=all")
+        _ = self.studio_evaluate(f"localStorage.setItem('console-refused:retry',JSON.stringify({json.dumps(record)}))")
+        self.reload_studio()
+        self.studio_review_check(f"""
+ const item=row({item.number}),read=window.fetch,current=Promise.withResolvers();
+ const above=document.querySelector('[data-hidden-action-status]'),reason='Retry refused.';
+ recordDetails(item).firstElementChild.dataset.oldDetail='cached';
+ window.fetch=(url,options)=>new URL(url,location.href).searchParams.has('detail') ? current.promise : read(url,options);
+ item.querySelector('.list-toggle').click();
+ const detail=recordDetails(item);
+ check(detail.innerText.includes(reason) && above.hidden,'Show the reason in the cached detail.');
+ current.resolve(new Response(null,{{status:404}}));
+ await until(()=>detail.querySelector('[data-list-loading]')?.innerText.includes('The item is unavailable.'));
+ check(above.checkVisibility() && above.innerText.includes(reason),'Restore the reason after the failed read.');
+""")
+
     def test_a_refusal_stays_above_the_rows_until_the_question_card_loads(self) -> None:
         item = self.studio_team_question()
         exchange, = the_list.displayed_exchanges(item)
@@ -905,9 +928,11 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
         card = review_page.build_snapshot(root).body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
                                                      studio_item=f"{MORTY.id}/{item.id}")
         self.chrome().navigate(page.as_uri() + "#show=all")
-        _ = self.studio_evaluate(f"localStorage.setItem('console-refused:answer',JSON.stringify({json.dumps(record)}))")
-        self.reload_studio()
-        self.studio_review_check(f"""
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                _ = self.studio_evaluate(f"localStorage.setItem('console-refused:answer',JSON.stringify({json.dumps(record)}))")
+                self.reload_studio()
+                self.studio_review_check(f"""
  const read=window.fetch,release=Promise.withResolvers(),requested=Promise.withResolvers();
  window.fetch=(url,options)=>{{
   const target=new URL(url,location.href);
@@ -923,10 +948,14 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  const reason='Answer refused.',once=()=>document.body.innerText.split(reason).length===2;
  const above=document.querySelector('[data-hidden-action-status]');
  check(above.checkVisibility() && above.innerText.includes(reason) && once(),'Show the reason once while the question loads.');
+ const switchView={json.dumps(switch)};
+ if(switchView) document.querySelector('[data-studio-view-button="org-chart"]').click();
  release.resolve(new Response({json.dumps(complete_studio_detail(card.decode()))}));
  await until(()=>detail.querySelector('[data-studio-question-card] [data-review-form]'));
+ if(switchView) document.querySelector('[data-studio-view-button="list"]').click();
  const line=detail.querySelector('[data-studio-question-card] [data-send-status]');
  check(line.checkVisibility() && line.innerText.includes(reason) && once(),'Show the reason once in the question.');
+ if(!switchView) row({item.number}).querySelector('.list-toggle').click();
 """)
 
     def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:

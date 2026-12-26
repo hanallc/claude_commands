@@ -1351,29 +1351,36 @@ function animateRow(table,item,showRow,previousItem=item){
   previous?.sortValues ?? sortValues(item.dataset)});
 }
 const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
+// An item window can restore the row's form after the table shows the result.
+const noticeObserver=new MutationObserver(()=>showHiddenActionResults());
 function showHiddenActionResults(items){
+ noticeObserver.disconnect();
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
  const normalize=text=>text.replace(/\s+/g,' ').trim();
  let visibleLines;
  function itemShows(key,reason){
-  if(!reason || !openItem || openItem.dataset.key!==key || openItem.hidden ||
+  if(!openItem || openItem.dataset.key!==key || openItem.hidden ||
      !(items ? items.includes(openItem) : content.contains(openItem))) return false;
   // Read the visible notices once per draw. The history can repeat an old reason.
   const visibleItem=rowMotion.get(openItem)?.copy ?? openItem;
-  visibleLines??=[...visibleItem.querySelectorAll('[role=status],[role=alert],[data-closed-note],[data-waiting-note]')]
+  visibleLines??=[...visibleItem.querySelectorAll('[role=status],[role=alert],[data-closed-note],[data-waiting-note],.unapplied-save')]
    .filter(line=>line.checkVisibility()).map(line=>normalize(line.innerText));
   const text=normalize(reason);
   return visibleLines.some(line=>line.includes(text));
  }
  const messages=new Set();
  function addIfHidden({key,reason,hiddenMessage}){
-  if(hiddenMessage && !itemShows(key,reason)) messages.add(hiddenMessage);
+  if(hiddenMessage && reason && !itemShows(key,reason)) messages.add(hiddenMessage);
  }
  for(const notice of options.unsavedReasons?.() ?? []) addIfHidden(notice);
  for(const notice of actionNotices.values()) addIfHidden(notice);
  if(latestActionFailure) addIfHidden(latestActionFailure);
  showActionFailure(status,[...messages].join(' '));
+ // Watch only the open row while it has a reason that can appear above the rows.
+ if(visibleLines!==undefined) noticeObserver.observe(openItem,{
+  subtree:true,childList:true,characterData:true,attributeFilter:['hidden','class','style','open','data-saved-answer']
+ });
 }
 /** @param {{kind:'success' | 'failure' | 'undone', message:string, reason?:string, hiddenMessage?:string, questionKey?:string, action?:string, onSaved?:()=>void}} result */
 function showActionResult(item,submission,label,{kind,message,reason=message,hiddenMessage,questionKey,action,onSaved}){
