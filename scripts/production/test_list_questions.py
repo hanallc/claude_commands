@@ -184,8 +184,11 @@ class QuestionTests(unittest.TestCase):
         changed = the_list.withdraw_question(*key, RUNNER, first.question_id, "I found the page.")
         self.assertIn(mark, changed.marks)
         self.assertEqual(changed.unread_since, START)
-        with self.assertRaises(the_list.ActionChanged):
-            _ = the_list.answer_question(*key, first.question_id, r.WordsOnly.ANSWER, "Home", "late")
+        for question_id, reason in ((first.question_id, f"This question on {item.id} is no longer open."),
+                                    ("W4", f"{item.id} does not have this question.")):
+            with self.assertRaises(the_list.ActionChanged) as error:
+                _ = the_list.answer_question(*key, question_id, r.WordsOnly.ANSWER, "Home", "late")
+            self.assertEqual(str(error.exception), reason)
         list_settings.write_model(self.store.folder(), list_settings.Model.OLD)
         changed = the_list.answer_question(*key, second.question_id, r.WordsOnly.ANSWER, "Home", "reply")
         self.assertNotIn(mark, changed.marks)
@@ -383,7 +386,9 @@ done_when_length: "0"
                 if route in ("different", "withdraw"):
                     self.assertIn(f"See {child.id}.", refusal_text)
                     if route == "withdraw":
-                        self.assertIn("is no longer open", refusal_text)
+                        self.assertEqual(refusal_text, f"This question on {identity} is no longer open. See {child.id}.")
+                    else:
+                        self.assertEqual(refusal_text, f"This question already has an answer. See {child.id}.")
                 parent = r.load(*key)
                 status = parent.agent_questions[0].status
                 assert isinstance(status, r.AgentQuestionAnswer)

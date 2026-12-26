@@ -42,6 +42,11 @@ def record_scope() -> Path | None:
     return None
 
 
+def on_record_copy() -> bool:
+    """Tell if this program uses a copy of the records outside a test run. A copy can hold real addresses."""
+    return active_test_run_folder() is None and record_scope() is not None
+
+
 class Showrunner(TypedDict):
     """A staff showrunner with its timer and current session data."""
 

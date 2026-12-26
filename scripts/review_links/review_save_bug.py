@@ -16,6 +16,7 @@ from uuid import uuid4
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
+from scripts.message import session_send
 from scripts.production import duty_alert, record_store, staff, unrouted_alert
 
 SAVE_FAULT_ALERT = 79
@@ -177,9 +178,13 @@ def _safe_reason(reason: str) -> str:
     return "Check the failed operation on the page."
 
 
+def _alert_allowed() -> bool:
+    return switch.allowed(SAVE_FAULT_ALERT) and not session_send.refuses_on_record_copy()
+
+
 def _send(message: str, key: str) -> str:
     try:
-        if not switch.allowed(SAVE_FAULT_ALERT):
+        if not _alert_allowed():
             return DISABLED
         members = staff.snapshot()
         recipient = duty_alert.recipient(staff.Duty.SAVE_FAULTS, members)
@@ -266,7 +271,7 @@ def _deliver(key: str, now: datetime | None) -> None:
             if fault is None or not (message := _message(key, fault)):
                 return
             if fault["tried"] and (now or datetime.now(UTC)).timestamp() < fault["tried"] + retry_seconds():
-                if switch.allowed(SAVE_FAULT_ALERT):
+                if _alert_allowed():
                     return
                 status = DISABLED
             else:
@@ -340,7 +345,7 @@ def _record(key: str, title: str, location: str, reason: str, attempt: str = "",
     at = (now or datetime.now(UTC)).timestamp()
     repeat = _repeat()
     cutoff = at - _retention() if attempt else 0
-    enabled = switch.allowed(SAVE_FAULT_ALERT)
+    enabled = _alert_allowed()
     shown = _safe_reason(reason) if shown_reason is None else shown_reason
     context = f"{title}\n{location}\nTime: {_time(at)}\n{shown}" if enabled else ""
     with file_lock.exclusive(path.with_suffix(".lock")):
@@ -465,7 +470,7 @@ def file_source_failure(label: str, reason: str, error: Exception | None = None,
     fault = _load_state()
     if fault and label in fault["sources"] and (not snapshot or label in fault["snapshot_sources"]):
         if fault["status"] == DISABLED:
-            if not switch.allowed(SAVE_FAULT_ALERT):
+            if not _alert_allowed():
                 return
         elif fault["pending"] or (fault["sent"] is not None and current.timestamp() - fault["sent"] < _repeat()):
             return

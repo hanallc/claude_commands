@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store, staff, the_list
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import full_cleanup, page_frame, record_table, settings_page, studio_page
+from scripts.review_links import full_cleanup, item_details, page_frame, record_table, settings_page, studio_page
 from scripts.review_links.start_order import StartJob, StartOrder
 
 if TYPE_CHECKING:
@@ -533,6 +533,7 @@ class StudioInputs:
     published: bool = False
     publication: Mapping[str, ReviewItem] | None = None
     held_unlinks: HeldSequenceUnlinks = field(default_factory=lambda: {})
+    screenshots: item_details.ScreenshotFailures = field(default_factory=lambda: {})
 
     @cached_property
     def folders(self) -> ListFolders | None:
@@ -543,7 +544,7 @@ class StudioInputs:
 
     def same(self, other: StudioInputs) -> bool:
         return (_same_staff(self.members, other.members) and self.zone == other.zone and self.revision == other.revision
-                and self.theme == other.theme and self.published == other.published)
+                and self.theme == other.theme and self.published == other.published and self.screenshots == other.screenshots)
 
 
 @dataclass(frozen=True)
@@ -747,7 +748,8 @@ class StudioPage:
 
         The render time checks the other saves. A Review copy that changes later is background work.
         """
-        return self.inputs.revision == inputs.revision and not any(revision.rejected() for revision in self.pending)
+        return (self.inputs.revision == inputs.revision and self.inputs.screenshots == inputs.screenshots
+                and not any(revision.rejected() for revision in self.pending))
 
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
