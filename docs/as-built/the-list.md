@@ -939,15 +939,19 @@ It keeps the report, proofs, text and log.
 A Task needs an owner. The List refuses New for a Task.
 A Task and a Scheduled item have no mockup or work buttons.
 
-- A unit queue adds a Task without dependencies at the end of the owner's queue.
+When you create a Task, these rules apply.
+
+- A Task with an open dependency enters the end of the owner's queue.
+  The List refuses a start time with an open dependency.
+- A Task with a start time and no open dependency keeps its type and enters Scheduled.
+- A unit queue adds a Task without dependencies or a start time at the end of the owner's queue.
   The Task stays Queued until the owner reaches its row with `done`.
 - Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
-- A Task with any open dependency enters the end of the owner's queue.
-  The List refuses a start time with an open dependency.
-- When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
-  A delay sets a scheduled start instead. The List saves the owner notice with the start.
-  At server start, Studio retries pending notices with the same key to prevent duplicate messages.
-- A Task with a start time keeps its type and enters Scheduled.
+
+When all dependencies finish or the owner removes the last one, the Task can start automatically.
+A remaining Blocked mark prevents this start. A Paused mark allows it.
+A delay sets a scheduled start. The List saves the owner notice with the start.
+At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 
 Select **Scheduled** in **New item** to create a Scheduled item.
 Enter the instruction in the words box.
@@ -978,12 +982,16 @@ The producer options and the owner and producer refusal messages include `--not-
 The time needs a UTC offset or a zone such as `[America/New_York]`.
 Use `--not-before none` to set the time to the moment of the edit.
 
-When nate saves a single start time on the page with an open After link, the item stays Queued.
-The List keeps the link, saves the time in `not_before` and shows the instruction as **Next step**.
+When nate saves a single start time on an existing item, the page checks for open links.
+A Task waits for every open link. Other types wait only for open After links.
+A repeat or an item of type Scheduled keeps its schedule and enters Scheduled even with open links.
+
+An item that must wait enters the end of its owner's queue or keeps its place if already Queued.
+The List keeps the links, saves the time in `not_before` and shows the instruction as **Next step**.
 It clears the Paused time and leaves the item without a schedule.
-When the last link ends, a Task without a hold starts at the later of the earliest start time and the delay.
-The Task uses the instruction from **Next step**.
-A repeat or an item of type Scheduled keeps its schedule and enters Scheduled even with an open After link.
+When the last link ends, Blocked prevents an automatic Task start. Paused allows it.
+The Task starts when both the earliest start time and any delay have passed.
+For a future start, the List uses the current **Next step** as the instruction.
 
 The header field `scheduled_check` includes the earliest start time of a Queued item with an owner.
 The first scheduled check at or after that time sends the owner an “Item N can start” message.

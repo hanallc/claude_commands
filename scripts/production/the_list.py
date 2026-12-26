@@ -9027,9 +9027,10 @@ def save_page_schedule(keeper: staff.StaffId, identity: str, operation: Schedule
             if "start" in edits and edits["start"] <= moment:
                 raise question_record.AnswerRefused("Choose a future start time.")
             schedule = _schedule_edit(existing, edits, scope, moment, repeat_zone=repeat_zone, expected=expected)
-            if ("start" in edits and isinstance(schedule, ScheduledRun) and item_type(item) is not ItemType.SCHEDULED
-                    and _new_model(keeper) and any(link.condition == AFTER_CONDITION and not _done_before(keeper, link.number)
-                                                   for link in item.blocked_by)):
+            kind = item_type(item)
+            if ("start" in edits and isinstance(schedule, ScheduledRun) and kind is not ItemType.SCHEDULED
+                    and _new_model(keeper) and any((kind is ItemType.TASK or link.condition == AFTER_CONDITION)
+                                                   and not _done_before(keeper, link.number) for link in item.blocked_by)):
                 changed = replace(item, state=ItemState.QUEUED, work_group="", not_before=schedule.start,
                                   next_step=schedule.words, schedule=NoSchedule.UNSET, parked_until=NoTimestamp.UNSET)
                 fields.update(followers.changed_fields(item, changed))
@@ -9037,12 +9038,17 @@ def save_page_schedule(keeper: staff.StaffId, identity: str, operation: Schedule
                     fields["next_step"] = changed.next_step
                 if item.parked_until != changed.parked_until:
                     fields["parked_until"] = changed.parked_until
+                    fields["schedule"] = changed.schedule
                 return changed
         _check_series_limit(schedule)
         return replace(item, state=ItemState.SCHEDULED, schedule=schedule, parked_until=NoTimestamp.UNSET)
 
-    return _change(keeper, identity, edit, FieldChange("Updated", fields), PAGE_SOURCE, page_action=receipt,
-                   action_words=action_words)
+    result = _change(keeper, identity, edit, FieldChange("Updated", fields), PAGE_SOURCE, page_action=receipt,
+                     action_words=action_words)
+    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.QUEUED
+            and result.item.state is ItemState.QUEUED):
+        _save_queue_order(keeper, result.before, result.item)
+    return result
 
 
 def _say_schedule(schedule: Schedule) -> None:

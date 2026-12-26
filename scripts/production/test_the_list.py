@@ -3867,11 +3867,32 @@ the_list.fire_scheduled(timedelta(minutes=2))
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         start = START + timedelta(hours=1)
         words = "Read the figures.\n" + "x" * LIST_TEXT_LIMITS["max_chars.next_step"]
-        for kind, finish in ((ItemType.TASK, True), (ItemType.BUG, False)):
-            with self.subTest(kind=kind):
+        unset = list_records.NoTimestamp.UNSET
+        after = list_records.AFTER_CONDITION
+        cases: tuple[tuple[ItemType, ItemState, str, list_records.Parking, bool], ...] = (
+            (ItemType.TASK, ItemState.QUEUED, after, unset, True),
+            (ItemType.BUG, ItemState.QUEUED, after, unset, False),
+            (ItemType.BUG, ItemState.QUEUED, after, start, False),
+            (ItemType.BUG, ItemState.QUEUED, after, list_records.ParkUntilDelivered.DELIVERED, False),
+            (ItemType.BUG, ItemState.NEW, after, unset, False),
+            (ItemType.TASK, ItemState.QUEUED, "ready", unset, False),
+        )
+        for kind, state, condition, parking, finish in cases:
+            with self.subTest(kind=kind, state=state, condition=condition, parking=parking):
                 first = self.add("Collect the figures")
-                links = (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)
-                item = self.add(changes={"item_type": kind, "state": ItemState.QUEUED, "blocked_by": links})
+                links = (list_records.ItemDependency(first.number, condition),)
+                item = self.add(changes={"item_type": kind, "state": state, "blocked_by": links})
+                fields: list_records.LogFields = {"not_before": start, "next_step": words}
+                if parking is not unset:
+                    item = the_list.park(MORTY.id, item.id, parking, source="nate")
+                    fields.update({"parked_until": unset, "schedule": list_records.NoSchedule.UNSET})
+                if finish:
+                    tail = self.add("Check the figures")
+                    _ = the_list.queue_item(MORTY.id, tail.id, top=False, source="nate")
+                order = queue_order.read(RUNNER.id)
+                if state is ItemState.NEW:
+                    fields["state"] = ItemState.QUEUED
+                    order = (*order, item.id)
                 expected = the_list.ScheduleExpectation(list_records.schedule_revision(item.schedule),
                                                         repeat_rule.NoNextRun.REMAINING)
                 receipt = list_records.PageRequest(uuid4().hex, "park", words)
@@ -3888,8 +3909,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual((saved.blocked_by, saved.not_before, saved.next_step), (links, start, words))
                 self.assertIs(saved.schedule, list_records.NoSchedule.UNSET)
                 self.assertIs(saved.parked_until, list_records.NoTimestamp.UNSET)
-                self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {
-                    "not_before": start, "next_step": words}))
+                self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", fields))
+                self.assertEqual(queue_order.read(RUNNER.id), order)
                 self.assertIsInstance(save(), the_list.UnchangedEdit)
                 self.assertEqual(list_records.load(MORTY.id, item.id), saved)
                 if finish:
