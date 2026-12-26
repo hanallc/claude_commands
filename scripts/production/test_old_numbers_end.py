@@ -136,7 +136,7 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual(len(failed), 1)
         else:
             saved = send()
-        self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.owner))
         retry = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
         self.assertEqual((saved.id, retry.key), (saved.path.stem, saved.key))
         target = review_items.read_reply_target(saved.path.parent, f"producer/{saved.id}", staff.snapshot())
@@ -262,7 +262,7 @@ class OldNumbersEndTests(unittest.TestCase):
             assert isinstance(found, review_submissions.LocatedSubmission)
             self.assertEqual((found.destination.id, found.details.images), (saved.id, (review_submissions.PAGE_SCREENSHOT,)))
             self.assertEqual(found.details.page_state, state)
-            self.assertTrue(new_item_dialog.matches_reply_token(found.details, saved.reply_token))
+            self.assertEqual(found.details.reply_exchange, saved.details.reply_exchange)
         if maker in (list_records.ReportKind.BUG, list_records.ReportKind.FEATURE, list_records.ReportKind.ENHANCEMENT):
             words += "\n\n" + new_item_dialog.MOCKUP_FIRST
         return saved.id, words
@@ -363,7 +363,7 @@ class OldNumbersEndTests(unittest.TestCase):
         found = review_submissions.locate_native_submission(saved.address, review_submissions.NoRequestFile())
         assert isinstance(found, review_submissions.LocatedSubmission)
         self.assertEqual(found.destination.path, list_records.item_store(owner).path(saved.id))
-        self.assertTrue(new_item_dialog.matches_reply_token(found.details, saved.reply_token))
+        self.assertEqual(found.details.reply_exchange, saved.details.reply_exchange)
         card, = review_items.records_by_key(saved.path.parent, review_items.submission_review_key(saved), staff.snapshot())
         self.assertEqual(card.title, "Keep the menu.")
         return saved.id

@@ -693,9 +693,6 @@ GATE_TIME_ALERT = 62
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
                      mode: SuiteMode, rerun: bool) -> None:
     """Report each memory stop without changing the gate result on delivery failure."""
-    from scripts.message import send_budget, session_send
-    from scripts.production import duty_alert, staff
-
     if not switch.allowed(MEMORY_STOP_ALERT):
         return
     try:
@@ -706,6 +703,17 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
                 f"{job.suite}/{job.module} stopped at {job.memory_at_stop_mib / 1024:.3f} GiB ({measure}). "
                 f"Memory limit {limit_gib:g} GiB. After this stop, {action}.")
+    except Exception as error:
+        print("Memory stop message could not be sent: " + " ".join(str(error).split()), flush=True)
+        return
+    _in_gate_caller_environment(partial(_send_memory_stop, text))
+
+
+def _send_memory_stop(text: str) -> None:
+    from scripts.message import send_budget, session_send
+    from scripts.production import duty_alert, staff
+
+    try:
         recipient = duty_alert.recipient(staff.Duty.GATE_ALERTS)
         sent = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "gate", "--text", recipient.message(text), urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -5787,10 +5795,13 @@ def time_limit_notice(run: GateRun, output: str) -> str:
 
 def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Report a stopped run to its owner."""
+    if switch.allowed(GATE_TIME_ALERT):
+        _in_gate_caller_environment(partial(_send_time_limit, owner, repo, run))
+
+
+def _send_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     from scripts.message import send_budget, session_send
 
-    if not switch.allowed(GATE_TIME_ALERT):
-        return
     try:
         # Use stdin because a long report can exceed the argument size limit.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
@@ -6172,34 +6183,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
-_gate_stop_records: ContextVar[ExitStack | Literal["write now"]] = ContextVar("gate_stop_records", default="write now")
+_gate_stop_actions: ContextVar[list[Callable[[], None]] | Literal["run now"]] = ContextVar(
+    "gate_stop_actions", default="run now")
+
+
+def _in_gate_caller_environment(action: Callable[[], None]) -> None:
+    actions = _gate_stop_actions.get()
+    if isinstance(actions, list):
+        actions.append(action)
+    else:
+        action()
 
 
 def _record_gate_time_stop(factor: float, work: str) -> None:
     from scripts.lib import limit_stops
 
     limit = limit_stops.ConfigLimit("gate", "gate_time_limit_factor")
-    records = _gate_stop_records.get()
-    if isinstance(records, ExitStack):
-        _ = records.callback(limit_stops.record, limit, factor, work)
-    else:
-        limit_stops.record(limit, factor, work)
+    _in_gate_caller_environment(partial(limit_stops.record, limit, factor, work))
 
 
 @contextmanager
 def _affected_gate_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     caller_state = os.environ.get("XDG_STATE_HOME")
-    with ExitStack() as records, test_run_folder(parent) as folder:
+    actions: list[Callable[[], None]] = []
+    with ExitStack() as cleanup, test_run_folder(parent) as folder:
         if caller_state is None:
             _ = os.environ.pop("XDG_STATE_HOME", None)
         else:
             os.environ["XDG_STATE_HOME"] = caller_state
-        # Write after the test folder restores the caller's run marker.
-        token = _gate_stop_records.set(records)
+        # Record stops and send notices after the test folder restores the caller's environment.
+        token = _gate_stop_actions.set(actions)
         try:
             yield folder
         finally:
-            _gate_stop_records.reset(token)
+            _gate_stop_actions.reset(token)
+            # ExitStack calls the last callback first. Keep the order of the stops.
+            for action in reversed(actions):
+                _ = cleanup.callback(action)
 
 
 def run_gate_command(args: GateArguments, target: GateTarget) -> int:
