@@ -1765,6 +1765,35 @@ hashlib.file_digest = slow_archive_checksum
         ])
         self.assertTrue(closure.samefile(entry / 'closure.export'))
 
+    def test_closure_cache_repairs_an_interrupted_removal(self) -> None:
+        root = aws_config.gpu_trial_root()
+        cache = root / gpu_trial_records.CLOSURE_CACHE
+        for state in ('checksum', 'empty', 'linked folder', 'linked export'):
+            with self.subTest(state=state):
+                folder = root / state
+                folder.mkdir(parents=True)
+                roots = (state,)
+                entry = cache / trial.closure_root_key(roots)
+                export = entry / 'closure.export'
+                if state == 'linked folder':
+                    entry.symlink_to(folder)
+                else:
+                    entry.mkdir(parents=True)
+                if state == 'checksum':
+                    _ = (entry / 'sha256').write_text('old checksum')
+                if state == 'linked export':
+                    export.symlink_to(folder / 'missing')
+                with mock.patch.object(subprocess, 'run', side_effect=write_fixture_closure):
+                    if state.startswith('linked'):
+                        with self.assertRaises(ValueError):
+                            _ = trial.cache_closure_export(folder, 'nix-store', roots, {})
+                        continue
+                    checksum = trial.cache_closure_export(folder, 'nix-store', roots, {})
+                self.assertEqual(export.read_bytes(), b'fixture closure.export')
+                self.assertEqual(checksum, trial.digest(export))
+                self.assertEqual((entry / 'sha256').read_text(), checksum + '\n')
+                self.assertTrue(export.samefile(folder / 'closure.export'))
+
     def test_interrupted_closure_export_never_publishes_a_partial_entry(self) -> None:
         folder = aws_config.gpu_trial_root() / 'trial'
         folder.mkdir(parents=True)

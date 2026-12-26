@@ -45,7 +45,7 @@ from scripts.review_links.browser_test_support import (
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
+from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, showrunner_state, urgency
 from scripts.message import review_hold, roster, send, send_result, session_send, sessions
 from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.lint.memory_test_support import write_config_fixture
@@ -4040,6 +4040,20 @@ class ChangePageTests(unittest.TestCase):
                                      key=alert["key"], recipient_key=showrunner.id, purpose="alert")
         self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
+
+    def test_a_server_on_a_list_copy_keeps_the_alert_and_does_not_try_again(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        path = status.closeout_path(self.page, "C1")
+        fields = status.closeout_fields(self.page, "C1")
+        alert: change_page.PendingDeliveryAlert = {
+            "recipient": showrunners.owner_for("page-owner").id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}
+        fields["pending_alerts"] = [alert]
+        status.write_closeout(path, fields)
+        with patch.object(change_page, "send_message") as send, patch.object(showrunner_state, "on_record_copy", return_value=True):
+            status.send_pending_alerts(path)
+        send.assert_not_called()
+        self.assertFalse(status.has_deferred_alerts())
+        self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
 
     def test_question_with_no_staff_row_keeps_the_main_refusal(self) -> None:
         with (staff.supplied_snapshot(staff.StaffSnapshot(())),

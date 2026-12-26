@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 import fcntl
 from functools import partial
+import gc
 import json
 from multiprocessing import active_children
 from multiprocessing.connection import Connection
@@ -436,6 +437,24 @@ class AffectedModulesTests(unittest.TestCase):
         _ = self.commit()
         self.assertCountEqual([m.name for m in self.selection().modules], ["test_dynamic.py", "test_real.py"])
 
+        for name in ("absent", "sample", "actual"):
+            self.write(f"scripts/fixtures/{name}.py", "VALUE = 1\n")
+        self.add_test("fixtures/test_affected_modules.py",
+                      'self.write(path, "from scripts.component import sample")\nactual("send.py")\n')
+        self.certify()
+        module = self.modules[-1]
+        _ = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        for name, expected in (("absent", ()), ("sample", ()), ("actual", (module,))):
+            with self.subTest(name=name):
+                self.write(f"scripts/fixtures/{name}.py", "VALUE = 2\n")
+                _ = self.commit()
+                guard = mock.patch.object(ast, "parse", side_effect=AssertionError("parsed unrelated test"))
+                with guard if name == "absent" else nullcontext():
+                    result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+                assert isinstance(result, affected.AffectedSelection)
+                self.assertEqual(result.modules, expected)
+                self.certify()
+
     def test_each_test_runner_file_selects_all_modules_and_another_file_does_not(self) -> None:
         other = "scripts/component/subject.py"
         for path in (*TEST_RUNNER_FILES, other):
@@ -446,7 +465,13 @@ class AffectedModulesTests(unittest.TestCase):
         for path in (*TEST_RUNNER_FILES, other):
             with self.subTest(path=path):
                 expected = () if path == other else tuple(self.modules)
-                plain = affected.select_affected(self.repo, self.base, self.modules, {path})
+                if path == other:
+                    plain = affected.select_affected(self.repo, self.base, self.modules, {path})
+                else:
+                    with mock.patch.object(affected, "read_fact_cache", side_effect=AssertionError("runner read cache")):
+                        plain = affected.select_affected(self.repo, self.base, self.modules, {path}, state_dir=self.cache_dir())
+                        empty = affected.select_affected(self.repo, self.base, [], {path}, state_dir=self.cache_dir())
+                    self.assertEqual(empty, affected.AffectedSelection(self.base, (path,), ()))
                 explained = affected.select_affected(self.repo, self.base, self.modules, {path}, explain=True)
                 assert isinstance(plain, affected.AffectedSelection) and isinstance(explained, affected.AffectedSelection)
                 self.assertEqual((plain.modules, explained.modules), (expected, expected))
@@ -464,7 +489,13 @@ class AffectedModulesTests(unittest.TestCase):
         self.certify()
         self.write("scripts/message/send.py", "VALUE = 2\n")
         _ = self.commit()
-        self.assertCountEqual([m.name for m in self.selection().modules], ["test_real.py", "test_call.py"])
+        expected = self.selection()
+        self.assertCountEqual([m.name for m in expected.modules], ["test_real.py", "test_call.py"])
+        cold = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        with mock.patch.object(ast, "parse", side_effect=AssertionError("warm selection parsed source")):
+            warm = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
+        self.assertEqual(cold, expected)
+        self.assertEqual(warm, expected)
 
     def test_gate_fixture_only_selects_its_callers(self) -> None:
         self.write("scripts/production/gate.py", "VALUE = 1\n")
@@ -506,10 +537,15 @@ class AffectedModulesTests(unittest.TestCase):
 
         record(base, 7, "test_a.py", "full", ["older"])
         record(base, 6, "test_b.py", "affected", ["early"])
+        record(base, 5, "test_a.py", "full", ["same instant, lower id"])
+        rows[-1]["id"] = "earlier-id"
+        rows[-1]["started_at"] = (now - timedelta(minutes=5)).astimezone(timezone(timedelta(hours=3))).isoformat()
         record(base, 5, "test_a.py", "full", ["baseline"])
         record(tip, 4, "test_b.py", "affected", ["later"])
         record(side, 3, "test_a.py", "full", ["foreign"])
         record(side, 2, "test_b.py", "affected", ["foreign"])
+        record(tip, 1, "test_a.py", "full", ["no content record"])
+        rows[-1]["modules"] = [{"suite": "checks", "module": "test_a.py", "attempt": 1, "config_reads": ["newer"]}]
         self.write(".git/buildlog/mac/fixture.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
         latest = affected.latest_module_reads(self.repo, 48, now)
         self.assertEqual(latest.records, affected.RecordsFresh(now - timedelta(minutes=5), 48))
@@ -733,6 +769,13 @@ shutil.copytree(factory() / "config", destination)
                 self.write("config/deep_setting.conf", "value=after\n")
                 _ = self.commit()
                 self.assertEqual(self.selection().modules, (self.repo / path,))
+
+    def test_deep_fixture_expression_keeps_unfiltered_tokens(self) -> None:
+        source = 'subprocess.CompletedProcess(["send.py"], 0)\nitems[' + '1+' * 500 + '1] = value\n'
+        facts = source_facts.extract_facts(source, "scripts/component/subject.py")
+        self.assertIsInstance(facts.syntax, source_facts.ValidPython)
+        self.assertEqual(facts.fixture_tokens, ())
+        self.assertIn("send.py", facts.tokens)
 
     def test_extraction_releases_ast_nodes(self) -> None:
         original_parse = ast.parse
@@ -1285,7 +1328,11 @@ def shadow(root):
                     _ = affected.decoded_facts(row)
 
     def test_cached_and_uncached_graphs_are_equal(self) -> None:
+        shared = 'if name == "send.py": pass\nself.write(path, "import scripts.sample")\n'
         sources = {
+            "scripts/checks/gate_test_support.py": shared,
+            "scripts/checks/test_affected_modules.py": shared,
+            "scripts/checks/test_plain.py": shared,
             "scripts/component/__init__.py": "VALUE = 1\n",
             "scripts/component/subject.py": "VALUE = 2\n",
             "scripts/duplicate/subject.py": "VALUE = 3\n",
@@ -1301,6 +1348,11 @@ def shadow(root):
             warm = affected.dependency_graph(self.repo, state_dir=self.cache_dir())
         self.assertEqual(cold, expected)
         self.assertEqual(warm, expected)
+        for name, sender, sample in (("gate_test_support", False, True), ("test_affected_modules", True, False),
+                                     ("test_plain", True, True)):
+            with self.subTest(name=name):
+                tokens = warm[1][f"scripts/checks/{name}.py"]
+                self.assertEqual(("send.py" in tokens, "scripts.sample" in tokens), (sender, sample))
 
     def test_new_blob_reparses_only_the_changed_file(self) -> None:
         self.write("scripts/component/test_subject.py", "VALUE = 20\n")
@@ -1490,6 +1542,38 @@ def shadow(root):
         self.assertIsNotNone(facts)
         assert facts is not None
         self.assertIn(self.git("rev-parse", f"HEAD:{subject}"), facts)
+
+    def test_selection_restores_collection_after_success_and_graph_error(self) -> None:
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        disable = gc.disable
+
+        def interrupt_after_disable() -> None:
+            disable()
+            raise KeyboardInterrupt
+
+        def check_collection(text: str, path: str) -> source_facts.SourceFacts:
+            self.assertFalse(gc.isenabled())
+            return source_facts.extract_facts(text, path)
+
+        _ = self.enterContext(mock.patch.object(affected, "extract_facts", check_collection))
+        path = "scripts/checks/test_example.py"
+        for enabled in (True, False):
+            for source in ("value = 1", "value = ("):
+                with self.subTest(enabled=enabled, source=source):
+                    self.write(path, source)
+                    if enabled:
+                        gc.enable()
+                    else:
+                        gc.disable()
+                    result = affected.select_affected(self.repo, self.base, self.modules, {path}, state_dir=self.cache_dir())
+                    self.assertIsInstance(result, affected.AffectedSelection if source == "value = 1" else affected.FullSuite)
+                    self.assertEqual(gc.isenabled(), enabled)
+
+        gc.enable()
+        with mock.patch.object(gc, "disable", interrupt_after_disable), self.assertRaises(KeyboardInterrupt):
+            with affected.pause_collection():
+                self.fail("collection continued after interruption")
+        self.assertTrue(gc.isenabled())
 
     def test_selection_run_counts_cold_and_warm_facts(self) -> None:
         self.add_test("checks/test_reader.py", "VALUE = 1\n")

@@ -3001,7 +3001,11 @@ def _run_admitted(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
-            print(f"Image link: {picture_links.console_link(origin, record['id'])}")
+            print(f"Image link: {picture_links.console_link(origin, record['id'])}", flush=True)
+            if item_id:
+                from scripts.direct import item_steps
+
+                item_steps.design(item_id, record["id"], record["owner"])
             if design_run is not None and item_id:
                 keeper = linked_image_keeper(record, item_id)
                 try:

@@ -41,7 +41,7 @@ from scripts.production import (
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
 from scripts.review_links import answer_sources, change_browser, change_page, decision_items, question_answers, question_record
-from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold, serve
+from scripts.review_links import review_actions, review_events, review_items, review_page, save_outbox, send_hold, serve, studio_page
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, DELIVERED_SEEN_FETCH_STUB, without_scripts,
@@ -2610,7 +2610,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     def shown() -> str:
                         entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
                         return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
-                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
+                                                   list_page.AnswerLinks(MORTY.id, list_page.ListLinks.empty(MORTY.id), 0))
 
                     with (patch.object(change_page, "send_to_staff", side_effect=send),
                           patch.object(change_page, "alert_delivery_failures", return_value=True)):
@@ -2645,7 +2645,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
             entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
             self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
-                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)))
+                                                   list_page.AnswerLinks(MORTY.id, list_page.ListLinks.empty(MORTY.id), 0)))
 
     def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
         """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
@@ -4467,6 +4467,208 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.studio_review_check(f"await openRow(row({number}));")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_list_frame_sends_words_with_an_older_console_outbox(self) -> None:
+        question = self.studio_team_question()
+        answered = self.answered_item("Check the page layout")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all#show=all")
+            self.studio_review_check("""
+ delete saveOutbox.hasTypedWords;
+ const frame=document.createElement('iframe');
+ frame.src=location.href;
+ document.body.append(frame);
+ await new Promise(resolve=>frame.onload=resolve);
+ window.listFrame=frame.contentWindow;
+""")
+            for item, action, selector, path in (
+                (question, "answer", "[data-studio-question-card] [data-review-form]", list_page.STUDIO_CARD_PATH),
+                (answered, "tell", "[data-feedback-form]", studio_page.PAGE_PATH),
+            ):
+                with self.subTest(action=action):
+                    _ = self.studio_evaluate(f"""
+ window.targetRow=()=>listFrame.document.querySelector('[data-list-item][data-number="{item.number}"]');
+ targetRow().querySelector('.list-toggle').click();
+ window.targetForm=()=>listFrame.recordDetails(targetRow())?.querySelector('{selector}');
+ void 0
+""")
+                    self.studio_wait("Boolean(targetForm())")
+                    self.studio_review_check("""
+ const form=targetForm(),field=form.querySelector('textarea'),words='Make the heading wider.';
+ const action=ACTION,send=listFrame.fetch;
+ if(action==='tell') Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ const sent=[];
+ listFrame.fetch=async(url,options)=>{
+  if(options?.method!=='POST' || new URL(url,location.href).pathname!==PATH) return send(url,options);
+  const data=new URLSearchParams(options.body),id=action==='tell' ? 'id' : 'row';
+  if(data.get(id)!==form.elements[id].value || data.get(action==='tell' ? 'action' : 'outcome')!==action)
+   return send(url,options);
+  sent.push(data.get(action==='tell' ? 'words' : 'feedback'));
+  return Response.json({reason:'Press refused.'},{status:400});
+ };
+ field.value=words;
+ field.dispatchEvent(new listFrame.Event('input',{bubbles:true}));
+ form.querySelector('[value="'+action+'"]').click();
+ await paint();
+ listFrame.fetch=send;
+ check(sent.length===1 && sent[0]===words,'The frame sends the typed '+action+' once.');
+""".replace("ACTION", json.dumps(action)).replace("PATH", json.dumps(path)))
+
+    def hold_item_press(self, number: int, action: str, *, full: bool = True) -> None:
+        """Hold the selected press until the test supplies a reply."""
+        self.studio_review_check(r"""
+ const item=row(NUMBER),detail=await openRow(item),scenario=ACTION;
+ const action=({choice:'answer',dialog:'answer',picture:'tell',undo:'tell'})[scenario] ?? scenario;
+ const selector=action==='answer' ? '[data-studio-question-card] [data-review-form]' : '[data-feedback-form]';
+ const copy=async()=>{
+  const link=document.createElement('a');
+  link.dataset.listLinkedCard='';
+  link.href='#item='+encodeURIComponent(item.dataset.key);
+  detail.append(link);
+  link.click();
+  await until(()=>dialog.open && dialog.querySelector(selector));
+  return dialog.querySelector(selector);
+ };
+ await until(()=>detail.querySelector(selector));
+ const inDialog=scenario==='dialog';
+ const form=action==='question' || inDialog ? await copy() : detail.querySelector(selector),box=form.querySelector('textarea');
+ const button=action==='go' ? detail.querySelector('[data-go-form] button') : form.querySelector('[value="'+action+'"]');
+ if(FULL) Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ const send=window.fetch,reply=Promise.withResolvers(),sent=Promise.withResolvers();
+ window.reply=reply;
+ const path=action==='answer' ? CARD_PATH : action==='go' ? GO_PATH : document.querySelector('[data-list]').dataset.listPath;
+ window.holdPress=gate=>{
+  window.fetch=(url,options)=>{
+   if(options?.method!=='POST' || new URL(url,location.href).pathname!==path) return send(url,options);
+   const data=new URLSearchParams(options.body);
+   const matches=action==='answer' ? data.get('outcome')===action && data.get('row')===form.elements.row.value :
+    data.get('id')===form.elements.id.value &&
+    (action==='go' ? data.get('ask')===button.form.elements.ask.value : data.get('action')===action);
+   if(!matches) return send(url,options);
+   window.fetch=send;
+   sent.resolve(data);
+   return gate.promise.then(response=>response ?? send(url,options));
+  };
+ };
+ holdPress(reply);
+ if(action==='answer' && !inDialog) detail.querySelector('input[name=choice]').click();
+ const words=action==='read' ? '' : scenario==='picture' ? 'Image: /pictures/0123456789abcdef0123.png' : 'Use the wide layout.';
+ if(scenario!=='choice'){
+  box.value=words;
+  box.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+ button.click();
+ const posted=await sent.promise;
+ if(action==='question'){
+  check(!dialog.open && !recordIsOpen(item),'Ask closes the item.');
+  await openRow(item);
+ }
+ await paint();
+ const current=recordDetails(item).querySelector(selector),line=current.querySelector('[data-save-wait]');
+ if(action==='go' || action==='top') check(posted.get('words')===words,'The press sends the typed words.');
+ if(action==='go') check(!button.getClientRects().length,'Approve leaves at the press.');
+ if(scenario==='picture') check(posted.get('words').trim()===words,'Tell sends the picture path.');
+ if(!FULL || !words || ['choice','picture','top','go'].includes(scenario)){
+  check(line.hidden && !line.getClientRects().length,'This press takes no space for a wait message.');
+  return failures;
+ }
+ check(line.innerText==='Sending your words. Keep this page open.' && line.getClientRects().length,'Show the wait message.');
+ const field=current.querySelector('textarea'),press=current.querySelector('[value="'+action+'"]');
+ const [above,place,below]=[field,line,press].map(node=>node.getBoundingClientRect());
+ check(above.bottom<=place.top && place.bottom<=below.top,'Show the message between the words and the buttons.');
+ check(field.value===words,'Keep the words.');
+ if(action==='tell'){
+  const buttons=current.querySelectorAll('button:not([value="top"])');
+  check([...buttons].every(node=>node.disabled),'Block a second send.');
+ }
+ window.waitLine=line;
+ window.copyLine=(inDialog ? form : await copy()).querySelector('[data-save-wait]');
+ check(copyLine.getClientRects().length && copyLine.innerText===line.innerText,'The item window shows the same wait message.');
+ if(scenario!=='tell' && !inDialog) close();
+""".replace("NUMBER", str(number)).replace("ACTION", json.dumps(action)).replace("FULL", json.dumps(full))
+            .replace("CARD_PATH", json.dumps(list_page.STUDIO_CARD_PATH)).replace("GO_PATH", json.dumps(go_ledger.GO_PATH)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_item_composer_explains_the_wait_for_unsaved_words(self) -> None:
+        item = self.answered_item("Check the page layout")
+        approval, _ = self.item_to_press("go")
+        with self.failing_saves() as (origin, errors, _, sends):
+            for action, full in (("read", True), ("tell", False), ("picture", True), ("top", True),
+                                 ("go", True), ("question", True), ("tell", True)):
+                with self.subTest(action=action, full=full):
+                    self.chrome().navigate("about:blank")
+                    self.open_studio_review_fixture(origin, "?show=all#show=all")
+                    self.hold_item_press(approval.number if action == "go" else item.number, action, full=full)
+                    if action == "tell" and full:
+                        _ = self.studio_evaluate("reply.resolve()")
+                        line = "Your words are not saved yet, because the disk of the Studio is full. Keep this page open until they are saved."
+                        self.studio_wait("document.body.innerText.includes(" + json.dumps(line) + ")")
+                        self.assertIs(self.studio_evaluate("!waitLine.getClientRects().length"), True)
+                        self.assertIs(self.studio_evaluate("!copyLine.getClientRects().length"), True)
+                        errors.clear()
+                        self.studio_wait("waitLine.hidden && !document.querySelector('[data-saved-text]')")
+                        self.assertEqual(sends, ["tell"])
+                        self.assertIs(self.studio_evaluate("waitLine.hidden && !waitLine.textContent"), True)
+                        self.assertIs(self.studio_evaluate("copyLine.hidden && !copyLine.textContent"), True)
+                    else:
+                        _ = self.studio_evaluate("reply.resolve(Response.json({reason:'Press refused.'},{status:400}))")
+                        self.studio_wait("!document.querySelector('form[data-sending]')")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        with self.failing_saves() as (origin, errors, _, sends):
+            self.open_studio_review_fixture(origin, "?show=all#show=all")
+            self.hold_item_press(item.number, "undo")
+            errors.clear()
+            self.studio_review_check("""
+ reply.resolve();
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo);
+ undo().click();
+ await until(()=>!waitLine.closest('form').dataset.sending);
+ check(waitLine.hidden && !waitLine.textContent,'Undo clears the wait message.');
+""")
+            self.assertEqual(sends, [])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_question_card_explains_the_wait_until_a_refusal(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.hold_item_press(item.number, "choice")
+            _ = self.studio_evaluate("reply.resolve(Response.json({reason:'Choice refused.'},{status:400}))")
+            self.studio_wait("document.body.innerText.includes('Choice refused.')")
+            self.hold_item_press(item.number, "answer")
+            self.studio_review_check(r"""
+ const card=waitLine.closest('[data-studio-question-card]');
+ const retry=Promise.withResolvers();
+ holdPress(retry);
+ reply.resolve(Response.json({reason:'Save failed.'},{status:503}));
+ await until(()=>card.querySelector('[data-saved-text]')?.getClientRects().length);
+ check(!waitLine.getClientRects().length,'The reason replaces the wait message.');
+ retry.resolve(Response.json({reason:'Answer refused.'},{status:400}));
+ await until(()=>card.innerText.includes('Answer refused.'));
+ check(waitLine.hidden && !waitLine.textContent,'The refusal clears the wait message.');
+ check(card.querySelector('textarea').value==='Use the wide layout.','The refusal keeps the words.');
+""")
+
+            self.hold_item_press(item.number, "dialog")
+            self.studio_review_check("""
+ const card=copyLine.closest('[data-studio-question-card]'),item=card.closest('[data-list-item]');
+ const send=window.fetch,refresh=Promise.withResolvers(),release=Promise.withResolvers();
+ window.fetch=(url,options)=>{
+  const target=new URL(url,location.href),query=target.searchParams;
+  if(target.pathname!==location.pathname || query.get('keeper')+'/'+query.get('item-state')!==item.dataset.key) return send(url,options);
+  window.fetch=send;
+  refresh.resolve();
+  return release.promise.then(()=>send(url,options));
+ };
+ reply.resolve(Response.json({reason:'Dialog answer refused.'},{status:400}));
+ await refresh.promise;
+ check(card.innerText.includes('Dialog answer refused.'),'The dialog shows the refusal before the refresh.');
+ check(!copyLine.getClientRects().length && waitLine.hidden,'The refusal removes both wait messages before the refresh.');
+ release.resolve();
+ await until(()=>!card.isConnected || !card.querySelector('form').dataset.sending);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_tell_stays_on_its_item_until_the_server_saves_it(self) -> None:
         self.check_unsaved_words("tell")
 
@@ -4568,9 +4770,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def press_on(self, number: int, press: str, words: str = "") -> None:
         self.studio_review_check("""
- const detail=await openRow(row(NUMBER)),field=detail.querySelector('[data-feedback-form]').elements.words;
+ const detail=await openRow(row(NUMBER)),button=detail.querySelector(BUTTON);
+ const field=(button.closest('[data-agent-reply]') ?? detail.querySelector('[data-feedback-form]')).elements.words;
  if(WORDS){field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));}
- detail.querySelector(BUTTON).click();
+ button.click();
  // Park opens its menu. The first choice is Until delivered.
  detail.querySelector('[data-later-menu]:not([hidden]) [data-later-preset]')?.click();
 """.replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)).replace("BUTTON", json.dumps(press)))
@@ -4729,17 +4932,90 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertIsNot(list_records.load(MORTY.id, item.id).unread_at, list_records.NoTimestamp.UNSET)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_keeps_an_edit_on_either_side_of_a_refusal(self) -> None:
+        original = "The last choice is still missing."
+        newer = "The footer is missing."
+        for pending, edit, expected in ((False, newer, newer), (True, newer, newer + "\n\n" + original), (True, original, original)):
+            with self.subTest(pending=pending, edit=edit), self.studio_review_server() as origin:
+                item = self.file_repaired_report("Fix the menu")
+                self.open_not_fixed_probe(origin, item)
+                if edit == original:
+                    self.studio_review_check(r"""
+ repairForm().elements.words.value+='\n';
+ repairForm().elements.words.dispatchEvent(new Event('input'));
+""")
+                browser = self.chrome()
+                added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+const readRepair=window.fetch;
+window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='not works' ?
+ Promise.resolve(Response.json({reason:'The repair changed.'},{status:400})) : readRepair(url,options);
+"""}, browser.session)
+                try:
+                    self.studio_review_check("""
+ const read=window.fetch;
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='not works' ?
+  (PENDING ? new Promise(()=>{}) : Promise.resolve(Response.json({reason:'The repair changed.'},{status:400}))) : read(url,options);
+ repairButton().click();
+""".replace("PENDING", json.dumps(pending)))
+                    self.studio_wait("saveOutbox.lastPress()" if pending else "document.body.innerText.includes('The repair changed.')")
+                    self.studio_review_check("""
+ const field=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]').elements.words;
+ field.value=EDIT;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+""".replace("NUMBER", str(item.number)).replace("EDIT", json.dumps(edit)))
+                    self.reload_item(item.number)
+                    if pending:
+                        self.studio_wait("document.body.innerText.includes('The repair changed.')")
+                    self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-number="{item.number}"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""), expected)
+                finally:
+                    _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_closed_dialog_returns_the_go_retry_refusal_to_the_list(self) -> None:
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("go", "Check the menu.")
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "#show=all")
+                self.studio_review_check("""
+ const item=row(NUMBER),link=document.createElement('a');
+ link.href='#'+new URLSearchParams({item:item.dataset.key});
+ link.dataset.listLinkedCard='';
+ (await openRow(item)).append(link);
+ link.click();
+ const retry=()=>dialog.querySelector('[data-action-words-retries] button');
+ await until(()=>retry()?.getClientRects().length);
+ const read=window.fetch;
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('delivery-mode')==='retry' ?
+  new Promise(resolve=>{window.refuseRetry=()=>resolve(Response.json({reason:'The answer changed.'},{status:400}));}) : read(url,options);
+ retry().click();
+ close();
+""".replace("NUMBER", str(item.number)))
+                self.studio_wait("window.refuseRetry && !document.querySelector('[data-list-review-dialog]').open")
+                _ = self.studio_evaluate("refuseRetry()")
+                self.studio_wait("document.body.innerText.split('The answer changed.').length===2")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_refusal_after_a_failure_shows_one_text(self) -> None:
-        for action in ("go", "read"):
-            with self.subTest(action=action):
+        for action, reloads in (("go", False), ("read", False), ("go", True), ("read", True), ("not works", True)):
+            with self.subTest(action=action, reloads=reloads):
                 item, press = self.item_to_press(action)
                 with self.failing_saves() as (origin, errors, _, _):
                     self.open_studio_review_fixture(origin, "#show=answered")
-                    self.press_on(item.number, press)
-                    self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
+                    words = "The menu still hides two choices." if action == "not works" else ""
+                    line = NOT_SAVED if words else press_not_saved(action)
+                    self.press_on(item.number, press, words)
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    if reloads:
+                        self.reload_item(item.number)
+                        self.wait_for_press(item.number, press, count=1, line=line)
                     errors.append(list_records.ListError("The test refuses this press."))
                     self.wait_for_press(item.number, press, count=1, line="", active=1)
                     self.studio_wait("document.body.innerText.split('The test refuses this press.').length===2")
+                    if words:
+                        self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector(
+ '[data-list-item][data-number="{item.number}"]')).querySelector('[data-feedback-form]').elements.words.value"""), words)
+                        self.assertIs(self.studio_evaluate("Object.keys(sessionStorage).some(key=>key.includes('/console/list-not-fixed-v1/'))"), False)
                 _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4816,6 +5092,52 @@ window.fetch=async(url,options)=>{
                             "Object.keys(localStorage).filter(key=>key.startsWith('console-refused:')).length"), 0)
                     # The one message is the note about the words that were not applied.
                     self.assertEqual(sends, ["tell"] if kept else [])
+                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_long_refusal_in_a_full_browser_store_gives_the_words_back(self) -> None:
+        for action, words in (("tell", "Make the line shorter."), ("tell", "Image: use the wide layout."),
+                              ("not works", "The menu still hides two choices."), ("question", "Which shade of blue?")):
+            with self.subTest(action=action, words=words):
+                item, press = self.item_to_press(action)
+                show = "#show=answered"
+                if action == "question":
+                    list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+                    _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+                    press = '[data-agent-reply] [value="question"]'
+                    show = "#show=all"
+                with self.failing_saves() as (origin, errors, _, _):
+                    self.open_studio_review_fixture(origin, show)
+                    self.press_on(item.number, press, words)
+                    if action == "tell":
+                        self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+                    elif action == "question":
+                        self.studio_wait(f"document.body.innerText.includes({json.dumps(NOT_SAVED)})")
+                    else:
+                        self.wait_for_press(item.number, press, count=1, line=NOT_SAVED)
+                    # A new tab lacks the old session storage. It cannot ask the server for the reason.
+                    _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
+                    # The other page receives the refusal through the outbox.
+                    self.chrome().navigate(origin + "/console/health")
+                    _ = self.studio_evaluate(save_outbox.SCRIPT + """
+let filler='';
+for(let size=2**23;size>=1;size/=2)
+ try{localStorage.setItem('filler',filler+'x'.repeat(size));filler+='x'.repeat(size);}catch{}
+""")
+                    errors.append(list_records.ListError("The test refuses these words. " * 200))
+                    self.studio_wait("Object.keys(localStorage).some(key=>key.startsWith('console-refused:'))")
+                    _ = self.studio_evaluate("localStorage.removeItem('filler')")
+                    self.open_studio_review_fixture(origin, show)
+                    self.studio_review_check(f"await openRow(row({item.number}));")
+                    if action == "tell":
+                        self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
+                    detail = f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).textContent"""
+                    reason = save_outbox.LONG_REFUSAL + (save_outbox.KEPT_WORDS if action == "tell" else "")
+                    self.studio_wait(f"{detail}.includes({json.dumps(reason)})")
+                    if action == "question":
+                        self.assertIn(f"You wrote: “{words}”", str(self.studio_evaluate(detail)))
+                    if action != "tell":
+                        self.assertNotIn(save_outbox.KEPT_WORDS, str(self.studio_evaluate(detail)))
                 _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

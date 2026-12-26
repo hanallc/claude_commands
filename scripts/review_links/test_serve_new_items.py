@@ -53,12 +53,12 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links import (
-    console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
+    capture_profile, console_tune, for_you_page, item_details, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
     serve, settings_page, studio_page, workflow_page,
 )
-from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
+from scripts.lib import atomic_file, conf, live_settings, machines, user_zone, zone
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -5205,6 +5205,126 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(row.report, list_records.ListReport)
             self.assertEqual(row.report.evidence_key, confirmed["key"])
             deliver.assert_called_once()
+
+    def test_page_screenshot_failure_in_item_detail(self) -> None:
+        _, cache, request = self.page_bug_fixture(screenshot=True)
+        keeper = self.map_list_recipient(request.recipient_id)
+        server = self.server
+        prefix = "There is no screenshot of the page that you sent this from."
+        workers: list[Callable[[], None]] = []
+
+        _ = write_config_fixture(conf.path("machines"))
+        machine = machines.this_machine()
+
+        def timeout(command: Sequence[str], **options: object) -> None:
+            limit = options["timeout"]
+            assert isinstance(limit, (int, float))
+            raise subprocess.TimeoutExpired(command, limit)
+
+        def versions() -> dict[str, str]:
+            body = server.studio_cache.read("").body.decode()
+            return {row.split('data-key="', 1)[1].split('"', 1)[0]:
+                    row.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+                    for row in body.split('<tbody data-list-item')[1:]}
+
+        bind = server.page_captures.bind
+
+        def fail_before_bind(key: str, draft: str, target: new_item_dialog.ScopedSubmissionKey
+                             ) -> new_item_dialog.SubmissionScreenshot | serve.UnavailableBoundCapture:
+            with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
+                server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}/", live_capture())
+            return bind(key, draft, target)
+
+        def hold_capture(name: str, operation: Callable[[], None]) -> bool:
+            self.assertEqual(name, "Page capture")
+            workers.append(operation)
+            return True
+
+        def detail(identity: str) -> str:
+            answer = server.item_details.read(identity, time.monotonic())
+            assert isinstance(answer, item_details.ItemDetail)
+            return answer.body().decode()
+
+        with (patch.object(change_page, "send_to_staff"),
+              patch.object(server, "start_capture_worker", side_effect=hold_capture),
+              patch.object(capture_profile, "remove_left_profiles")):
+            for failure, reason in (
+                    ("off", ""), ("before Send", ""),
+                    ("before bind", f"Firefox on {machine} stopped with an error."),
+                    ("timeout", f"{machine} did not finish it in 7 seconds."),
+                    ("error", f"Firefox on {machine} stopped with an error."),
+                    ("queue", "Too many screenshots waited before it."),
+                    ("missing", f"The screenshot program did not start on {machine}."),
+                    ("no PNG", f"Firefox on {machine} gave no usable screenshot."),
+                    ("full", "Too many screenshots were open at that time.")):
+                with self.subTest(failure=failure), patch.object(
+                        shutil, "which", return_value=None, side_effect=None if failure == "missing" else fake_firefox):
+                    state = request.page_state
+                    assert state is not None
+                    attempt = replace(request, request_id="r6-" + uuid4().hex,
+                                      page_state=replace(state, include_screenshot=failure != "off"))
+                    key = attempt.request_id + uuid4().hex
+                    fields = {**asdict(attempt), "token": server.new_item_token}
+                    if failure == "full":
+                        for number in range(FIXTURE_CAPTURE_LIMIT):
+                            self.assertTrue(server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT), number)
+                    if failure != "off":
+                        fields.update(capture_key=key, defer_capture=capture_fields())
+                    if failure == "before Send":
+                        _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
+                        with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
+                            server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}/", live_capture())
+                        fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
+                    if failure == "before bind":
+                        _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
+                        fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
+                    with (patch.object(server.page_captures, "bind", side_effect=fail_before_bind)
+                          if failure == "before bind" else nullcontext()):
+                        response = self.new_item_http(json.dumps(fields).encode(), finished=True)
+                    self.assertEqual(response.status, 200, response.body)
+                    saved = cast(dict[str, str], json.loads(response.body))
+                    _ = cache.get()
+                    row = next(item for item in the_list.records(keeper.id)
+                               if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == saved["key"])
+                    identity = list_page.ListRecord(keeper.id, row).key
+                    if workers:
+                        self.assertNotIn(prefix, detail(identity))
+                        self.assertIsNotNone(server.kept_item_detail(identity))
+                        before = versions() if failure == "timeout" else {}
+                        run = workers.pop()
+                        if failure == "queue":
+                            with patch.object(server.capture_slot, "acquire", return_value=False):
+                                run()
+                        else:
+                            errors = {"timeout": timeout,
+                                      "error": subprocess.CalledProcessError(1, "firefox")}
+                            with (patch.object(serve, "run_process_group", side_effect=errors.get(failure)),
+                                  patch.object(serve, "PAGE_CAPTURE_FIREFOX_SECONDS", 7) if failure == "timeout" else nullcontext()):
+                                run()
+                        if failure == "timeout":
+                            with self.subTest(check="Studio versions"):
+                                after = versions()
+                                self.assertNotEqual(before.pop(identity), after.pop(identity))
+                                self.assertTrue(before)
+                                self.assertEqual(before, after)
+                    kept = server.kept_item_detail(identity)
+                    content = kept.body().decode() if kept else detail(identity)
+                    if not reason:
+                        self.assertNotIn(prefix, content)
+                        continue
+                    line = f'<p class="description-empty">{prefix} {reason}</p>'
+                    attachments = content.partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
+                    self.assertEqual(attachments, line)
+                    if failure == "error":
+                        query = urlencode({"item-state": row.id, "keeper": keeper.id})
+                        reply = self.request(list_page.PAGE_PATH + "?" + query)
+                        self.assertEqual(reply.status, 200, reply.body)
+                        action = cast(dict[str, str], json.loads(reply.body))
+                        self.assertIn(line, action["detail_html"])
+                    if failure == "timeout":
+                        with patch.object(server, "page_captures", serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)):
+                            server.recover_page_captures()
+                            self.assertIn(line, detail(identity))
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096

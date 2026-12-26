@@ -701,7 +701,8 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
             if key.staff_id not in contexts:
                 contexts[key.staff_id] = worker_admission.catch_up_context(peer_member(record, key.staff_id))
             if context := contexts[key.staff_id]:
-                path = run_path / f"{key.staff_id}.catch-up.md"
+                # A later task of the same worker keeps its own context.
+                path = run_path / f"{key.completion_id}.catch-up.md"
                 artifact = progress_history.SavedAssignmentArtifact(context, sha256(context).hexdigest())
                 saved = replace(saved, artifacts={**saved.artifacts, path: artifact}, catch_up=path)
         phase_fields = pass_record.object_dict(saved.record.get("phase")) or {}

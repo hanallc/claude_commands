@@ -1870,15 +1870,10 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 16
+_LIST_PROJECTION_VERSION = 18
 # Later versions add only targets that refresh a card, so a page can show each row from this version on.
 # The first page after a new version then does not wait for the new index.
 _SHOWN_PROJECTION_VERSION = 14
-# These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
-# A closed card shows the words of a linked investigation, which are not in the record.
-_ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
-# These words can name a tag in a saved record. JSON can write a letter as an escape.
-_TAG_WORDS = re.compile(rb'(?i)investigation/|#(?:[a-z\x80-\xff]|\\u)')
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1934,7 +1929,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1945,37 +1940,24 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             unread = data["fields"]["unread_since"]
             unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
             unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
-            if unchanged and unread_agrees and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
-                publication = ProjectionPublication.OLDER
-                data["studio_facts"]["waits_for_repair"] = True
-            elif older or not unchanged:
+            can_show_older = older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION
+            if not unchanged or older and not (unread_agrees and can_show_older):
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
-                # Version 13 reads an answer by its time and names a Tell that waits for the producer.
-                reply_can_change = data["version"] < 13 and (
-                    bool(data["studio_facts"]["replies"])
-                    or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
-                if (allowed and turn_known and not reply_can_change
-                        and revision == data["studio_facts"]["revision"]
-                        and unread_agrees
-                        and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
-                    if data["version"] < 8:
-                        data["work"] = plan_state.SavedWorkFacts(
-                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
-                            not_before="", is_question=False)
-                    elif data["version"] == 8:
-                        data["work"].update(not_before="", is_question=False)
-                    if data["version"] < 11:
-                        data["studio_facts"]["answer_deliveries"] = ()
-                    data["version"] = _LIST_PROJECTION_VERSION
+                # A copy can have a new stamp and the same contents.
+                same = allowed and turn_known and unread_agrees and revision == data["studio_facts"]["revision"]
+                if same and not older:
                     data["stamp"] = stamp
-                else:
+                    publication = data
+                elif not (same and can_show_older):
                     data = _build_list_projection(store, path, stamp, allowance_stamp, zone, content, revision)
                     pending = not isinstance(record_store.list_view().backup, Path)
-                publication = data
+                    publication = data
+            if can_show_older and publication is ProjectionPublication.CURRENT:
+                publication = ProjectionPublication.OLDER
+                data["studio_facts"]["waits_for_repair"] = True
             required = (record_store.MISSING_STAMP if tuple(data["allowance_stamp"]) == record_store.MISSING_STAMP
                         else allowance_stamp)
             saved = ValidatedListProjection(_load_list_projection(store, data), stamp, required, zone, publication, pending)
@@ -1989,50 +1971,6 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
-
-
-def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each field missing from that version."""
-    # Version 16 names the tags in each text of the card.
-    if _TAG_WORDS.search(content):
-        return False
-    if version >= 15:
-        return True
-    # Version 15 names the items in each text of the card. A record that names only its own item has none.
-    own = identity.removeprefix("L").encode()
-    if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
-        return False
-    if version >= 14:
-        return True
-    # Version 14 names the published changes. Only an item with record details has them.
-    if b"\nrecord_details:" in content:
-        return False
-    # Version 12 names the waiting questions of nate. Only a question item has them.
-    if version < 12 and b"\nquestion_registration:" in content:
-        return False
-    return version >= 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
-
-
-def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each fact missing from that version."""
-    if version >= 9:  # Version 9 and later have each work fact.
-        return True
-    if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
-        return False
-    # Version 8 already has the Plan and step facts. A saved state can prove Plan approval.
-    return version == 8 or (kind != ItemType.PLAN.value and b"part_of:" not in content
-                            and b"Step started" not in content and b"Plan approved" not in content)
-
-
-def _compatible_version_six(content: bytes) -> bool:
-    """Version 6 omits the design and later reports from the display fields."""
-    header = content.partition(b"\n---")[0]
-    return b"\ndesign: " not in header and b"\nlater_reports: " not in header
-
-
-def _compatible_delivery_fields(content: bytes) -> bool:
-    """Only asks and feedback can change the mark, failure lines or recovery."""
-    return not any(marker in content for marker in (b"\nasks:", b'"ask"', b'"feedback"', b"Feedback to ", b"\\u"))
 
 
 class ProjectionPublication(Enum):
@@ -4019,7 +3957,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.CLOSE, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.CLOSE, ItemState.CLOSED),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED) for state in ItemState),
-    (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
+    *((kind, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING) for kind in QuestionItemKind),
     # List 2495: Mark read on the last open answer ends the question.
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.NEW),
@@ -4027,7 +3965,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.ANSWERED),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.FOLLOW_UP, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
-    (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED),
+    *((kind, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
@@ -4518,8 +4456,10 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         if (answer is list_exchange.QuestionWithoutAnswer.CLOSED and not studio_refusal_close
                 and not _reopened_closed_question(item)):
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
-    if returns and (item.state is ItemState.WORKING or
-                    item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
+    # A question that nate closed on a refusal card stays Closed.
+    if returns and (item.state is ItemState.WORKING or item.state is ItemState.CLOSED and (
+            origin.kind is QuestionItemKind.FROM_NATE
+            or not studio_refusal_close and unread_answer_ids(changed) - unread_answer_ids(item))):
         return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
     if not studio_refusal_close and closed_question_left_working(changed):
         return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now(), closing_source)
@@ -5807,6 +5747,8 @@ def _filing_destination(rows: tuple[ScannedListRow, ...], report: ListReport, *,
     key = report.evidence_key
     if not _changes_moved():
         return _report_destination(rows, key, report.submission_scope, requires_closed_link=requires_closed_link)
+    if report.kind is ReportKind.VALIDATION:
+        rows = tuple(row for row in rows if row.item.state is not ItemState.CLOSED)
     if report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
         linked = [row for row in rows if key in row.item.reviews and (
             row.item.state is not ItemState.CLOSED or key in row.item.record_details)]
@@ -6197,17 +6139,18 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
             refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
-            closer: str = "") -> ListEdit:
+            closer: str = "", keep_changes_open: bool = False) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     `closer` names the staff member that closes the item. Its source can be a sentence.
+    `keep_changes_open` closes the item without a verdict for its linked changes.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
-                            closer=closer)
+                            closer=closer, keep_changes_open=keep_changes_open)
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6271,7 +6214,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
-                   closer: str = "") -> ListEdit:
+                   closer: str = "", keep_changes_open: bool = False) -> ListEdit:
     store = item_store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
@@ -6347,11 +6290,14 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 review_links.reserve(keeper, changed, review_keys)
             _save(store, changed, previous_producer=item.producer)
             return SavedEdit(item, changed)
+        if isinstance(what, MarkedRead) and changed.state is not item.state:
+            question_move = QuestionMove.READ
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
                     and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
-                    and conversation.turn is list_exchange.ConversationTurn.NATE)):
+                    and conversation.turn is list_exchange.ConversationTurn.NATE
+                    and not list_questions.open_questions(changed))):
             changed = _close_conversation(changed)
         _require_question_move(item, question_move, changed.state,
                                working_prompt=changed.state is ItemState.CLOSED and working_question_to_nate(keeper, item))
@@ -6517,7 +6463,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _record_cleared_question_updates(item, changed, moment)
             if _new_model(keeper):
                 changed = step_events.transition(item, changed, moment, source)
-            changed = _close_changes(store, item, changed, closer)
+            if not keep_changes_open:
+                changed = _close_changes(store, item, changed, closer)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
@@ -9262,7 +9209,7 @@ class ListProjectionLinks:
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
-    plan_counts: Mapping[int, str]
+    plans: plan_state.PlanIndex
 
     @cached_property
     def done_plans(self) -> frozenset[int]:
@@ -9273,7 +9220,7 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags),
-                               plan_state.closed_counts(row.summary for row in rows))
+                               plan_state.PlanIndex(row.summary for row in rows))
 
 
 class _FolderReferences(Mapping[int, ListItem | ListSummary]):
@@ -9336,7 +9283,7 @@ def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks,
     rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
     sequence, sources = _folder_sequence_links(rows)
     links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
-                                frozenset(tag for row in rows for tag in row.tags), plan_state.closed_counts(rows))
+                                frozenset(tag for row in rows for tag in row.tags), plan_state.PlanIndex(rows))
     return links, version if rows and version == list_link_version(folder) else None
 
 
@@ -12318,7 +12265,7 @@ def _finish_found_answer(keeper: staff.StaffId, identity: str, question_id: str)
             answer = list_records.FoundWorkAnswer(choice)
             saved = _FoundAnswer(answer, words, request_id(request), number)
         case _:
-            raise ListError(f"Check the reservation for {identity} {question_id}.")
+            raise ListError(f"Check the reservation for {identity}.")
     _ = _save_answer(keeper, identity, question_id, answer, words, request, saved)
 
 
@@ -12332,7 +12279,7 @@ def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            raise ListError(f"Retry the change after the saved answer for {item.id} {q.question_id}.")
+            raise ListError(f"Retry the change after the saved answer for {item.id}.")
 
 
 def recover_item_answers(row: ScannedListRow) -> None:
@@ -12367,7 +12314,7 @@ def _found_child(keeper: staff.StaffId, item: ListItem, q: list_records.AgentQue
     if isinstance(saved.number, int) and store.path(f"L{number}").exists():
         child = list_records.load(keeper, f"L{number}")
         if not child.log or child.log[0].source != source:
-            raise ListError(f"Check the item for {item.id} {q.question_id} at L{number}.")
+            raise ListError(f"Check the item for {item.id} at L{number}.")
         return child
     fields: ItemChanges = {"item_type": subject.item_type, "done_when": subject.done_when,
                            "description": subject.words, "latest_status": source + ".",
@@ -12385,7 +12332,7 @@ def _found_child(keeper: staff.StaffId, item: ListItem, q: list_records.AgentQue
     _require_active_producers((item.producer,), staff.authority_snapshot())
     if saved.number is NextNumber.AVAILABLE:
         if claim.exists():
-            raise ListError(f"Retry the saved answer for {item.id} {q.question_id}.")
+            raise ListError(f"Retry the saved answer for {item.id}.")
         _reserve_number(store, number)
         data = {"number": number, "choice": saved.choice.value, "words": saved.words, "request": saved.request}
         write_text_atomic(claim, json.dumps(data) + "\n", new_file_mode=0o600)
@@ -12402,7 +12349,7 @@ def answer_request(item: ListItem, question_id: str) -> str:
             receipt = entry.what
             if isinstance(receipt, PageRequest) and receipt.action == "answer-question" and receipt.words == words:
                 return receipt.request.removeprefix("answer-question/")
-    raise ListError(f"Check the saved answer for {item.id} {question_id}.")
+    raise ListError(f"Check the saved answer for {item.id}.")
 
 
 def answer_question(keeper: staff.StaffId, identity: str, question_id: str,
@@ -12427,7 +12374,7 @@ def _save_answer(keeper: staff.StaffId, identity: str, question_id: str,
         if isinstance(status.number, int):
             if (status.answer != answer or (words and words != status.words)
                     or (isinstance(reserved, _FoundAnswer) and reserved.number != status.number)):
-                raise ActionChanged(f"{question_id} already has an answer. See L{status.number}.")
+                raise ActionChanged(f"This question already has an answer. See L{status.number}.")
             claim.unlink(missing_ok=True)
             return initial
         if isinstance(answer, list_records.FoundWorkAnswer) and status.answer == answer and not words:
@@ -12984,11 +12931,21 @@ def _is_page_change(change: ItemChange) -> bool:
             and change.what.fields.keys() <= {"title", "description"})
 
 
+def _filed_question_waits_for_reply(exchanges: Iterable[list_exchange.FiledExchange]) -> bool:
+    return any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in exchanges)
+
+
+def _close_read_question(item: ListItem, moment: datetime, source: str) -> ListItem:
+    return _move_question(item, QuestionMove.READ, ItemState.CLOSED, moment, source, closing_words="Read by nate")
+
+
 def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem | None,
-                           prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None) -> ListItem | None:
+                           prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None, *,
+                           tell: bool = False) -> ListItem | None:
     """Mark the answers and changes that the page showed as read after an action of nate.
 
-    `shown` is the item as the page showed it, or None when the item changed after that. The question state does not move.
+    `shown` is the item as the page showed it, or None when the item changed after that.
     An answer that the page did not show stays unread. A different change that it did not show stays unread too,
     but it does not keep the shown answers unread.
     `prepare_reply_read` gives the receipts of the linked Changes. They are saved with the List write lock held.
@@ -13001,7 +12958,7 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
     seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET) if shown is not None else NoTimestamp.UNSET
     cutoff: Timestamp = NoTimestamp.UNSET
 
-    def edit(item: ListItem, _moment: datetime) -> ListItem:
+    def edit(item: ListItem, moment: datetime) -> ListItem:
         nonlocal cutoff
         later = True
         if prepare_reply_read is not None:
@@ -13012,15 +12969,25 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
             if prepared.shown:
                 # This write reads only the replies that the page showed.
                 cutoff = prepared.cutoff
-        if not unread(item):
+        replies_known = not later if prepare_reply_read is not None else not item.reviews
+        can_close = (tell and replies_known and item.question_kind is not NoQuestionItem.ORDINARY
+                     and item.state is ItemState.ANSWERED)
+        if not unread(item) and not (can_close and isinstance(cutoff, datetime)):
             return item
         if shown is None or set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
                 change not in shown.log and not _is_page_change(change) for change in unread_changes(item)):
             return item if later else with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         cutoff = seen
+        if (can_close and shown.state is ItemState.ANSWERED and not list_questions.open_questions(item)
+                and not has_open_question_to_nate(item) and not open_asks(item)
+                and not has_open_question(item) and not parking_active(item.parked_until, moment)
+                and not _filed_question_waits_for_reply(displayed_exchanges(item))):
+            return _close_read_question(item, moment, PAGE_SOURCE)
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
 
-    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
+    # Only feedback closes the item here. The feedback can say that a linked change does not work.
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff,
+                   keep_changes_open=True).item
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -13098,20 +13065,14 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if question:
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
-            # List 2495: a question to nate stays Working only while work is open: an agent's
-            # question waits for nate, or Mark read sends words to the agent.
-            # A follow-up of nate that still waits for its answer also keeps the item open.
             work_open = (has_open_question_to_nate(item)
                          or any(question.answer is None for question in item.questions)
-                         or any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
-                                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                                for exchange in item.filed_exchanges)
+                         or _filed_question_waits_for_reply(item.filed_exchanges)
                          or (isinstance(read_event, MarkedReadKeepingUpdates)
-                             and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item))))
-                         or (isinstance(page_request, PageRequest) and bool(page_request.words)))
-            state = (ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE and work_open
-                     else ItemState.CLOSED)
-            return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
+                             and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item)))))
+            if list_questions.open_questions(item) or (item.question_kind is QuestionItemKind.TO_NATE and work_open):
+                return _move_question(item, QuestionMove.READ, ItemState.WORKING, moment, source)
+            return _close_read_question(item, moment, source)
         if later or (changed and (prepared is None or not shown)):
             return item
         if changed:
@@ -13251,7 +13212,7 @@ def _item_ask(item: ListItem, ask_id: str) -> Ask:
     for ask in item.asks:
         if ask.ask_id == ask_id:
             return ask
-    raise ActionChanged(f"{item.id} has no ask {ask_id}")
+    raise ActionChanged(f"{item.id} does not have this request.")
 
 
 def _replace_ask(item: ListItem, changed: Ask) -> ListItem:
@@ -13446,10 +13407,13 @@ def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *
             _open(item)
         ask = _item_ask(item, ask_id)
         if ask.kind is AskKind.CHOICE:
-            raise ListError(f"{ask_id} is a choice")
+            raise ListError("This request is a choice.")
         if ask.kind is not AskKind.GO:
-            raise ListError(f"{ask_id} is an approval ask")
+            raise ListError("This request is an approval.")
         if ask.state is not expected:
+            if expected is GoState.OPEN:
+                state = ask.state.replace("_", " ")
+                raise ActionChanged(f"This request is {state}. Your press needs an open request.")
             raise ActionChanged(f"{ask_id} is {ask.state}; this change requires {expected}")
         changed = replace(ask, status=transition(ask, moment))
         saved = _close_ask(item, changed, moment) if ask.is_open else _replace_ask(item, changed)
@@ -14549,6 +14513,13 @@ def image_answer_producer(item: ListItem, key: str) -> staff.StaffId:
     return item.producer if receipt is None else receipt.producer
 
 
+def _request_design_again(item: ListItem, fields: LogFields) -> ListItem:
+    changed = list_design.ask_again(item)
+    if changed.design != item.design:
+        fields["design"] = changed.design
+    return changed
+
+
 def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str, *,
                       image_id: str, approved: bool,
                       prepare: Callable[[staff.StaffId], None] | None = None) -> staff.StaffId:
@@ -14592,9 +14563,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         log = item.log
         fields: LogFields = {**changes, **_mark_log_fields(item, changed)}
         if not approved:
-            changed = list_design.ask_again(changed)
-            if changed.design != item.design:
-                fields["design"] = changed.design
+            changed = _request_design_again(changed, fields)
         if fields:
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), IMAGE_ANSWER_SOURCE))
         if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
@@ -14606,7 +14575,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
 
 
 def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) -> PageFeedback:
-    """Save pending feedback and any state change of a Tell or start message in one locked write."""
+    """Save pending feedback and its state, mark or design changes in one locked write."""
     if not feedback.words.strip() or feedback.state != "pending":
         raise ListError("Enter a new request with feedback words.")
     store = item_store(keeper)
@@ -14626,7 +14595,13 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             if item.state is ItemState.DELIVERED:
                 item = _start_working(item, moment, PAGE_SOURCE)
             elif ItemMark.NEEDS_ME in item.marks:
-                item = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+                item = with_marks(item, item.marks - {ItemMark.NEEDS_ME})
+        fields = _mark_log_fields(before, item)
+        if feedback.action == "tell" and item_type(item) is ItemType.PLAN:
+            item = _request_design_again(item, fields)
+        if fields:
+            event = ItemChange(moment, FieldChange("Updated", fields), PAGE_SOURCE)
+            item = replace(item, log=(*item.log, event))
         feedback = save_words_recipients(item, feedback)
         changed = replace(item, updated=moment, log=(*item.log, ItemChange(moment, feedback, PAGE_SOURCE)))
         if before.state is not changed.state:
@@ -15025,10 +15000,10 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
     return int(failed)
 
 
-def _cli_item_eta(item: ListItem) -> str:
+def _cli_item_eta(item: ListItem, state: ItemState) -> str:
     if ItemMark.PAUSED in item.marks:
         return "—"
-    return eta_text(working_eta(item.eta) if item.state is ItemState.WORKING else item.eta)
+    return eta_text(working_eta(item.eta) if state is ItemState.WORKING else item.eta)
 
 
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
@@ -15071,7 +15046,7 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         producer = record.by_id(item.producer)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,
-                 item.next_step, _cli_item_eta(item), "●" if isinstance(item.unread_since, datetime) else "—")
+                 item.next_step, _cli_item_eta(item, item.state), "●" if isinstance(item.unread_since, datetime) else "—")
         if show_latest_status:
             status = item.latest_status
             status_time = item.latest_status_time
@@ -16083,10 +16058,17 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         console_text.clear_refusal(key)
 
 
-def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
+def _top_priority_state(keeper: staff.StaffId, item: ListItem) -> ItemState:
+    if item_type(item) is ItemType.PLAN and _new_model(keeper):
+        links, _ = folder_projection_links(keeper)
+        return links.plans.state(item, links.references.get)
+    return item.state
+
+
+def _print_top_priority(item: ListItem, state: ItemState, record: staff.StaffSnapshot) -> None:
     owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
     status = " ".join(item.latest_status.splitlines()) or "—"
-    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {_cli_item_eta(item)}",
+    print(f"{item.id} {item.title}", f"State: {state.value}", f"ETA: {_cli_item_eta(item, state)}",
           f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
 
 
@@ -16094,9 +16076,9 @@ class _NoReadableTopPriorityItem(Enum):
     ABSENT = "no readable row for the saved top priority number"
 
 
-def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem | _NoReadableTopPriorityItem:
+def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ScannedListRow | _NoReadableTopPriorityItem:
     """Find the producer's row or return the first row with the saved number."""
-    first: ListItem | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
+    first: ScannedListRow | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
     try:
         owners = sorted(record_store.state_root().iterdir())
     except OSError:
@@ -16116,9 +16098,9 @@ def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem
         except (OSError, ValueError, RecursionError):
             continue
         if item.producer == producer:
-            return item
+            return ScannedListRow(keeper, item)
         if isinstance(first, _NoReadableTopPriorityItem):
-            first = item
+            first = ScannedListRow(keeper, item)
     return first
 
 
@@ -16127,19 +16109,21 @@ def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot
         print(f"{caller.name} has no top priority item.")
         return
     identity = f"L{priority.number}"
-    item = _find_saved_top_priority(identity, caller.id)
-    if isinstance(item, _NoReadableTopPriorityItem):
+    row = _find_saved_top_priority(identity, caller.id)
+    if isinstance(row, _NoReadableTopPriorityItem):
         print(f"Cannot load {caller.name}'s top priority item {identity}.")
         return
+    item = row.item
     if item.producer != caller.id:
         producer = record.by_id(item.producer)
         name = producer.name if producer is not None else item.producer
         print(f"{caller.name}'s top priority item {identity} now belongs to {name}.")
         return
-    if item.state is ItemState.CLOSED:
+    state = _top_priority_state(row.keeper, item)
+    if state is ItemState.CLOSED:
         print(f"{caller.name}'s top priority item {identity} is Closed.")
         return
-    _print_top_priority(item, record)
+    _print_top_priority(item, state, record)
 
 
 def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str, *,
@@ -16527,7 +16511,8 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                                             assigned_to=assigned_to, origin=PageNoticeOrigin.CLI)
                 if not saved.notice.can_deliver():
                     raise ListError(f"{identity}: the top priority change did not save")
-                _print_top_priority(list_records.load(keeper, identity), record)
+                item = list_records.load(keeper, identity)
+                _print_top_priority(item, _top_priority_state(keeper, item), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only the List producer can run {name}")

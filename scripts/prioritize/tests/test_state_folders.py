@@ -20,10 +20,10 @@ def tool_files() -> Iterator[Path]:
 
 
 class StateFolderTests(unittest.TestCase):
-    def test_only_the_old_lock_is_in_the_system_temporary_folder(self) -> None:
+    def test_no_file_is_in_the_system_temporary_folder(self) -> None:
         named = [(path.name, line) for path in (*tool_files(), ROOT / "commands/issue.md", ROOT / "commands/prioritize.md")
                  for line in path.read_text(encoding="utf-8").splitlines() if TEMPORARY_FOLDER.search(line)]
-        self.assertEqual(named, [("writer_lock.py", 'OLD_LOCK_PATH = Path("/tmp/hanadocs-prioritize/writer.lock")')])
+        self.assertEqual(named, [])
 
     def test_each_temporary_file_call_names_its_folder(self) -> None:
         calls = 0

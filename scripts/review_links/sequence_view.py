@@ -324,10 +324,15 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
    saved=true;applied=false;
    throw new Error(result.reason);
   }
-  if(result.sequence_key && result.sequence_key!==key){
-   const text=await readListDetail(key,'action:'+request);
-   const detail=document.createElement('template');detail.innerHTML=text;
-   result.sequence_html=detail.content.querySelector('[data-sequence]')?.outerHTML;
+  clearSavedNotice(key,action);
+  if(result.detail_unavailable || result.sequence_key && result.sequence_key!==key){
+   const section=await readSavedField(key,request,'[data-sequence]');
+   if(!section){
+    saved=true;
+    showError?.(savedRefreshMessage);
+    return true;
+   }
+   result.sequence_html=section.outerHTML;
   }
   if(typeof result.sequence_html!=='string') throw new Error('The saved Sequence could not be displayed.');
   saved=true;
@@ -537,7 +542,7 @@ function keepSequenceState(item,view,typing={}){
  shownSequences.set(view,{section,session});
  if(!previous || previous.session!==session || previous.section===section) return;
  const error=previous.section.querySelector('[data-unlink-error]');
- if(!error.hidden) sequenceError(section,error.textContent);
+ if(!error.hidden && error.textContent!==savedRefreshMessage) sequenceError(section,error.textContent);
  const add=previous.section.querySelector('[data-link-add]');
  if(add.hidden) return;
  const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
@@ -639,6 +644,7 @@ async function followSequenceHold(group,hold,number,until){
  let saved=false,restoreFailed=false;
  try{
   if(undo) void undo.done.catch(()=>{});
+  if(saveOutbox.handlesRefusal(hold)) return;
   await readSequenceHold(await heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()}));
   saved=true;
  }catch(error){
@@ -678,7 +684,7 @@ async function previewSequenceEdit(editor,label,save){
  preview.textContent=label;
  editor.before(preview);
  editor.hidden=true;
- try{await save();}
+ try{return await save();}
  finally{preview.remove();editor.hidden=false;}
 }
 function openSequencePicker(button,words=''){
@@ -767,13 +773,12 @@ async function linkListItem(add,picked=null){
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
- let saved=false;
- await previewSequenceEdit(add,'#'+number,async()=>{
-  saved=await saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
-   freshListRequest(signed.request),message=>sequenceError(section,message));
- });
+ let message='';
+ const saved=await previewSequenceEdit(add,'#'+number,()=>saveLinkedItem(key,signed,'sequence-add',
+  JSON.stringify([number,order,column]),freshListRequest(signed.request),reason=>{message=reason;}));
  // This section can stay until the next refresh, which must not find an open box or the saved words.
  if(saved) closeSequencePicker(section);
+ if(message) sequenceError(section,message);
 }
 document.addEventListener('input',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
@@ -809,8 +814,10 @@ async function saveStartDelay(line,hours){
  const label=choice.value==='custom' ? custom.querySelector('input').value+' '+unit.selectedOptions[0].textContent+' later'
   : choice.selectedOptions[0].textContent;
  sequenceError(section,'');
- await previewSequenceEdit(line,'Starts '+label,()=>saveLinkedItem(key,signed,'start-delay',
-  JSON.stringify([shown,hours]),freshListRequest(signed.request),message=>{reset();sequenceError(section,message);}));
+ const saved=await previewSequenceEdit(line,'Starts '+label,()=>saveLinkedItem(key,signed,'start-delay',
+  JSON.stringify([shown,hours]),freshListRequest(signed.request),message=>sequenceError(section,message)));
+ if(saved) line.dataset.startDelay=String(hours);
+ else reset();
 }
 document.addEventListener('change',event=>{
  const control=event.target instanceof Element && event.target.closest('[data-start-delay] :is(select,input)');

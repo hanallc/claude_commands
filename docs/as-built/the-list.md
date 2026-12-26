@@ -97,22 +97,17 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 16 entry with the current record stamp.
-For versions 6 through 15 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
-The first scan reads each older record once.
-Version 16 names the tags in each text of the card. The reader reuses an older entry only if the record has no `#word` and names no investigation.
-Version 15 names the items in each text of the card. An entry of version 14 or older also requires a record that names no other item.
-Version 14 names the published changes. An entry of version 13 or older also requires a record without `record_details`.
-An entry of version 12 or older also requires a row without replies and an open item without feedback.
-An entry of version 11 or older also requires a record without `question_registration`.
-For version 10 or older, the reader rebuilds rows with asks, feedback or possible escaped fields.
-It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
-Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
-Version 6 also requires a header without `later_reports`.
+The reader skips the record for a version 18 entry with the current record stamp.
+For a version 18 entry with a different stamp, the reader compares the record's SHA-256 with the saved revision.
+If they match, it reuses the entry with the new stamp.
+Each new version makes the background worker build every older entry again from its record.
+Until then, a page shows an entry of version 14 or later if its stamp or its saved revision matches the record.
+The saved unread mark must also agree with the Studio unread time. The open card draws its detail again after the repair.
+For an entry before version 14, the reader builds the row from the record.
 The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
-The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+The worker updates each entry under a separate lock. It reuses the data of a version 18 entry with a matching revision.
 
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
@@ -232,7 +227,8 @@ A failed follower edit does not stop the List from checking the other followers.
 
 When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
 For an item of a Plan, the heading also gives the closed count, for example “14 of 31 closed”. It counts all items of the Plan, also those outside the Sequence.
-`plan_state.closed_counts` makes the count from the List index. An item detail reads only the items that it shows.
+`plan_state.PlanIndex` collects member numbers and closed counts in one pass over the List index.
+In the new model, an item detail also reads the members of each Plan in the Sequence.
 The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
 A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
 
@@ -242,6 +238,9 @@ The first incomplete step shows “now”. Later completed steps stay in place.
 Press the stack to show or hide its steps. It opens automatically if it contains the current item.
 
 Each card shows the item number, owner, title, state badges and type icon when available.
+In the new model, the Plan card uses the state that `plan_state.counted` calculates for the row.
+That state sets the badge and color and determines whether the Plan completes its part of the step.
+In the old model, the card uses the saved state.
 An active card shows its ETA or “No ETA yet”. Each time includes the zone.
 The current item keeps its start delay control when it has an After link and remains open.
 Other cards show their delays, waits and checks when applicable.
@@ -340,6 +339,8 @@ An unchecked or failed change keeps the item open when nate finishes another rep
 The item keeps questions and replies in filed exchanges and the conversation.
 The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
 Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+**Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
+If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
@@ -785,7 +786,9 @@ Each action reply supplies the current word or an empty string when the row need
 
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
-Studio hides unknown log entries. A partial display record cannot replace the full record.
+Studio hides unknown log entries.
+Studio also hides an **Updated** entry when none of its saved fields belong to `DISPLAY_LOG_FIELDS`.
+A partial display record cannot replace the full record.
 
 The List folder can contain three settings files. Atomic writes keep unknown keys.
 No command changes these settings in this release.
@@ -894,6 +897,7 @@ With the new model, assigned New Bugs, Enhancements, Features, Investigations an
 Queued items of these types show **Work on now**.
 **Add to queue** puts the item last.
 **Make top priority** starts the same items as **Work on now** before it moves the flag.
+In the new model, `the_list.py top-priority` uses the calculated Plan state for its Closed check and its output.
 A refused start keeps the old flag. A failed flag save leaves the item Working.
 A retry of the same request reuses the start notice. The producer receives any words in the text box.
 A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
@@ -1004,6 +1008,10 @@ The List keeps these questions in `agent_questions`, separate from Go and approv
 The writer omits the field when the item has no questions.
 Each item numbers its questions from W1.
 The log records each question, answer and withdrawal.
+The page omits local question and ask IDs from generated text, including the Log, latest status, retry previews and form replies.
+Saved messages and commands for agents keep these IDs. The page preserves the words that people and agents write.
+The Log entries show “<agent> asked · <words>”, “You answered · <answer>”, “Question withdrawn · <reason>” and “Ask withdrawn”.
+The reply box uses “Your words” as its placeholder and accessible name.
 
 - `the_list.py question L42 --words "Which page?" --work waits --request r1` asks a question.
 - Use `--work continues` if the work can continue.
@@ -1112,7 +1120,12 @@ A counted delivery gives no New mark to the Plan. Each member keeps its own deli
 The Plan row shows no ETA or late reason.
 An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
 The published page uses the member summaries from its scan.
-The open Plan lists each member by number with its title and state.
+The Items table of an open Plan shows each member with its number, title and state.
+If the latest press is complete, the table also includes its items.
+The server reads the Plan document once for each detail view.
+The table and the active approval buttons use the same revision.
+The table shows these items in Plan document order. Items that the document omits follow in number order.
+If the document is absent or the page cannot read it as UTF-8, the table shows all items in number order.
 The row version includes the local date and the file stamps of the Plan document and the latest press.
 It also includes the revision and the Parked state of each member and of each item of the latest press.
 So an open Plan panel follows each item that it lists, and a park time that ends also refreshes it.
@@ -1442,6 +1455,7 @@ The conversion and the message to the former owner have the source `Owner move`.
 The message also has the origin `Owner move`. It contains no form words and records no action by nate.
 The List updates the delivery state in the original log entry and keeps its time.
 A history entry of a conversion can have the source `plan conversion <number>, request <request>`. The code uses it to recognize a repeat.
+For requests that start with `owner-move-plan-`, Studio shows **Owner move** as the source and omits the request ID.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
 The List calculates the displayed state from the lines.
