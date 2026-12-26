@@ -3403,6 +3403,8 @@ The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
+Disabled buttons on item and review forms look grey and show the default cursor.
+This includes the buttons on a question card while the page sends the answer.
 Record text uses the shared review formatter for bold text, headings, lists, code spans, and links.
 Code spans take priority over links and bold text.
 URLs keep unmatched backticks and interior `*` characters, but a URL never ends with `*`.

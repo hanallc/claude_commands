@@ -1000,6 +1000,45 @@ const savedStudioTop=""", 1)
         return item
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_disabled_item_and_question_buttons_match_tell(self) -> None:
+        _ = self.studio_team_question()
+        item = self.add("Check the update", number=2)
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const opacity=button=>Number(getComputedStyle(button).opacity);
+ async function send(words,buttons,expected){
+  words.value='Use the wide layout.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  const [submit]=buttons;
+  submit.click();
+  await until(()=>reply);
+  const grey=expected ?? opacity(submit);
+  check(grey<1,'Tell must dim during the send.');
+  for(const button of buttons){
+   const style=getComputedStyle(button);
+   check(button.disabled && opacity(button)===grey && style.cursor==='default',button.textContent+' must match disabled Tell.');
+  }
+  reply();
+  reply=undefined;
+  await until(()=>!words.form.dataset.sending);
+  for(const button of buttons){
+   check(button.isConnected && !button.disabled && opacity(button)===1,button.textContent+' must return to full opacity.');
+  }
+  return grey;
+ }
+ const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
+ const buttons=['tell','remove','read','question'].map(value=>form.querySelector('button[value="'+value+'"]'));
+ buttons.push(form.querySelector('[data-later-toggle]'));
+ const grey=await send(form.elements.words,buttons);
+ const detail=await openRow(row(1));
+ await until(()=>detail.querySelector('[data-studio-question-card] [value="answer"]'));
+ const answer=detail.querySelector('[data-studio-question-card] [value="answer"]');
+ await send(answer.form.elements.feedback,[answer,answer.form.querySelector('[value="question"]')],grey);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
         item = self.question_item_with_an_unread_answer()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
