@@ -404,19 +404,19 @@ class SaveOrderTests(ListPageFixture):
     def test_a_save_over_a_damaged_file_runs_when_the_log_is_readable(self) -> None:
         item = self.add_item()
         self.configure(0)
-        damaged: list[str] = []
+        damaged = threading.Event()
 
         @final
         class Handler(serve.ReviewLinksHandler):
             @override
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                if parse_qs(body.decode()).get("action") == ["park"] and not damaged:
+                if parse_qs(body.decode()).get("action") == ["park"] and not damaged.is_set():
                     # The file of this press is damaged before the server reads it.
                     folder = cast(serve.ReviewLinksServer, self.server).root / send_hold.HOLD_FOLDER
                     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    damaged.append(self.headers[send_hold.REQUEST_HEADER])
-                    _ = (folder / f"{damaged[0]}.json").write_text('{"state": "pending"}')
+                    _ = (folder / f"{self.headers[send_hold.REQUEST_HEADER]}.json").write_text('{"state": "pending"}')
+                    damaged.set()
                 connection, self.rfile = self.rfile, io.BytesIO(body)
                 try:
                     super().do_POST()
@@ -426,10 +426,9 @@ class SaveOrderTests(ListPageFixture):
         with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             self.press("park")
-            self.wait_for("document.sendActive() || !saveOutbox.waiting().length")
+            self.assertTrue(damaged.wait(TEST_HANG_GUARD_SECS))
             self.wait_for("!document.sendActive() && !saveOutbox.waiting().length")
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(len(damaged), 1)
         self.assertIsNot(saved.parked_until, list_records.NoTimestamp.UNSET)
         self.assertEqual(len([event for event in saved.log
                               if isinstance(event.what, list_records.PageParkingChange)]), 1)
