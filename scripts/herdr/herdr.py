@@ -2923,10 +2923,10 @@ class Herdr(pane_reader.HerdrReader):
         if isinstance(children, PaneRunning):
             raise HerdrFailure("the shell has a background job")
         try:
-            screen = self.read(pane, 10, joined=True, ansi=False)
+            screen = self.read(pane, 10, joined=True, ansi=True)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HerdrFailure(f"cannot read the screen: {error}") from error
-        prompt = screen.rstrip().split("\n")[-1]
+        prompt = plain_screen(screen).rstrip().split("\n")[-1]
         if re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
             return
         # zsh prints a bold reverse % and spaces after a partial line, then the prompt.
@@ -2934,12 +2934,11 @@ class Herdr(pane_reader.HerdrReader):
         if cwd := row.get("foreground_cwd"):
             machine = socket.gethostname().partition(".")[0]
             folder = "~" if cwd == os.path.expanduser("~") else Path(cwd).name
-            try:
-                styled = self.read(pane, 10, joined=True, ansi=True).rstrip("\r\n ").split("\n")[-1]
-            except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-                raise HerdrFailure(f"cannot read the screen: {error}") from error
             mark = r"(?:\x1b\[[0-9;:]*m| )*\x1b\[1m\x1b\[7m%\x1b\[0m +"
-            if machine and folder and re.fullmatch(rf"{mark}{re.escape(machine)} {re.escape(folder)}%", styled):
+            styled = screen.rstrip("\r\n ").split("\n")[-1]
+            # A folder name with % can look like a prompt and a draft.
+            if (machine and folder and "%" not in folder
+                    and re.fullmatch(rf"{mark}{re.escape(machine)} {re.escape(folder)}%", styled)):
                 return
         raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
 

@@ -16,7 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import os
-import re
 import select
 import signal
 import subprocess
@@ -5674,7 +5673,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
         """Return the styled screen only to a styled read."""
         def read(_pane: str, _lines: int, *, joined: bool, ansi: bool) -> str:
             self.assertTrue(joined)
-            return screen if ansi else re.sub(r"\x1b\[[0-9;]*m", "", screen)
+            return screen if ansi else herdr.plain_screen(screen)
         return read
 
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
@@ -5692,12 +5691,15 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
                              ("wrong folder", mark + "natedev other%"),
                              ("wrong machine", mark + "mac worktree%"),
+                             ("draft in the folder name", mark + "natedev worktree% echo 50%"),
                              ("missing folder", mark + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
             with self.subTest(case=case), self.retained() as (client, path, entry):
-                listing = self.listing("" if case == "missing folder" else "/home/natepiano/worktrees/claude/move-proof/worktree")
+                cwd = {"missing folder": "", "draft in the folder name": "/build/worktree% echo 50"}.get(
+                    case, "/home/natepiano/worktrees/claude/move-proof/worktree")
+                listing = self.listing(cwd)
                 if case in ("agent", "program"):
                     listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
                         "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
