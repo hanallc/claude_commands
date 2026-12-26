@@ -7879,6 +7879,10 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
             "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
+        for selection in ((unused,), (text, unused), (pending, outside, unused)):
+            with self.subTest(selection=selection):
+                found = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=selection)
+                self.assertEqual(found.folders, (pictures / unused,))
         _ = self.add(f"Use picture {unused}")
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
@@ -7888,6 +7892,8 @@ window.fetch=()=>new Promise(resolve=>{
         first, second, planned = (registered_fixture_image(root) for _ in range(3))
         for identity in (first, second, planned):
             os.utime(pictures / identity, (1, 1))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(text, planned))
+        self.assertEqual(selected.folders, (pictures / planned,))
         message = (f"Work in progress\n\nChange-Review: First | Open | Read | item L1 | image {first}\n"
                    f"Change-Review: Second | Open | Read | item L2 | image {second}")
         for arguments in (("checkout", "-qb", "topic"), ("commit", "--allow-empty", "-qm", message),
@@ -7897,6 +7903,8 @@ window.fetch=()=>new Promise(resolve=>{
         plans = root / ".change-publication"
         plans.mkdir()
         _ = (plans / "pending.json").write_text(json.dumps({"image": planned}))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(first, second, planned))
+        self.assertEqual(selected.folders, ())
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
@@ -7940,6 +7948,8 @@ window.fetch=()=>new Promise(resolve=>{
                     path.symlink_to(saved)
                 with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                     code = images.main(["unclaimed"])
+                with self.assertRaises((OSError, ValueError, change_review.ChangeReviewError)):
+                    _ = images.unclaimed_change_images(pictures.parent, NOW.timestamp(), folder_names=("abcd01234567",))
                 if replacement == "folder":
                     path.rmdir()
                 elif replacement != "none":

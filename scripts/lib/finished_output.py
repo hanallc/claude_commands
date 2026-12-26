@@ -53,6 +53,7 @@ from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records
+    from scripts.lib.removal_approval import SweepCause
     from scripts.lint import tmp_sweep
 
 
@@ -826,7 +827,7 @@ def record_sweep_removal(target: str,
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
                              "leftover part", "session clone target", "ended session folder", "ended session scratch",
                              "idle worktree output",
-                         ],
+                         ] | SweepCause,
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record

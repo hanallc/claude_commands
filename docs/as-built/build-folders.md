@@ -1054,11 +1054,41 @@ The unused inventory and the removal checks continue to treat the kept copy as i
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
 
+### Change pictures
+
+A full Linux sweep checks folders under `<review root>/change-images` before it publishes the removal list.
+The folder name must have 12 lower-case hexadecimal digits.
+The folder can hold only regular files. The guard refuses hard links, symbolic links and mounts.
+Each row gives the disk space that the files use.
+
+The sweep lists a folder only after `change_image_unclaimed_days` days and only if none of these sources names it.
+
+- Saved List items
+- Pending and reviewed rows in review lists
+- Commits that are not on `origin/main`
+- Publication plans
+- Review lists that local production documents name
+
+Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
+Before the first removal, the sweep reads all sources again without the lock. A damaged List item stops removal here.
+The sweep then takes `image_reference_lock` for one picture at a time.
+It checks all sources for that name again and releases the lock before the next picture.
+The List scan checks for item files and decodes matching items. An empty List stops removal.
+A failed read or a lock timeout keeps all remaining pictures.
+A new reference or a change to the folder keeps that picture.
+List writers can save text without the picture lock.
+Immediately before deletion, the sweep searches the saved List items for the picture name again.
+It then checks the stop request and approval. A stop or lost approval ends the batch.
+After each removal, the sweep records `unused change picture` in the build log.
+It then prints the result before the next removal.
+The record gives the bytes freed and the extent `whole` or `partial`.
+A partial removal, a failed record or a print error gives exit status 1. The sweep continues with the other folders.
+
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are change pictures, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
