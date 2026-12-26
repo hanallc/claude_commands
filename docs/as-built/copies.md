@@ -207,22 +207,24 @@ Ordinary removal keeps the copy for any of these reasons.
 - Git cannot check ancestry, or HEAD changes during the check.
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
+- The `target/` folder contains a file or a Git repository that no build tool makes.
 - The HEAD reflog is absent, empty or damaged, or Git cannot read an existing commit.
 - Git cannot report the status, the process scan fails, or a process works in the checkout.
 
 After an interrupted delete, the checkout at its staging path can lack files. The next command checks only the processes and finishes the delete.
 After an OSError, the remover returns the partly deleted checkout to its own path. The full check then finds the deleted files and keeps the copy.
 
-Removal deletes HEAD and its reflog. The sweep and the hand commands check HEAD, each new commit in `logs/HEAD` and all their ancestors.
+Removal deletes HEAD and its reflog.
+It also deletes the Git registration of the copy and its `cloud-gates` records of old AWS test runs.
+The sweep and the hand commands check HEAD, each new commit in `logs/HEAD` and all their ancestors.
 The check includes the first entry, checkout entries and entries without a message.
 It skips a reflog commit if the repository no longer contains its object.
 
 A commit permits removal if any of these conditions applies.
 
 - `origin/main` contains the commit or Git proves equal changes on `origin/main`.
-- A shared ref holds the commit. This includes local branches, origin branches, tags and rescue refs.
-  The check ignores refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
-  It also ignores refs under `refs/mac-linux` because each transfer deletes its refs when it ends.
+- A ref under `refs/heads`, `refs/tags`, `refs/remotes/origin` or `refs/rescue` holds the commit.
+  No other ref counts because the tools that create those refs can delete them.
 - The owner names the commit with `copies.py remove --copy <path> --not-needed <full hash> ...`.
   The hash of a commit does not discard its ancestors. The sweep supplies no hashes.
 

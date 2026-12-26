@@ -290,8 +290,7 @@ class ReflogCheck:
 
 
 _COMMIT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-# Git removes these refs with the copy, or the transfer deletes them when it ends.
-_TEMPORARY_REFS = ("refs/bisect/*", "refs/worktree/*", "refs/rewritten/*", "refs/mac-linux/*")
+_SAFE_REFS = ("refs/heads/*", "refs/tags/*", "refs/remotes/origin/*", "refs/rescue/*")
 
 
 def _head_reflog_commits(registration: int) -> list[str]:
@@ -336,12 +335,12 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
     own: list[OwnCommit] = []
     unknown = set(check.not_needed) - outside_heads
     if logged or outside_heads:
-        # Exclude only shared refs when removal would discard HEAD outside main.
-        refs = "--glob=refs/*" if outside_heads else "--all"
+        # The sweep saves a retired HEAD outside main in a rescue ref before removal.
+        saved_head = () if outside_heads else ("HEAD",)
         listed = subprocess.run(
             [*command, "rev-list", "--single-worktree", "--topo-order", "--no-commit-header", "--encoding=UTF-8",
              "--format=%H%x09%P%x09%cI%x09%s", *sorted(logged | outside_heads), "--not",
-             *(f"--exclude={name}" for name in _TEMPORARY_REFS), refs],
+             *(f"--glob={name}" for name in _SAFE_REFS), *saved_head],
             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
             timeout=timeout, check=True)
         # Git lists each unshared ancestor too, and children before parents. The copy can hold the last name of each.

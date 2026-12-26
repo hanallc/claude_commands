@@ -792,7 +792,8 @@ So the sweep checks a staged checkout for process use only, and then finishes th
 If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path if that name is free.
 If the name is not free, the hidden folder stays, and the sweep prints it for a manual removal list.
 A restored checkout then gets every Git check, shows deleted files, and stays. The sweep sends the `build-folder-sweep-alerts` duty holder one keyed person notice for it.
-The ignored `target/` folder and use stamp are generated files in a numbered copy.
+Git status checks treat `target/` and the use stamp as tool output in a numbered copy.
+The sweep keeps the copy if it cannot read `target/` or finds a name there that no build tool makes.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
 

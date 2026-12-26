@@ -2434,8 +2434,12 @@ def check_numbered_checkout(path: Path, location: Path,
             hashes = ", ".join(commit.commit[:12] for commit in reason.commits)
             raise CopyCheckoutKept(f"{kept.value}: {hashes}; owner: {path.parent.name}; put each commit on a branch, "
                                    + "or name its full hash with copies.py remove --copy PATH --not-needed")
-        if not isinstance(reason, checkout_safety.WorktreeKeepReason) and (copy := checkout_lint_copy_keep(location)):
-            raise CopyCheckoutKept(copy)
+        if not isinstance(reason, checkout_safety.WorktreeKeepReason):
+            if copy := checkout_lint_copy_keep(location):
+                raise CopyCheckoutKept(copy)
+            target = location / "target"
+            if removal_guard.is_real_directory(target) and (unknown := unknown_names_keep(target)):
+                raise CopyCheckoutKept(unknown)
         if isinstance(reason, checkout_safety.CheckedRetiredHead):
             return reason
     if reason is not None:

@@ -20,6 +20,7 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 from scripts.lib import build_copies, build_folders
+from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 
 home = Path.home()
@@ -41,11 +42,25 @@ git("commit", "-qm", "Create the fixture")
 head = git("rev-parse", "HEAD")
 git("update-ref", "refs/remotes/origin/main", head)
 copies = Path("/build/proof/unit")
-for number in (1, 2, 3):
+refs = {4: "refs/cloud-gates/run", 5: "refs/build-copies/take-1", 6: "refs/main-sync/run",
+        7: "refs/future-tool/run", 8: "refs/remotes/origin/team/topic", 9: "refs/rescue/unit/topic"}
+for number in range(1, 13):
     with build_copies.take_copy(source, head, showrunner="proof", unit="unit", work="sweep", purpose="test",
                                 selection=build_copies.ExactCopyRequest(number)) as copy:
         assert copy.path == copies / str(number), copy.path
-    for used in (copy.path / build_folders.COPY_USE_STAMP, copy.path / "target"):
+    target = copy.path / "target"
+    if number in refs:
+        (copy.path / "source.txt").write_text(refs[number])
+        git("update-ref", refs[number], commit_repository(copy.path, f"Work in copy {number}"))
+    elif number == 10:
+        (target / "notes.txt").write_text("keep these notes")
+    elif number == 11:
+        git("init", "-q", str(target))
+    elif number == 12:
+        (target / "CACHEDIR.TAG").touch()
+        (target / "debug/deps").mkdir(parents=True)
+        (target / "debug/deps/proof.rlib").write_bytes(b"output")
+    for used in (copy.path / build_folders.COPY_USE_STAMP, target, *target.iterdir()):
         os.utime(used, (0, 0))
 (copies / "2/untracked").write_text("keep this work")
 
@@ -136,8 +151,18 @@ class NumberedCopyRemovalProofTests(unittest.TestCase):
         self.assertEqual((sandbox.host_path(copies / "2") / "untracked").read_text(), "keep this work")
         self.assertEqual((sandbox.host_path(copies / "3") / "source.txt").read_text(), "tracked work")
 
+        for number in (4, 5, 6, 7):
+            self.assertIn(f"kept {str(copies / str(number))!r}: the copy has commits that are not on main", printed)
+        self.assertIn(f"kept {str(copies / '10')!r}: no build tool makes these names: notes.txt", printed)
+        self.assertIn(f"kept {str(copies / '11')!r}: the folder contains Git metadata", printed)
+        removed = ("1", "8", "9", "12")
+        for name in removed[1:]:
+            self.assertIn(f"removed numbered copy {str(copies / name)!r}", printed)
+            self.assertFalse(sandbox.host_path(copies / name).exists())
+
         permitted = (
-            copies / "1", copies / "1.lock", copies / "1.lease.json", sandbox.home / "rust/proof/.git/worktrees",
+            *(copies / (name + suffix) for name in removed for suffix in ("", ".lock", ".lease.json")),
+            sandbox.home / "rust/proof/.git/worktrees",
             sandbox.home / "buildlog", sandbox.home / "sweep", sandbox.home / ".local/state/removal-lists",
         )
         for root, entries in before.items():

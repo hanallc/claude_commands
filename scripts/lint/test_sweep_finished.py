@@ -3360,7 +3360,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
         (path / "target").mkdir(exist_ok=True)
-        _ = (path / "target/generated").write_text(CANARY)
+        _ = (path / "target/CACHEDIR.TAG").write_text(CANARY)
         self.age_copy_target(path)
         with mock.patch.object(build_copies, "remove_numbered_copy", wraps=build_copies.remove_numbered_copy) as remove:
             status, printed = self.run_sweep("remove")
@@ -3442,7 +3442,9 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
-        for number, ref in enumerate(("", "refs/mac-linux/run/target"), 1):
+        refs = ("", "refs/mac-linux/run/target", "refs/cloud-gates/run", "refs/build-copies/take-1",
+                "refs/main-sync/run", "refs/future-tool/run")
+        for number, ref in enumerate(refs, 1):
             with self.subTest(ref=ref):
                 path, head = self.unpublished_copy(number)
                 if ref:

@@ -430,7 +430,7 @@ class StandingTests(StandingCopyFixture):
                                    (("remove", "--copy"), "removed {tree}: numbered copy\n")):
             with self.subTest(arguments=arguments):
                 with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
-                    _ = (tree / "target/output").write_text("a build makes this again")
+                    _ = (tree / "target/CACHEDIR.TAG").write_text("a build makes this again")
                 result = self.cli(*arguments, *((str(tree),) if "--copy" in arguments else ()))
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, printed.format(tree=tree), ""))
                 self.assertFalse(tree.exists())
