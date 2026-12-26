@@ -451,11 +451,12 @@ class Conversation:
             return ConversationTurn.CLOSED
         return ConversationTurn.NATE
 
-    def append(self, message: Message) -> Conversation:
+    def append(self, message: Message, *, keep_closed: bool = False) -> Conversation:
         changed = replace(self, first=self.first or message.id, messages=(*self.messages, message))
         if message.action is ConversationAction.MARK_READ:
             return changed
-        return replace(changed, turn=changed.next_turn())
+        followup = message.action is ConversationAction.REPLY and message.reply_to != self.first
+        return replace(changed, turn=changed.next_turn(reopen=followup and not keep_closed))
 
 
 def encode_conversation(conversation: Conversation) -> str:

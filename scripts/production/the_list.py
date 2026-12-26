@@ -474,7 +474,8 @@ class SavedMessage:
 
 def _append_message(item: ListItem, conversation: list_exchange.Conversation,
                     message: list_exchange.Message, moment: datetime) -> ListItem:
-    return list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
+    changed = conversation.append(message, keep_closed=item.state is ItemState.CLOSED)
+    return list_records.project_conversation_questions(replace(item, updated=moment, conversation=changed))
 
 
 @contextmanager
@@ -527,7 +528,7 @@ def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
                 changed = _append_message(changed, conversation, message, now())
                 assert changed.conversation is not None
                 conversation = changed.conversation
-            turn = conversation.next_turn(end=before.state is ItemState.CLOSED)
+            turn = conversation.next_turn(end=before.state is ItemState.CLOSED, reopen=before.state is ItemState.ANSWERED)
             changed = replace(changed, conversation=replace(conversation, turn=turn), updated=before.updated)
         if changed == before:
             return

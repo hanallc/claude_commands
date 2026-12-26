@@ -828,7 +828,9 @@ def _split_messages(source: ListItem, key: str) -> tuple[ListItem, set[str]]:
     if remaining:
         kept = replace(thread, messages=remaining, cancelled=thread.cancelled - ids,
                        first=remaining[0].id if thread.first in ids else thread.first)
-        kept = replace(kept, turn=kept.next_turn(end=thread.turn is list_exchange.ConversationTurn.CLOSED))
+        turn = kept.next_turn(end=thread.turn is list_exchange.ConversationTurn.CLOSED,
+                              reopen=source.state is list_records.ItemState.ANSWERED)
+        kept = replace(kept, turn=turn)
     return replace(source, conversation=kept), ids
 
 
@@ -853,8 +855,8 @@ def _move_messages(source: ListItem, target: ListItem, key: str) -> tuple[ListIt
         elif messages.setdefault(message.id, message) != message:
             raise list_records.ListError(f"{target.id}: conflicting message for {message.id}.")
     saved = replace(saved, messages=tuple(messages.values()), cancelled=saved.cancelled | (thread.cancelled & ids))
-    saved = replace(saved, turn=saved.next_turn(end=saved.turn is list_exchange.ConversationTurn.CLOSED
-                                               and thread.turn is list_exchange.ConversationTurn.CLOSED))
+    ended = saved.turn is list_exchange.ConversationTurn.CLOSED and thread.turn is list_exchange.ConversationTurn.CLOSED
+    saved = replace(saved, turn=saved.next_turn(end=ended, reopen=target.state is list_records.ItemState.ANSWERED))
     return source, replace(target, conversation=saved)
 
 

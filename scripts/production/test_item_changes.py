@@ -13,7 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import StringIO
 from itertools import product
 from pathlib import Path
@@ -34,7 +34,8 @@ from scripts.production.item_refs import Visible
 from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import answer_sources, change_page, image_store, review_actions, review_events, review_later
+from scripts.review_links import answer_sources, change_page, image_store, list_page, review_actions, review_events, review_later
+from scripts.review_links import move_question_history
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
 
@@ -919,9 +920,7 @@ class ItemWrites(ListPageFixture):
         native = self.native()
 
         def ask(tag: str) -> None:
-            change_page.save_change_slots(self.path, native, {"question": {
-                "question_id": tag, "text": QUESTION,
-                "delivery": {"state": "pending", "attempt": tag, "recipients": [OWNER.id]}}})
+            self.ask_change_question(native, tag)
             item = self.saved()
             assert item.conversation
             self.assertEqual(item.conversation.turn, item.producer)
@@ -1514,6 +1513,135 @@ class ItemWrites(ListPageFixture):
                                       action=list_exchange.ConversationAction.ANSWER, reply_to=conversation.first,
                                       request="answer")
         self.assert_works_at_close(native, delivery)
+
+    def closed_registered_question(self) -> Path:
+        record = registered_question()
+        self.identity = record.path.stem
+        conversation = self.saved().conversation
+        assert conversation is not None
+        _ = the_list.save_message(MORTY.id, self.identity, sender=list_exchange.Nate.USER, words="The blue switch.",
+                                  action=list_exchange.ConversationAction.ANSWER, reply_to=conversation.first,
+                                  request="answer")
+        self.assertIs(self.saved().state, records.ItemState.CLOSED)
+        return record.path
+
+    def ask_change_question(self, row: str, tag: str) -> None:
+        change_page.save_change_slots(self.path, row, {"question": {
+            "question_id": tag, "text": QUESTION,
+            "delivery": {"state": "pending", "attempt": tag, "recipients": [OWNER.id]}}})
+
+    def save_change_reply(self, row: str, tag: str = SLOT) -> None:
+        change_page.save_change_slots(self.path, row, {
+            "question": {"question_id": tag, "text": QUESTION, "answer": ANSWER},
+            "answered_by": OWNER.id, "answered_at": MOMENT.isoformat()})
+
+    def test_staff_reply_keeps_the_question_register_closed(self) -> None:
+        for route in ("move", "late"):
+            with self.subTest(route=route):
+                if route == "move":
+                    native = self.native()
+                    self.save_change_reply(native)
+                    path = self.closed_registered_question()
+                    review.save_item_link(self.path, native, self.identity, self.root)
+                else:
+                    path = self.closed_registered_question()
+                    ask = the_list.save_message(MORTY.id, self.identity, sender=list_exchange.Nate.USER,
+                        action=list_exchange.ConversationAction.ASK, recipient=OWNER.id, words=QUESTION, request="ask")
+                    assert ask is not None and ask.item.conversation is not None
+                    self.assertIs(ask.item.state, records.ItemState.CLOSED)
+                    self.assertEqual(ask.item.conversation.turn, OWNER.id)
+                    _ = the_list.save_message(MORTY.id, self.identity, sender=OWNER.id, words=ANSWER,
+                        action=list_exchange.ConversationAction.REPLY, reply_to=ask.message.id, request="reply")
+                saved = self.saved()
+                assert saved.conversation is not None
+                self.assertEqual(saved.conversation.messages[-1].words, ANSWER)
+                self.assertIs(saved.state, records.ItemState.CLOSED)
+                self.assertEqual(update_registration.read_question_record(path).status, "closed")
+                self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
+
+    def test_transfer_after_a_fault_keeps_the_original_question_closed(self) -> None:
+        source = self.identity
+        native = self.native()
+        self.save_change_reply("C1")
+        path = self.closed_registered_question()
+        review.save_item_link(self.path, "C1", self.identity, self.root)
+        the_list.apply_linked_change_fault(MORTY.id, self.identity, KEY, "list-fault", "Still red.")
+        for tag in ("cancelled", "pending"):
+            self.ask_change_question(native, tag)
+            if tag == "cancelled":
+                change_page.save_change_slots(self.path, native, {"validation": {
+                    "attempt": "check", "state": "pending", "feedback": "Check blue.", "recipients": [OWNER.id]}})
+            for destination in (self.identity, source):
+                with self.subTest(question=tag, destination=destination):
+                    review.save_item_link(self.path, native, destination, self.root)
+                    saved = self.saved()
+                    assert saved.conversation is not None
+                    self.assertIs(saved.state, records.ItemState.WORKING)
+                    self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
+                    if tag == "pending" and destination == self.identity:
+                        self.assertTrue(saved.conversation.waiting())
+                    else:
+                        self.assertEqual(update_registration.read_question_record(path).status, "closed")
+                        self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
+
+    def test_staff_reply_after_reopen_leaves_the_change_open(self) -> None:
+        source = self.identity
+        self.save_change_reply("C1")
+        _ = self.closed_registered_question()
+        _ = the_list.reopen(MORTY.id, self.identity, source=OWNER.name)
+        native = self.native()
+        for request, words in (("color", "Which color?"), ("size", "Which size?")):
+            _ = the_list.save_message(MORTY.id, self.identity, sender=list_exchange.Nate.USER, words=words,
+                                      action=list_exchange.ConversationAction.ASK, recipient=OWNER.id, request=request)
+        first, second = self.saved().questions
+        later = the_list.now() + timedelta(minutes=1)
+        for question, words, state, turn, waiting in (
+            (first, "Blue.", records.ItemState.WORKING, OWNER.id, {second.question_id}),
+            (second, "Large.", records.ItemState.ANSWERED, list_exchange.ConversationTurn.NATE, set[str]()),
+        ):
+            with self.subTest(reply=words), patch.object(the_list, "now", return_value=later):
+                _ = the_list.save_message(MORTY.id, self.identity, sender=OWNER.id, words=words,
+                                          action=list_exchange.ConversationAction.REPLY, reply_to=question.question_id,
+                                          request="reply/" + question.question_id)
+                saved = self.saved()
+                assert saved.conversation is not None
+                self.assertEqual(saved.state, state)
+                self.assertEqual(saved.conversation.turn, turn)
+                self.assertEqual(the_list.open_question_ids(saved), waiting)
+                self.assertFalse(item_changes.cells(saved, native).get("Verdict"))
+                self.assertIn(question.question_id, records.unread_answer_ids(saved))
+                page = list_page.action_state(MORTY.id, saved, include_detail=True)
+                self.assertEqual(page["unread_answer"], "true")
+                self.assertIn(words, page.get("detail_html", ""))
+                self.assertFalse(saved.marks)
+
+        for action in (self.identity, source, "history", "reply", "cancel"):
+            with self.subTest(action=action):
+                if action == "history":
+                    self.assertTrue(move_question_history.Row(MORTY.id, self.saved()).save())
+                elif action in ("reply", "cancel"):
+                    review.save_item_link(self.path, "C1", source, self.root)
+                    self.ask_change_question("C1", action)
+                    review.save_item_link(self.path, "C1", self.identity, self.root)
+                    pending = self.saved()
+                    assert pending.conversation is not None
+                    self.assertTrue(pending.conversation.waiting())
+                    if action == "reply":
+                        self.save_change_reply("C1", action)
+                    else:
+                        change_page.save_change_slots(self.path, "C1", {})
+                    change_move.verify_item(self.saved(), pending, {KEY}, delivered=False)
+                else:
+                    review.save_item_link(self.path, "C1", action, self.root)
+                saved = self.saved()
+                assert saved.conversation is not None
+                self.assertIs(saved.state, records.ItemState.ANSWERED)
+                self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.NATE)
+                self.assertIn(second.question_id, records.unread_answer_ids(saved))
+                page = list_page.action_state(MORTY.id, saved, include_detail=True)
+                self.assertEqual(page["unread_answer"], "true")
+                self.assertNotEqual(page["reply_chip"], "closed")
+                self.assertIn("Large.", page.get("detail_html", ""))
 
     def test_answer_words_in_a_closed_registration_give_works(self) -> None:
         for recorder, who in (("", "nate"), ("nate", "nate"), (OWNER.id, f"nate, recorded by {OWNER.name}")):
