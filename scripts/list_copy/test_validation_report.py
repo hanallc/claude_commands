@@ -267,7 +267,7 @@ class ReportPageTests(unittest.TestCase):
         complete = [passed(name) for name in BUILT]
         page = show(complete)
         self.assertIn(READY, page)
-        self.assertIn("<td>1 min 35 s</td>", self.section(page, "The six parts"))
+        self.assertIn("<td>2 min 36 s</td>", self.section(page, "The six parts"))
         for results, count, end in ((complete, 69, "with a fault"), (complete[1:], 68, "early"), ([], 0, "early")):
             with self.subTest(results=len(results)):
                 detail = f"The part ended with exit code -9 after {count} of 69 operations."

@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy.validation_result import NotBuilt
+from scripts.list_copy.validation_result import NOT_STARTED, NotBuilt
 from scripts.list_copy.validation_words import NAMED, failure_sentence, must_refuse, operation_sentence
 from scripts.production.footer_counts import plural
 from scripts.review_links import console_theme, page_frame
@@ -118,7 +118,7 @@ class MissingPart(TypedDict):
 
 
 class ListPart(TypedDict):
-    """One of the processes that run the List operations at the same time. Its end is in the failures of the report."""
+    """One selected part of the List operations. The driver runs the parts in order."""
     name: str
     count: int
     expected_count: int
@@ -390,8 +390,12 @@ def _differences(report: ListReport) -> list[Problem]:
 
 def _list_problems(report: ListReport) -> list[Problem]:
     early = {part["name"] for part in report.get("parts", []) if part["count"] < part["expected_count"]}
-    problems = [Problem(failure["detail"], failure_sentence(failure["operation"], early=failure["operation"] in early),
-                        failure["operation"]) for failure in report["failures"]]
+    problems: list[Problem] = []
+    for failure in report["failures"]:
+        name = failure["operation"]
+        detail = failure["detail"]
+        sentence = "" if detail == NOT_STARTED else failure_sentence(name, early=name in early)
+        problems.append(Problem(detail, sentence, name))
     completed, total = _progress(report)
     # A report with parts has a failure for each part that ended early.
     if not report.get("parts") and completed + _timed_out(report) < total:
@@ -567,7 +571,7 @@ def _parts(report: ListReport, full: FullRun) -> str:
         return str(number), html.escape(name), f'<span class="{styles[state]}">{state.capitalize()}</span>', duration
 
     seconds = [part["seconds"] for part in report.get("parts", [])]
-    rows = [row(1, "The List operations", state, _duration(max(seconds)) if seconds else "Not recorded")]
+    rows = [row(1, "The List operations", state, _duration(sum(seconds)) if seconds else "Not recorded")]
     rows.extend(row(*PARTS[part["key"]], part["state"],
                     "Not recorded" if part["seconds"] is None else _duration(part["seconds"])) for part in full["parts"])
     early = "" if full["ended"] else _text("The run ended early.", "bad")

@@ -348,13 +348,20 @@ def _save_report(folder: Path, report: Report) -> None:
     write_text_atomic(folder / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
 
+def empty_report() -> Report:
+    return {"revision": "", "count": 0, "expected_count": 0, "operations": [], "failures": [], "not_built": [],
+            "not_built_count": 0, "background": []}
+
+
 def read_report(folder: Path) -> Report:
     """Read the report of one part. A part that ended before its first operation has an empty report."""
     path = folder / "report.json"
     if not path.exists():
-        return {"revision": "", "count": 0, "expected_count": 0, "operations": [], "failures": [], "not_built": [],
-                "not_built_count": 0, "background": []}
+        return empty_report()
     return cast(Report, json.loads(path.read_text(encoding="utf-8")))
+
+
+NOT_STARTED = "The part did not start."
 
 
 @dataclass(frozen=True)
@@ -365,6 +372,11 @@ class PartResult:
     expected_count: int
     seconds: float
     report: Report
+    started: bool = True
+
+    @classmethod
+    def not_started(cls, name: str, expected: int) -> PartResult:
+        return cls(name, 1, expected, 0, empty_report(), started=False)
 
     @property
     def count(self) -> int:
@@ -376,6 +388,8 @@ class PartResult:
 
     def failures(self) -> list[dict[str, str]]:
         """Name the part when its operations do not explain its end."""
+        if not self.started:
+            return [{"operation": self.name, "detail": NOT_STARTED}]
         named = self.report["failures"]
         if not self.incomplete and (named or not self.exit_code):
             return named

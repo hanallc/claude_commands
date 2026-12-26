@@ -1633,7 +1633,9 @@ if name == "fast" and (meeting / "slow").is_file():
             observation = "first process and copy gone"
 if (work / f"prepared-{name}/report.json").exists():
     (work / f"prepared-{name}").rename(work / "report")
-(meeting / name).write_text(observation)
+marker = meeting / f"{name}.tmp"
+marker.write_text(observation)
+marker.rename(meeting / name)
 if status == 99:
     time.sleep(50)
 raise SystemExit(status)
@@ -1697,7 +1699,7 @@ raise SystemExit(status)
 
     def test_a_stop_saves_the_complete_operations_and_removes_each_copy(self) -> None:
         parts = tuple(Part(name, (), (Operation(f"{name}.1", (), NotBuilt("")),)) for name in ("first", "second"))
-        for moment, saved in (("copy", ["first"]), ("save", ["first", "second"])):
+        for moment, second_count in (("copy", 0), ("save", 1)):
             copy = self.unused_copy()
             folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
             write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
@@ -1728,12 +1730,15 @@ raise SystemExit(status)
                   patch.object(validation, "read_report", read),
                   patch.object(SealedCopy, "validation_command",
                                return_value=[sys.executable, "-c", "pass"]),
-                  redirect_stderr(io.StringIO())):
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 with self.assertRaises(SystemExit):
                     _ = validation.validate(copy, folder)
                 self.assertEqual(events, ["continued"] if moment == "save" else [])
                 rows = cast(JoinedReport, read_report(folder))["parts"]
-                self.assertEqual([(row["name"], row["count"]) for row in rows], [(name, 1) for name in saved])
+                self.assertEqual([(row["name"], row["count"]) for row in rows], [("first", 1), ("second", second_count)])
+                self.assertIn("first: 1 of 1 operations", output.getvalue())
+                self.assertIn(f"second: {second_count} of 1 operations", output.getvalue() + errors.getvalue())
+                self.assertNotIn("time limit", errors.getvalue())
                 self.assertEqual([own.folder.exists() for own in copies], [False, False])
 
     def test_the_limit_keeps_complete_operations_and_names_the_part_that_did_not_start(self) -> None:
@@ -1741,16 +1746,44 @@ raise SystemExit(status)
         copy = self.unused_copy()
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
-        with (patch.object(subprocess, "check_output", return_value="revision"),
-              patch.object(validation, "PARTS", parts), patch.object(conf.ConfigRead, "number", return_value=1),
-              patch.object(SealedCopy, "validation_command",
-                           return_value=[sys.executable, "-c", "import time; time.sleep(50)"]),
-              redirect_stderr(io.StringIO()) as errors):
-            result = validation.validate(copy, folder)
-        self.assertNotEqual(result, 0)
-        self.assertIn("second did not start", errors.getvalue())
-        self.assertEqual([row["name"] for row in read_report(folder)["operations"]], ["done"])
-        self.assertEqual(list(copy.folder.parent.iterdir()), [copy.folder])
+
+        class Clock:
+            def __init__(self, moment: str) -> None:
+                self.moment: str = moment
+                self.now: float = 0.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                if self.moment == "during":
+                    self.now = 1.0
+                else:
+                    time.sleep(seconds)
+
+            def read(self, path: Path) -> Report:
+                self.now = 1.0
+                return read_report(path)
+
+        for moment, script, expected in (("during", "import signal; signal.pause()", -9), ("between", "pass", 1)):
+            clock = Clock(moment)
+            with (self.subTest(moment=moment), patch.object(subprocess, "check_output", return_value="revision"),
+                  patch.object(validation, "PARTS", parts), patch.object(conf.ConfigRead, "number", return_value=1),
+                  patch.object(validation, "time", clock), patch.object(validation, "read_report", clock.read),
+                  patch.object(SealedCopy, "validation_command", return_value=[sys.executable, "-c", script]),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                result = validation.validate(copy, folder)
+                report = cast(JoinedReport, read_report(folder))
+                self.assertNotEqual(result, 0)
+                self.assertEqual(result, expected)
+                self.assertEqual([row["name"] for row in report["operations"]], ["done"])
+                self.assertEqual(list(copy.folder.parent.iterdir()), [copy.folder])
+                self.assertEqual((report["count"], report["expected_count"]), (1, 2))
+                self.assertEqual(report["parts"][1], {"name": "second", "count": 0, "expected_count": 1,
+                                                      "seconds": 0, "exit_code": 1})
+                self.assertIn({"operation": "second", "detail": "The part did not start."}, report["failures"])
+                self.assertIn("RED second: 0 of 1 operations in 0s, exit code 1", errors.getvalue())
+                self.assertIn("The time limit", errors.getvalue())
 
     def test_saved_add_survives_tool_and_work_read_errors_and_the_next_operation_runs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -281,8 +281,10 @@ Each part sets the new List model in its copy. The setting of the real List does
 The report joins the results in the order `base`, `work`, `plans`, `flow`.
 It gives the Git revision, operation count, failures and each missing feature.
 `count` is the number of operations with a result. `expected_count` is the number of operations that the run selected.
-`parts` has one row for each part that ran: `name`, `exit_code`, `count`, `expected_count` and `seconds`.
-A part that ends early, or fails without a failed operation, has a failure row with its name.
+`parts` has one row for each selected part. Each row gives `name`, `exit_code`, `count`, `expected_count` and `seconds`.
+A part that did not start keeps its expected count. Its row shows zero operations, zero seconds and exit code 1.
+The report names each part that did not start, ended early or failed without a failed operation.
+The rehearsal page adds the times of all selected parts.
 There is no report if no operation has a result.
 The summary counts each missing row once under `row`.
 `refusal` holds the words of an expected refusal, or the error words of a tool during a planned fault.
@@ -309,7 +311,8 @@ The driver requests a current Studio render before it opens a tab.
 The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
 In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. `validation.limit_seconds` is one limit for all parts together.
 If the run reaches the limit, the report keeps the completed operations of each part.
-The command names each part that did not start and returns a nonzero exit code.
+After a stop, a start error or the time limit, the command prints a line for each selected part.
+The line starts with `RED` for each part that failed or did not start.
 It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
 The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.

@@ -67,6 +67,40 @@ def clear_report(folder: Path) -> None:
     (folder / "report.json").unlink(missing_ok=True)
 
 
+def run_part(copy: SealedCopy, part: Part, revision: str, first: int, deadline: float,
+             results: list[PartResult]) -> bool:
+    """Save the result even on a stop. Return True if the time limit ended the run."""
+    with ExitStack() as resources:
+        own = cancellation.interruptible(partial(resources.enter_context, same_start(copy)))
+        command = own.validation_command([
+            str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
+            revision, "--part", part.name, "--first", str(first)], START)
+        cancellation.check()
+        if time.monotonic() >= deadline:
+            return True
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
+            start = time.monotonic()
+            try:
+                while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        return True
+                    cancellation.interruptible(partial(time.sleep, 0.2))
+                return False
+            finally:
+                process.kill()
+                results.append(PartResult(part.name, process.wait(), len(first_operations(part, first)),
+                                          time.monotonic() - start, read_report(own.work / REPORT.name)))
+
+
+def print_results(results: Sequence[PartResult]) -> None:
+    for result in results:
+        words = f"{result.name}: {result.count} of {result.expected_count} operations in {result.seconds:.0f}s"
+        if result.exit_code or result.incomplete:
+            print(f"RED {words}, exit code {result.exit_code}", file=sys.stderr)
+        else:
+            print(words)
+
+
 def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int = ALL_OPERATIONS) -> int:
     """Run the parts in order, each in its own process and copy. Save one report.
 
@@ -77,48 +111,21 @@ def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int =
     parts = selected_parts(part)
     limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
     deadline = time.monotonic() + limit
-    timed_out = False
     results: list[PartResult] = []
     with cancellation.deferred_stops():
         try:
             for entry in parts:
-                if time.monotonic() >= deadline:
+                cancellation.check()
+                if time.monotonic() >= deadline or run_part(copy, entry, revision, first, deadline, results):
+                    print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
                     break
-                with ExitStack() as resources:
-                    own = cancellation.interruptible(partial(resources.enter_context, same_start(copy)))
-                    command = own.validation_command([
-                        str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
-                        revision, "--part", entry.name, "--first", str(first)], START)
-                    cancellation.check()
-                    if time.monotonic() >= deadline:
-                        break
-                    with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
-                        start = time.monotonic()
-                        try:
-                            while process.poll() is None:
-                                if time.monotonic() >= deadline:
-                                    timed_out = True
-                                    break
-                                cancellation.interruptible(partial(time.sleep, 0.2))
-                        finally:
-                            process.kill()
-                            results.append(PartResult(entry.name, process.wait(), len(first_operations(entry, first)),
-                                                      time.monotonic() - start, read_report(own.work / REPORT.name)))
         finally:
+            results.extend(PartResult.not_started(entry.name, len(first_operations(entry, first)))
+                           for entry in parts[len(results):])
             write_joined_report(folder, revision, results)
-    missing = parts[len(results):]
-    if timed_out or missing:
-        print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
-    for result in results:
-        words = f"{result.name}: {result.count} of {result.expected_count} operations in {result.seconds:.0f}s"
-        if result.exit_code or result.incomplete:
-            print(f"RED {words}, exit code {result.exit_code}", file=sys.stderr)
-        else:
-            print(words)
-    for entry in missing:
-        print(f"RED {entry.name} did not start.", file=sys.stderr)
+            print_results(results)
     return next((result.exit_code for result in results if result.exit_code),
-                int(bool(missing) or any(result.incomplete for result in results)))
+                int(any(result.incomplete for result in results)))
 
 
 def make_roles(units: Sequence[str]) -> dict[str, ScriptedRole]:
