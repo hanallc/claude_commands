@@ -9604,6 +9604,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def prepare_list_links(self) -> None:
         """Prepare the first item detail without delaying the server start or stop."""
+        if self._stopping.is_set():
+            return
+        try:
+            _ = image_store.linked_pictures(images.images_root(self.root), stopping=self._stopping.is_set)
+        except Exception as error:
+            journal_line(f"Picture links: {' '.join(str(error).splitlines())}")
+        if self._stopping.is_set():
+            return
         try:
             with self.list_store_access(), self.staff_read_scope(), record_store.shared_record_folders():
                 folders = studio_cache.ListFolders.read(record_store.list_root())

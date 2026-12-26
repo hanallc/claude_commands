@@ -683,7 +683,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,followGo=(key,send)=>send(),enabled=true}){
+function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,followGo=(key,send)=>send(),enabled=true,beforeFirstRead}){
  if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){},placeSaved(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
@@ -872,6 +872,10 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   }
  }
  function refresh(){
+  if(beforeFirstRead){
+   beforeFirstRead=null;
+   schedule();
+  }
   reading ??= (async()=>{
    const started=performance.now();
    void clearDelivered();
@@ -1057,18 +1061,20 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   try{await refresh();}
   finally{if(applied===before) drawUnavailable();}
  });
- addEventListener('focus',()=>void refresh());
- document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') void refresh();});
+ function automaticRead(){if(!beforeFirstRead) void refresh();}
+ addEventListener('focus',automaticRead);
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') automaticRead();});
  addEventListener('message',event=>{
   if(event.origin===location.origin && event.data==='for-you-completed') void refresh();
  });
- (function schedule(){
+ function schedule(){
   setTimeout(async()=>{
    if(document.visibilityState==='visible') await refresh();
    schedule();
   },Math.max(1,Number(seconds()) || 15)*1000);
- })();
- void refresh();
+ }
+ if(beforeFirstRead) void beforeFirstRead.then(()=>{if(beforeFirstRead) void refresh();});
+ else{schedule();void refresh();}
  return {
   section,
   /** The rows that stop work now and that nate has not answered yet. */

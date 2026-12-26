@@ -10244,7 +10244,8 @@ async function resolveMissingRow(key){
  try{
   const query=new URLSearchParams({item:key,detail:'1'});
   const template=document.createElement('template');
-  template.innerHTML=await readUntilLoaded(()=>readStudioDetail(actionPath+'?'+query),()=>true);
+  template.innerHTML=await readUntilLoaded(()=>readStudioDetail(actionPath+'?'+query),()=>true,
+   initialItem?.key===key ? initialItem.resolve : undefined);
   row=template.content.querySelector('[data-linked-row]')?.content.querySelector('[data-list-item]');
   if(row){
    row.dataset.key=decodeURIComponent(row.dataset.key);
@@ -11449,10 +11450,10 @@ const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.esc
 // A 404 says that the record does not exist. The page repeats each other read that fails.
 class DetailUnavailable extends Error {}
 const detailRetryMs=2000;
-async function readUntilLoaded(read,wanted){
+async function readUntilLoaded(read,wanted,onRetry){
  while(wanted()){
   try{return await read();}
-  catch(error){if(error instanceof DetailUnavailable) throw error;}
+  catch(error){if(error instanceof DetailUnavailable) throw error;onRetry?.();}
   await new Promise(resolve=>setTimeout(resolve,detailRetryMs));
  }
  return null;
@@ -11509,9 +11510,10 @@ function bindLinkedChange(card,view){
   slot.dataset.session=String(session);
   const current=()=>active() && view.openSession===session;
   slot.textContent='Loading the change…';
+  const endRead=view===tableView ? initialItem?.start(item.dataset.key) : undefined;
   try{
    const wanted=()=>current() && details.open;
-   const body=await readUntilLoaded(()=>readLinkedChange(item,card),wanted);
+   const body=await readUntilLoaded(()=>readLinkedChange(item,card),wanted,endRead);
    if(body===null || !wanted()) return;
    view.preserveRecordRowTop(()=>{slot.innerHTML=body;});
    showPending();
@@ -11520,6 +11522,7 @@ function bindLinkedChange(card,view){
   }catch(error){
    if(current()) slot.textContent=error.message;
   }finally{
+   endRead?.();
    if(slot.dataset.session===String(session)) delete slot.dataset.session;
   }
  };
@@ -11984,8 +11987,9 @@ async function loadStudioQuestion(item,card,view){
  const query=new URLSearchParams({body:card.dataset.studioQuestionCard,item:item.dataset.key});
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
+ const endRead=view===tableView ? initialItem?.start(item.dataset.key) : undefined;
  try{
-  const text=await readUntilLoaded(()=>readStudioDetail(studioCardPath+'?'+query),current);
+  const text=await readUntilLoaded(()=>readStudioDetail(studioCardPath+'?'+query),current,endRead);
   if(text===null) return;
   const template=document.createElement('template');
   template.innerHTML=text;
@@ -12001,6 +12005,7 @@ async function loadStudioQuestion(item,card,view){
  }catch(error){
   if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
  }finally{
+  endRead?.();
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
 }
@@ -12207,10 +12212,11 @@ async function loadListDetail(item,view){
  loading.textContent='Loading the item…';
  recordDetails(item).replaceChildren(loading);
  const current=()=>view.openItem===item && view.openSession===session && recordDetails(item).contains(loading);
+ const endRead=view===tableView ? initialItem?.start(item.dataset.key) : undefined;
  try{
   while(current()){
    const version=item.dataset.listCardVersion,saveVersion=listSaveVersion;
-   const detail=await readUntilLoaded(()=>requestListDetail(key,version,{copy:true}),current);
+   const detail=await readUntilLoaded(()=>requestListDetail(key,version,{copy:true}),current,endRead);
    if(!detail || !current()) return;
    if(detail.old){
     if(saveVersion!==listSaveVersion) continue;
@@ -12225,7 +12231,7 @@ async function loadListDetail(item,view){
   loading.className='record-row-status';
   showActionFailure(loading,error.message);
   if(view===tableView) view.itemError(error.message);
- }
+ }finally{endRead?.();}
 }
 // installListDetail starts the read of the current detail.
 function showOldDetail(item,view,detail){
@@ -12246,18 +12252,23 @@ async function replaceOldDetail(key,view,old){
    recordDetails(row).contains(old) ? row : null;
  };
  const inUse=row=>saving || unsavedItems().has(key) || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
+ const endRead=view===tableView ? initialItem?.start(key) : undefined;
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
-   const detail=await readUntilLoaded(()=>requestListDetail(key,version),shown);
+   const detail=await readUntilLoaded(()=>requestListDetail(key,version),shown,endRead);
    if(!detail) return;
    const unchanged=detail.revision && detail.revision===old.dataset.oldDetail;
    if(!unchanged){
+    if(!shown() || studioPointerHold || document.feedbackPane || inUse(shown())) endRead?.();
     // A press can start during one of these waits. Its button stays until the save ends.
     do{
      await waitForStudioPointerHold();
      await typingPauseInDetail(shown);
-     while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+     while(shown() && inUse(shown())){
+      endRead?.();
+      await new Promise(resolve=>setTimeout(resolve,200));
+     }
     }while(shown() && (studioPointerHold || document.feedbackPane));
    }
    const item=shown();
@@ -12283,7 +12294,10 @@ async function replaceOldDetail(key,view,old){
    recordDetails(item).replaceChildren(status);
    if(view===tableView) view.itemError(error.message);
   }
- }finally{if(oldDetailReads.get(old)===session) oldDetailReads.delete(old);}
+ }finally{
+  endRead?.();
+  if(oldDetailReads.get(old)===session) oldDetailReads.delete(old);
+ }
 }
 function replaceListDetail(detail,text,{retainSequence=true}={}){
  rememberSequence(detail);
@@ -12352,7 +12366,44 @@ function markWaitRows(items){
     line=>wait.querySelector('.stop-main').append(line));
  }
 }
-const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
+// The Go entry of an old console tab opens this place (List 5904).
+const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
+function expandStudioNumber(){
+ if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
+ const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
+ if(!number) return;
+ const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
+  ...Array.from(content.querySelectorAll('[data-list-item]'),row=>row.dataset.key)]);
+ const matches=[...keys].filter(key=>key.endsWith('/L'+number));
+ if(matches.length===1) history.replaceState(null,'','#'+new URLSearchParams({item:matches[0]}));
+}
+expandStudioNumber();
+// Count the first attempts only. Studio continues to retry transient faults.
+function waitForLinkedItem(){
+ const key=resolveListKey(content,recordPlaceParams().get('item'));
+ if(!key || studioCardHost) return;
+ const {promise,resolve}=Promise.withResolvers();
+ const reads=new Set();
+ function start(itemKey){
+  if(itemKey!==key) return;
+  const end=()=>{
+   if(reads.delete(end) && !reads.size) resolve();
+  };
+  reads.add(end);
+  return end;
+ }
+ function applied(){
+  if((tableView.linkedItem || tableView.openItem?.dataset.key)!==key){resolve();return;}
+  if(reads.size || pendingStudioRows.has(key) || missingRows.get(key)==='') return;
+  if(!rowIn(content,key) && closedKeys.has(key) && !closedRowsFailed &&
+     content.dataset.closedRowsUrl && closedRowsVersion!==content.dataset.closedVersion) return;
+  resolve();
+ }
+ return {promise,start,applied,resolve,key};
+}
+let initialItem=waitForLinkedItem();
+if(initialItem) void initialItem.promise.then(()=>{initialItem=null;});
+const stops=createStopsNow({beforeFirstRead:initialItem?.promise,section:content.querySelector('[data-stops-now]'),
  openItem:link=>{
   const key=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
   if(!key) return;
@@ -12480,6 +12531,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
  applied:(items,active,{rows,matches,count,textSelection})=>{
+  initialItem?.applied();
   closedRowsSelection={active,matches,count};
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
@@ -17250,18 +17302,6 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
-// The Go entry of an old console tab opens this place (List 5904).
-const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
-function expandStudioNumber(){
- if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
- const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
- if(!number) return;
- const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
-  ...Array.from(content.querySelectorAll('[data-list-item]'),row=>row.dataset.key)]);
- const matches=[...keys].filter(key=>key.endsWith('/L'+number));
- if(matches.length===1) history.replaceState(null,'','#'+new URLSearchParams({item:matches[0]}));
-}
-expandStudioNumber();
 const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
@@ -17269,6 +17309,7 @@ restoreStudioDrafts();
 markSavedAnswers();
 if(pendingStudioRows.size){
  void loadStudioRows(savedStudioTop).catch(()=>{
+  if(initialItem && pendingStudioRows.has(initialItem.key)) initialItem.resolve();
   if(!pendingStudioRows.size) return;
   refreshAfterListSave(true);
  });

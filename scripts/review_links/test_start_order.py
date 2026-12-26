@@ -15,12 +15,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import override
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import list_records, staff, the_list
-from scripts.review_links import change_page, item_details, list_page, review_page, review_submissions, send_hold, serve, start_order, studio_page
+from scripts.production import list_records, record_store, staff, the_list
+from scripts.review_links import change_page, image_store, item_details, list_page, review_page, review_submissions, send_hold, serve, start_order, studio_cache, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.start_order import StartJob, StartOrder
@@ -95,6 +95,34 @@ class NewsReviewCache(review_page.ReviewSnapshotCache):
 
 
 class StartOrderTests(unittest.TestCase):
+    def test_picture_links_before_list_folders(self) -> None:
+        server = MagicMock(spec=serve.ReviewLinksServer)
+        root = Path("fixture")
+        server.root = root
+        stop = threading.Event()
+        server._stopping = stop
+        folders = studio_cache.ListFolders(root, frozenset({("morty", 1, 1)}))
+        with (patch.object(record_store, "list_root", return_value=root),
+              patch.object(studio_cache.ListFolders, "read", return_value=folders),
+              patch.object(list_page.ListLinks, "loaded") as load,
+              patch.object(serve, "journal_line") as journal,
+              patch.object(image_store, "linked_pictures", side_effect=OSError("bad\nrecord")) as pictures):
+            serve.ReviewLinksServer.prepare_list_links(server)
+            pictures.assert_called_once_with(root / "images", stopping=stop.is_set)
+            journal.assert_called_once_with("Picture links: bad record")
+            load.assert_called_once_with(staff.StaffId("morty"))
+
+        def stop_after_one(_folder: Path) -> None:
+            stop.set()
+            raise OSError
+
+        with (patch.object(image_store, "_picture_folders", return_value=[Path("a"), Path("b")]),
+              patch.object(image_store, "_kept_reference", side_effect=stop_after_one) as read,
+              patch.object(studio_cache.ListFolders, "read") as scan):
+            serve.ReviewLinksServer.prepare_list_links(server)
+            read.assert_called_once_with(Path("a"))
+            scan.assert_not_called()
+
     def start_jobs(self, order: StartOrder) -> Turns:
         turns = Turns()
 

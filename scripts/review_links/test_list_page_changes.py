@@ -45,6 +45,81 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 
 class ListPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the first Studio reads.")
+    def test_for_you_after_linked_cards(self) -> None:
+        _ = self.add("Read the questions")
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        setup = r"""<script>
+history.replaceState(null,'',FRAGMENT);
+const detailReply=Promise.withResolvers(),cardReplies=[];
+let stopReads=0,lastCardState;
+window.fetch=async url=>{
+ const address=new URL(url,'http://fixture/');
+ if(address.pathname==='/console/for-you.html'){
+  if(!stopReads) lastCardState=document.querySelector('[data-studio-question-card="two"]')?.dataset.loaded;
+  stopReads++;
+  return new Response('',{status:404});
+ }
+ if(address.searchParams.has('detail')) return detailReply.promise;
+ if(address.searchParams.has('body')){
+  const reply=Promise.withResolvers();
+  cardReplies.push(reply);
+  return reply.promise;
+ }
+ return new Response('',{status:404});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const until=async(ready,label)=>{
+  const end=performance.now()+8000;
+  while(!ready()){
+   if(performance.now()>end) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ const mode=MODE;
+ try{
+  if(mode==='plain') check(stopReads===1,'Read at once without an item.');
+  else{
+   dispatchEvent(new Event('focus'));
+   document.dispatchEvent(new Event('visibilitychange'));
+   check(!stopReads,'Wait for the detail after focus.');
+   if(mode==='close') document.querySelector('[data-list-item] .list-toggle').click();
+   else if(mode==='action'){
+    dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+    check(stopReads===1,'Read at once after a saved answer.');
+    await until(()=>!document.querySelector('[data-for-you-read-error]').hidden,'Finish the answer refresh.');
+    detailReply.resolve(new Response('',{status:404}));
+    await until(()=>document.querySelector('[data-list-loading].record-row-status'),'Finish the detail read.');
+   }else if(mode==='cards'){
+    const card=id=>'<section data-studio-question-card="'+id+'"><p data-send-status></p></section>';
+    detailReply.resolve(new Response('<div data-list-card-detail>'+card('one')+card('two')+'</div>'+END));
+    await until(()=>cardReplies.length===2 || stopReads,'Start both questions.');
+    if(stopReads) throw new Error('For you started before both questions. '+document.querySelector('[data-list-loading]')?.textContent);
+    cardReplies[0].resolve(new Response('',{status:404}));
+    await until(()=>!document.querySelector('[data-studio-question-card="one"]').dataset.loaded,'Finish the first question.');
+    check(!stopReads,'Wait for the last question.');
+    const form='<form data-review-form><textarea name="feedback"></textarea><p data-send-status></p></form>';
+    cardReplies[1].resolve(new Response(form+END));
+    await until(()=>document.querySelector('[data-studio-question-card="two"]')?.dataset.loaded==='ready','Show the answer form.');
+   }else detailReply.resolve(new Response('',{status:mode==='missing' ? 404 : 500}));
+   await until(()=>stopReads,'Read For you.');
+   if(mode==='cards') check(lastCardState==='ready','Wait for the last card before the first For you read.');
+   check(stopReads===1,'Read once when the wait ends.');
+  }
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>"""
+        for mode in ("cards", "close", "failed", "missing", "plain", "action"):
+            fragment = "" if mode == "plain" else f"#item={MORTY.id}/L{99 if mode == 'missing' else 1}"
+            with self.subTest(mode=mode):
+                self.browser_actions(markup, setup.replace("FRAGMENT", json.dumps(fragment)),
+                                     probe.replace("MODE", json.dumps(mode)).replace("END", json.dumps(page_frame.STUDIO_DETAIL_END)))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_change_title_and_verdict_fit_the_row(self) -> None:
         _, page, _ = self.linked_change_records()

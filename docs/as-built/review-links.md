@@ -774,6 +774,13 @@ The title, the reason and the other sentences of each row link item numbers and 
 An item link opens the item dialog. A tag link shows the List filtered for that tag.
 The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
+Without a linked item, Studio reads these rows at once.
+With a linked item, Studio waits for the first detail read and the cards that open with it.
+A failed read or a timeout ends the wait for that read. Studio can retry it.
+A missing item, a close or a switch to another item ends the wait.
+Focus and visibility changes do not start a read during the wait.
+A user action that refreshes the rows starts the read at once.
+The repeat timer starts with the first read.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
@@ -6267,6 +6274,9 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
     The local server starts the List links thread before it checks the refusal index.
+    The thread first reads the picture records into the same cache that item details use.
+    If this step fails, the thread writes one journal line and continues.
+    The thread checks for a stop between picture folders and before the List scan.
     The thread prepares the links of each Studio List folder with the same reader as an item detail.
     A detail that arrives during this read uses the result when the folder version still matches.
     The server can save the rows for the next restart even if nobody opens an item.
