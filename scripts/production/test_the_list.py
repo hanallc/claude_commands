@@ -4107,6 +4107,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     else:
                         self.assertEqual(code, 1)
                         self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+                        code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", "Read the proof.")
+                        self.assertEqual((code, errors), (0, ""))
                     code, _, errors = self.command(*add, "--title", "Open the page fast", "--next-step", "Check the page.",
                                                    "--done-when", "The page opens in one second.")
                     self.assertEqual((code, errors), (0, ""))
@@ -4120,7 +4122,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--title")
         refused = review.QuestionReviewFailed("", ("Name the check.",))
         with self.list_config.open("a", encoding="utf-8") as config:
-            _ = config.write("# whole: 1..1440\nrefused_add.settings_minutes=5\n")
+            _ = config.write("# whole: 1..1440\nrefused_add.settings_keep_minutes=5\n")
         for name in ("expired", "old format"):
             state = self.root / "notify" / name
             with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(state),
@@ -4202,23 +4204,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
         second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.", "--done-when")
         refused = review.QuestionReviewFailed("", ("Name the check.",))
-        find_refusals = console_text.draft_field_refusals
+        first = (*add, "--title", "Make the page fast")
+        field_key = console_text.draft_field_key
 
-        def find_then_remove(draft: review.QuestionKey) -> list[review.QuestionKey]:
-            found = find_refusals(draft)
-            if found:
-                shutil.rmtree(self.root / "notify" / "console-refusals")
-            return found
+        def remove_before_check(draft: review.QuestionKey, field: str) -> review.QuestionKey:
+            # Save the first item after the second call selects its draft and before it checks the fields.
+            if field == "latest_status":
+                self.assertEqual(self.command(*first)[::2], (0, ""))
+            return field_key(draft, field)
 
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
-              patch.object(review, "review_question", return_value=refused)):
-            self.assertEqual(self.command(*add, "--title", "Make the page fast")[0], 1)
-            with patch.object(console_text, "draft_field_refusals", side_effect=find_then_remove):
-                code, _, errors = self.command(*second, "Read /tmp/proof.txt.")
-            self.assertEqual(code, 1)
-            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
-            code, _, errors = self.command(*second, "The row is gone.")
-            self.assertEqual((code, errors), (0, ""))
+        for name, done in (("refused", "Read /tmp/proof.txt."), ("saved", "The row is gone.")):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused) as reader):
+                before = len(the_list.records(MORTY.id))
+                self.assertEqual(self.command(*first)[0], 1)
+                with patch.object(console_text, "draft_field_key", side_effect=remove_before_check):
+                    code, _, errors = self.command(*second, done)
+                if name == "refused":
+                    self.assertEqual(code, 1)
+                    self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+                    code, _, errors = self.command(*second, "The row is gone.")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(len(the_list.records(MORTY.id)), before + 2)
+                reader.assert_called_once()
 
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
         """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""

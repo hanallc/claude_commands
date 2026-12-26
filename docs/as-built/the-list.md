@@ -150,7 +150,7 @@ After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft, and the title identifies it.
 An `add` with another title skips model review if it shares a text with a refused draft.
-It also skips review if the owner, unit, type, requester and related items match within `refused_add.settings_minutes` minutes of that draft’s last refusal.
+It also skips review if the owner, unit, type, requester and related items match within `refused_add.settings_keep_minutes` minutes of that draft’s last refusal.
 Settings without a refusal time do not match. Text matches have no time limit.
 A save or refusal with another title takes only the shared texts. The earlier draft keeps its settings while any text remains.
 A successful `add` clears all refusals of the draft with its title.

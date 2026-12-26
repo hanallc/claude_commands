@@ -15078,6 +15078,12 @@ def _draft_marks(record: Path) -> set[str]:
     return set()
 
 
+def _lock_add_drafts(folder: Path) -> AbstractContextManager[LockResult]:
+    """Lock all add drafts of one caller."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return exclusive(folder.with_suffix(".lock"))
+
+
 @dataclass(frozen=True)
 class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
@@ -15091,11 +15097,12 @@ class NewItemDraft:
     # The draft that holds the refusal: this draft, or an earlier one with another title.
     refused_key: review.QuestionKey
     refused_record: Path
+    refusals: tuple[review.QuestionKey, ...]
 
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
-            with self._locked():
+            with _lock_add_drafts(self.record.parent):
                 refused_at = now().timestamp()
                 marks = {f"{mark.partition('@')[0]}@{refused_at}" if mark.startswith(_SETTINGS_MARK) else mark
                          for mark in _draft_marks(self.record) | self.marks}
@@ -15108,19 +15115,13 @@ class NewItemDraft:
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
         """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
-        with suppress(OSError), self._locked():
+        with suppress(OSError), _lock_add_drafts(self.record.parent):
             if self.refused_record != self.record:
                 self._take_marks()
                 return
             for key in review_keys:
                 console_text.clear_refusal(key)
             self.record.unlink(missing_ok=True)
-
-    def _locked(self) -> AbstractContextManager[LockResult]:
-        """Lock all drafts of the caller while one call reads and writes them."""
-        folder = self.record.parent
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return exclusive(folder.with_suffix(".lock"))
 
     def _take_marks(self) -> None:
         """Take only shared texts. Remove the earlier draft when no text stays."""
@@ -15152,28 +15153,36 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
 
     saved: list[tuple[Path, set[str]]] = []
     config = conf.read_or_repository("the_list", missing_keys_from_repository=True)
-    cutoff = (now() - timedelta(minutes=config.whole("refused_add.settings_minutes"))).timestamp()
-    for path in sorted(folder.glob("[!.]*")):
-        with suppress(OSError):
-            kept: set[str] = set()
-            for mark in _draft_marks(path):
-                if not mark.startswith(_SETTINGS_MARK):
-                    kept.add(mark)
-                else:
-                    # Old settings marks have no refusal time.
-                    setting, _, refused_at = mark.partition("@")
-                    if refused_at and float(refused_at) > cutoff:
-                        kept.add(setting)
-            saved.append((path, kept))
-    title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
-    record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
-    refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
-                    for path, kept in saved if wanted & kept), record)
-    return NewItemDraft(key(record), record, marks, key(refused), refused)
+    cutoff = (now() - timedelta(minutes=config.whole("refused_add.settings_keep_minutes"))).timestamp()
+    with _lock_add_drafts(folder):
+        for path in sorted(folder.glob("[!.]*")):
+            with suppress(OSError, ValueError):
+                kept: set[str] = set()
+                for mark in _draft_marks(path):
+                    if not mark.startswith(_SETTINGS_MARK):
+                        kept.add(mark)
+                    else:
+                        # Old settings marks have no refusal time.
+                        setting, _, refused_at = mark.partition("@")
+                        if not refused_at:
+                            continue
+                        moment = float(refused_at)
+                        if not math.isfinite(moment):
+                            raise ValueError("Invalid refusal time")
+                        if moment > cutoff:
+                            kept.add(setting)
+                saved.append((path, kept))
+        title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
+        record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
+        refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
+                        for path, kept in saved if wanted & kept), record)
+        refused_key = key(refused)
+        refusals = tuple(console_text.draft_field_refusals(refused_key))
+        return NewItemDraft(key(record), record, marks, refused_key, refused, refusals)
 
 
-def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
-                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+def _review_cli_fields(draft: NewItemDraft | review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       saved_title: str | None = None) -> list[review.QuestionKey]:
     """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
 
     After one refusal, skip the sentence limit and the model. Keep all other checks (List 2474).
@@ -15184,12 +15193,14 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     """
     fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
-    sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
-    prior = console_text.draft_field_refusals(draft)
-    refused = {key.text for key in prior}
-    keys = [key for _, _, key in sent] + (prior if new_item else [])
-    # One refusal for the item over all fields: after it, no field gets a model review.
-    spent = bool(refused)
+    draft_key = draft.refused_key if isinstance(draft, NewItemDraft) else draft
+    sent = [(name, words, console_text.draft_field_key(draft_key, name)) for name, words in fields if words.strip()]
+    keys = [key for _, _, key in sent]
+    if isinstance(draft, NewItemDraft):
+        spent = bool(draft.refusals)
+        keys.extend(draft.refusals)
+    else:
+        spent = bool(console_text.draft_field_refusals(draft))
     reasons: list[str] = []
     # Check every field so a refusal in this call does not hide feedback for later fields.
     for name, words, key in sent:
@@ -16027,7 +16038,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         raise ListError(OWNER_REFUSAL)
     draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
     try:
-        review_keys = _review_cli_fields(draft.refused_key, changes, add_evidence or "", new_item=True)
+        review_keys = _review_cli_fields(draft, changes, add_evidence or "")
     except ListError:
         draft.keep()
         raise
