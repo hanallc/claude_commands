@@ -4107,6 +4107,8 @@ try {
         // A tab left open would keep its page timers running in the shared Chrome.
         // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
         if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
+        // This close also ends the requests that still wait. Their errors must not hide the fault that stopped the proof.
+        process.on('unhandledRejection', error => { if (error !== debuggerError) throw error; });
         ws?.close();
       }
 
@@ -4370,7 +4372,7 @@ try {
         queueRefusal = busyRefusal;
         // The page sends the move again until the queue answers. Its Undo waits behind it.
         const busyMove = keyMove('typesafe', 'ArrowUp', 5, true);
-        while (queuePostCount < posts + 2) await new Promise(resolve => setTimeout(resolve, 20));
+        while (queuePostCount < posts + 3) await new Promise(resolve => setTimeout(resolve, 20));
         const busy = await snapshot();
         assert.deepEqual([busy.handles, busy.line, busy.action], [units, 'The queue could not confirm the move.', '']);
         assert.equal(queuePost.request_id, busyRefusal.requestId);
