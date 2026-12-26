@@ -8364,9 +8364,11 @@ window.fetch=()=>new Promise(resolve=>{
  check(pills().join()==='layout','Enter during the save adds no other tag.');
  refuseLayout();
  await until(settled);
+ check(!menu().matches(':popover-open'),'The menu stays closed after a refused match.');
+ press('ArrowDown');
  const retry=document.getElementById(input().getAttribute('aria-activedescendant'));
  check(input().value==='lyu' && menu().matches(':popover-open') && retry?.dataset.valueOption==='layout',
-  'A refusal restores the query and highlights the fuzzy match.');
+  'ArrowDown highlights the fuzzy match for the restored query.');
  press('Enter');
  await until(settled);
  check(pills().join()==='layout' && attempts.join()==='layout,layout' && !input().value,
@@ -8411,7 +8413,8 @@ window.fetch=()=>new Promise(resolve=>{
   fullInput().value=words;
   fullInput().dispatchEvent(new Event('input',{bubbles:true}));
  };
- const tryFull=()=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ const pressFull=key=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const fullMenuOpen=()=>fullEditor().querySelector('[data-value-choices]').matches(':popover-open');
  const refused=()=>!fullEditor().querySelector('[data-tag-error]').hidden &&
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
@@ -8420,20 +8423,28 @@ window.fetch=()=>new Promise(resolve=>{
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
- tryFull();
+ pressFull('Enter');
  check(!fullInput().value,'The query clears while the save is pending.');
  releaseAdd();
  await until(refused);
  check(fullEditor().querySelector('[data-tag-error]').textContent.includes('at most 3 tags') &&
   fullEditor().querySelectorAll('[data-value-pill]').length===3 && fullInput().value==='fourth tag',
   'The tag limit restores the saved pills and preserves the draft.');
+ check(document.activeElement===fullInput() && !fullMenuOpen(),
+  'The field keeps focus and the menu stays closed so the reason is visible.');
 
  window.fetch=fetchPage;
  typeFull('another tag');
- tryFull();
+ check(fullMenuOpen(),'Typing opens the tag menu.');
+ pressFull('Escape');
+ check(!fullMenuOpen(),'Escape closes the tag menu.');
+ fullInput().click();
+ check(fullMenuOpen(),'A click opens the tag menu again.');
+ pressFull('Enter');
  typeFull('new draft');
  await until(refused);
  check(fullInput().value==='new draft','A refused add preserves newer text.');
+ check(fullMenuOpen(),'A refusal keeps the menu open for newer text.');
  fullEditor().querySelector('[data-value-pill] span').click();
  check(recordIsOpen(row(1)),'A click on a pill label keeps the item open.');
 """)

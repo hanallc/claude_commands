@@ -934,6 +934,7 @@ Two open windows can each show the same refusal.
 A refused title or description keeps its own draft and reason through each reload.
 When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
 A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
+The menu of the field stays closed then, so it does not cover the reason. It opens again when nate types or clicks in the field, or presses the down arrow.
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
