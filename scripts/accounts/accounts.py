@@ -5486,6 +5486,14 @@ def retry_without_start_state(outcome: stop_results.WorkerKeptStopped | SessionI
     match outcome:
         case (stop_results.WorkerKeptStopped(saved_account=stop_results.NoAccountSaved(), reason=reason)
               | SessionMoveRefused(stopped=True, reason=reason)):
+            return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(reason), moves.move_destination(target),
+                                          account_unsaved=True)
+        case stop_results.WorkerKeptStopped(running_account=str(account), reason=reason):
+            if account == target:
+                return moves.MemberAlreadyOnTarget(ended, elapsed, target)
+            return moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(reason),
+                                                 moves.move_destination(target), account=account)
+        case stop_results.WorkerKeptStopped(running_account=stop_results.WorkerSession.UNKNOWN, reason=reason):
             return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(reason), moves.move_destination(target))
         case stop_results.WorkerKeptStopped() | SessionIdlePaneClosed() | SessionMoveRefused():
             # The worker is paused or exited, or it has no work. Its next resume or assign starts it, so the failed row
@@ -5567,8 +5575,8 @@ class _WorkerMoveProgress:
                 # The move closed an idle pane, kept the worker stopped, or found a worker without work.
                 state = retry_without_start_state(outcome, target, started)
             self._set(row, state, moves.move_destination(target))
-            if state is None and isinstance(outcome, stop_results.WorkerKeptStopped) and outcome.saved_account == target:
-                moves.settle_failed_rows(row.id, target)
+            if state is None and isinstance(outcome, stop_results.WorkerKeptStopped):
+                moves.settle_worker_move(row.id, target, outcome)
 
     def end(self) -> None:
         """Close the record. A move that found nothing to move leaves no record."""

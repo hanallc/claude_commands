@@ -714,11 +714,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         for case, started, hold, moved in (
                 ("before the refusal", refused.ended - timedelta(seconds=1), staff.Active(), False),
                 ("from an earlier boot", datetime.now(timezone.utc) + timedelta(days=1), staff.Active(), False),
+                ("account not saved", later, staff.Active(), False),
                 ("after the refusal", later, staff.Active(), True),
                 *(("after the refusal, then stopped", later, hold, True) for hold in HOLDS)):
             with self.subTest(case, hold=hold), patch.object(staff, "session_started_at", return_value=started):
                 moves.remove_move_progress(failed.progress.batch_id)
-                moves.write_move_progress(failed)
+                record = failed
+                if case == "account not saved":
+                    row, = failed.progress.members
+                    unsaved = replace(row, state=replace(refused, account_unsaved=True))
+                    record = replace(failed, progress=replace(failed.progress, members=(unsaved,)))
+                moves.write_move_progress(record)
                 _ = staff.set_hold(source.id, hold)
                 entry = pane_launch.launch("w1:p1", str(source.current_session), str(self.fixture.root),
                                            {"CODEX_HOME": str(home)}, ["codex"], kind="codex")
@@ -774,13 +780,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                         self.assertIn("would not start; its switch between Claude and Codex stays open", "\n".join(preview.lines))
                         old = case.save_older_failure(source)
                         result = case.fixture.move("codex2")
-                        case.check_settled(old, "codex2")
+                        if at == "after the fence":
+                            self.assertEqual(moves.read_tracked_move(old.progress.batch_id), old)
+                            self.assertIn("Not moved.", case.moves_window())
+                        else:
+                            case.check_settled(old, "codex2")
+                            self.assertNotIn("Not moved.", case.moves_window())
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(f"{source.id}: not started: The worker ", result.stdout)
                         self.assertIn(f"Run `agents resume {source.id}`", result.stdout)
                         self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
                         self.assertEqual((case.current(source), case.task(source)), (before, task))
-                        self.assertNotIn("Not moved.", case.moves_window())
                         self.assertEqual(case.open_request(source).account, "codex2")
                         code, _, errors = case.resume(source.id)
                         self.assertEqual((code, len(case.fixture.world.requests)), (0, 1), errors)
@@ -1453,6 +1463,101 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             shown, = moves.read_move_progress()
             case.check_shown_as_moved(shown)
 
+    def move_open_switch(self, source: staff.StaffRow, family: staff.NativeFamily, at: str,
+                         hold: staff.Paused | staff.Exited, *, retry: bool = True) -> moves.MoveProgress:
+        account = f"{family}2"
+        if family == "codex":
+            self.set_workers_role(account)
+        ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
+            self.stop_switch(source, family, at, account=account)
+        world = self.fixture.world
+        before = len(world.requests), len(world.stops), dict(world.foreground)
+        saved, = moves.profile_submissions()
+        with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview):
+            self.assertEqual(self.fixture.move(account).returncode, 1)
+        held = staff.set_hold(source.id, hold)
+        if retry:
+            shown = self.press_retry(source)
+        else:
+            self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
+            shown, = moves.read_move_progress()
+        current = self.current(source)
+        self.assertEqual((current.paused, current.exited), (held.paused, held.exited))
+        self.assertEqual((len(world.requests), len(world.stops), world.foreground), before)
+        return shown
+
+    def test_retry_names_the_fenced_codex_account(self) -> None:
+        with self.held_worker("codex", HOLDS[0]) as (case, source, _):
+            shown = case.move_open_switch(source, "claude", "after the fence", HOLDS[0])
+            state = shown.members[0].state
+            assert isinstance(state, moves.MemberRetainedOnAccount), state
+            self.assertEqual(state.account, "codex1")
+
+    def test_move_counts_a_live_switch_on_the_target(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, _):
+            shown = case.move_open_switch(source, "codex", "prompt", HOLDS[0], retry=False)
+            state = shown.members[0].state
+            assert isinstance(state, moves.MemberMoved), state
+            self.assertEqual(state.target, "codex2")
+            self.assertFalse(state.kept_stopped)
+
+    def test_move_keeps_the_failure_for_a_live_switch_elsewhere(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, _):
+            shown = case.move_open_switch(source, "codex", "after the fence", HOLDS[0], retry=False)
+            self.assertIsInstance(shown.members[0].state, moves.MemberMoveFailed)
+
+    def test_retry_fails_when_the_live_target_was_not_saved(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            result = stop_results.WorkerKeptStopped(source.id, "Open switch.", stop_results.NoAccountSaved(), "claude2")
+            now = datetime.now(timezone.utc)
+            state = accounts.retry_without_start_state(result, "claude2", now)
+            self.assertIs(type(state), moves.MemberMoveFailed)
+            row = moves.MoveMemberProgress(moves.MoveMember(source.id, source.name), state, moves.MoveMemberKind.STAFF)
+            progress = moves.MoveProgress("a" * 32, "workers", "claude2", "", moves.MoveInitiator.HAND, now, (row,))
+            moves.finish_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), now))
+            reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc),
+                                             live_claude_accounts=frozenset({(str(source.current_session), "claude2")}))
+            history, actions = accounts_page.checked_move_history(moves.read_move_progress(), reading)
+            self.assertEqual(history[0].members[0].state, state)
+            board = accounts_page.moves_board(history, reading.checked_at, timezone.utc, actions)
+            self.assertIn("<strong>Not moved.</strong>", board)
+
+    def test_a_finished_switch_reports_the_live_account_of_a_paused_worker(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "finish_member_move")
+            held = staff.set_hold(source.id, HOLDS[0])
+            result = pane_moves.move_worker(held, staff.authority_snapshot(), "claude2", "by hand", self.fixture.root)
+            assert isinstance(result, stop_results.WorkerKeptStopped), result
+            self.assertIsInstance(result.saved_account, stop_results.NoAccountSaved)
+            self.assertEqual(result.running_account, "codex1")
+            self.assertEqual(result.reason, staff.stay_stopped_reason(held, live=True))
+            self.assertFalse(moves.has_open_family_switch(source.id))
+
+    def test_retry_keeps_a_live_switch_on_the_source(self) -> None:
+        for hold in HOLDS:
+            with self.held_worker("claude", hold) as (case, source, _):
+                shown = case.move_open_switch(source, "codex", "after the fence", hold)
+                state = shown.members[0].state
+                assert isinstance(state, moves.MemberRetainedOnAccount), state
+                self.assertEqual(state.account, "claude1")
+                self.assertEqual(state.reason, staff.stay_stopped_reason(case.current(source), live=True))
+                self.assertIn("<strong>Not moved.</strong> Runs on claude1.", case.moves_window())
+
+    def test_retry_counts_a_live_switch_on_the_target(self) -> None:
+        families: tuple[staff.NativeFamily, ...] = ("codex", "claude")
+        for family, hold in zip(families, HOLDS, strict=True):
+            with self.held_worker(family, hold) as (case, source, _):
+                target = "claude" if family == "codex" else "codex"
+                shown = case.move_open_switch(source, target, "prompt", hold)
+                state = shown.members[0].state
+                assert isinstance(state, moves.MemberAlreadyOnTarget), state
+                self.assertEqual(state.target, f"{target}2")
+                self.assertFalse(state.kept_stopped)
+                self.assertIn('data-move-stage="running">1</b> running', case.moves_window())
+
     def test_a_retry_that_cannot_give_a_held_worker_the_account_keeps_its_failure(self) -> None:
         source = self.worker("claude")
         with self.connected(source):
@@ -1483,6 +1588,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                         shown = case.press_retry(source) if route == "worker" else case.run_session_retry(source)
                     read.assert_called()
                     case.check_shown_as_not_moved(shown)
+                    state = shown.members[0].state
+                    assert isinstance(state, moves.MemberMoveFailed)
+                    self.assertTrue(state.account_unsaved)
 
     def test_a_retry_counts_a_worker_as_running_only_if_its_session_runs(self) -> None:
         # A Codex worker always uses the worker route.

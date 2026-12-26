@@ -15,7 +15,7 @@ from scripts.agents.worker_lifecycle import WorkerStateUnreadable
 from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, herdr_types, worker_panes
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import unit_runs
+from scripts.lib import models_registry, unit_runs
 from scripts.lib.resume_message import AccountMove, BusyPass, NO_ACCOUNT_MOVE, NO_OWN_PASS, resume_message
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt, without_paste_tag
 from scripts.message import session_records
@@ -815,10 +815,28 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
 
 def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str = "") -> stop_results.WorkerKeptStopped:
     """Name the open switch that the next resume finishes. The detail tells why it does not use the target of the move."""
-    reason = staff.stay_stopped_reason(row, live=isinstance(_observe(move), worker_panes.OpenWorker))
+    saved = stop_results.NoAccountSaved() if detail else move.target
+    return _kept_after_switch(move, row, saved, detail)
+
+
+def _kept_after_switch(move: WorkerMove, row: staff.StaffRow, saved: str | stop_results.NoAccountSaved,
+                       detail: str = "") -> stop_results.WorkerKeptStopped:
+    state = _observe(move)
+    account: str | stop_results.WorkerSession = stop_results.WorkerSession.UNKNOWN
+    live: bool | None = None
+    if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+        live = False
+        account = stop_results.WorkerSession.STOPPED
+    elif isinstance(state, worker_panes.OpenWorker):
+        live = True
+        family = models_registry.conversation_family(state.row)
+        running = stop_resume.running_on_account(str(state.row.current_session), state.pane, kind=family)
+        if isinstance(running, stop_results.ClaudeUp) and running.account not in ("", "unknown account"):
+            account = running.account
+    reason = staff.stay_stopped_reason(row, live=live)
     if detail:
-        return stop_results.WorkerKeptStopped(row.id, f"{reason}. {detail}", stop_results.NoAccountSaved())
-    return stop_results.WorkerKeptStopped(row.id, reason, move.target)
+        reason = f"{reason}. {detail}"
+    return stop_results.WorkerKeptStopped(row.id, reason, saved, account)
 
 
 def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> WorkerMove | SessionMoveOutcome:
@@ -851,7 +869,7 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
         if isinstance(settled, stop_results.ClaudeUp):
             return replace(settled, session_id=row.id)
         if staff.is_paused_or_exited(row):
-            return stop_results.WorkerKeptStopped(row.id, staff.stay_stopped_reason(row, live=False), stop_results.NoAccountSaved())
+            return _kept_after_switch(move, row, stop_results.NoAccountSaved())
         reason = settled.reason if isinstance(settled, stop_results.ResumeFailed) else settled.value
         return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}",
                                            failure_kind=moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)

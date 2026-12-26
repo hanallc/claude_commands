@@ -6503,8 +6503,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
         writer.record = replace(writer.record, progress=replace(progress, members=members), updated=datetime.now(timezone.utc))
         _publish_batch_progress(batch)
         target = batch.destinations.get(session, batch.target)
-        if result.saved_account == target:
-            moves.settle_failed_rows(row.member.reference, target)
+        moves.settle_worker_move(row.member.reference, target, result)
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:
@@ -8770,6 +8769,8 @@ def main(argv: list[str] | None = None) -> int:
                 fields["reason"] = f"not moved: {result.reason}"
             elif isinstance(result, (moves.MoveWaitingForRow, moves.MoveInProgress)):
                 fields["reason"] = _pending_move_line(result)
+            elif isinstance(result, WorkerKeptStopped) and not isinstance(result.running_account, str):
+                fields["running_account"] = result.running_account.value
             _ = output.write(json.dumps({"result": type(result).__name__, **fields}) + "\n")
     return int(any(not isinstance(result, (ClaudeUp, MoveHandedOff, WorkerKeptStopped)) for result in results))
 

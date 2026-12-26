@@ -9,7 +9,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal
 
 from scripts.whoami import note_file
@@ -111,12 +111,18 @@ class NoWorkToStart:
     """The worker resumed before the move and has no work. It is not paused or exited."""
 
 
+class WorkerSession(Enum):
+    STOPPED = "stopped"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class WorkerKeptStopped:
     """An account move started nothing. The worker is paused or exited, or it resumed before the move and has no work."""
     session_id: str
     reason: str
     saved_account: str | NoAccountSaved | NoWorkToStart
+    running_account: str | WorkerSession = WorkerSession.STOPPED
 
 
 @dataclass(frozen=True)

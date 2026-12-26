@@ -21,11 +21,11 @@ from enum import Enum
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
-from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Protocol, cast, override, assert_never
+from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypeGuard, TypedDict, Protocol, cast, override, assert_never
 
 from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map, worker_names
-from scripts.agents.stop_results import MoveHandedOff, StopFailed
+from scripts.agents.stop_results import MoveHandedOff, StopFailed, WorkerKeptStopped, WorkerSession
 from scripts.lib import conf, file_lock, machines, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_records
@@ -1774,6 +1774,7 @@ class MemberMoveFailed:
     stopped: bool = False
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
     turn_pending: bool = False
+    account_unsaved: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2893,7 +2894,8 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
             result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account)
         else:
             result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
-                                      failure_kind=_read_failure_kind(fields, reason), turn_pending=fields.get("turn_pending") is True)
+                                      failure_kind=_read_failure_kind(fields, reason), turn_pending=fields.get("turn_pending") is True,
+                                      account_unsaved=fields.get("account_unsaved") is True)
     else:
         raise ValueError("invalid move member state")
     return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
@@ -2933,6 +2935,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         return fields | {"state": "already on target"}
     if isinstance(state, MemberRetainedOnAccount):
         fields["retained_account"] = state.account
+    if state.account_unsaved:
+        fields["account_unsaved"] = True
     if state.turn_pending:
         fields["turn_pending"] = True
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
@@ -3408,13 +3412,18 @@ def ended_move_progress(record: TrackedMove) -> MoveProgress:
 _SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED})
 
 
+def _recoverable_failure(state: MoveMemberState) -> TypeGuard[MemberMoveFailed]:
+    """Only another successful move can correct a failure to save the account."""
+    return isinstance(state, MemberMoveFailed) and not state.account_unsaved
+
+
 def _unfinished_row(row: MoveMemberProgress) -> bool:
     """The move did not finish this staff row: a held row, or a move process that ended first.
 
     No live session read finds a Codex account, so each Codex row that did not move is also unfinished.
     """
     state = row.state
-    return (row.kind is MoveMemberKind.STAFF and isinstance(state, MemberMoveFailed)
+    return (row.kind is MoveMemberKind.STAFF and _recoverable_failure(state)
             and (state.failure_kind in _SETTLED_LATER
                  or not state.stopped and isinstance(state.target, str) and state.target.startswith("codex")))
 
@@ -3490,8 +3499,7 @@ class ClaudeMoveTarget:
 
 def _recoverable_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
-    if (row.kind is not MoveMemberKind.REQUEST and (isinstance(state, MemberMoveFailed)
-            and not state.turn_pending
+    if (row.kind is not MoveMemberKind.REQUEST and (_recoverable_failure(state) and not state.turn_pending
             or isinstance(state, MemberMoved) and row.late_resume is not None)
             and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):
@@ -3593,11 +3601,13 @@ def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> N
         print(f"moves: {path.stem}: could not save live move results ({type(error).__name__})", file=sys.stderr)
 
 
-def settle_failed_rows(reference: str, target: str) -> None:
-    """Show the older failed rows of a stopped worker as moved, after a good move that keeps no row of its own.
-
-    An error here must not change the result of that move.
-    """
+def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -> None:
+    """Settle older failures after a successful move that keeps no row of its own."""
+    if result.saved_account != target:
+        return
+    kept_stopped = result.running_account is WorkerSession.STOPPED
+    if not kept_stopped and result.running_account != target:
+        return
     moved_at = datetime.now(timezone.utc)
     directory = _progress_folder()
     try:
@@ -3614,22 +3624,22 @@ def settle_failed_rows(reference: str, target: str) -> None:
                 progress = record.progress
                 newest[progress.retry_of if progress.retry_of in records else progress.batch_id] = record
             for record in newest.values():
-                _settle_failed_row(record, reference, target, moved_at)
+                _settle_failed_row(record, reference, target, moved_at, kept_stopped)
     except FileNotFoundError:
         pass  # No move has a record.
     except (OSError, ValueError, RecursionError) as error:
         print(f"moves: {reference}: could not settle a failed move ({type(error).__name__})", file=sys.stderr)
 
 
-def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime) -> None:
+def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime, kept_stopped: bool) -> None:
     """Change one saved row. The caller holds the progress lock."""
     members = list(record.progress.members)
     for index, row in enumerate(visible_move_progress(record).members):
         state = row.state
         if row.member.reference == reference and isinstance(state, MemberMoveFailed) and state.ended <= moved_at:
-            # The worker stays stopped, so no message of the failed move must reach it later.
+            # Discard the message from the failed move.
             members[index] = replace(row, state=MemberMoved(state.ended, state.elapsed, target=move_destination(target), later=True,
-                                                            kept_stopped=True),
+                                                            kept_stopped=kept_stopped),
                                      resume_message=None, resume_command="", late_resume=None)
     if tuple(members) != record.progress.members:
         _write_move_progress(replace(record, progress=replace(record.progress, members=tuple(members))),
@@ -4236,9 +4246,9 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
             identity = str(owner.current_session if owner is not None else staff.native_id(reference))
             owner = owner or record.by_current_session(identity)
             key = (owner.id if owner is not None else reference, target)
-            running = live_by_identity.get(identity)
+            running = live_by_identity.get(identity) if _recoverable_failure(row.state) else None
             success = successes.get(key)
-            if (identity, target) in live:
+            if running is not None and (identity, target) in live:
                 check = MoveRetryRefusal.ALREADY_ON_TARGET
                 running = target
             elif success is not None and success.ended > ended:

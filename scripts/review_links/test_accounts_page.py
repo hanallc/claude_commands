@@ -38,7 +38,7 @@ from scripts.review_links.accounts_move_test_support import ProgramMove, program
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.agents import code_mode, remote, shutdown_record, stop_resume
+from scripts.agents import code_mode, remote, shutdown_record, stop_results, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
@@ -174,6 +174,9 @@ class ProducerRoleColorTests(unittest.TestCase):
 
 
 class MovesBoardTests(unittest.TestCase):
+    stopped_worker: stop_results.WorkerKeptStopped = stop_results.WorkerKeptStopped(
+        "member-2", "Paused.", "claude2", stop_results.WorkerSession.STOPPED)
+
     @override
     def setUp(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -633,7 +636,7 @@ class MovesBoardTests(unittest.TestCase):
                     self.assertEqual([item.batch_id for item in history], [parent.batch_id])
                     boards.append(accounts_page.moves_board(history, at, timezone.utc, actions))
                     # The good move goes to another account than the failed moves.
-                    moves.settle_failed_rows("member-2", "claude2")
+                    moves.settle_worker_move("member-2", "claude2", self.stopped_worker)
                 self.assertEqual([board.count('class="mv-current"') for board in boards], [1, 1])
                 self.assertEqual(["mv-attention" in board for board in boards], [True, False])
                 self.assertEqual(len(moves.read_move_progress()), attempts + 1)
@@ -647,7 +650,7 @@ class MovesBoardTests(unittest.TestCase):
         moves.finish_move_progress(moves.TrackedMove(parent, moves.own_claim_owner(), at))
         moves.write_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), at))
         before = moves.read_move_progress()
-        moves.settle_failed_rows("member-2", "claude2")
+        moves.settle_worker_move("member-2", "claude2", self.stopped_worker)
         self.assertEqual(moves.read_move_progress(), before)
         shown, = accounts_page.join_move_retries(before)
         self.assertTrue(shown.active)

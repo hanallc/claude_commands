@@ -1159,23 +1159,31 @@ A session move, also a detached one, stops nothing for such a worker. It release
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
 After a move that started nothing, the progress record does not show the worker. A record without members is removed.
-A retry with its own record keeps the row and saves the worker as already on the target. If the retry did not start the worker, it is also saved as kept stopped (`MemberAlreadyOnTarget.kept_stopped`) in these cases:
+A retry with its own record keeps the row.
+The retry sets `MemberAlreadyOnTarget.kept_stopped` only when it confirms that the session stopped in one of these cases.
 
 - The worker is paused or exited, and the move saved its account.
 - The worker has no work, and the move closed its idle pane.
 - The worker has no work, and the move found nothing to move.
 - The worker has no work, and the move found its stopped pane on the target.
 
-If the retry finds the session of a worker without an open switch on the target, the worker is not saved as kept stopped.
-A paused or exited worker with an open switch and a saved account is kept stopped, also if its session still runs.
+If the move saved the target, a retry counts a session on that target as running.
+This also applies when a paused or exited worker has an open switch.
+If the session still runs on the source account, the Moves window shows **Not moved** and names that account.
 A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
-Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved and kept stopped, with the account of the later move. It does this only when the move saved that account.
+If the pane state or the live account is unknown, the retry keeps the failure.
+After a move without a retry, `moves.settle_worker_move` checks that the move saved the target.
+If the session runs on that target, the function marks the older row as moved and counts the session as running.
+If the move confirms that the session stopped, the function marks the row as moved and sets `kept_stopped`.
+Otherwise, the older failure stays.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
 If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved and kept stopped (`moves._settle_held_rows`). A Codex worker also needs a start after the refusal.
 For a Claude worker, each read of the page checks the pause and the exit again, until the page finds its session on the target. For a Codex worker, the record keeps the first result after its later start.
-If the move of a paused or exited worker did not save its target, a retry with its own record shows the worker as not moved (`stop_results.NoAccountSaved`). The page gives no reason. The causes are:
+If the move did not save its target (`stop_results.NoAccountSaved`), the retry keeps the failure even when the session runs on the target.
+The page shows **Not moved**. A live session alone cannot confirm that the move saved the account.
+These conditions can prevent the save.
 
 - An open switch that does not use the target.
 - A finished switch to the other program.
