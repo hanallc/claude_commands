@@ -2803,6 +2803,37 @@ class ListPageTests(ListPageFixture):
 """)
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+            result = change_review.record_verdict(page.review_list, 'C3', 'works', NOW.date(), page.production)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            self.check_studio_linked_changes(r"""
+ const copy=number=>dialog.querySelector('[data-studio-change="sdlc/C'+number+'"]');
+ const works=card=>card.querySelector('[data-change-verdict="works"]');
+ const revision=card=>JSON.parse(card.querySelector('[data-change-quick]').dataset.changeQuick).revision;
+ const stale=copy(3);
+ const post=window.fetch;
+ window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST'
+  ? Promise.resolve(Response.json({reason:'The verdict changed.'},{status:400})) : post(url,options);
+ try{
+  stale.querySelector('[data-change-verdict="not works"]').click();
+  await ready(()=>copy(3)!==stale && copy(3)?.querySelector('[data-change-notice]').textContent==='The verdict changed.',
+              'the refreshed dialog after refusal');
+ }finally{window.fetch=post;}
+ check(works(copy(3)).getAttribute('aria-pressed')==='true','The refreshed dialog shows the server verdict.');
+ check(dialog.querySelector('.list-changes>h3').textContent==='Changes · 2 of 5 closed','The count includes the server verdict.');
+ const oldRow=change(5),oldRevision=revision(oldRow);
+ works(copy(5)).click();
+ await ready(()=>revision(copy(5))!==oldRevision,'the saved revision in the dialog');
+ check(oldRow.isConnected && works(oldRow).disabled,'The old List row stays disabled until the refresh.');
+ const savedRevision=revision(copy(5));
+ close();
+ await ready(()=>change(5) && change(5)!==oldRow && revision(change(5))===savedRevision,'the saved List revision',null);
+ thumb(5,'not works').click();
+ await ready(()=>thumb(5,'not works').getAttribute('aria-pressed')==='true' && !thumb(5,'not works').disabled,
+             'the new verdict from the refreshed List row');
+""")
+            row = change_page.answer_row(replace(page, rows=('C5',)), 'C5')
+            self.assertEqual(change_review.current_verdict(row).words, 'not works')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_takes_a_new_verdict_after_the_list_changes_during_the_read(self) -> None:

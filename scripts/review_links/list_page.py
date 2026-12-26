@@ -11044,9 +11044,11 @@ function changeVerdictBeforePress(card){
  return {pressed:pressed && changeVerdictAction(pressed),closed:!!card.querySelector('summary .change-closed'),
          checking:!!card.querySelector('.change-check-pending')};
 }
-function showChangeVerdict(card,action){
+function showPendingVerdict(card,action){
  setChangeSaving(card,true);
- const {outcome,before,restoring}=action;
+ if(action.stored) showChangeVerdict(card,action);
+}
+function showChangeVerdict(card,{outcome,before},restoring=false){
  const buttons=[...card.querySelectorAll('.change-verdicts button')];
  const selected=buttons.find(button=>changeVerdictAction(button)===outcome);
  if(!selected) return;
@@ -11125,7 +11127,7 @@ function bindLinkedChange(card,view){
  };
  const showPending=()=>{
   const pending=pendingChangeVerdicts.get(card.dataset.studioChange);
-  if(pending) showChangeVerdict(card,pending);
+  if(pending) showPendingVerdict(card,pending);
  };
  const load=async()=>{
   if(!active() || !details.open) return;
@@ -11163,52 +11165,54 @@ function bindLinkedChange(card,view){
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
-  const action={outcome:data.get('outcome'),before:changeVerdictBeforePress(card),restoring:false};
+  const action={outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const itemKey=item.dataset.key;
   const shownReplies=answerRequest(itemKey,item);
-  const showAll=()=>{
-   for(const shown of changeCards(key)) showChangeVerdict(shown,action);
+  let refresh=false,saved=false;
+  const showAll=(stored=true)=>{
+   action.stored=stored;
+   pendingChangeVerdicts.set(key,action);
+   for(const shown of changeCards(key)) showPendingVerdict(shown,action);
   };
-  const undoAll=()=>{
-   if(pendingChangeVerdicts.get(key)!==action || action.restoring) return;
-   action.restoring=true;
-   showAll();
+  const endPending=()=>{
+   if(pendingChangeVerdicts.get(key)!==action) return;
+   pendingChangeVerdicts.delete(key);
+   // A new verdict changes the revision. Keep every old copy disabled until its replacement arrives.
+   if(saved && action.before.pressed!==action.outcome) return;
+   for(const shown of changeCards(key)){
+    if(!saved && action.stored) showChangeVerdict(shown,action,true);
+    const controls=setChangeSaving(shown,false);
+    if(controls!==form) controls.syncSendLabels?.();
+   }
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
-   answer.undo();undoAll();
-   return ()=>{answer.repeat();action.restoring=false;showAll();};
+   answer.undo();endPending();
+   return ()=>{answer.repeat();showAll();};
   }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
-  const unchanged=action.before.pressed===action.outcome;
-  let refresh=false,saved=false;
   startListSave();
   const answer=startAnswerRead(data,itemKey,shownReplies);
   showNotice('');
   const refused=async reason=>{
    refresh=true;
-   // A card that loads after the refusal shows the saved verdict and accepts a new one.
-   undoAll();
+   endPending();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
-   sending:stored=>{
-    action.restoring=!stored;
-    pendingChangeVerdicts.set(key,action);
-    showAll();
-   },
+   sending:showAll,
    confirmedSave:result=>{
     refresh=true;
     saved=true;
+    endPending();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    kept:()=>{
     refresh=true;
-    // A fresh card shows the saved verdict and accepts a new one.
-    undoAll();
+    endPending();
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -11219,13 +11223,8 @@ function bindLinkedChange(card,view){
    finished:(_conflict,result)=>{
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
-    if(pendingChangeVerdicts.get(key)!==action) return refreshAfterListSave(refresh);
-    if(!saved) undoAll();
-    pendingChangeVerdicts.delete(key);
-    for(const shown of changeCards(key)){
-     // After a new verdict, only a fresh card can submit. The same verdict again gives no fresh card.
-     if(shown===card && saved && !unchanged) continue;
-     const form=setChangeSaving(shown,false);
+    endPending();
+    if(!form.dataset.sending){
      form.syncSendLabels?.();
     }
     refreshAfterListSave(refresh);
