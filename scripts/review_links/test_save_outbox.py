@@ -572,6 +572,69 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.assertEqual(len(self.applications), 1)
         self.assertEqual(len(self.confirmations), 1)
 
+    def late_result_error(self, *, lost: bool) -> list[dict[str, object]]:
+        """Let the first tab change the save state while the second tab reads the result."""
+        self.applied_reads = 1
+        self.open_sender("""
+const send=window.fetch.bind(window);
+let reads=0;
+window.fetch=async (url,options)=>{
+ if(!reads && options.method==='POST') return send(url,options);
+ if(LOST && !reads++) return send(url,options);
+ if(!window.blocked){
+  window.blocked=true;
+  await new Promise(resolve=>addEventListener('storage',event=>{
+   if(event.key==='reading') resolve();
+  }));
+  if(!LOST) return send(url,options);
+  return Response.json({keep_seconds:3600},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+ }
+ if(options.method==='POST') return Response.json({},{status:503,headers:{'X-Save-Fault':'disk_full'}});
+ return new Promise(()=>{});
+};
+""".replace("LOST", json.dumps(lost)))
+        self.until("window.blocked")
+        self.pages["/late"] = """<script>
+window.states=[];
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ store.call(this,key,value);
+ if(key.startsWith('console-save:')) states.push(JSON.parse(value));
+};
+window.fetch=()=>new Promise(resolve=>{
+ addEventListener('storage',event=>{
+  const entry=JSON.parse(event.newValue);
+  if(LOST ? entry.fault==='disk_full' : entry.reached) resolve(Response.json({},{status:503}));
+ });
+ localStorage.setItem('reading','true');
+});
+addEventListener('console-save-failed',()=>window.failed=true);
+</script>""".replace("LOST", json.dumps(lost)) + self.pages["/console"]
+        first = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
+        second = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+        try:
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": second})
+            self.navigate("/late")
+            self.until("window.failed")
+            return cast(list[dict[str, object]], self.browser.script("return states;", []))
+        finally:
+            _ = self.browser.command("WebDriver:CloseWindow")
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": first})
+
+    def test_a_late_error_keeps_the_save_from_another_tab(self) -> None:
+        states = self.late_result_error(lost=False)
+        self.assertTrue(states)
+        for entry in states:
+            self.assertNotIn("unsavedReason", entry)
+            self.assertNotIn("fault", entry)
+            self.assertTrue(entry["reached"])
+
+    def test_a_late_error_keeps_the_loss_from_another_tab(self) -> None:
+        entry = self.late_result_error(lost=True)[-1]
+        self.assertNotIn("reached", entry)
+        self.assertTrue(entry["unsavedReason"])
+        self.assertNotIn("hold", entry)
+
     def test_a_visible_window_continues_when_the_sending_window_closes(self) -> None:
         self.pages["/idle"] = self.pages["/console"]
         with self.browser.page(self.origin + "/idle", 1000, 760):
@@ -722,6 +785,25 @@ window.fetch=(url,options={})=>{
 
     def test_a_press_that_the_server_lost_gives_its_reason_again(self) -> None:
         self.check_reasons_after_the_save(["", "no_answer no_answer", ""], lost=True)
+
+    def test_a_full_browser_store_keeps_the_proof_of_a_save(self) -> None:
+        self.applied_reads = 1
+        self.open_sender("""
+const store=Storage.prototype.setItem,send=window.fetch.bind(window);
+let full=false;
+Storage.prototype.setItem=function(key,value){
+ if(value.includes('"reached":true')){
+  full=true;
+  throw new DOMException('Full','QuotaExceededError');
+ }
+ return store.call(this,key,value);
+};
+window.fetch=(...args)=>full ? Promise.resolve(Response.json({},{status:503})) : send(...args);
+""")
+        self.until("saveOutbox.unanswered()[0]?.failedAt")
+        entry = cast(dict[str, object], self.browser.script("return saveOutbox.unanswered()[0];", []))
+        self.assertNotIn("unsavedReason", entry)
+        self.assertTrue(entry["reached"])
 
     def test_a_full_browser_store_does_not_hide_the_reason(self) -> None:
         self.failed_reads = 1000

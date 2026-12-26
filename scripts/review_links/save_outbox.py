@@ -193,19 +193,37 @@ SCRIPT = r'''window.saveOutbox || (() => {
   restore?.();
   return Boolean(restore);
  }
- function write(entry){
-  try{localStorage.setItem(entry.key,JSON.stringify(entry));unwritten.delete(entry);return true;}
+ function write(entry,value=entry){
+  try{localStorage.setItem(entry.key,JSON.stringify(value));unwritten.delete(entry);return true;}
   catch{unwritten.add(entry);return false;}
  }
  function read(key){
   try{return JSON.parse(localStorage.getItem(key));}catch{return unavailable;}
  }
- function update(entry){
-  if(!entry.stored) return;
-  const saved=read(entry.key);
-  if(saved?.refusalRead) entry.refusalRead=true;
-  if(saved && saved!==unavailable && !saved.final) write(entry);
-  else if(saved?.final && entry.final && (entry.confirmed || entry.refused)) write(entry);
+ function sharedState(entry){
+  const saved=entry.stored ? read(entry.key) : null;
+  if(!saved || saved===unavailable) return null;
+  if(saved.refusalRead) entry.refusalRead=true;
+  if(!unwritten.has(entry)) entry.reached=saved.reached;
+  return saved;
+ }
+ // The server gives a hold ID with 'held', proves the save with 'applied' and removes both facts with 'missing'.
+ function update(entry,fact,saved=sharedState(entry)){
+  if(fact==='missing'){
+   delete entry.hold;
+   delete entry.reached;
+  }else if(fact==='applied') entry.reached=true;
+  const useStored=saved && !unwritten.has(entry) && (!fact || fact==='mark');
+  if(entry.reached){
+   delete entry.unsavedReason;
+   delete entry.fault;
+  }else if(useStored && !fact){
+   entry.unsavedReason=saved.unsavedReason;
+   entry.fault=saved.fault;
+  }
+  if(!saved || saved.final && !(entry.final && (entry.confirmed || entry.refused))) return;
+  // Keep the hold of a running result read for its next request. Only a server reply changes the shared hold.
+  write(entry,useStored ? {...entry,hold:saved.hold} : entry);
  }
  function remove(entry){
   if(!entry.key) return;
@@ -218,17 +236,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function faultOf(reply){return reply?.headers.get(faultHeader);}
  // Each window reads this reason: 'save_failed' from the server, 'server_error', 'no_answer' or none.
  // The server names the cause of a failed save in the fault header. An older server gives no name.
- function mark(entry,unsavedReason,named){
-  if(entry.reached) unsavedReason=undefined;
+ function mark(entry,unsavedReason,named,applied=false){
+  const saved=sharedState(entry);
+  if(applied || entry.reached) unsavedReason=undefined;
   const fault=!unsavedReason ? undefined : unsavedReason==='no_answer' ? navigator.onLine===false ? 'no_network' : 'no_answer' :
    named || 'other';
-  const same=save=>save.unsavedReason===unsavedReason && save.fault===fault;
+  const same=save=>(!applied || save.reached) && save.unsavedReason===unsavedReason && save.fault===fault;
   // A different window can write its own reason, so compare also with the stored entry.
-  const saved=entry.stored ? read(entry.key) : null;
-  if(same(entry) && (!saved || saved===unavailable || same(saved))) return;
+  if(same(entry) && (!saved || same(saved))) return;
   entry.unsavedReason=unsavedReason;
   entry.fault=fault;
-  update(entry);
+  update(entry,applied ? 'applied' : 'mark',saved);
   changed();
  }
  function failed(entry,code){
@@ -333,8 +351,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202){
        // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
-       if(reply.save_applied && !entry.reached){entry.reached=true;update(entry);}
-       mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response));
+       mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response),reply.save_applied);
        return response;
       }
       if(stage==='post' && state==='held'){mark(entry);return response;}
@@ -412,7 +429,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(response.headers.get('X-Send-Hold')==='held'){
    entry.hold=(await response.clone().json()).hold;
    linkHold(entry);
-   update(entry);
+   update(entry,'held');
    // The server has the press now, so each window can say that it is saved.
    changed();
   }
@@ -673,9 +690,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }
     if(entry.body===undefined){remove(entry);return response;}
     // The server lost this press, so no window can say that it is saved.
-    delete entry.hold;
-    delete entry.reached;
-    update(entry);
+    update(entry,'missing');
     changed();
     if(missing) await retryAfter(delays[Math.min(missing-1,delays.length-1)]);
     missing++;
@@ -688,8 +703,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(told) onPending=null;
    if(told===true){
     // The page read in the reply that the server has the press.
-    entry.reached=true;
-    update(entry);
+    update(entry,'applied');
    }
    // The server can answer at once while a delivery waits.
    await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
