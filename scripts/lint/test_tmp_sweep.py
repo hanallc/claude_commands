@@ -2457,6 +2457,16 @@ class RunDataCase(TmpSweepCase):
         self.assertTrue(sweep.proof_state(kind)[1])
         self.assertTrue(folder.is_dir())
 
+    def change_at_rename(self, folder: Path, change: Callable[[Path], None]) -> AbstractContextManager[object]:
+        rename = build_folders.rename_exclusive
+
+        def rename_and_change(origin: int, source: str, target: int, destination: str) -> None:
+            rename(origin, source, target, destination)
+            if source == folder.name:
+                change(folder.with_name(destination))
+
+        return mock.patch.object(build_folders, "rename_exclusive", rename_and_change)
+
     def check_bubblewrap(self, test: str) -> None:
         sandbox = RemovalSandbox(self.tmp.parent / "sandbox")
         sandbox.configure()
@@ -2560,6 +2570,9 @@ class AstraReviewTests(RunDataCase):
         super().setUp()
         self.now += 6 * DAY
         self.root = self.tmp / "astra"
+        docs = self.tmp.parent / "docs"
+        docs.mkdir()
+        _ = self.enterContext(mock.patch.object(scratch_references, "DOCS", docs))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
 
     def job(self, folder: Path) -> astra_work.DocumentJob:
@@ -2589,25 +2602,105 @@ class AstraReviewTests(RunDataCase):
         self.assertIn("astra-review proof record", tmp_sweep.summary(self.sweep()))
         self.assertEqual(list(self.plan.rows), [old])
         self.assertIs(sweep.row_kind(self.plan.rows[old]), self.kind)
-        record = astra_sweep.RULE.path()
-        record.parent.mkdir(parents=True, exist_ok=True)
-        _ = record.write_text(json.dumps({"removal_lists": [f"tmp_sweep-{name}.jsonl" for name in "abc"]}))
+        self.check_proof(self.kind, old)
         self.assertIn("waits for nate's approval", tmp_sweep.summary(self.sweep()))
         _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
         entry = next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
                      if isinstance(item, tmp_sweep.EndedAstraReview))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()))
         lock = self.enterContext((old / "document-job.lock").open("rb"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertIn("document job lock", tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots()))
         fcntl.flock(lock, fcntl.LOCK_UN)
-        expected = {path: data for path, data in inventory(self.root).items() if path.parts[0] != old.name}
         legacy = self.root / "20261111T110829Z-2404584"
         _ = write(legacy / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: fixture_runtime_id("retired")}))
+        fixture = self.tmp.parent
+        expected = {path: data for path, data in inventory(fixture).items()
+                    if not (fixture / path).is_relative_to(old) and not (fixture / path).is_relative_to(legacy)}
         result = self.sweep()
-        self.assertEqual(inventory(self.root), expected, (result.kept, result.failed))
+        self.assertEqual(inventory(fixture), expected, (result.kept, result.failed))
 
     def test_astra_removal_in_bubblewrap(self) -> None:
         self.check_bubblewrap("test_astra_review_removal")
+
+    def test_astra_review_changes_before_removal(self) -> None:
+        from scripts.production import behavior_check
+
+        folder = self.root / "behavior-late1234"
+        reply = write(folder / "completed-reply.txt", "old")
+        job_lock = self.enterContext(write(folder / "document-job.lock").open("rb"))
+        key = "d" * 64
+        pointer = behavior_check.record_path(key).with_suffix(".run")
+        _ = write(pointer, str(folder))
+        dispatch = self.enterContext(pointer.with_suffix(".lock").open("w"))
+        job = self.job(folder)
+        outcome = astra_work.DocumentJobOutcome("completed", "clear", "notice", accepted=True, cleaned=True)
+        astra_work.write_document_job(folder, replace(job, outcome=outcome))
+        roots = self.roots()
+        self.check_proof(self.kind, folder)
+        _ = self.sweep()
+        _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
+        entry = next(item for item in tmp_sweep.judge_entries(roots, self.now, str(self.proc))
+                     if isinstance(item, tmp_sweep.EndedAstraReview))
+
+        def remove() -> str:
+            return tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=roots):
+            for lock, reason in ((job_lock, "document job lock"), (dispatch, "dispatch lock")):
+                descriptor = lock.fileno()
+
+                def hold(_stage: Path, handle: int = descriptor) -> None:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+
+                with self.subTest(reason=reason), self.change_at_rename(folder, hold):
+                    self.assertIn(reason, remove())
+                    self.assertEqual(reply.read_text(), "old")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+            def update(stage: Path) -> None:
+                _ = write(stage / reply.name, "new")
+
+            with self.change_at_rename(folder, update):
+                self.assertIn("changed", remove())
+                self.assertEqual(reply.read_text(), "new")
+
+        run = self.tmp / "new-root/run"
+        _ = self.open_run(run, LIVE_SESSION)
+        _ = write(run / "detached_runs/job.json", json.dumps({"status": "running", "cwd": str(folder)}))
+        updated = replace(roots, runs=(*roots.runs, str(run.parent)))
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=updated):
+            self.assertEqual(remove(), tmp_sweep.WORKER_USES)
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=roots):
+            original = folder.rename(self.tmp.parent / "original")
+            _ = write(reply, "replacement")
+            self.assertIn("changed", remove())
+            self.assertEqual(reply.read_text(), "replacement")
+            _ = folder.rename(self.tmp.parent / "replacement")
+            _ = original.rename(folder)
+            _ = write(self.issues / "late.md", folder.name)
+            self.assertIn("late.md", remove())
+
+    def test_astra_question_without_landing_record(self) -> None:
+        from scripts.production import behavior_check
+        from scripts.review_links import reply_proofs, test_answer_sources
+
+        fixture = test_answer_sources.AnswerSourceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        owner = test_answer_sources.OWNER.id
+        _ = fixture.native("question-review", {"since": test_answer_sources.FILED, "text": "Review",
+                           "question": "Accept?", "review_id": "Q1"}, asker=owner)
+        key = "f" * 64
+        identity = reply_proofs.StaffQuestionIdentity(owner, "Q1")
+        with reply_proofs.publishing(identity, reply_proofs.NoteProof(request=reply_proofs.StaffQuestionRequestKey(key))):
+            pass
+        path = behavior_check.record_path(key)
+        _ = write(path.with_suffix(".owner"), f"{owner}\n")
+        folder = write(self.root / "behavior-ask_1234/review-key", key).parent
+        reason = astra_sweep.keep_reason(folder, test_answer_sources.MEMBERS, astra_sweep.ReviewPointers(), frozenset({key}))
+        self.assertEqual(reason, astra_sweep.WAITING)
+        self.assertIs(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
 
     def test_astra_review_guards(self) -> None:
         from scripts.production import behavior_check
@@ -2616,6 +2709,28 @@ class AstraReviewTests(RunDataCase):
         waiting = write(self.root / "behavior-wait1234/completed-reply.txt").parent
         _ = write(behavior_check.record_path(key).with_suffix(".part-1.run"), str(waiting))
         behavior_check.write_record(key, behavior_check.Waiting("Q1", "owner"))
+        _ = write(self.root / "behavior-key_1234/review-key", key)
+        for digit in ("c", "d"):
+            path = behavior_check.record_path(digit * 64)
+            damaged = empty_tree(self.root / f"behavior-record0{digit}")
+            _ = write(path.with_suffix(".run"), str(damaged))
+            if digit == "c":
+                _ = write(path, "{")
+            else:
+                os.mkfifo(path)
+        _ = write(self.root / "20261111T110829Z-12345678/log")
+        recent = write(self.root / "behavior-time1234/log").parent
+        self.recent(recent)
+        shared = write(self.root / "behavior-hard1234/log")
+        (self.tmp.parent / "linked").hardlink_to(shared)
+        for bare in (self.root / "behavior-bare1234", self.root / "behavior-deep1234/repo"):
+            (bare / "objects").mkdir(parents=True)
+            _ = write(bare / "HEAD", "ref: refs/heads/main")
+        pending = empty_tree(self.root / "behavior-job_1234")
+        _ = write(astra_work.document_jobs_root() / "pending" / ("e" * 64), str(pending))
+        launch = empty_tree(self.root / "behavior-pane1234")
+        _ = staff.create_session("astra-launch", fixture_runtime_id("launch"), staff.SessionLaunchFolder(
+            remote.local_machine(), launch), staff.SessionHome(self.tmp.parent / "codex"))
         _ = write(self.root / "behavior-damaged1/document-job.json", "{")
         _ = write(self.root / "behavior-unknown/review.md")
         fake_process(self.proc, 104, cwd=str(empty_tree(self.root / "behavior-busy1234") / "work"),
@@ -2629,6 +2744,15 @@ class AstraReviewTests(RunDataCase):
         _ = write(self.root / "behavior-active01" / unit_runs.STATE_FILE, json.dumps({
             "pass": {"reader": {"status": "active"}},
         }))
+        _ = write(self.root / "behavior-refused1" / unit_runs.STATE_FILE, json.dumps({
+            "pass": {"reader": {"status": "refused"}},
+        }))
+        broken_off = self.root / "behavior-broken01"
+        _ = write(broken_off / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id, "pass": {}}))
+        for index, invalid in enumerate(("broken", "  ")):
+            _ = write(self.root / f"behavior-badid00{index}" / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: invalid}))
+        busy = empty_tree(self.root / "behavior-lockonly")
+        _ = write(behavior_check.record_path("a" * 64).with_suffix(".run"), str(busy))
         (self.root / "behavior-link1234").symlink_to(self.issues)
         _ = write(self.root / "behavior-git_1234/log")
         _ = subprocess.run(["git", "init", "-q", str(self.root / "behavior-git_1234")], check=True)
@@ -2643,8 +2767,25 @@ class AstraReviewTests(RunDataCase):
         _ = write(self.root / "behavior-owner123" / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: 1}))
         control = write(self.root / "consultation-free1234/review.md").parent
         result = self.sweep()
-        self.assertEqual(list(self.plan.rows), [control], result.kept)
+        self.assertEqual(set(self.plan.rows), {control, broken_off}, result.kept)
         self.assertIn(str(waiting), result.kept[astra_sweep.WAITING])
+        self.assertIn(str(busy), result.kept["a program holds the review dispatch lock"])
+        from scripts.lib import installed_tools
+
+        def private_profiles(name: str) -> tuple[Path, ...]:
+            return (self.tmp.parent / "bin" / name,)
+
+        pane = write(self.root / "behavior-herdr123/consultation-session", "missing").parent
+        with (mock.patch.object(installed_tools, "profile_tool_paths", private_profiles),
+              mock.patch.dict(os.environ, {"HERDR_BIN": "", "PATH": str(self.tmp.parent / "bin")})):
+            result = self.sweep()
+        self.assertIn(str(pane), [path for reason, paths in result.kept.items() if "herdr" in reason for path in paths])
+        (pane / "consultation-session").unlink()
+        pointer = behavior_check.record_path("e" * 64).with_suffix(".run")
+        os.mkfifo(pointer)
+        result = self.sweep()
+        self.assertIn(str(control), [path for reason, paths in result.kept.items() if str(pointer) in reason for path in paths])
+        pointer.unlink()
         self.issues.rmdir()
         with redirect_stderr(io.StringIO()):
             result = self.sweep()
@@ -2806,14 +2947,7 @@ class EndedScratchTests(RunDataCase):
 
     def removal_with_change_at_rename(self, folder: Path, change: Callable[[Path], None]) -> str:
         """Remove the folder. Give its stage path to the change after the rename."""
-        rename = build_folders.rename_exclusive
-
-        def rename_and_change(origin: int, source: str, target: int, destination: str) -> None:
-            rename(origin, source, target, destination)
-            if source == folder.name:
-                change(folder.with_name(destination))
-
-        return self.approved_removal(folder, mock.patch.object(build_folders, "rename_exclusive", rename_and_change))
+        return self.approved_removal(folder, self.change_at_rename(folder, change))
 
     def test_session_starts_at_rename(self) -> None:
         folder = empty_tree(self.project / ENDED_SESSION)

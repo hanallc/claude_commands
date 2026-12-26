@@ -1275,8 +1275,12 @@ def entry_uses(paths: Sequence[tuple[str, int, str]], roots: Sequence[str]) -> d
     return uses
 
 
-def last_change(path: str, limit: Limit, *,
-                inspect: Callable[[os.DirEntry[str], os.stat_result], str] | None = None) -> tuple[float, int] | str:
+def no_inspection(_entry: os.DirEntry[str], _info: os.stat_result) -> str:
+    return ""
+
+
+def last_change(path: str, limit: Limit, *, staged: bool = False,
+                inspect: Callable[[os.DirEntry[str], os.stat_result], str] = no_inspection) -> tuple[float, int] | str:
     """The newest change inside path and its disk blocks, or why it stays: limit.recent when
     something changed at or after limit.since, UNREADABLE when a part of it could not be read. A
     folder's own times count only when it holds nothing. Symbolic links are never followed."""
@@ -1286,7 +1290,8 @@ def last_change(path: str, limit: Limit, *,
     except OSError:
         return UNREADABLE
     folder = stat.S_ISDIR(top.st_mode)
-    own = max(top.st_mtime, top.st_ctime if limit.folder_ctime or not folder else 0.0)
+    # The rename changes the ctime of the staged folder.
+    own = top.st_mtime if staged or (folder and not limit.folder_ctime) else max(top.st_mtime, top.st_ctime)
     if not folder:
         return recent if own >= since else (own, top.st_blocks * 512)
     newest = 0.0
@@ -1302,7 +1307,7 @@ def last_change(path: str, limit: Limit, *,
                     newest = max(newest, info.st_mtime, info.st_ctime if limit.folder_ctime or not folder else 0.0)
                     if newest >= since:
                         return recent
-                    if inspect is not None and (reason := inspect(entry, info)):
+                    if inspect is not no_inspection and (reason := inspect(entry, info)):
                         return reason
                     if folder:
                         frontier.append(entry.path)
@@ -1815,6 +1820,7 @@ class RunData(RemovableEntry):
 @dataclass(frozen=True, kw_only=True)
 class EndedAstraReview(RunData):
     """An idle Astra review that no reader needs."""
+    keys: frozenset[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2031,11 +2037,9 @@ def read_references() -> scratch_references.References:
 
 
 def astra_review(path: Path, since: float, uses: dict[str, str], panes: PaneRunUse | PaneRunsUnreadable,
-                 workers: WorkerUse, saved: Callable[[], dict[Path, str] | str],
+                 workers: WorkerUse, saved: Callable[[], astra_sweep.ReviewPointers],
                  references: Callable[[], scratch_references.References]) -> KeptEntry | EndedAstraReview:
     name = str(path)
-    if not astra_sweep.NAME.fullmatch(os.fsencode(path.name)):
-        return KeptEntry(name, "unknown Astra folder name")
     if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
         return KeptEntry(name, UNREADABLE)
     if name in uses:
@@ -2044,8 +2048,8 @@ def astra_review(path: Path, since: float, uses: dict[str, str], panes: PaneRunU
         return KeptEntry(name, WORKER_USES)
 
     def inspect(entry: os.DirEntry[str], info: os.stat_result) -> str:
-        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or not os.access(entry.path, os.R_OK):
-            return UNREADABLE
+        if reason := astra_sweep.inspect(entry, info):
+            return reason
         if entry.name == ".git":
             work = repo_git_work(Path(entry.path).parent, path)
             if work is not GitWork.SAVED:
@@ -2054,8 +2058,8 @@ def astra_review(path: Path, since: float, uses: dict[str, str], panes: PaneRunU
 
     try:
         identity = path.lstat()
-        if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
-            return KeptEntry(name, "the review path is a link or not a folder")
+        if reason := astra_sweep.folder_reason(path, identity):
+            return KeptEntry(name, reason)
         own = max(identity.st_ctime, identity.st_mtime)
         if own >= since:
             return KeptEntry(name, RECENT_WIDE)
@@ -2063,14 +2067,13 @@ def astra_review(path: Path, since: float, uses: dict[str, str], panes: PaneRunU
         if isinstance(change, str):
             return KeptEntry(name, change)
         pointers = saved()
-        if isinstance(pointers, str):
-            return KeptEntry(name, UNREADABLE, pointers)
-        if reason := pointers.get(path) or astra_sweep.keep_reason(path, panes.record) or references().keep_reason(path.name):
+        keys = astra_sweep.review_keys(path, pointers)
+        if reason := astra_sweep.keep_reason(path, panes.record, pointers, keys) or references().keep_reason(path.name):
             return KeptEntry(name, reason)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError, subprocess.TimeoutExpired) as error:
         return KeptEntry(name, UNREADABLE, removal_guard.single_line(error))
     newest, size = change
-    return EndedAstraReview(name, str(path.parent), max(own, newest), size, astra_sweep.REASON, identity=identity)
+    return EndedAstraReview(name, str(path.parent), max(own, newest), size, astra_sweep.REASON, identity=identity, keys=keys)
 
 
 class SweepScope(Enum):
@@ -2156,12 +2159,9 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     references = cache(read_references)
 
     @cache
-    def saved() -> dict[Path, str] | str:
+    def saved() -> astra_sweep.ReviewPointers:
         assert isinstance(pane_use, PaneRunUse)
-        try:
-            return astra_sweep.saved_reviews(pane_use.record)
-        except (OSError, ValueError, RuntimeError) as error:
-            return removal_guard.single_line(error)
+        return astra_sweep.saved_reviews(pane_use.record, record_entries)
 
     if isinstance(scope, EndedAstraReview):
         if Path(scope.path).parent == astra and str(astra.parent) in roots.plain:
@@ -2397,13 +2397,14 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch | EndedAs
         return fault
 
     current_size = entry.size
+    reviewed = entry
 
     def recheck(_tree: build_folders.CheckedRemovalTree) -> None:
-        nonlocal current_size
+        nonlocal current_size, reviewed
         if reason := scratch.borrower_reason(path):
             raise ValueError(reason)
         if isinstance(entry, (EndedScratch, EndedAstraReview)):
-            entries = judge_entries(roots if isinstance(entry, EndedAstraReview) else default_roots(), now, proc, scope=entry)
+            entries = judge_entries(default_roots(), now, proc, scope=entry)
             current = next(entries, KeptEntry(entry.path, UNREADABLE))
             if not isinstance(current, (KeptEntry, type(entry))):
                 raise ValueError(f"the {entry.reason} no longer qualifies")
@@ -2420,6 +2421,8 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch | EndedAs
                 current = current_work(entry, now, uses, roots)
         if isinstance(current, KeptEntry):
             raise ValueError(current.reason)
+        if isinstance(current, EndedAstraReview):
+            reviewed = current
         current_size = current.size
         if not os.path.samestat(current.identity, entry.identity):
             raise ValueError(f"the {entry.reason} folder changed")
@@ -2432,10 +2435,23 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch | EndedAs
 
     removed_stage = ""
 
-    def delete_scratch(tree: build_folders.CheckedRemovalTree) -> None:
+    def delete_checked(tree: build_folders.CheckedRemovalTree) -> None:
         from scripts.production import staff
 
         nonlocal removed_stage
+        if isinstance(reviewed, EndedAstraReview):
+            change = last_change(str(tree.path), Limit(now - wide_idle_seconds(), RECENT_WIDE),
+                                 staged=True, inspect=astra_sweep.inspect)
+            if isinstance(change, str):
+                raise ValueError(change)
+            if (change[0] > reviewed.newest or change[1] != reviewed.size
+                    or tree.path.lstat().st_mtime_ns != reviewed.identity.st_mtime_ns):
+                raise ValueError("the review changed during removal")
+            if reason := astra_sweep.lock_reason(tree.path, reviewed.keys):
+                raise ValueError(reason)
+            tree.remove()
+            removed_stage = tree.path.name
+            return
         assert isinstance(entry, EndedScratch)
         if reason := scratch_staff_guard(entry.session, staff.authority_snapshot()):
             raise ValueError(reason)
@@ -2452,7 +2468,7 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch | EndedAs
         with build_folders.authorized_removal_parent(path, root=run.parent) as parent:
             if not build_folders.remove_build_folder(path, parent=parent, expected=entry.identity, wait=False,
                                                      temporary=False, transient_lock=True, before_stage=recheck,
-                                                     delete=delete_scratch if isinstance(entry, EndedScratch) else None):
+                                                     delete=delete_checked if isinstance(entry, (EndedScratch, EndedAstraReview)) else None):
                 if not removed_stage or parent.contains(path.name) or parent.contains(removed_stage):
                     return f"the {entry.reason} folder changed or is busy"
                 # The tree is gone even if the stage lease cleanup failed.

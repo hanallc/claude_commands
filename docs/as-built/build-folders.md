@@ -1184,9 +1184,14 @@ The sweep reads the record, the List and the uses of the folder again before rem
 
 The approval words for `astra-review` are `folders of old Astra reviews`.
 The sweep removes a folder in `/tmp/claude/astra` 7 days after its last change if no document or List item names it.
-Open reviews and reviews with a question that awaits Nate's answer stay.
-A saved pointer or a clear result alone does not keep a folder. The next `run` replaces missing proof.
-The sweep checks staff, processes, locks and Git work again before removal.
+The sweep reads the repository documents, the vault and the List.
+It keeps open reviews, questions that await Nate's answer and open passes.
+A review that broke off without an end record goes, because nothing can end it later.
+A worker dispatch, a pending document job or a staff launch folder keeps the review.
+A behavior check's `.run` pointer or clear result alone does not keep it. The next `run` replaces missing proof.
+The sweep keeps unreadable data, unknown names, links, shared files, bare Git repositories and unsaved work.
+It checks current run folders and processes again before removal.
+After the rename it checks changes and both review locks. A failed check restores the folder.
 Removal requires `astra-review-removal-proof.json` and nate's approval of `astra-review`.
 
 The approval words for `retired-unit-run` are `retired unit runs`.

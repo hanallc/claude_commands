@@ -25,6 +25,9 @@ from scripts.lib.file_stamps import FileStamp, stat_stamp
 from scripts.lint import astra_sweep
 from scripts.production import list_records, record_store, staff
 
+DOCS = Path(__file__).resolve().parents[2] / "docs"
+# Consume only the prefix. A suffix can start another name.
+ASTRA = re.compile(astra_sweep.PREFIX + rb"(?=(" + astra_sweep.SUFFIX + rb"))|" + astra_sweep.STAMP, re.I)
 LIST_FOLDER = "list"
 # The archive holds old questions and investigations. A question waits in unallocated-list for its List number.
 RECORD_FOLDERS = (LIST_FOLDER, "unallocated-list", "questions", "investigations", "proposals", "archive")
@@ -48,6 +51,7 @@ READS = 3
 class Source(Enum):
     VAULT = "the notes and issues"
     LIST = "the records of the List"
+    DOCS = "the repository documents"
 
 
 class FileChanged(OSError):
@@ -60,10 +64,13 @@ class References:
 
     files: dict[str, str] = field(default_factory=dict)
     fault: str = ""
+    docs_fault: str = ""
 
     def keep_reason(self, session: str) -> str:
         if self.fault:
             return self.fault
+        if self.docs_fault and astra_sweep.NAME.fullmatch(os.fsencode(session)):
+            return self.docs_fault
         file = self.files.get(session)
         return f"a note names a path in this folder: {_shown(file)}" if file else ""
 
@@ -73,7 +80,7 @@ def read() -> References:
     problem: OSError | ValueError = FileChanged("no read")
     for _ in range(READS):
         try:
-            return References(_named_sessions())
+            return _references()
         except (FileNotFoundError, FileChanged) as error:
             problem = error
         except (OSError, ValueError) as error:
@@ -93,23 +100,30 @@ def named_sessions(text: bytes) -> set[str]:
     return found
 
 
-def _named_sessions() -> dict[str, str]:
+def _references() -> References:
     settings = conf.read_or_repository("issue_score")
     # An empty mount folder is not the vault.
     _ = vault.issue_directory(scoring_config=settings).stat()
     records = tuple(record_store.owner_state_paths(record_store.list_root(), *RECORD_FOLDERS, strict=True))
     if not any(folder.name == LIST_FOLDER for folder in records):
         raise FileNotFoundError(f"no List in {record_store.list_root()}")
-    for root, source in ((vault.vault_root(settings), Source.VAULT), *((folder, Source.LIST) for folder in records)):
-        for path, stamp in _files(root.resolve(strict=True), source):
-            last, sessions = read_files.get(path, (None, frozenset[str]()))
-            if last != stamp:
-                read_files[path] = stamp, sessions | _file_sessions(Path(path), stamp, source)
+    docs_fault = ""
+    for root, source in ((vault.vault_root(settings), Source.VAULT), *((folder, Source.LIST) for folder in records),
+                         (DOCS, Source.DOCS)):
+        try:
+            for path, stamp in _files(root.resolve(strict=True), source):
+                last, names = read_files.get(path, (None, frozenset[str]()))
+                if last != stamp:
+                    read_files[path] = stamp, names | _file_sessions(Path(path), stamp, source)
+        except (OSError, ValueError) as error:
+            if source is not Source.DOCS:
+                raise
+            docs_fault = f"the repository documents cannot be read: {_shown(error)}"
     named: dict[str, str] = {}
     for path, (_, sessions) in read_files.items():
         for session in sessions:
             _ = named.setdefault(session, path)
-    return named
+    return References(named, docs_fault=docs_fault)
 
 
 # Each file that this process read: its last stamp, and each folder name that a read found in it.
@@ -145,8 +159,11 @@ def _file_sessions(path: Path, stamp: FileStamp, source: Source) -> frozenset[st
         text = b""
         while block := stream.read(BLOCK_BYTES):
             text = text[-OVERLAP_BYTES:] + block
-            found |= named_sessions(text)
-            found.update(match.group().decode() for match in astra_sweep.NAME.finditer(text))
+            if source is not Source.DOCS:
+                found |= named_sessions(text)
+            for match in ASTRA.finditer(text.replace(rb"\_", b"_")):
+                prefix = match.group().decode()
+                found.add((prefix + match[1].decode()).lower() if match[1] else prefix.upper())
         if source is Source.LIST and path.parent.name == LIST_FOLDER:
             _ = stream.seek(0)
             _check_item(path, stream.read())
