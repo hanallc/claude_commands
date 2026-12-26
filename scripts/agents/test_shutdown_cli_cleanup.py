@@ -942,6 +942,13 @@ class RetireUnitTests(RetireUnitFixture):
         def fail_completion(args: list[str], stdin: str = "",
                             limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
             del limit
+            if args == ["_unit-local"]:
+                request = cast(dict[str, object], json.loads(stdin))
+                self.assertEqual(request["action"], "retire-complete")
+                return 1, json.dumps({
+                    "code": 1, "identity": row.id, "session": row.current_session,
+                    "machine": "mac", "worktree": str(self.worktree), "output": "fixture remote completion failed",
+                })
             self.assertEqual(args, ["_retired-retry-journal", row.id])
             self.assertEqual(stdin, "")
             return 255, "fixture remote completion failed"
@@ -971,6 +978,9 @@ class RetireUnitTests(RetireUnitFixture):
 
         def retry_reply(args: list[str], stdin: str = "",
                         limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            if args == ["_unit-local"]:
+                self.assertEqual(cast(dict[str, object], json.loads(stdin))["action"], "retire-complete")
+                return self.remote_call(args, stdin, limit)
             self.assertEqual(args, ["_retired-retry-journal", row.id])
             try:
                 return self.remote_call(args, stdin, limit)
@@ -988,6 +998,24 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
         self.assertTrue(journal.exists())
         self.assertTrue(unit_retirement.retirement_journal(row).exists())
+
+    def test_retirement_succeeds_when_the_forwarding_lock_cannot_be_removed(self) -> None:
+        row = self.move_to_other_machine()
+        lock = unit_retirement.retirement_journal(row).with_suffix(".lock")
+        unlink = Path.unlink
+
+        def keep_lock(path: Path, missing_ok: bool = False) -> None:
+            if path == lock:
+                raise PermissionError("fixture lock removal failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", keep_lock):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertFalse(self.worktree.exists())
+        self.assertTrue(lock.is_file())
 
     def test_retirement_retries_forwarding_journal_removal_after_remote_cleanup(self) -> None:
         row = self.move_to_other_machine()
