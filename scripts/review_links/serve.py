@@ -2894,7 +2894,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             waiting = waiting_presses.attribute(waiting_presses.read(server.send_holds, LIST_ACTION_PATHS))
             try:
-                with server.staff_read_scope():
+                with server.studio_cache.readers.start_order.item_read(), server.staff_read_scope():
                     snapshot = for_you.read_for_console(include_card_details=True, delivery_status=server.delivery_status)
                     failures = record_store.RecordReadFailures()
                     go_rows = list_page.go_rows(root, snapshot.members, failures=failures) if snapshot.staff_complete else ()
@@ -6128,8 +6128,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         except ValueError as error:
             if (replay or self.direct_save is not None) and isinstance(error, review_page.SnapshotNotReady):
-                # The page build after a List stop can take longer than one send. The stored save sends the form again.
-                self.json_response(503, {"pending": True})
+                if isinstance(error, review_page.SnapshotBuildInProgress):
+                    if self.direct_save is not None:
+                        # Keep the pending result for the retry. store_direct sends the hold ID to the page.
+                        self.direct_save.follow_hold = True
+                        self.direct_save.repeats_failure = True
+                    self.json_response(202, {"outcome": "pending"})
+                else:
+                    self.json_response(503, {"pending": True})
                 return
             self.review_refusal(400, str(error), error, fields, attempt, hold_id)
             return
@@ -8283,16 +8289,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
-    def need_recovery(self, server: ReviewLinksServer) -> None:
-        if self.command == "GET" and server.delivery_status.startup_recovery_pending.is_set():
-            server.studio_cache.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
-
-    def held_review_outcome(self, server: ReviewLinksServer, hold_id: str) -> ReviewSaveOutcome:
-        outcome = server.review_attempts.outcome(hold_id, server.delivery_status)
-        if outcome is ReviewSaveAttemptState.PENDING:
-            self.need_recovery(server)
-        return outcome
-
     def confirmed_reply(self, hold_id: str) -> None:
         """Say that a page read the result. Add `reply` only if the facts of that result prove the save."""
         server = cast(ReviewLinksServer, self.server)
@@ -8300,7 +8296,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         facts = server.send_holds.confirmed_facts(hold_id)
         if facts is not None and facts.get("review_save_record") is True:
             try:
-                receipt = self.held_review_outcome(server, hold_id)
+                receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
                 receipt = ReviewSaveAttemptState.UNKNOWN
@@ -8330,7 +8326,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except TimeoutError:
                 result = send_hold.HoldState.PENDING
         if result is send_hold.HoldState.PENDING:
-            self.need_recovery(server)
             saved = server.saved_repair(hold_id) if preview else {}
             if preview and server.send_holds.plan_pending(hold_id):
                 saved = {"plan_pending": True}
@@ -8371,7 +8366,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields = cast(dict[str, object], json.loads(result.body))
             if fields.pop('review_save_record', False) is True:
                 try:
-                    receipt = self.held_review_outcome(server, hold_id)
+                    receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
                 except (OSError, ValueError) as error:
                     print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
                     self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)
@@ -9069,7 +9064,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         START_STEPS.end("Delivered cleanup")
         if mode is ServerMode.LIVE and local:
             try:
-                _ = self.start_background_thread("List links", self.prepare_list_links)
+                _ = self.start_recovery_thread("List links", self.prepare_list_links)
             except (OSError, RuntimeError) as error:
                 journal_line(f"List links worker: {error}")
             try:
@@ -9211,8 +9206,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
             try:
-                if not self.studio_cache.readers.start_order.wait_quiet():
-                    return
                 self.send_holds.wait_for_recovery()
                 if defer_moves:
                     recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
@@ -9233,7 +9226,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
                 held=self.list_request_held))
             recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
-
+        startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
+        startup_recovery.start()
+        self._startup_workers.append(startup_recovery)
+        START_STEPS.end("recovery thread")
         if initialize_review:
             self.source_watcher = studio_cache.SourceWatcher.open()
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
@@ -9241,14 +9237,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
         START_STEPS.end("source watcher")
         inherit_studio_page(self.studio_cache)
         START_STEPS.end("kept Studio page")
-        self._startup_workers.append(self.start_background_thread("Review startup recovery", recover_pending))
-        START_STEPS.end("recovery thread")
         self.review_cache.start()
         START_STEPS.end("Review cache")
         self.studio_cache.start()
         START_STEPS.end("Studio cache")
         try:
-            self._startup_workers.append(self.start_recovery_thread("Capture recovery", self.recover_page_captures))
+            capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)
+            capture_recovery.start()
+            self._startup_workers.append(capture_recovery)
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
@@ -9257,7 +9253,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.start_snapshot_sweep()
         START_STEPS.end("Snapshot sweep thread")
         if self.review_cache.reply_proof_check_due:
-            self.reply_proof_check = self.start_background_thread("Reply proof check", self.check_reply_proofs)
+            self.reply_proof_check = self.start_recovery_thread("Reply proof check", self.check_reply_proofs)
         START_STEPS.end("Reply proof thread")
 
     def list_request_held(self, request: str) -> bool:
@@ -9413,15 +9409,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         return self.start_recovery_thread(name, run)
 
-    def start_recovery_thread(self, name: str, operation: Callable[[], object]) -> threading.Thread:
-        def run() -> None:
-            if self.studio_cache.readers.start_order.wait_quiet():
-                _ = operation()
-
-        return self.start_background_thread(name, run)
-
     @staticmethod
-    def start_background_thread(name: str, operation: Callable[[], object]) -> threading.Thread:
+    def start_recovery_thread(name: str, operation: Callable[[], object]) -> threading.Thread:
         thread = threading.Thread(target=operation, name=name, daemon=True)
         thread.start()
         return thread
@@ -9652,6 +9641,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def prepare_list_links(self) -> None:
         """Prepare the first item detail without delaying the server start or stop."""
+        if self._stopping.is_set():
+            return
+        try:
+            _ = image_store.linked_pictures(images.images_root(self.root), stopping=self._stopping.is_set)
+        except Exception as error:
+            journal_line(f"Picture links: {' '.join(str(error).splitlines())}")
+        if self._stopping.is_set():
+            return
         try:
             with self.list_store_access(), self.staff_read_scope(), record_store.shared_record_folders():
                 folders = studio_cache.ListFolders.read(record_store.list_root())
@@ -10083,7 +10080,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.studio_cache.readers.start_order.finish(StartJob.SWEEP)
 
         if not self._stopping.is_set() and (self.snapshot_sweep is None or not self.snapshot_sweep.is_alive()):
-            self.snapshot_sweep = self.start_background_thread("Snapshot sweep", sweep)
+            self.snapshot_sweep = self.start_recovery_thread("Snapshot sweep", sweep)
 
     def check_reply_proofs(self) -> None:
         """Move a legacy proof that came back in a note after the last complete move."""

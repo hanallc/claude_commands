@@ -2982,6 +2982,83 @@ return [new URL(location.href).searchParams.get('page'),
             finally:
                 release.set()
 
+    def test_early_answer_waits_for_the_first_review_build(self) -> None:
+        case = self.review_fixture()
+        holds = self.server.send_holds
+        retry = holds._retry_reply  # pyright: ignore[reportPrivateUsage]
+        words = "Use the wide layout."
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
+        _ = self.enterContext(patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0))
+        _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\n")
+        for mode in ("held", "direct", "failed build"):
+            key = case.question(f"Which layout for {mode}?")
+            hold_id = send_hold.new_hold_id()
+            path = f"{send_hold.HOLD_PATH}/{hold_id}"
+            attempted, failed = threading.Event(), threading.Event()
+
+            def observe_retry(identity: str, reply: send_hold.HeldResponse | None) -> None:
+                retry(identity, reply)
+                if identity == hold_id:
+                    attempted.set()
+                    if holds.fault(identity) is not None:
+                        failed.set()
+
+            with (self.subTest(mode=mode), self.held_first_review(case) as release,
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff"),
+                  patch.object(holds, "_retry_reply", observe_retry)):
+                cache = self.server.review_cache
+                card = self.request(list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key}))
+                self.assertEqual(card.status, 200, card.body)
+                revision = re.search(rb'name="revision" value="([^"]+)"', card.body)
+                assert revision is not None
+                form = case.body(key, "answer", words) + "&" + urlencode({"revision": revision[1].decode()})
+                headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: hold_id,
+                           review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
+                if mode != "direct":
+                    headers[send_hold.HOLD_HEADER] = "1"
+                with (patch.object(review_page, "SNAPSHOT_WAIT_SECONDS", 0.05),
+                      patch.object(send_hold, "result_wait", return_value=0)):
+                    status, header, held = self.held_http("POST", list_page.STUDIO_CARD_PATH, form.encode(), headers=headers)
+                    self.assertEqual((status, header, held.get("hold")), (202, "held", hold_id), held)
+                    self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                    status, header, pending = self.held_http("GET", path)
+                    self.assertEqual((status, header), (202, "pending"))
+                    self.assertNotIn("save_failed", pending)
+                    self.assertNotIn("save_applied", pending)
+                    if mode == "failed build":
+                        rebuilding, resume = threading.Event(), threading.Event()
+                        read = cache._read_stores  # pyright: ignore[reportPrivateUsage]
+
+                        def retry_build() -> review_page.ReviewSnapshot:
+                            if not failed.is_set():
+                                raise OSError("Cannot read Review.")
+                            rebuilding.set()
+                            if not resume.wait(TEST_HANG_GUARD_SECS):
+                                raise AssertionError("The test did not release the next build.")
+                            return read()
+
+                        with patch.object(cache, "_read_stores", retry_build):
+                            try:
+                                release.set()
+                                self.assertTrue(failed.wait(TEST_HANG_GUARD_SECS))
+                                self.assertIs(self.held_http("GET", path)[2].get("save_failed"), True)
+                                cache.invalidate()
+                                self.assertTrue(rebuilding.wait(TEST_HANG_GUARD_SECS))
+                                attempted.clear()
+                                self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                                self.assertIs(self.held_http("GET", path)[2].get("save_failed"), True)
+                            finally:
+                                resume.set()
+                release.set()
+                self.assertIsInstance(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+                status, _, result = self.held_http("GET", path)
+                self.assertEqual((status, result.get("words_saved")), (200, True), result)
+                route = the_list.exchange_reservation(key)
+                assert isinstance(route, the_list.ExchangeDestination)
+                row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+                assert row.conversation is not None
+                self.assertEqual([message.words for message in row.conversation.messages].count(words), 1)
+
     def test_pasted_cards_keep_the_moved_question_report_reason_and_change_revision(self) -> None:
         case = self.review_fixture(changes=1)
         key = case.question()

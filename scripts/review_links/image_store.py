@@ -1112,7 +1112,7 @@ def _picture_folders(directory: Path) -> list[Path]:
                 if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
 
 
-def linked_pictures(directory: Path) -> dict[str, list[ImageReference]]:
+def linked_pictures(directory: Path, *, stopping: Callable[[], bool] = lambda: False) -> dict[str, list[ImageReference]]:
     """Group the pictures by the List item in their record, oldest first. Skip unreadable records."""
     try:
         folders = _picture_folders(directory)
@@ -1120,6 +1120,8 @@ def linked_pictures(directory: Path) -> dict[str, list[ImageReference]]:
         return {}
     references: list[ImageReference] = []
     for folder in folders:
+        if stopping():
+            return {}
         try:
             references.append(_kept_reference(folder))
         except (OSError, ValueError, TypeError, KeyError, RecursionError):

@@ -11559,12 +11559,26 @@ async function continuedFetch(url,headers,wanted,whileWaiting=()=>{},send=fetch)
   if(!wanted()) return null;
  }
 }
+let openingDetails=!studioCardHost && (recordPlaceParams().get('item') || /^#L[1-9][0-9]*$/.test(location.hash))
+ ? {...Promise.withResolvers(),pending:0} : null;
+function finishOpeningDetails(){
+ openingDetails.resolve();
+ openingDetails=null;
+}
 async function readDetailAnswer(url,unavailable='The item is unavailable.'){
- const send=(address,options)=>readReviewPage(address,options,listRequestSignal);
- const {response}=await continuedFetch(url,{},()=>true,undefined,send);
- if(response.status===404) throw new DetailUnavailable(unavailable);
- if(!response.ok) throw new Error(unavailable);
- return {text:await readCompleteDetail(response,unavailable),headers:response.headers};
+ if(openingDetails) openingDetails.pending++;
+ try{
+  const send=(address,options)=>readReviewPage(address,options,listRequestSignal);
+  const {response}=await continuedFetch(url,{},()=>true,undefined,send);
+  if(response.status===404) throw new DetailUnavailable(unavailable);
+  if(!response.ok) throw new Error(unavailable);
+  return {text:await readCompleteDetail(response,unavailable),headers:response.headers};
+ }finally{
+  // Let the detail start its cards before we check for the last read.
+  if(openingDetails && --openingDetails.pending===0) setTimeout(()=>{
+   if(openingDetails?.pending===0) finishOpeningDetails();
+  },0);
+ }
 }
 async function readStudioDetail(url,unavailable){return (await readDetailAnswer(url,unavailable)).text;}
 function readLinkedChange(item,card){
@@ -12482,7 +12496,7 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  itemKey:key=>resolveListKey(content,key),
  itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
  // A Studio card host shows one item, so it reads no rows.
- enabled:!studioCardHost,
+ enabled:!studioCardHost,beforeFirstRead:openingDetails?.promise,
  savedGo:(key,result)=>{
   const row=rowIn(content,key) ?? pendingStudioRows.get(resolveListKey(content,key));
   if(!row) return;
@@ -17381,6 +17395,7 @@ function expandStudioNumber(){
  if(matches.length===1) history.replaceState(null,'','#'+new URLSearchParams({item:matches[0]}));
 }
 expandStudioNumber();
+if(openingDetails && !recordPlaceParams().get('item')) finishOpeningDetails();
 const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);

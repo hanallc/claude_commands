@@ -774,6 +774,15 @@ The title, the reason and the other sentences of each row link item numbers and 
 An item link opens the item dialog. A tag link shows the List filtered for that tag.
 The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
+Without an item in the address, Studio reads these rows at once.
+If a number such as `#L999` has no unique match, Studio also reads the rows at once.
+With an item in the address, Studio counts the active detail and card reads.
+After a read ends, Studio gives the detail one event loop turn to start its cards.
+If no reads remain, Studio reads the For you rows.
+Focus and visibility changes do not start a read during the wait.
+A user action that refreshes the rows ends the wait at once.
+The repeat timer starts when the page opens.
+On a visible page, its first tick starts the read even if a detail still waits for a reply.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
@@ -2772,6 +2781,7 @@ A page load does not wait for a render that only brings news from the files.
 - With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
   - The jobs are the first Review build, the first Studio render, the check of the List index, the first snapshot sweep and the reply proof check. They run in this order, one at a time.
     The reply proof check runs only after a start that used the saved fact of an earlier proof move.
+  - The server counts a read of the For you rows as an item read.
   - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
   - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
     A Studio load that needs a new page starts the Studio render at once.
@@ -2779,14 +2789,12 @@ A page load does not wait for a render that only brings news from the files.
   - A stop of the server ends each wait, and the job does not run.
   - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
     The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
-  - The server restores held sends before it starts the recovery threads.
-    The threads for deliveries, captures, Review words, refusal answers and image answers wait for the same quiet time.
-    They have no turn in the job order. They can run together.
-    A request for the Review build or Studio render ends their wait.
-    A request for a pending send result also ends the wait during startup recovery. The same 15-second limit applies.
-    A stop cancels recovery work that still waits. The next start checks interrupted sends again.
+  - The recovery of open sends never waits.
 - Before the first Review publication, Studio reads a linked card or its image as an item read.
   The read does not start the Review build. Its snapshot serves one request and has no publication version.
+  If the snapshot wait ends during the first build, Studio shows the answer as pending and retries the save.
+  If the worker stops or the build fails, Studio shows a save fault.
+  Studio keeps the fault during retries until Review publishes a snapshot.
   - Review reads the requested key. For a question, it also checks the List file in the link.
     A moved question can keep the name of its old file.
     If only a closed copy matches an old question name, Review waits for publication.
@@ -6274,6 +6282,9 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
     The local server starts the List links thread before it checks the refusal index.
+    The thread first reads the picture records into the same cache that item details use.
+    If this step fails, the thread writes one journal line and continues.
+    The thread checks for a stop between picture folders and before the List scan.
     The thread prepares the links of each Studio List folder with the same reader as an item detail.
     A detail that arrives during this read uses the result when the folder version still matches.
     The server can save the rows for the next restart even if nobody opens an item.
