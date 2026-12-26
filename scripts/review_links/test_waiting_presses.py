@@ -10,7 +10,9 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
+from scripts.review_links import (
+    change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, review_page, studio_page, waiting_presses,
+)
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
@@ -332,6 +334,7 @@ class SavedAnswerTests(ListPageFixture):
                        "work-on-now", "add-to-queue", "turn-into", "approve-plan", "work-item-task")},
                    **{action: sent(studio_page.PAGE_PATH, action=action, words="A value") for action in (
                        "choose-mockup", "add-tag", "remove-tag", "delete-picture", "sequence")},
+                   "linkedRead": sent(review_page.PAGE_PATH, list_item=f"{MORTY.id}/{item.id}", row="C1", outcome="read"),
                    "retry": sent(go_ledger.GO_PATH, ask="A1", words="Merge it.") | {
                        "body": urlencode({**place, "ask": "A1", "words": "Merge it.", "delivery-mode": "retry"})},
                    **{outcome: on_card(outcome) for outcome in ("works", "not works", "validate")}}
@@ -370,11 +373,19 @@ class SavedAnswerTests(ListPageFixture):
     check();
     return [...changes];
    },
+   items:()=>[...presses.unsavedItems()],
    shows:()=>Boolean(presses.unsaved(key)),
    text:(answer,item=key)=>savedAnswerText(presses.unsaved(item) ?? presses.find(item,answer)),
   };
  }
  const result={};
+ const unreadable=[{path:works.path,body:'id=L7&action=top'},{path:go.path,body:'ask=A1'},
+  {path:'http://[',body:''},...['{','null','[1,2]'].map(words=>({path:works.path,
+    body:new URLSearchParams({...Object.fromEntries(new URLSearchParams(works.body)),action:'edit-title',words}).toString()}))];
+ result.invalid=unreadable.map(save=>{const page=opened(save);page.scan({unsavedReason:'no_answer'});return page.items();});
+ const choice=opened({...later,body:later.body.replace('later','answer')+'&feedback=Approve',hasWords:false});
+ choice.scan({unsavedReason:'no_network'});
+ result.choice=choice.text('Q1');
  for(const [name,save,answer] of [['go',go,'A1'],['works',works,''],['tell',tell,'']]){
   const page=opened(save),lines=result[name]=[];
   for(const state of [{},{hold:'one',unsavedReason:'save_failed',fault:'disk_full'},undefined]){
@@ -398,6 +409,9 @@ class SavedAnswerTests(ListPageFixture):
  closing.scan({hold:'one'});
  closing.scan();
  result.close=closing.text('');
+ const heldClose=opened(""" + json.dumps(close_with_words) + """);
+ heldClose.scan({hold:'one'});
+ result.heldClose=heldClose.text('');
  result.closeWithWords=texts(""" + json.dumps(close_with_words) + """,'')[0];
  const cleared=opened(""" + json.dumps(clear) + """);
  cleared.scan({unsavedReason:'server_error',fault:'disk_full'});
@@ -423,6 +437,9 @@ class SavedAnswerTests(ListPageFixture):
             "withWords": dict.fromkeys(with_words, words_not_saved("no_network")),
             "noPress": [False, False],
             "close": "You pressed Close. Your action is saved and waits. You do not need to do anything.",
+            "invalid": [[] for _ in range(6)],
+            "choice": not_saved("no_network"),
+            "heldClose": "You pressed Close. Your action is saved and waits. You do not need to do anything.",
             "closeWithWords": words_not_saved("no_network"),
             "clear": not_saved("disk_full", "action"),
             "onItsWayNotStored": "The Studio is saving your answer. Keep this page open until it is saved.",
@@ -435,21 +452,67 @@ class SavedAnswerTests(ListPageFixture):
         return f"""[...new Set([...recordDetails(document.querySelector('[data-list-item][data-number="{item.number}"]'))
  ?.querySelectorAll('[data-saved-text]') ?? []].filter(node=>node.getClientRects().length).map(node=>node.textContent))].join()"""
 
-    def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:
-        item = self.add("Read the plan", item_type=list_records.ItemType.BUG)
-        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("layout"), source="nate")
-        with self.lost_answers(item) as origin:
+    def test_refused_edits_keep_both_drafts_and_a_later_message(self) -> None:
+        item = self.add("Read the plan")
+        with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
-            _ = self.studio_evaluate("localStorage.setItem('test-answers','fail')")
-            self.studio_review_check(f"await openRow(row({item.number}));"
-                                     + "document.querySelector('[data-open-tag-editor] [data-value-pill] button').click();")
-            self.studio_wait(f"{self.saved_line(item)}==={json.dumps(not_saved('other', 'action'))}")
-            # A different session closes the item while the change is not saved.
-            _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
-            self.open_studio_review_fixture(origin, "?show=closed")
-            self.studio_wait(f"document.querySelector('[data-list-item][data-number=\"{item.number}\"]')")
-            _ = self.studio_evaluate(f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()")
-            self.studio_wait(f"{self.saved_line(item)}==={json.dumps(not_saved('other', 'action'))}")
+            records: dict[str, object] = {}
+            for action, words in (("edit-title", '["Old","New title"]'), ("edit-description", '["","New description"]'),
+                                  ("bad", "{"), ("tell", "Read it again.")):
+                body = urlencode({"keeper": MORTY.id, "id": item.id, "action": "edit-title" if action == "bad" else action,
+                                  "words": words})
+                records["console-refused:" + action] = {"path": studio_page.PAGE_PATH, "body": body,
+                    "reply": {"status": 400, "body": json.dumps({"reason": "Cannot save " + action})}}
+            _ = self.studio_evaluate("Object.assign(localStorage," + json.dumps(records) + ") && true")
+            self.reload_studio()
+            self.studio_review_check(f"await openRow(row({item.number}));")
+            self.studio_wait("['edit-title','edit-description','tell'].every(action=>"
+                             + "document.body.innerText.includes('Cannot save '+action))")
+            self.assertEqual(self.studio_evaluate("""[...document.querySelectorAll('input,textarea')]
+ .filter(box=>box.getClientRects().length).map(box=>box.value).filter(value=>value.startsWith('New ') || value==='Read it again.').sort()"""),
+                             ["New description", "New title", "Read it again."])
+
+    def test_a_reload_before_display_keeps_the_refusal_on_the_item(self) -> None:
+        item = self.add("Check the change")
+        with self.studio_review_server() as origin:
+            for path, fields in (
+                    (studio_page.PAGE_PATH, {"action": "retry-words", "keeper": MORTY.id, "id": item.id}),
+                    (studio_page.PAGE_PATH, {"action": "not works", "keeper": MORTY.id, "id": item.id}),
+                    (review_page.PAGE_PATH, {"outcome": "read", "list_item": f"{MORTY.id}/{item.id}", "row": "C1"})):
+                with self.subTest(fields=fields):
+                    self.open_studio_review_fixture(origin, "#show=all")
+                    self.studio_review_check("""
+ const path=PATH,body=new URLSearchParams(FIELDS),read=window.fetch;
+ window.fetch=(url,options)=>{
+  if(url===path && options?.method==='POST') return Promise.resolve(Response.json({reason:'The item changed.'},{status:400}));
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+  return read(url,options);
+ };
+ const response=await heldFetch(path,{method:'POST',body,allowUndo:false});
+ await response.json();
+ await paint();
+""".replace("PATH", json.dumps(path)).replace("FIELDS", json.dumps(fields)))
+                    self.reload_studio()
+                    self.studio_review_check(f"await openRow(row({item.number}));")
+                    self.studio_wait("document.body.innerText.split('The item changed.').length===2")
+
+    def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:
+        for kind in (list_records.ItemType.BUG, list_records.ItemType.TASK):
+            with self.subTest(kind=kind):
+                item = self.add("Read the plan", item_type=kind)
+                _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("layout"), source="nate")
+                with self.lost_answers(item) as origin:
+                    self.open_studio_review_fixture(origin, "#show=all")
+                    _ = self.studio_evaluate("localStorage.setItem('test-answers','fail')")
+                    self.studio_review_check(f"await openRow(row({item.number}));"
+                                             + "document.querySelector('[data-open-tag-editor] [data-value-pill] button').click();")
+                    self.studio_wait(f"{self.saved_line(item)}==={json.dumps(not_saved('other', 'action'))}")
+                    # A different session closes the item while the change is not saved.
+                    _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+                    self.open_studio_review_fixture(origin, "?show=closed")
+                    self.studio_wait(f"document.querySelector('[data-list-item][data-number=\"{item.number}\"]')")
+                    _ = self.studio_evaluate(f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()")
+                    self.studio_wait(f"{self.saved_line(item)}==={json.dumps(not_saved('other', 'action'))}")
 
     def test_a_verdict_on_a_linked_change_says_that_it_is_not_saved(self) -> None:
         item, _, _ = self.linked_change_records()

@@ -373,10 +373,43 @@ return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStor
 
     def test_an_open_page_gets_its_refusal_one_time(self) -> None:
         self.faults = 1
-        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
+        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:").replace(
+            "if((await response.json()).saved) field.value='';", """
+ const records=Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'));
+ document.body.dataset.stored=JSON.stringify(records.map(key=>JSON.parse(JSON.parse(localStorage[key]).reply.body).reason));
+ const reason=document.createElement('p');
+ reason.textContent=(await response.json()).reason;
+ document.body.append(reason);
+"""))
         self.assertTrue(self.confirmed.wait(20))
         self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.stored);", []), ["Choose a value."])
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
         self.assertEqual(self.browser.script("return [saveOutbox.takeRefusals('/answer?item=7').length,localStorage.length];", []), [0, 0])
+
+    def test_a_resumed_hold_shows_its_refusal_once(self) -> None:
+        self.block_first = True
+        self.faults = 1
+        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
+        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+const id=saveOutbox.lastPress().id;
+function show(reason){
+ const line=document.createElement('p');
+ line.textContent=reason;
+ document.body.append(line);
+}
+addEventListener('console-save-changed',()=>{
+ for(const record of saveOutbox.takeRefusals('/answer?item=7')) record.response.json().then(reply=>show(reply.reason));
+});
+heldFetch.resume(id).then(response=>response.json()).then(reply=>show(reply.reason));
+</script>"""
+        self.navigate("/resume")
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
 
     def test_closing_the_frame_retries_the_lost_request(self) -> None:
         self.block_first = True

@@ -3704,6 +3704,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                        open_ask=bool(the_list.needs_me_asks(item, names.members)),
                        agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
+    if FEEDBACK_FORM not in sections:
+        sections += '<p role="status" data-send-status hidden></p>'
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
             + linked_html(needs_me + done + report + report_evidence, answer_links) + asks
             + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
@@ -4365,8 +4367,6 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     if replies or menu:
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=bool(replies),
                                           mark=TopPriorityMark.HIDDEN, menu=menu, change_read=replies.read_data())
-    elif list_records.item_type(item) is list_records.ItemType.BUG:
-        sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
                         changes_html=changes_html, change_keys=change_keys, links=links,
@@ -9458,7 +9458,7 @@ async function saveListTag(key,edit,draft,undo,answer){
   request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   if(reads) body.set('change_read',signed.change_read);
-  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,keepRefusal:true,
+  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   reply=result;
   if(result.applied===false){answer?.end(false);return false;}
@@ -9770,6 +9770,7 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
+heldFetch.itemPress=waitingPress;
 const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key),changed:ended=>{
  // The save holds again before its row can leave, so the table keeps the details of that row open.
  for(const [id,send] of unsavedSends) if(!waitingRows.isFailed(id)) holdRefresh(send,true);
@@ -9866,8 +9867,14 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
  }
 }
 /** Say above the rows why a press is not saved, while its item is not open. */
-const unsavedReasons=()=>[...waitingRows.unsavedItems()].map(key=>({key,
- message:'Item '+/L([0-9]+)$/.exec(key)?.[1]+': '+savedAnswerText(waitingRows.unsaved(key))}));
+function* unsavedReasons(){
+ for(const key of waitingRows.unsavedItems())
+  yield {key,message:'Item '+key.split('/L').at(-1)+': '+savedAnswerText(waitingRows.unsaved(key))};
+ for(const [key,draft] of drafts) if(draft.error)
+  yield {key,message:'Item '+key.split('/L').at(-1)+': '+draft.error};
+ for(const edits of [failedTitles,failedDescriptions]) for(const [key,edit] of edits)
+  yield {key,message:'Item '+key.split('/L').at(-1)+': '+edit.message+' You wrote: “'+edit.draft+'”'};
+}
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
 const studioRowsURL=location.pathname+location.search;
@@ -10457,6 +10464,7 @@ function scheduleParkExpiry({readAt},requestStarted){
  schedule();
 }
 const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.key);
+const failedTitles=new Map(),failedDescriptions=new Map();
 const drafts=new Map(),agentDrafts=new Map(),retainedRows=new Set(),linkedReviewDrafts=new Map();
 const studioDraftKey='studio-words:'+location.pathname;
 const hasText=draft=>Boolean(draft?.words?.trim() || draft?.schedule?.words?.trim());
@@ -10468,6 +10476,8 @@ function waitsForAnswer(item){
  return !forms.length || forms.some(form=>!form.refused && !answersQuestion(agentDrafts.get(item.dataset.key+'/'+form.dataset.agentReply)));
 }
 function* draftKeys({unsentOnly=false}={}){
+ yield* failedTitles.keys();
+ yield* failedDescriptions.keys();
  // A saved Not fixed request holds its words until the delivery ends.
  for(const [key,draft] of drafts) if(hasText(draft) && !repairRequests.holds(key,draft)) yield key;
  for(const [key,draft] of agentDrafts) if(hasText(draft) && !(unsentOnly && answersQuestion(draft))) yield key.slice(0,key.lastIndexOf('/'));
@@ -10573,28 +10583,39 @@ function giveBackWords(entry,message){
  loadDraftRows();
  tableView.apply(false);
 }
-const refusedPressPaths=[...waitingPressPaths.list,...waitingPressPaths.go,waitingPressPaths.card];
-/** Show each refusal that came while no page waited for its result, and give its words back. */
+const refusedPressPaths=[...waitingPressPaths.list,...waitingPressPaths.go,
+ waitingPressPaths.card,waitingPressPaths.review,waitingPressPaths.clear];
+/** Read one refusal at a time. Leave each record until the page shows its reason. */
 function returnRefusals(){
- for(const refusal of refusedPressPaths.flatMap(path=>saveOutbox.takeRefusals(path))){
+ for(const path of refusedPressPaths) for(const refusal of saveOutbox.refusals(path)){
   const press=waitingPress(refusal);
-  // This page gets the refusal of its sent words from the outbox.
-  if(!press?.item || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
-  void refusal.response.json().catch(()=>null).then(result=>showRefusal(press,refusal,result?.reason || reviewUnreadableSave));
+  if(!press || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  saveOutbox.readHere(refusal.id,window)(refusal.response);
+  showRefusal(press,refusal,refusal.reason);
  }
 }
 function showRefusal(press,{path,body},reason){
  const key=resolveListKey(content,press.item),words=press.words.trim(),isGo=waitingPressPaths.go.includes(path);
+ if(waitingPressPaths.edits.includes(press.value)){
+  const edits=press.value==='edit-title' ? failedTitles : failedDescriptions;
+  edits.set(key,{draft:press.words,message:reason});
+  for(const item of studioCopies(key)) restoreEditors(item);
+  loadDraftRows();
+  tableView.apply(false);
+  return;
+ }
  // The browser keeps the words of a Go until they arrive, so their notice shows this reason.
  const kept=isGo && unresolvedActionWords.get(key)?.get(goWordsId(new URLSearchParams(body)));
  if(kept){kept.refused=reason;return;}
  if(words && press.composer && !isGo){giveBackWords([key,{words:press.words},'words'],reason);return;}
- const number=key.split('/L').at(-1),label='Item '+number,message=reason+(words ? ' You wrote: “'+words+'”' : '');
+ const number=key.split('/L').at(-1),label=key ? 'Item '+number : 'Close item';
+ const message=reason+(words ? ' You wrote: “'+words+'”' : '');
  const item=rowIn(content,key) ?? {dataset:{key,number},querySelector:()=>null};
- tableView.showActionResult(item,undefined,label,{kind:'failure',message,questionKey:!isGo && press.answer || undefined,hiddenMessage:label+': '+message});
+ const questionKey=!isGo && path!==waitingPressPaths.clear && press.answer || undefined;
+ tableView.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
 }
 function restoreStudioDrafts(){
- returnRefusals();
+ queueMicrotask(returnRefusals);
  followSentWords(sentWords,(entry,message)=>{
   if(message!==null) giveBackWords(entry,message);
  });
@@ -11035,6 +11056,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  restoreEditors(item);
   markSavedAnswers([item]);
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
@@ -13584,7 +13606,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data,keepRefusal:true,onRequestId:id=>{
+    const options={method:'POST',body:data,onRequestId:id=>{
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
@@ -14397,7 +14419,7 @@ async function sendLostGoWords(item,pressed=false){
   let refused=false,result;
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
-    allowUndo:false,keepRefusal:true,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
+    allowUndo:false,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
    refused=response.status>=400 && response.status<500;
    result=await response.json().catch(()=>null);
    const reason=response.ok ? '' : result?.reason || 'HTTP '+response.status;
@@ -16098,7 +16120,7 @@ function studioReviewCard(link,row){
  if(row.dataset.key && (copy || !marked)) query.set('list-item',row.dataset.key);
  return new URL(studioCardPath+'?'+query,location.href).href;
 }
-const titleSaves=new Set(),failedTitles=new Map();
+const titleSaves=new Set();
 function setTitleText(title,text){
  const pencil=title.closest('[data-title-line]')?.querySelector('[data-edit-title]');
  if(!pencil){title.textContent=text;return;}
@@ -16375,10 +16397,23 @@ function showDescriptionAvailability(item){
  notice.hidden=false;
  notice.closest('[data-description]').querySelector('[data-edit-description]').disabled=true;
 }
+function restoreEditors(item){
+ const key=item.dataset.key,detail=recordDetails(item);
+ const title=item.querySelector('[data-edit-title]'),description=detail?.querySelector('[data-edit-description]');
+ if(failedTitles.has(key) && title && item.querySelector('[data-title-editor]')?.hidden) showTitleEditor(title);
+ if(failedDescriptions.has(key) && description && !description.hidden) showDescriptionEditor(description);
+}
 function showDescriptionEditor(button){
  if(activeDialogCard?.returnEditor || descriptionSaves.has(recordFromDetail(button).dataset.key)) return;
  const section=button.closest('[data-description]'),form=section.querySelector('[data-description-editor]');
- form.elements.description.value=section.dataset.description;
+ const failed=failedDescriptions.get(recordFromDetail(button).dataset.key);
+ form.elements.description.value=failed?.draft ?? section.dataset.description;
+ if(failed){
+  const error=section.querySelector('[data-description-error]');
+  error.textContent=failed.message;
+  error.hidden=false;
+  form.elements.description.oninput=()=>{failed.draft=form.elements.description.value;};
+ }
  syncEditorSave(form.elements.description);
  section.querySelector('[data-description-text]').hidden=true;
  button.hidden=true;form.hidden=false;
@@ -16387,6 +16422,7 @@ function showDescriptionEditor(button){
 function resetDescriptionEditor(form,focus=false){
  if(!form || form.hidden) return;
  const section=form.closest('[data-description]'),button=section.querySelector('[data-edit-description]');
+ if(focus) failedDescriptions.delete(recordFromDetail(form).dataset.key);
  form.hidden=true;button.hidden=false;
  section.querySelector('[data-description-text]').hidden=false;
  section.querySelector('[data-description-error]').hidden=true;
@@ -16461,7 +16497,7 @@ document.addEventListener('keydown',event=>{
 });
 
 async function postListAction(body,options){
- const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,keepRefusal:true,
+ const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
   itemName:listItemName(body.get('keeper')+'/'+body.get('id')),requestTimeoutSeconds:listRequestSeconds(),...options});
  return {response,result:await response.json()};
 }
@@ -16501,7 +16537,7 @@ function deleteListPicture(button){
  const signed=editRequest(key,row.parentElement.dataset);
  const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
   action:'delete-picture',words:picture,until:''});
- void finishPictureDelete(key,picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,keepRefusal:true,
+ void finishPictureDelete(key,picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
@@ -16521,6 +16557,7 @@ function restorePictureDeletes(){
      return false;
     })) throw new SendUndone();
    }
+   if(saveOutbox.handlesRefusal(hold)) throw new SendUndone();
    return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
   });
  }

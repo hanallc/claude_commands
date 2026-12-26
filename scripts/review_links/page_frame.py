@@ -2084,7 +2084,8 @@ UNCONFIRMED_SAVE = "The server did not confirm the save."
 SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
 function followSentWords(sent,settle){
  for(const entry of [...sent]) void (async()=>{
-  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const id=entry[1].requestId,receive=saveOutbox.readHere(id,window);
+  const response=receive(await saveOutbox.resumeHold(id));
   const result=await response.json().catch(()=>null);
   const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state==='UNDONE';
   const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
@@ -2343,6 +2344,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const pressed=control?.closest('button');
  const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
   undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ // The List registers its reader here. Other pages can request recovery for their own actions.
+ keepRefusal ??= Boolean(heldFetch.itemPress?.({path,body})?.item);
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
   requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control),group);
  const closing=new AbortController();
@@ -2383,11 +2386,13 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   // A keepalive request must continue after the page closes.
   const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
   const signal=ends.length ? AbortSignal.any(ends) : undefined;
+  const receive=entry.keepRefusal ? saveOutbox.readHere(entry.id,window) : null;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
    if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);
    return true;
   }),window);
+  receive?.(response);
   if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
   if(allowUndo) undoSeconds=heldSeconds;
   if(typeof undo==='function') await undo(response);
@@ -2403,8 +2408,10 @@ heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,a
 heldFetch.newId=newHoldId;
 heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
+ const receive=saveOutbox.readHere(id,window);
  const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,
   onPending && (async pending=>onPending(await pending.json())));
+ receive(response);
  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
  return response;
 };

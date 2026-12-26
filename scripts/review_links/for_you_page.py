@@ -710,7 +710,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   const {action,listKey,clearId}=card.dataset;
   const press=listKey && waitingPresses.find(itemKey(listKey),
    action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action) ||
-   clearId && waitingPresses.find('',clearId) || undefined;
+   clearId && (listKey && waitingPresses.find(itemKey(listKey),clearId) || waitingPresses.find('',clearId)) || undefined;
   // A press that is not saved brings its row back.
   return press?.failed || !held(card) ? press : undefined;
  }
@@ -895,6 +895,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   try{
    const response=await heldFetch(section.dataset.clearPath,{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
+    keepRefusal:closing && {item:card.dataset.listKey},
     itemName:title,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
@@ -944,7 +945,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(cardPath,{method:'POST',body:data,keepRefusal:true,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(cardPath,{method:'POST',body:data,hasWords:false,headers:{'X-Review-Delivery-Result':'studio-answer'},
     itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');

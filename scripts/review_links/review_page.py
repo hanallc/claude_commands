@@ -5086,8 +5086,8 @@ async function saveReviewAction(data,{
   const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds,
-   // Only the List reads a refusal that no open page got.
-   keepRefusal:url!==location.pathname};
+   hasWords:Boolean(data.get('feedback')?.trim()) && !button?.hasAttribute('data-refusal-answer'),
+   keepRefusal:Boolean(data.get('studio_item') || data.get('list_item'))};
   if(edit?.draft.feedback && edit.draft.feedback===data.get('feedback')){
    options.onRequestId=id=>{edit.requestId=id;reviewDraftsChanged();};
   }else if(itemDraft) options.onRequestId=itemDraft.sending;

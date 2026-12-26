@@ -801,7 +801,7 @@ If the browser cannot store the press, a reload loses it. The last sentences are
 
 After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
-Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+Tabs that share browser storage can read the press before the server has it.
 When the save ends, each tab removes the text at once.
 While a press of the page is not saved, the page refreshes all other items (List 6338).
 The item of the press keeps its row, its words and its text, and shows its other changes after the save.
@@ -813,23 +813,28 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 - The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
 - The browser lists the answers in its own save outbox.
 
-The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
-If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+The page that sends the press shows its usual result until a save fails.
+After a reload, the item shows whether the browser still sends the answer or the server holds it.
+If the save fails, the item shows the cause in each window that knows the press.
 This applies to these presses, under each filter:
 
-- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Go, No, Works, Not fixed, Retry, Mark read, Close, Park and Unpark
 - Tell, Ask, the answer to a question and **Later**
 - **Start now**, **Schedule**, the end of a schedule and **Clear**
 - **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a plan approval, a sequence change and **Send words**
 - A mockup choice, the removal of a picture, and a change of the title, the description or a tag
-- Works, Does not work and the feedback on a linked change
+- Works, Does not work, Mark read and the feedback on a linked change
 
 `waitingPress` in `waiting_presses.py` is the one place that reads a stored save as a press. A new List action shows the text without more code.
 An item with no message box shows the text at its status line.
 A move in the queue of the Org view shows the text only in the List view.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-After a reload, the item shows the reason of the refusal, also for a press without words. Only the first page that reads the refusal shows it.
+The browser stores each refusal before it gives the reason to the page.
+The page shows the reason once, even for a press without words.
+If the page closes first, the next List page shows the reason.
+Two open windows can each show the same refusal.
+A refused title and a refused description each keep their draft and reason in their own editor.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.

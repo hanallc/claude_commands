@@ -8491,7 +8491,7 @@ class MacSendHolds(StudioSendHolds):
             try:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
             except OSError as error:
-                return self._keep(hold_id, f"The press file cannot be written: {error}.")
+                return self._keep(hold_id, f"The press file cannot be written: {error}.", save_fault.of(error))
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
         form = base64.b64decode(saved["body"])
         if route.path in LIST_ACTION_PATHS:
@@ -8508,9 +8508,10 @@ class MacSendHolds(StudioSendHolds):
                     with self._lock:
                         self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
+            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
-            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.")
+            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
+                              None if hold else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
@@ -8551,13 +8552,12 @@ class MacSendHolds(StudioSendHolds):
             atomic_file.sync_folder(self._refusals.parent)
             atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
-    def _keep(self, hold_id: str, reason: str) -> bool:
+    def _keep(self, hold_id: str, reason: str, fault: save_fault.SaveFault | None) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
         if hold_id not in self._reported:
             self._reported.add(hold_id)
             print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
-        with self._lock:
-            self._retrying.add(hold_id)
+        self._retry_later(hold_id, fault)
         return False
 
 

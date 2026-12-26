@@ -639,6 +639,7 @@ async function followSequenceHold(group,hold,number,until){
  let saved=false,restoreFailed=false;
  try{
   if(undo) void undo.done.catch(()=>{});
+  if(saveOutbox.handlesRefusal(hold)) return;
   await readSequenceHold(await heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()}));
   saved=true;
  }catch(error){
@@ -664,7 +665,7 @@ async function unlinkListItem(button){
   restoreFailed=failed;
   showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
-  const response=await heldFetch(actionPath,{method:'POST',body,keepRefusal:true,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
+  const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
    itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
    hold=>pendingSequenceRemovals.set(group,{number,id:hold}),id);
   return readSequenceHold(response);

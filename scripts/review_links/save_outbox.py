@@ -15,8 +15,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new WeakSet();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
- // The open page that sent one of these entries gets its reply.
- const awaited=new WeakSet();
+ // Frames in this window share the same reader. Other windows can show the same refusal.
+ const readers=new Map(),shown=new Set();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
  const unavailable=Symbol('storage unavailable');
@@ -342,7 +342,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(older.length) headers.set(olderHeader,older.join(' '));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
-   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal}),group};
+   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal:true,itemKey:keepRefusal.item}),group};
   active.set(entry.key,entry);
 
   if(batch){
@@ -415,21 +415,68 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return reply ? new Response(reply.body,reply) :
    Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
  }
- // The page of this press is closed, so the next page that reads the refusal shows it. Only the first window gets it.
- function storeRefusal(entry){
-  const stored=read(entry.key);
-  if(!entry.stored || !stored || stored===unavailable || stored.final) return;
-  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:entry.final}));}catch{}
+ function storeRefusal({id,path,body,hasWords,itemKey,final}){
+  if(shown.has(id)) return;
+  try{localStorage.setItem(refusedPrefix+id,JSON.stringify({path,body,hasWords,itemKey,reply:final}));}catch{}
  }
- function takeRefusals(path){
+ function refusalReason(record){
+  try{
+   const reason=JSON.parse(record.reply.body)?.reason;
+   return typeof reason==='string' ? reason : '';
+  }catch{return '';}
+ }
+ function refusalShown(id){
+  shown.add(id);
+  try{localStorage.removeItem(refusedPrefix+id);}catch{}
+ }
+ // Reserve the result before the send starts. A frame can close before it reads the reason.
+ function readHere(id,view){
+  let observer;
+  const release=()=>{
+   observer?.disconnect();
+   if(readers.get(id)===release) readers.delete(id);
+   view.removeEventListener('pagehide',release);
+  };
+  readers.get(id)?.();
+  readers.set(id,release);
+  view.addEventListener('pagehide',release,{once:true});
+  return response=>{
+   if(response.ok || readers.get(id)!==release){release();return response;}
+   // A page can read the reply and then request more data before it shows the reason.
+   const reason=refusalReason(read(refusedPrefix+id));
+   if(!reason){release();return response;}
+   observer=new view.MutationObserver(changes=>{
+    for(const change of changes){
+     const nodes=change.type==='characterData' ? [change.target] : change.addedNodes;
+     for(const node of nodes) if(node.isConnected && node.textContent?.includes(reason) &&
+       (node.nodeType===Node.ELEMENT_NODE ? node : node.parentElement)?.getClientRects().length){
+      refusalShown(id);
+      release();
+      return;
+     }
+    }
+   });
+   observer.observe(view.document,{childList:true,subtree:true,characterData:true});
+   return response;
+  };
+ }
+ function refusals(path){
   let keys;
   try{keys=Object.keys(localStorage).filter(key=>key.startsWith(refusedPrefix));}catch{return [];}
   return keys.flatMap(key=>{
-   const refused=read(key);
-   if(refused?.path!==path) return [];
-   localStorage.removeItem(key);
-   return [{id:key.slice(refusedPrefix.length),path:refused.path,body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   const id=key.slice(refusedPrefix.length),refused=read(key);
+   if(refused?.path!==path || readers.has(id) || shown.has(id) || typeof refused.body!=='string') return [];
+   try{
+    const response=new Response(refused.reply.body,refused.reply);
+    const reason=refusalReason(refused);
+    return reason && !response.ok ? [{...refused,id,response,reason}] : [];
+   }catch{return [];}
   });
+ }
+ function takeRefusals(path){
+  const records=refusals(path);
+  for(const {id} of records) refusalShown(id);
+  return records;
  }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
@@ -459,7 +506,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   entry.final={status:response.status,headers:[...response.headers],
    body:response.body===null ? null : await response.clone().text()};
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !awaited.has(entry) && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -572,7 +619,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;
   let promise=running.get(entry);
-  if(view) awaited.add(entry);
   if(!promise){
    active.set(entry.key,entry);
    if(view && view!==window){
@@ -581,7 +627,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
     // Its requests never settle either, so stop them. The next attempt uses this window.
     const closing=new AbortController();
     frameSignals.set(entry,closing.signal);
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{awaited.delete(entry);senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{
+     senders.delete(entry);returns.delete(entry);closing.abort();done();
+    },{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
     onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>'closed')]));
@@ -606,6 +654,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function resumeHold(id,seconds,onPending){
   const entry=find(id);
   if(entry) return send(entry,undefined,undefined,onPending);
+  const refusal=read(refusedPrefix+id);
+  if(refusal?.reply){
+   try{return saved({final:refusal.reply});}catch{}
+  }
   if(replies.has(prefix+id)) return saved({key:prefix+id});
   return send({id,key:prefix+id,hold:id,timeout:(seconds ?? 30)*1000},undefined,undefined,onPending);
  }
@@ -623,7 +675,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,readHere,refusals,handlesRefusal:id=>shown.has(id) || readers.has(id),
+  wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),
+  resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

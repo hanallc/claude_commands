@@ -403,13 +403,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
         held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
-        for applied in (False, True):
-            with self.subTest(applied=applied):
+        for applied, lost in ((False, False), (True, False), (False, True)):
+            with self.subTest(applied=applied, lost=lost):
                 fields = {"pending": True} | ({"save_applied": True} if applied else {})
                 pending = (202, [("X-Send-Hold", "pending")], json.dumps(fields).encode())
                 holds = mac.send_holds
                 # A press waits for an older press on the same card, so each case has its own card.
-                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}".encode(), 60)["hold"]
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}-{lost}".encode(), 60)["hold"]
                 timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
                 kept, starts = threading.Event(), iter((True,))
 
@@ -419,11 +419,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     else:
                         kept.set()
 
-                with (patch.object(mac.forward, "send", side_effect=[held, pending]), redirect_stderr(StringIO()),
+                with (patch.object(mac.forward, "send", side_effect=[held, serve.AnswerLost() if lost else pending]),
+                      redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_once)):
                     self.assertTrue(holds.send_now(key))
                     self.assertTrue(kept.wait(TEST_HANG_GUARD_SECS))
                 self.assertIs(holds.save_applied(key), applied)
+                self.assertIs(holds.fault(key), save_fault.SaveFault.NO_ANSWER if lost else None, errors.getvalue())
 
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
         """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
