@@ -357,7 +357,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     port: int = 0
 
-    _server: serve.ReviewLinksServer | None = None
+    _server: ReviewLinksTestServer | None = None
 
     configuration_seed: ClassVar[Path | None] = None
 
@@ -377,11 +377,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.go_posts: HandlerCalls = HandlerCalls()
         self.held_replies: HandlerCalls = HandlerCalls()
         self.test_ended: threading.Event = threading.Event()
-        self.new_item_deliveries: list[threading.Thread] = []
         self.held_new_items: dict[bytes, str] = {}
 
     @property
-    def server(self) -> serve.ReviewLinksServer:
+    def server(self) -> ReviewLinksTestServer:
         assert self._server is not None
         return self._server
 
@@ -393,9 +392,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
         self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
-        for delivery in self.new_item_deliveries:
-            delivery.join(TEST_HANG_GUARD_SECS)
-            self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
+        self.server.finish_new_item_deliveries()
 
     @override
     def setUp(self) -> None:
@@ -509,18 +506,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
         held_replies = self.held_replies
-        self.new_item_deliveries.clear()
         self.held_new_items.clear()
-        start_delivery = server.start_new_item_delivery
-
-        def track_delivery(deliver: Callable[[], object], *,
-                           claim: change_page.MessageDelivery | None) -> threading.Thread | None:
-            thread = start_delivery(deliver, claim=claim)
-            if thread is not None:
-                self.new_item_deliveries.append(thread)
-            return thread
-
-        _ = self.enterContext(patch.object(server, "start_new_item_delivery", track_delivery))
 
         class ReviewFixtureHandler(serve.ReviewLinksHandler):
             @override
@@ -598,6 +584,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         case = ReviewPageFixture('runTest')
         case.fixture = test_change_page.ChangePageTests("runTest")
         self.addCleanup(case.doCleanups)
+        self.addCleanup(self.finish_background_writes)
         case.addCleanup(case.fixture.doCleanups)
         if not use_git:
             _ = case.enterContext(patch("scripts.production.change_review._commit"))
@@ -725,10 +712,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def finish_new_item_posts(self) -> None:
         self.assertTrue(self.new_item_posts.wait_until_none_run())
-        for thread in self.new_item_deliveries:
-            thread.join(TEST_HANG_GUARD_SECS)
-            self.assertFalse(thread.is_alive())
-        self.new_item_deliveries.clear()
+        self.server.finish_new_item_deliveries()
 
     def new_item_body(self, request: new_item_dialog.NewItemRequest) -> bytes:
         fields = {**asdict(request), "token": self.server.new_item_token,
