@@ -9759,6 +9759,18 @@ def _claude_role_directories(groups: GroupAccounts, *,
     return directories
 
 
+def default_worker_profiles() -> tuple[models_registry.RoleProfile, ...]:
+    text = models_registry.registry_text()
+    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
+    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
+
+
+def default_worker_family() -> str:
+    """The first profile sets the default program for workers."""
+    profiles = default_worker_profiles()
+    return profiles[0].family if profiles else ""
+
+
 def _read_status(source: UsageSource, *, detail: bool, include_models: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """One table row per account folder, then one line for each thing wrong in a folder.
@@ -9809,7 +9821,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         workers_claude = routes.workers_claude
         if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
                 and any(status.label == workers_claude.label for status in statuses)):
-            workers_claude_label = workers_claude.label
+            try:
+                family = default_worker_family()
+            except (OSError, ValueError):
+                # Keep the named route when the registry is unavailable.
+                family = ""
+            if family != "codex":
+                workers_claude_label = workers_claude.label
     except AccountsError as error:
         if isinstance(source, RefreshStaleUsage):
             raise
