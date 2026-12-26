@@ -3159,13 +3159,39 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertNotEqual(published_chip(), "answering")
         self.assertIs(moved_chip(), the_list.OrdinaryStateChip.FROM_ITEM_STATE, "A read answer leaves Answered.")
 
+    @staticmethod
+    def answer_row(page: str, number: int) -> str:
+        row, = (part for part in page.split("data-list-item")[1:] if f' data-number="{number}"' in part.split(">", 1)[0])
+        return row
+
+    def test_answering_an_agent_clears_the_answer_that_nate_saw(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        root = self.root / "reviews"
+        for item, agent in ((self.answered_item("Check the layout"), OWNER), (self.answered_list_question(), OTHER)):
+            with self.subTest(item=item.id):
+                question = the_list.ask_question(MORTY.id, item.id, agent, "Which view?", waits=True, request="view")
+                asked = list_records.load(MORTY.id, item.id)
+                for rows in list_page.StudioRows:
+                    page = without_scripts(list_page.render(root, rows_from=rows).decode())
+                    self.assertIn("data-new-answer", self.answer_row(page, item.number), rows)
+                fields = self.fields(asked, "answer-question", question_id=question.question_id, answer="words", words="Wide")
+                _ = list_page.save_action(root, urlencode(fields))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertNotIn(list_records.ItemMark.NEW_ANSWER, saved.marks)
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                for rows in list_page.StudioRows:
+                    page = without_scripts(list_page.render(root, rows_from=rows).decode())
+                    row = self.answer_row(page, item.number)
+                    self.assertNotIn("data-new-answer", row, rows)
+                    self.assertNotIn('data-reply-chip="answered"', row, rows)
+
     def test_a_delivered_tell_keeps_a_read_answer_out_of_answered(self) -> None:
         """The published row has no log, so it must also show the read and the Tell (List 6338)."""
         root = self.root / "reviews"
 
         def shown(number: int, rows: list_page.StudioRows) -> tuple[str, bool, str]:
             page = without_scripts(list_page.render(root, rows_from=rows).decode())
-            row, = (part for part in page.split("data-list-item")[1:] if f' data-number="{number}"' in part.split(">", 1)[0])
+            row = self.answer_row(page, number)
             count = page.split('data-filter-value="answered"', 1)[1].split('data-filter-count="', 1)[1].split('"', 1)[0]
             return row.split('data-reply-chip="', 1)[1].split('"', 1)[0], "<small data-new-answer>" in row, count
 
