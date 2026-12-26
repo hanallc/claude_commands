@@ -1,9 +1,7 @@
 """Check the picture sweep when saved data changes during a sweep."""
 from __future__ import annotations
 
-import json
 import sys
-from typing import cast
 import unittest
 
 from scripts.lib.removal_bwrap_test_support import inventory
@@ -57,15 +55,34 @@ EVENT
 raise SystemExit(sweep.main(["--unused-folders"]))
 """
 
-WITHDRAW = """
-def remove_then_stop(*args, **kwargs):
+CHECK_LOCK = """
+lock = root / ".change-image-references.lock"
+
+def check_removal(*args, **kwargs):
     remove(*args, **kwargs)
-    lock = root / ".change-image-references.lock"
     if file_lock.probe_existing_exclusive(lock) is not file_lock.LockAvailability.HELD:
         raise AssertionError("The sweep released the picture lock before removal ended.")
-    removal_approval.record_path(picture_sweep.KIND).unlink(missing_ok=True)
+    AFTER_REMOVAL
 
-removal_guard.remove_cleanup = remove_then_stop
+removal_guard.remove_cleanup = check_removal
+"""
+
+WITHDRAW = CHECK_LOCK.replace("AFTER_REMOVAL", "removal_approval.record_path(picture_sweep.KIND).unlink(missing_ok=True)")
+
+BETWEEN_REMOVALS = CHECK_LOCK.replace("    AFTER_REMOVAL\n", "") + """
+from contextlib import contextmanager
+from scripts.production import change_review
+
+hold = change_review.image_reference_lock
+
+@contextmanager
+def observe_release():
+    with hold():
+        yield
+    if not first.exists() and second.exists() and file_lock.probe_existing_exclusive(lock) is file_lock.LockAvailability.AVAILABLE:
+        print("The picture lock is free between removals.")
+
+change_review.image_reference_lock = observe_release
 """
 
 LAST_CHECK = """
@@ -77,7 +94,14 @@ def stop_after_search(*args, **kwargs):
         STOP
     return result
 
-list_records.scan_list_records = stop_after_search
+def stop_during_removal(*args, **kwargs):
+    list_records.scan_list_records = stop_after_search
+    try:
+        remove(*args, **kwargs)
+    finally:
+        list_records.scan_list_records = scan
+
+removal_guard.remove_cleanup = stop_during_removal
 """
 
 
@@ -105,16 +129,8 @@ class PictureChangeTests(PictureCase):
         build = self.sandbox.host_path(self.sandbox.build)
         self.sandbox.host_path(self.sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
         before = inventory(self.pictures)
-        doc = self.sandbox.home / "showrunner.md"
-        staff = self.sandbox.host_path(self.sandbox.home / "staff.json")
-        record = cast(dict[str, list[dict[str, object]]], json.loads(staff.read_text()))
-        runner = next(row for row in record["rows"] if row["kind"] == "showrunner")
-        runner["doc"] = {"machine": "natedev", "path": str(doc), "state": "live"}
-        _ = staff.write_text(json.dumps(record))
-        document = self.sandbox.host_path(doc)
-        _ = document.write_text("No review list.")
         for source, damage in ((self.item, b"\xff"), (self.review, b"\xff"),
-                               (document, b"- **Change review:** ~nouser/review.md")):
+                               (self.document, b"- **Change review:** ~nouser/review.md")):
             with self.subTest(source=source):
                 saved = source.read_bytes()
                 _ = source.write_bytes(damage)
@@ -125,6 +141,12 @@ class PictureChangeTests(PictureCase):
                 self.assertFalse(folder.exists(), printed)
                 self.assertEqual(inventory(self.pictures), before, printed)
                 self.assertEqual(printed.count("picture sweep:"), 1, printed)
+
+    def test_the_picture_lock_is_free_between_removals(self) -> None:
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", BETWEEN_REMOVALS))
+        self.assertCountEqual([row.path.name for row in rows], FREE, printed)
+        self.assertIn("The picture lock is free between removals.", printed)
+        self.assertEqual(list(self.pictures.iterdir()), [], printed)
 
     def test_withdrawal_after_one_removal_keeps_the_next_picture(self) -> None:
         printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", WITHDRAW))

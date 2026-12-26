@@ -1055,16 +1055,25 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 
 ### Change pictures
 
-A full Linux sweep reads the List items and review rows before it publishes the removal list.
-It lists each folder under `<review root>/change-images` that no item or row names and that exceeds `change_image_unclaimed_days`.
+A full Linux sweep checks folders under `<review root>/change-images` before it publishes the removal list.
 The folder name must have 12 lower-case hexadecimal digits.
 The folder can hold only regular files. The guard refuses hard links, symbolic links and mounts.
 Each row gives the disk space that the files use.
 
-Removal needs the proof of three lists and nate's approval for this kind.
-When the list has picture rows, the sweep takes `image_reference_lock` once and reads the references again.
-A failed read keeps all pictures. A new reference or a change to the folder keeps that picture.
-Only the full sweep can remove these folders. It holds the picture lock through the last removal.
+The sweep lists a folder only after `change_image_unclaimed_days` days and only if none of these sources names it.
+
+- Saved List items
+- Pending and reviewed rows in review lists
+- Commits that are not on `origin/main`
+- Publication plans
+- Review lists that local production documents name
+
+Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
+The sweep takes `image_reference_lock` for one picture at a time.
+It checks all sources for that name again and releases the lock before the next picture.
+The List scan checks for item files and decodes matching items. An empty List stops removal.
+A failed read or a lock timeout keeps all remaining pictures.
+A new reference or a change to the folder keeps that picture.
 List writers can save text without the picture lock.
 Immediately before deletion, the sweep searches the saved List items for the picture name again.
 It then checks the stop request and approval. A stop or lost approval ends the batch.

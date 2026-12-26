@@ -2830,8 +2830,8 @@ def _unmerged_images() -> Iterable[str]:
                     yield entry.image
 
 
-def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
-    """List old change pictures that no source names."""
+def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, ...] = ()) -> UnclaimedChangeImages:
+    """List old pictures that no source names. An empty selection checks all folders."""
     directory = root.absolute() / image_store.CHANGE_FOLDER
     if not stat.S_ISDIR(directory.lstat().st_mode):
         raise ValueError(f"{directory} must be a folder and cannot be a symlink.")
@@ -2839,6 +2839,8 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
     total = 0
     candidates: set[str] = set()
     for folder in directory.iterdir():
+        if folder_names and folder.name not in folder_names:
+            continue
         if not image_store.IDENTITY.fullmatch(folder.name):
             continue
         try:
@@ -2868,8 +2870,16 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
         except UnicodeError as error:
             raise ValueError(f"{plan}: {error}") from error
 
-    items = list_records.scan_list_records(require_root=True)
-    if not items:
+    # The scanner checks for a stop at each item file before it filters by name.
+    has_items = False
+
+    def note_item_file() -> bool:
+        nonlocal has_items
+        has_items = True
+        return False
+
+    items = list_records.scan_list_records(require_root=True, naming=folder_names, stopping=note_item_file)
+    if not has_items:
         raise ValueError("The List has no items.")
     for record in items:
         path = list_records.item_store(record.keeper).path(record.item.id)

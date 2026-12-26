@@ -107,19 +107,19 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
     if removal_stops(stop_requested):
         return 0
 
-    from scripts.production import change_review
+    from scripts.production import change_review, list_records
     from scripts.review_links import images, review_link
 
     status = 0
     with report_read_error():
         root = review_link.review_root().resolve()
         limit = conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
-        with file_lock.wait_limit(limit), change_review.image_reference_lock():
-            unused = set(images.unclaimed_change_images(root, time.time()).folders)
-            for row in rows:
-                if removal_stops(stop_requested):
-                    break
-                if row.path not in unused:
+        for row in rows:
+            if removal_stops(stop_requested):
+                break
+            with file_lock.wait_limit(limit), change_review.image_reference_lock():
+                unused = images.unclaimed_change_images(root, time.time(), folder_names=(row.path.name,))
+                if row.path not in unused.folders:
                     print(f"kept {str(row.path)!r}: the picture no longer meets the removal rule")
                     continue
                 try:
@@ -129,6 +129,9 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
                         removal_guard.remove_cleanup(
                             checked, approval, before_delete=partial(check_before_delete, row.path.name, stop_requested))
                 except PictureSweepStopped:
+                    break
+                except (list_records.IncompleteListScan, file_lock.LockWaitExpired) as error:
+                    print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
                     break
                 except removal_guard.PartialCleanup as error:
                     message = f"removed part of {str(row.path)!r}: {removal_guard.single_line(error)}"

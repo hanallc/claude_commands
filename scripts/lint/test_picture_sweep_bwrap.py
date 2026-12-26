@@ -26,10 +26,16 @@ RECENT = "eeeeeeeeeeee"
 MOUNT = "ffffffffffff"
 
 MAKE_ITEM = """
+from pathlib import Path
+import subprocess
 import sys
 sys.path.insert(0, sys.argv[1])
+from scripts.lib.git_test_support import commit_repository
 from scripts.production import list_records, staff, the_list
 
+repo = Path.home() / "rust/proof"
+head = commit_repository(repo, "Start the picture fixture", allow_empty=True)
+subprocess.run(["git", "-C", repo, "update-ref", "refs/remotes/origin/main", head], check=True)
 keeper = staff.StaffId(sys.argv[2])
 item = the_list.add(keeper, "Check picture " + sys.argv[3], owner=keeper, source="nate", changes={"producer": keeper})
 print(list_records.item_store(keeper).path(item.id))
@@ -42,21 +48,36 @@ class PictureCase(unittest.TestCase):
     pictures: Path = Path()
     item: Path = Path()
     review: Path = Path()
+    document: Path = Path()
 
     @override
     def setUp(self) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="picture-proof-"))).resolve()
         sandbox = self.sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        _ = write_config_fixture(sandbox.host_path(sandbox.home / "config/console.conf"), f"page.list.owner={PRODUCER}\n")
+        config = sandbox.host_path(sandbox.home / "config")
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={PRODUCER}\n")
+        _ = write_config_fixture(config / "build_targets.conf", "repositories=proof\n")
+        settings = config / "build_folders.conf"
+        lines = settings.read_text().splitlines(keepends=True)
+        _ = settings.write_text("".join(line for line in lines if not line.startswith("main_checkout.")
+                                        or line.startswith("main_checkout.proof=")))
         sandbox.write_proof(picture_sweep.RULE.record)
-        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        set_removal_mode(settings, "remove")
         self.root = sandbox.host_path(sandbox.home / ".local/share/review-links")
         self.pictures = self.root / image_store.CHANGE_FOLDER
         self.pictures.mkdir(parents=True)
         self.review = sandbox.host_path(sandbox.home / "rust/hanadocs/change-review" / (change_routing.PREFIX + "test.md"))
         self.review.parent.mkdir(parents=True)
         _ = self.review.write_text(f"## To review\n\n| # | Image |\n| --- | --- |\n| C1 | {ROW} |\n")
+        doc = sandbox.home / "showrunner.md"
+        self.document = sandbox.host_path(doc)
+        _ = self.document.write_text(f"- **Change review:** {sandbox.home}/rust/hanadocs/change-review/{self.review.name}\n")
+        staff = sandbox.host_path(sandbox.home / "staff.json")
+        record = cast(dict[str, list[dict[str, object]]], json.loads(staff.read_text()))
+        runner = next(row for row in record["rows"] if row["kind"] == "showrunner")
+        runner["doc"] = {"machine": "natedev", "path": str(doc), "state": "live"}
+        _ = staff.write_text(json.dumps(record))
         result = sandbox.python("-c", MAKE_ITEM, str(LINUX_CHECKOUT), PRODUCER, ITEM)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.item = sandbox.host_path(Path(result.stdout.strip()))
