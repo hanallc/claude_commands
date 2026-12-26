@@ -38,7 +38,7 @@ from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.lib import urgency
-from scripts.review_links import family_routes
+from scripts.review_links import family_routes, item_details
 from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.nightly_review import candidates
@@ -447,9 +447,16 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
         if (item is None or not studio_question_at(item, studio_item)
                 or not isinstance(item.source, review_items.QuestionSource)):
             return ()
-        markup = question_body(item.source.record.item, shown_filed_followups(item, studio_card=True))
-        return item_links.named_targets(self.item_targets, sorted(set(item_links.reference_numbers(markup))),
-                                        sorted(set(item_links.reference_tags(markup))))
+        numbers: set[int] = set()
+        tags: set[str] = set()
+
+        def collect(markup: str) -> str:
+            numbers.update(item_links.reference_numbers(markup))
+            tags.update(item_links.reference_tags(markup))
+            return markup
+
+        _ = question_body(item.source.record.item, shown_filed_followups(item, studio_card=True), link=collect)
+        return item_links.named_targets(self.item_targets, sorted(numbers), sorted(tags))
 
 
 def published_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys
@@ -1095,7 +1102,8 @@ def filed_item_target(destination: ListDestination,
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
-def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
+def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem],
+                         failure: item_details.UnavailableScreenshot) -> str:
     """Render the answer and attachments from the selected Investigation."""
     if not report.evidence_key.startswith('investigation/'):
         return ''
@@ -1107,7 +1115,7 @@ def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, 
     if original.answer:
         content += answer_section(original.answer)
     if isinstance(original.submission, new_item_dialog.ReviewSubmission):
-        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item))
+        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item), failure=failure)
     return content
 
 
@@ -1193,6 +1201,7 @@ SUBMISSION_EVIDENCE_STYLE = """
 
 
 def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
+                      failure: item_details.UnavailableScreenshot = item_details.NO_SCREENSHOT_FAILURE,
                       list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> str:
     """Render the saved evidence and references for one lazy card."""
     evidence = origin.evidence
@@ -1221,8 +1230,15 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         title = origin.page_state.title or (page_data.title if page_data else '') or 'the page'
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
-    if images:
+    reason = ""
+    intent = origin.capture_intent
+    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+        reason = failure.cause.sentence(failure.seconds)
+    if images or reason:
         links: list[str] = []
+        if reason:
+            links.append('<p class="description-empty">There is no screenshot of the page that you sent this from. '
+                         + html.escape(reason) + '</p>')
         for at, image in enumerate(images, 1):
             url = attachment_url(key, image, list_copy=list_copy)
             links.append(f'<a href="{url}" target="_blank" rel="noopener"><img loading="lazy" '
@@ -1473,14 +1489,25 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
+class EfficiencyHolderSearch(Enum):
+    SEARCH_LIST = "Search the List for efficiency holders."
+
+
+type EfficiencyHolders = Sequence[the_list.ListReviewRow] | EfficiencyHolderSearch
+
+
 def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
-                             zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
-    """Use the same List rows for the paths and the Review items."""
+                             zone: ZoneInfo, sources: ReviewSourceStamps, *,
+                             rows: EfficiencyHolders = EfficiencyHolderSearch.SEARCH_LIST) -> list[ReviewItem]:
+    """Use display rows to select IDs. Read the paths and Review items from disk."""
     wanted = dict.fromkeys(key for key in keys if key.startswith(candidates.KEY_START))
     if not wanted:
         return []
     documents = review_items.local_review_documents(members)
-    saved_candidates = tuple(candidates.list_candidates())
+    only_items = (list_records.AllItems.INCLUDED if isinstance(rows, EfficiencyHolderSearch) else
+                  frozenset(row.item.id for row in rows for report in list_records.item_reports(row.item)
+                            if report.kind is list_records.ReportKind.EFFICIENCY and report.evidence_key in wanted))
+    saved_candidates = tuple(candidates.list_candidates(only_items))
     paths: dict[str, Path] = {}
     for saved in saved_candidates:
         if saved.key in wanted:
@@ -1500,9 +1527,10 @@ def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
 
 
 def read_linked_project_records(root: Path, keys: Sequence[str], members: staff.StaffSnapshot,
-                                zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
+                                zone: ZoneInfo, sources: ReviewSourceStamps, *,
+                                rows: EfficiencyHolders = EfficiencyHolderSearch.SEARCH_LIST) -> list[ReviewItem]:
     """The sorted keys put efficiencies before proposals."""
-    efficiencies = read_linked_efficiencies(keys, members, zone, sources)
+    efficiencies = read_linked_efficiencies(keys, members, zone, sources, rows=rows)
     items = review_items.ordered(review_items.with_later(efficiencies, sources, zone=zone), sources, zone)
     items.sort(key=lambda item: item.key)
     for key in keys:
@@ -1607,7 +1635,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
             return
         selected = list(read_linked_change_candidates(root, wanted, members, zone=zone, sources=inputs))
         remaining = sorted(wanted - {item.key for item in selected})
-        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs))
+        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs, rows=publication.rows))
         items = [item for item in selected if item.key in wanted]
         yield from review_items.ordered(review_items.with_later(items, inputs, zone=zone), inputs, zone)
 
@@ -3067,7 +3095,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         return (f'<form method="post" data-review-form data-review-type="{item.type}" data-review-state="{item.state}"'
                 + f' data-studio-later-receiver="{later_receiver}"{routes}>' + hidden
                 + refusal_content(source.record.item['text'], refusal, tools=tools, receiver=receiver,
-                                  targets=item_targets, link_location=item_link_location) + composer
+                                  link=partial(item_links.link_html, links=item_targets, location=item_link_location)) + composer
                 + '<span role="status" data-send-status hidden></span></form>')
     closes: list[str] = []
     returns: list[str] = []
@@ -3130,6 +3158,8 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
+        if inline and studio_answer:
+            words += page_frame.SAVE_WAIT
     showrunner = (names.showrunner_kind(source.assignment.owner.showrunner_recipients)
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
@@ -3246,6 +3276,8 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
         if index in filed_copies:
             continue
         words = entry.words
+        if isinstance(item.source, review_items.ChangeSource) and entry.who == 'nate' and words.startswith('Marked read: '):
+            words = 'Marked read'
         if isinstance(handoff, review_items.FiledReviewExchange) and index in handoff.answer_events:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
@@ -3566,7 +3598,8 @@ def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange, *
 
 
 @item_changes.session
-def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, inputs: ReviewBodyInputs) -> str:
+def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, inputs: ReviewBodyInputs,
+                           link: Callable[[str], str] = str) -> str:
     question = source.slots.question
     feedback = question if isinstance(question, change_page.CompletedFeedback) else None
     if isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback)):
@@ -3661,7 +3694,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
                 body.append(answer_html(saved.answer.text, datetime.fromisoformat(saved.answer.answered_at),
                                         authors.get(saved.question_id, saved.recipient_id(target.keeper)),
                                         unread=saved.question_id in target.unread_questions))
-    return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
+    return '<section class="page-question" data-change-exchange>' + ''.join(map(link, body)) + '</section>' if body else ''
 
 
 def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[int]:
@@ -3672,8 +3705,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
                   heading: str = "Question", read_only: bool = False,
-                  targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
-                  location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
+                  link: Callable[[str], str] = str) -> str:
     """Render the question with its List links when targets are available."""
     body_question = question.copy()
     if filed_followups:
@@ -3681,25 +3713,23 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
                                       if index not in filed_followups]
     text = question.get('question', '')
     if (refusal := update_registration.refusal_card(question)) is not None:
-        followups = change_browser.followup_sections(body_question)
-        followups = item_links.link_html(followups, targets, location)
-        return refusal_content(question['text'], refusal, targets=targets, link_location=location) + followups
+        followups = change_browser.followup_sections(body_question, link)
+        return refusal_content(question['text'], refusal, link=link) + followups
     if ('permission_refusals' in question
             and (refused := update_registration.refused_command_text(text, refusal=True)) is not None):
         # A card saved before the refusal card fields keeps its command in the closed detail.
-        body = (change_browser.question_paragraphs(refused.before)
+        body = (link(change_browser.question_paragraphs(refused.before))
                 + page_frame.refused_command_detail(refused.command, tool=refused.tool)
-                + change_browser.question_paragraphs(refused.after)
-                + change_browser.followup_sections(body_question))
-        body = item_links.link_html(body, targets, location)
+                + link(change_browser.question_paragraphs(refused.after))
+                + change_browser.followup_sections(body_question, link))
         return f'<section><h3>{html.escape(heading)}</h3>' + body + '</section>'
     ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
     if 'parts' in question:
         body_question['text'] = ask
-    content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
+    content, choices = change_browser.render_question_parts(body_question, link)
     if read_only:
         choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
-    lead = item_links.link_html(change_page.review_text_html(ask, inline=True), targets, location)
+    lead = link(change_page.review_text_html(ask, inline=True))
     return f'<section><h3>{heading}</h3>'+lead+content+choices+'</section>'
 
 
@@ -3721,82 +3751,14 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     studio_card = inputs.view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE)
     link_location = (item_links.ItemLinkLocation.STUDIO_DIALOG if inline else item_links.ItemLinkLocation.STUDIO_PAGE)
     question_location = link_location if studio_card else item_links.ItemLinkLocation.REVIEW_DIALOG
+    link = partial(item_links.link_html, links=inputs.item_targets, location=link_location)
+    question_link = partial(item_links.link_html, links=inputs.item_targets, location=question_location)
     studio_question = studio_question_open(item)
     filed_followups = shown_filed_followups(item, studio_card=studio_card)
     response = item.response
     origin = review_items.submission_origin(item)
     filing = (new_item_dialog.command_filing(origin.notice) if isinstance(origin, new_item_dialog.ReviewSubmission)
               else new_item_dialog.NoCommandFiling.RECORDED)
-    if response is not None:
-        body = section(change_page.filing_words_heading('You asked', filing, names), response.question)
-        hides_answer = (isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
-                        and len(source.record.item.get('followups', ())) - 1 in filed_followups)
-        if not hides_answer:
-            timestamp = ''
-            if response.answered_at is not None:
-                time = review_items.aware(response.answered_at, inputs.zone).astimezone(inputs.zone)
-                timestamp = f'<time datetime="{time.isoformat()}">{time:%b %d at %H:%M %Z}</time>'
-            body += ('<section class="response-answer"><h3>Answer from '
-                     +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
-    elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        heading = change_page.filing_words_heading("Question", filing, names)
-        body = question_body(source.record.item, filed_followups, heading=heading,
-                             read_only=inputs.view is ReviewBodyView.LIST_HISTORY,
-                             targets=inputs.item_targets, location=question_location)
-        if isinstance(source, review_items.UnownedQuestionSource):
-            body += '<p>No showrunner owns this question.</p>'
-    elif isinstance(source, review_items.ChangeSource):
-        row = source.row
-        check = row.get('How to check', '')
-        proof = row.get('What you see', '') or row.get('Proof', '')
-        if validator and not proof and ' You see: ' in check:
-            check, _, proof = check.partition(' You see: ')
-        body = section('How to check', check)
-        if proof.strip() or (validator and inputs.assets.get('image:'+item.key)):
-            body += section('Proof', proof)
-        question = source.slots.question
-        filed_answer = (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
-                        and isinstance(question, change_page.AnsweredQuestion)
-                        and item.exchange_handoff.filed_slot_id == question.question_id)
-        if linked is not None:
-            exchange = linked_change_exchange(item, source, inputs)
-        elif validator:
-            duration = (' · Validating for <time data-validating-age datetime="'
-                        +source.handed_at.isoformat()+'"></time>') if source.handed_at is not None else ''
-            shown_validator = names.html(item.owner, validator)
-            handoff = '<p class="review-handoff">With '+shown_validator+duration+'</p>'
-            if (isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)) and not filed_answer
-                    and not isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback))):
-                exchange = section('Question for '+shown_validator, question.text)
-                if isinstance(question, change_page.AnsweredQuestion):
-                    exchange += ('<section><h3>Answer from '+shown_validator+'</h3>'
-                                 +change_browser.answer_html(question.answer)+'</section>')
-        else:
-            if isinstance(question, change_page.OpenQuestion) and not isinstance(question, change_page.OpenFeedback):
-                body += section('Question', question.text)
-            elif isinstance(question, change_page.AnsweredQuestion) and not filed_answer:
-                body += answer_section(question.answer)
-        if path := inputs.assets.get('image:'+item.key):
-            alt = html.escape('Screenshot: '+item.title,quote=True)
-            body = ('<div class="change-text">'+body+'</div><a data-image-zoom class="change-image" href="'
-                    +html.escape(path,quote=True)+'" target="_blank" rel="noopener"><img src="'
-                    +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
-    elif isinstance(source, review_items.InvestigationSource):
-        body = section(change_page.filing_words_heading('You asked', filing, names), source.record.question)
-        if isinstance(destination, ListDestination):
-            body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
-        if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
-                                         and item.exchange_handoff.filed_investigation_answer):
-            body += answer_section(source.record.answer)
-    elif isinstance(source, review_items.ProposalSource):
-        heading = change_page.filing_words_heading('Proposal', filing, names)
-        body = (f'<section><h3>{heading}</h3><div data-proposal-body>'
-                +inputs.assets[item.key]+'</div></section>')
-    else:
-        body = section('Proposal', item.title)
-    if response is not None or isinstance(source, (review_items.ChangeSource, review_items.InvestigationSource)):
-        body = item_links.link_html(body, inputs.item_targets, link_location)
-        exchange = item_links.link_html(exchange, inputs.item_targets, link_location)
     if isinstance(source, review_items.QuestionSource) and question_route is change_browser.QuestionRouteReading.RESOLVE:
         question_route = change_browser.shown_question_route(source.record, inputs.members)
     studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
@@ -3816,8 +3778,74 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         question = source.record.item.copy()
         question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
                                  if index not in filed_followups]
-        body = change_browser.followup_sections(question)
-        body = item_links.link_html(body, inputs.item_targets, question_location)
+        body = change_browser.followup_sections(question, question_link)
+    elif response is not None:
+        body = link(section(change_page.filing_words_heading('You asked', filing, names), response.question))
+        hides_answer = (isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
+                        and len(source.record.item.get('followups', ())) - 1 in filed_followups)
+        if not hides_answer:
+            timestamp = ''
+            if response.answered_at is not None:
+                time = review_items.aware(response.answered_at, inputs.zone).astimezone(inputs.zone)
+                timestamp = f'<time datetime="{time.isoformat()}">{time:%b %d at %H:%M %Z}</time>'
+            body += link('<section class="response-answer"><h3>Answer from '
+                     +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
+    elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        heading = change_page.filing_words_heading("Question", filing, names)
+        body = question_body(source.record.item, filed_followups, heading=heading,
+                             read_only=inputs.view is ReviewBodyView.LIST_HISTORY,
+                             link=question_link)
+        if isinstance(source, review_items.UnownedQuestionSource):
+            body += '<p>No showrunner owns this question.</p>'
+    elif isinstance(source, review_items.ChangeSource):
+        row = source.row
+        check = row.get('How to check', '')
+        proof = row.get('What you see', '') or row.get('Proof', '')
+        if validator and not proof and ' You see: ' in check:
+            check, _, proof = check.partition(' You see: ')
+        body = link(section('How to check', check))
+        if proof.strip() or (validator and inputs.assets.get('image:'+item.key)):
+            body += link(section('Proof', proof))
+        question = source.slots.question
+        filed_answer = (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
+                        and isinstance(question, change_page.AnsweredQuestion)
+                        and item.exchange_handoff.filed_slot_id == question.question_id)
+        if linked is not None:
+            exchange = linked_change_exchange(item, source, inputs, link)
+        elif validator:
+            duration = (' · Validating for <time data-validating-age datetime="'
+                        +source.handed_at.isoformat()+'"></time>') if source.handed_at is not None else ''
+            shown_validator = names.html(item.owner, validator)
+            handoff = '<p class="review-handoff">With '+shown_validator+duration+'</p>'
+            if (isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)) and not filed_answer
+                    and not isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback))):
+                exchange = link(section('Question for '+shown_validator, question.text))
+                if isinstance(question, change_page.AnsweredQuestion):
+                    exchange += link('<section><h3>Answer from '+shown_validator+'</h3>'
+                                 +change_browser.answer_html(question.answer)+'</section>')
+        else:
+            if isinstance(question, change_page.OpenQuestion) and not isinstance(question, change_page.OpenFeedback):
+                body += link(section('Question', question.text))
+            elif isinstance(question, change_page.AnsweredQuestion) and not filed_answer:
+                body += link(answer_section(question.answer))
+        if path := inputs.assets.get('image:'+item.key):
+            alt = html.escape('Screenshot: '+item.title,quote=True)
+            body = ('<div class="change-text">'+body+'</div><a data-image-zoom class="change-image" href="'
+                    +html.escape(path,quote=True)+'" target="_blank" rel="noopener"><img src="'
+                    +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
+    elif isinstance(source, review_items.InvestigationSource):
+        body = link(section(change_page.filing_words_heading('You asked', filing, names), source.record.question))
+        if isinstance(destination, ListDestination):
+            body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
+        if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
+                                         and item.exchange_handoff.filed_investigation_answer):
+            body += link(answer_section(source.record.answer))
+    elif isinstance(source, review_items.ProposalSource):
+        heading = change_page.filing_words_heading('Proposal', filing, names)
+        body = (f'<section><h3>{heading}</h3><div data-proposal-body>'
+                +inputs.assets[item.key]+'</div></section>')
+    else:
+        body = section('Proposal', item.title)
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
     submission = inputs.assets.get('submission:'+item.key, '')
@@ -5082,7 +5110,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5113,7 +5141,9 @@ async function saveReviewAction(data,{
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
-   buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
+   buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds,
+   hasWords:Boolean(data.get('feedback')?.trim()) && !button?.hasAttribute('data-refusal-answer'),
+   keepRefusal:Boolean(data.get('studio_item') || data.get('list_item'))};
   if(edit?.draft.feedback && edit.draft.feedback===data.get('feedback')){
    options.onRequestId=id=>{edit.requestId=id;reviewDraftsChanged();};
   }else if(itemDraft) options.onRequestId=itemDraft.sending;
@@ -5128,6 +5158,7 @@ async function saveReviewAction(data,{
   try{
    response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   }finally{
+   postFinished?.();
    if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
    itemDraft?.returned();
   }

@@ -14,8 +14,9 @@ from scripts.message.send_result import (
     UnconfirmedSendOutcome, send_outcome,
 )
 
-# cargo-courier ends itself at its own limit. This time lets it print the result.
-COURIER_EXIT_SECONDS = 5.0
+# The cargo-courier contract allows 5 seconds after the limit.
+# Allow 5 more seconds for startup, exit and a slow disk write.
+COURIER_EXIT_SECONDS = 10.0
 ASK_RECIPIENT = "Ask the recipient if the message arrived. Do not send it again by hand."
 COURIER_OUTCOMES: frozenset[Outcome] = frozenset(("sent", "kept", "pending", "failed", "refused", "held"))
 
@@ -70,7 +71,7 @@ def new_send_id() -> str:
 
 
 def time_limit(timeout: float) -> float:
-    """The time after which send.py stops cargo-courier. Urgent mail uses the limit of the settings, not --timeout."""
+    """Add COURIER_EXIT_SECONDS to the larger of --timeout and courier.urgent.total_seconds."""
     urgent = conf.read("send").value("courier.urgent.total_seconds", float, default=30.0)
     return max(timeout, urgent) + COURIER_EXIT_SECONDS
 

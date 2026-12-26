@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import cache
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -13,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
+from scripts.message import send_result
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -23,6 +26,8 @@ PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 # The options that `cargo-courier send` accepts. It refuses each other option of send.py.
 COURIER_VALUE_OPTIONS = frozenset({"--file", "--from", "--machine", "--summary", "--text", "--timeout", "--to"})
 COURIER_FLAGS = frozenset({"--here", "--human", "--urgent"})
+RECORD_COPY_REFUSAL = "This program uses a copy of the List. It sends no message."
+LOG = logging.getLogger(__name__)
 
 
 class SendFault(Enum):
@@ -168,9 +173,26 @@ def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredVa
     return [str(python_interpreter), str(send_script), *selected]
 
 
+@cache
+def report_record_copy() -> None:
+    """Write one line for each program, not one for each message."""
+    LOG.warning(RECORD_COPY_REFUSAL)
+
+
+def refuses_on_record_copy() -> bool:
+    """A copy of the List can hold the addresses of real sessions, so a program on a copy sends nothing."""
+    from scripts.lib import showrunner_state
+
+    if refused := showrunner_state.on_record_copy():
+        report_record_copy()
+    return refused
+
+
 def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
                environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    if refuses_on_record_copy():
+        return subprocess.CompletedProcess([], send_result.EXIT["refused"], f"REFUSED: {RECORD_COPY_REFUSAL}\n", "")
     return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
                           errors="replace", check=False, timeout=timeout, env=environment)
 

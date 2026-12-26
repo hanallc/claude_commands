@@ -1,6 +1,6 @@
 """Calculate the state and count that the List shows for a Plan."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol, TypedDict, overload
 
@@ -107,15 +107,22 @@ class PlanRow(Protocol):
     def state(self) -> ItemState: ...
 
 
-def closed_counts(rows: Iterable[PlanRow]) -> dict[int, str]:
-    """Give the closed count of each Plan that has members in one List folder."""
-    numbers: set[int] = set()
-    closed: dict[int, int] = {}
-    totals: dict[int, int] = {}
-    for row in rows:
-        numbers.add(row.number)
-        plan = row.part_of
-        if isinstance(plan, int):
-            closed[plan] = closed.get(plan, 0) + (row.state is ItemState.CLOSED)
-            totals[plan] = totals.get(plan, 0) + 1
-    return {plan: closed_text(closed[plan], total) for plan, total in totals.items() if plan in numbers}
+class PlanIndex:
+    """Index the members and closed counts of the Plans in one List folder."""
+
+    def __init__(self, rows: Iterable[PlanRow] = ()) -> None:
+        numbers: set[int] = set()
+        closed: dict[int, int] = {}
+        self.members: dict[int, list[int]] = {}
+        for row in rows:
+            numbers.add(row.number)
+            plan = row.part_of
+            if isinstance(plan, int):
+                closed[plan] = closed.get(plan, 0) + (row.state is ItemState.CLOSED)
+                self.members.setdefault(plan, []).append(row.number)
+        self.closed_counts: dict[int, str] = {
+            plan: closed_text(closed[plan], len(members)) for plan, members in self.members.items() if plan in numbers}
+
+    def state(self, plan: ListItem | ListSummary, read: Callable[[int], ListItem | ListSummary | None]) -> ItemState:
+        members = (item for number in self.members.get(plan.number, ()) if (item := read(number)) is not None)
+        return counted(plan, members).state

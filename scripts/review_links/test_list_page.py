@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    change_move, followers, delivery_state, family_move, investigation, item_changes, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
@@ -42,7 +42,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, go_ledger, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, question_record, reply_proofs, review_events, review_items,
     review_link, review_page, review_submissions, staff_names,
 )
@@ -298,6 +298,36 @@ class ListPageTests(ListPageFixture):
         record = list_records.load(*keys)
         self.assertEqual(record.unit, "last-team")
         self.assertEqual(record.log, saved.log)
+
+    def test_item_log_shows_the_owner_move_and_omits_hidden_updates(self) -> None:
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, item_type=list_records.ItemType.PLAN)
+        source = "plan conversion 65, request owner-move-plan-4b508888"
+        ready = list_records.ItemChange(NOW, list_records.FieldChange("Updated", {"working_count": 0}), "design-ready")
+        queued = list_records.ItemState.QUEUED
+        cases: tuple[list_records.LogFields, ...] = ({"state": queued}, {"state": queued, "working_count": 0})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
+                detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
+                log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
+                                 ["Updated — Owner move State Queued"])
+                for word in ("plan conversion", "owner-move-plan-", "design-ready"):
+                    self.assertNotIn(word, detail)
+
+    def test_item_log_omits_design_only_updates(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        keys = MORTY.id, the_list.add(MORTY.id, "Improve the page", owner=OWNER.id, source="nate",
+                                      changes={"item_type": list_records.ItemType.PLAN}, has_plan_document=True).id
+        _ = the_list.save_feedback(*keys, list_records.PageFeedback("comment", "Change the color."))
+        saved = the_list.update(*keys, {"next_step": "Read the comment."}, source=OWNER.name)
+        self.assertIn("design", [field for entry in saved.log if isinstance(entry.what, list_records.FieldChange)
+                                 and entry.what.action == "Updated" for field in entry.what.fields])
+        detail = self.render_sequence_detail(saved)
+        log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+        self.assertEqual(re.findall(r'data-log-index="([0-9]+)"', log), ["3", "2", "0"])
+        self.assertIn("Log <b>3</b>", detail)
 
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
@@ -959,6 +989,45 @@ class ListPageTests(ListPageFixture):
  }
 """)
 
+    def test_local_ids_stay_in_agent_messages_and_leave_the_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the chart")
+        subject = list_records.FoundWork("Fix the chart", "Check Q1.", "All jobs show.", list_records.ItemType.BUG,
+                                         list_records.FoundWorkAnswer.QUEUE, "The chart must include each job.")
+        question = the_list.found_work(MORTY.id, item.id, OWNER, subject, request="chart")
+        saved = the_list.answer_question(MORTY.id, item.id, question.question_id,
+                                         list_records.FoundWorkAnswer.QUEUE, "", "answer")
+        notice = the_list.feedback_requests(saved)["answer"]
+        self.assertIn(f"{item.id} W1: Check Q1.", notice.words)
+        preview = list_page.list_words_preview(MORTY.id, notice, staff.snapshot(), saved)
+        self.assertTrue(preview["words"].startswith(f"{item.id}: Check Q1.\n"))
+        self.assertNotIn(f"{item.id} W1:", self.render_sequence_detail(saved))
+        status = saved.agent_questions[0].status
+        assert isinstance(status, list_records.AgentQuestionAnswer)
+        child = list_records.load(MORTY.id, f"L{status.number}")
+        receipt = list_records.ItemChange(NOW, "Marked read: Q12", "nate", extra_keys=(("change", "sdlc/C1"),))
+        detail = self.render_sequence_detail(replace(child, log=(*child.log, receipt)))
+        self.assertIn("<div>Marked read <small>", detail)
+        self.assertNotIn("Marked read: Q12", detail)
+        self.assertNotIn(f"Found work on {item.id} W1", detail)
+        self.assertIn(f"Found work on {item.id}.", detail)
+        no = list_records.PageFeedback("no", "nate pressed No on the Go request A2 of L42 (Chart): Check W1.",
+                                       action="go-no")
+        picture = list_records.PageFeedback("image", "L5/Q2\nPicture failed.", action="action-words")
+        personal = list_records.PageFeedback("tell", "L42 W1: I checked Q1.", action="tell")
+        for value, shown in (
+            (no, "nate pressed No on the Go request of L42 (Chart): Check W1."),
+            (picture, "L5\nPicture failed."),
+            (personal, personal.words),
+            ("Found work on L42 W1", "Found work on L42"),
+            ("Found work on L42 W1 in Q1.", "Found work on L42 W1 in Q1."),
+            ("Marked read: Q1", "Marked read"),
+            ("Marked read: great", "Marked read: great"),
+            ("Marked read: Q1 is correct", "Marked read: Q1 is correct"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(list_page.shown_list_text(value), shown)
+
     def test_question_back_keeps_the_question_and_wait_until_the_answer(self) -> None:
         root = self.root / "reviews"
         folder = list_records.folder(MORTY.id)
@@ -968,9 +1037,10 @@ class ListPageTests(ListPageFixture):
         saved = list_records.load(MORTY.id, item.id)
         detail = self.render_sequence_detail(saved)
         self.assertIn("The work waits for your answer.", detail)
-        self.assertIn("Which view?", detail)
+        self.assertIn(" asked · Which view?", detail)
         self.assertIn("Ask question back", detail)
         form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+        self.assertIn('aria-label="Your words"', form)
         fields = {match[1]: html.unescape(match[2]) for match in
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         fields.update(action="question", words="Which views are available?")
@@ -993,7 +1063,7 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Use the wide view.", cast(str, sent.call_args.args[2]))
         assert state is not None
         self.assertNotIn('data-agent-reply=', state.get("detail_html", ""))
-        self.assertIn("You answered W1", state.get("detail_html", ""))
+        self.assertIn("You answered · Use the wide view.", state.get("detail_html", ""))
         self.assertNotIn("Waiting on question", state.get("item_marks", ""))
         list_settings.write_model(folder, list_settings.Model.OLD)
         self.assertNotIn("Question to you", self.render_sequence_detail(saved))
@@ -1203,7 +1273,7 @@ class ListPageTests(ListPageFixture):
  }
  reply.querySelector('[data-answer="add"]').click();
  check(reply.hidden,'immediate response');
- await until(()=>detail.textContent.includes('You answered W1') || reply.querySelector('[role=alert]').textContent);
+ await until(()=>detail.textContent.includes('You answered · Add it to this item') || reply.querySelector('[role=alert]').textContent);
  check(!detail.querySelector('[data-agent-reply="W1"]'),'completed answer');
  check(draft().value==='Use the body font.','other draft');
 """)
@@ -1228,7 +1298,7 @@ class ListPageTests(ListPageFixture):
  check(!form.querySelector('[value=tell]').disabled,'Tell can send both notes.');
 """)
         detail = self.render_sequence_detail(withdrawn)
-        self.assertIn("Withdrew W2", detail)
+        self.assertIn("Question withdrawn · ", detail)
         self.assertIn("The design specifies the font.", detail)
         self.assertNotIn("Question to you", detail)
 
@@ -1827,7 +1897,9 @@ class ListPageTests(ListPageFixture):
         item = the_list.add(MORTY.id, "Review the layout", owner=OWNER.id, source="nate",
                             changes={"item_type": list_records.ItemType.ENHANCEMENT, "state": list_records.ItemState.NEW},
                             mockup=list_design.MockupChoice.FIRST)
-        self.browser_action_sequence("""
+        for reason in ("The priority changed.", "L1 started. The top priority save failed. The priority changed."):
+            with self.subTest(reason=reason):
+                self.browser_action_sequence("""
  const start=form.querySelector('[value="work-on-now"]'),chips=form.querySelector('.mockup-setting');
  submit('top');
  check(row.dataset.state==='Working' && row.querySelector('.list-top-mark'),'preview start and flag');
@@ -1837,7 +1909,14 @@ class ListPageTests(ListPageFixture):
  check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
  check(start.offsetWidth && chips.offsetWidth,'restore choices');
  check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
-""", add_item=False, open_number=item.number)
+ readback=()=>({item_state:'Working'});
+ submit('top');
+ finishPost({reason:REASON});
+ await flush();await finishRowMotion();
+ const status=form.querySelector('[data-send-status]').textContent;
+ check(status.includes('The top priority save failed.') && status.includes('The priority changed.'),'reason after start');
+ check(status.split('The top priority save failed.').length===2,'one priority failure');
+""".replace("REASON", json.dumps(reason)), add_item=False, open_number=item.number)
 
     def test_late_chip_counts_and_filters_working_items(self) -> None:
         first = self.add("First")
@@ -5857,6 +5936,45 @@ addEventListener('load',async()=>{
             self.studio_click(links + "[0]")
             self.studio_wait(f"{card}.hidden && !document.querySelector('[data-list-item][data-number=\"2518\"]').hidden")
 
+    def test_log_fences_leave_other_rows_visible_to_links_and_row_facts(self) -> None:
+        target = self.add("The target", number=62)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        item = self.add("Separate log texts", number=71)
+        for status in ("First ```", "See item 62 and #gpuhana.", "Last ```", "Done."):
+            item = the_list.update(MORTY.id, item.id, {"latest_status": status}, source="morty")
+        entry = list_page.ListRecord(MORTY.id, item)
+        self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([62], ["gpuhana"]))
+        self.assertRegex(self.render_sequence_detail(item), r"See item <a [^>]+>62</a> and <a [^>]+>#gpuhana</a>")
+
+    def test_delivery_lines_and_log_fields_match_the_saved_references(self) -> None:
+        before = self.add("The earlier task", number=5)
+        item = self.add("Show separate fields", number=71)
+        target = self.add("The target", number=2275)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        first, words, last = "First ```", "See #2275 and #gpuhana", "then ```"
+        status = f"Done.\nHow: {first}\nWhere: {words}\nProof: {last}"
+        closed = replace(item, state=list_records.ItemState.CLOSED, latest_status=status, closed=NOW, closed_by="nate")
+        added = list_records.FieldChange("Added", {"next_step": first, "latest_status": f"{words} {last}"})
+        logged = replace(item, description="Check the log.", log=(list_records.ItemChange(NOW, added, "nate"),))
+        for place, shown in (("data-list-done", closed), ('class="list-log-panel"', logged)):
+            with self.subTest(place=place):
+                entry = list_page.ListRecord(MORTY.id, shown)
+                facts = list_page.prose_references(entry, list_page.facts_log(entry))
+                self.assertEqual(facts, ([2275], ["gpuhana"]))
+                card = self.render_sequence_detail(shown).split(place, 1)[1].split("</section>", 1)[0]
+                labels = re.findall(r'<a class="list-number-reference"[^>]*>#([^<]+)</a>', card)
+                self.assertEqual(labels, [str(facts[0][0]), facts[1][0]])
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for dependency in (before, target):
+            with self.subTest(after=dependency.number):
+                after = list_records.ItemDependency(dependency.number, the_list.AFTER_CONDITION)
+                change = list_records.FieldChange("Updated", {"blocked_by": (after,)})
+                task = replace(item, log=(list_records.ItemChange(NOW, change, "nate"),))
+                entry = list_page.ListRecord(MORTY.id, task)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([dependency.number], []))
+                self.assertRegex(self.render_sequence_detail(task), rf"After</dt><dd>item <a [^>]+>{dependency.number}</a>")
+
     def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
         """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
         named = self.add("The named item", number=62)
@@ -6028,6 +6146,18 @@ addEventListener('load',async()=>{
             self.assertTrue(list(list_page.field_markups(entry, list_page.facts_log(entry))))
             with self.assertRaisesRegex(ValueError, "The record is damaged."):
                 _ = self.render_sequence_detail(imported)
+
+        key = investigation.investigation_record_key(study)
+        report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, key, "See item 62.")
+        history = dict(investigation.history_fields(replace(study, title="Read item 71"), report))
+        absent = {name: value for name, value in history.items() if name != "review_log"}
+        no_words = [{"time": NOW.isoformat(), "who": MORTY.id, "words": None}]
+        for damage, fields, numbers in (("none", history, [62, 71]), ("no log", absent, [62]),
+                                        ("no words", {**history, "review_log": no_words}, [62])):
+            with self.subTest(damage=damage):
+                moved = replace(imported, reviews=(), report=report, record_details={key: fields})
+                entry = list_page.ListRecord(MORTY.id, moved)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), (numbers, []))
 
     def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
         target = self.add("The named item", number=62)
@@ -6480,6 +6610,10 @@ addEventListener('load',async()=>{
  return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
 }})()
 """), [item.title, revised, "Could not restore the title."])
+                        self.assertEqual(self.title_eval(browser, """
+[recordDetails(titleRow(1)).innerText.includes('Title refused.'),
+ Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'))]
+"""), [True, []])
                     self.assertEqual(self.title_eval(browser, f"""
 (() => {{
  const original=window.fetch;
@@ -6742,14 +6876,14 @@ addEventListener('load',async()=>{
 """.replace('KEEPER', MORTY.id)
         script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
         script = script.replace(' void loadStudioRows(savedStudioTop)', ' test.done=loadStudioRows(savedStudioTop)', 1)
-        script = script.replace('restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
+        script = script.replace('if(!studioCardHost) restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
  const refreshPage=pageRefresh.refresh;
  pageRefresh.refresh=(...args)=>{
   const request=refreshPage(...args);
   test.requests.push(request);
   return request;
  };
- restorePictureDeletes();
+ if(!studioCardHost) restorePictureDeletes();
 function refreshAfterNewItem""", 1)
         adjust = r"""
  check(recordIsOpen(row(4)),'Studio opens the saved card.');
@@ -7135,12 +7269,19 @@ function refreshAfterNewItem""", 1)
  };
  const opener=document.querySelector('#opener');
  opener.focus();
- studioCard.open(__KEY__,opener);
+ const [keeper,id]=__KEY__.split('/');
+ localStorage.setItem('console-refused:read',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'read'})),
+  reply:{status:400,body:JSON.stringify({reason:'The question changed.'})}}));
+ studioCard.prepare();
  const frame=document.querySelector('iframe[data-studio-card-host]');
+ await wait(()=>frame.contentWindow?.studioCardOnly,'The prepared frame did not load.');
+ check(!frame.contentWindow.saveOutbox.handlesRefusal('read'),'The hidden frame leaves the refusal for the item.');
+ studioCard.open(__KEY__,opener);
  const studio=()=>frame.contentDocument;
  const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
  await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
   'The item does not open in the Studio overlay.');
+ await wait(()=>overlay().innerText.includes('The question changed.'),'The opened item did not show its refusal.');
  check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
  check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
  check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
@@ -7158,8 +7299,47 @@ function refreshAfterNewItem""", 1)
  check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
  studioCard.release();
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+ for(const [draft,tell,expected] of [
+  ['ship','','ship'],
+  ['Check shipping dates.','','Check shipping dates.\n\nship'],
+  ['ship','Check the dates.','ship\n\nCheck the dates.'],
+ ]){
+  const sent=[[__KEY__,{requestId:'go',words:'ship'},'words']];
+  if(tell) sent.push([__KEY__,{requestId:'tell',words:tell},'words']);
+  sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words:draft,stamp:1}]],sent}));
+  for(const [,request] of sent){
+   const go=request.requestId==='go',fields=go ? {ask:'A1'} : {action:'tell'};
+   localStorage.setItem('console-refused:'+request.requestId,JSON.stringify({path:go ? __GO__ : __PATH__,
+    body:String(new URLSearchParams({keeper,id,...fields,words:request.words})),
+    reply:{status:400,body:JSON.stringify({reason:go ? 'The Go failed.' : 'The Tell failed.'})}}));
+  }
+  studioCard.open(__KEY__,opener);
+  const card=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument?.querySelector('[data-list-linked-overlay]');
+  await wait(()=>card()?.innerText.includes('The Go failed.'),'The item did not show the Go refusal.');
+  const actual=card().querySelector('[data-feedback-form]').elements.words.value;
+  check(actual===expected,'Expected '+expected+' but got '+actual);
+  studioCard.release();
+  check(!JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__)).sent.length,'Studio must not follow the refused messages again.');
+ }
+ const words='Check the dates.';
+ sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words,requestId:'tell'}]]}));
+ localStorage.setItem('console-refused:tell',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'tell',words})),
+  reply:{status:400,body:JSON.stringify({reason:'The message changed.'})}}));
+ studioCard.open(__KEY__,opener);
+ const feedback=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument
+  ?.querySelector('[data-list-linked-overlay] [data-feedback-form]')?.elements.words.value;
+ await wait(()=>feedback()===words,'The item did not show the refused feedback.');
+ studioCard.release();
+ const saved=JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__));
+ check(!saved.sent.length,'Studio must not follow the returned feedback again.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
-                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+                .replace("__GO__", json.dumps(go_ledger.GO_PATH))
+                .replace("__PATH__", json.dumps(studio_page.PAGE_PATH)).replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const form=(await openRow(row(2626))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Check the dates.','Studio must show the feedback once. Got '+form.elements.words.value);
+""")
             # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
             self.chrome().navigate(origin + "/console/?page=builds")
             page = "document.querySelector('iframe[data-console-page=\"%s\"]')"
@@ -8240,9 +8420,11 @@ window.fetch=()=>new Promise(resolve=>{
  check(pills().join()==='layout','Enter during the save adds no other tag.');
  refuseLayout();
  await until(settled);
+ check(!menu().matches(':popover-open'),'The menu stays closed after a refused match.');
+ press('ArrowDown');
  const retry=document.getElementById(input().getAttribute('aria-activedescendant'));
  check(input().value==='lyu' && menu().matches(':popover-open') && retry?.dataset.valueOption==='layout',
-  'A refusal restores the query and highlights the fuzzy match.');
+  'ArrowDown highlights the fuzzy match for the restored query.');
  press('Enter');
  await until(settled);
  check(pills().join()==='layout' && attempts.join()==='layout,layout' && !input().value,
@@ -8287,7 +8469,8 @@ window.fetch=()=>new Promise(resolve=>{
   fullInput().value=words;
   fullInput().dispatchEvent(new Event('input',{bubbles:true}));
  };
- const tryFull=()=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ const pressFull=key=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const fullMenuOpen=()=>fullEditor().querySelector('[data-value-choices]').matches(':popover-open');
  const refused=()=>!fullEditor().querySelector('[data-tag-error]').hidden &&
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
@@ -8296,20 +8479,28 @@ window.fetch=()=>new Promise(resolve=>{
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
- tryFull();
+ pressFull('Enter');
  check(!fullInput().value,'The query clears while the save is pending.');
  releaseAdd();
  await until(refused);
  check(fullEditor().querySelector('[data-tag-error]').textContent.includes('at most 3 tags') &&
   fullEditor().querySelectorAll('[data-value-pill]').length===3 && fullInput().value==='fourth tag',
   'The tag limit restores the saved pills and preserves the draft.');
+ check(document.activeElement===fullInput() && !fullMenuOpen(),
+  'The field keeps focus and the menu stays closed so the reason is visible.');
 
  window.fetch=fetchPage;
  typeFull('another tag');
- tryFull();
+ check(fullMenuOpen(),'Typing opens the tag menu.');
+ pressFull('Escape');
+ check(!fullMenuOpen(),'Escape closes the tag menu.');
+ fullInput().click();
+ check(fullMenuOpen(),'A click opens the tag menu again.');
+ pressFull('Enter');
  typeFull('new draft');
  await until(refused);
  check(fullInput().value==='new draft','A refused add preserves newer text.');
+ check(fullMenuOpen(),'A refusal keeps the menu open for newer text.');
  fullEditor().querySelector('[data-value-pill] span').click();
  check(recordIsOpen(row(1)),'A click on a pill label keeps the item open.');
 """)
@@ -9375,11 +9566,15 @@ window.fetch=()=>new Promise(resolve=>{
                 **fields, "action": "read", "words": "Use that layout.", "until": "",
             }), status)
             item = list_records.load(MORTY.id, item.id)
+            self.assertIs(item.state, list_records.ItemState.CLOSED)
+            item = the_list.reopen(MORTY.id, item.id, source="nate")
             _, fields = self.cut_question_form(item, status)
             _ = list_page.submit(status.root, urlencode({
                 **{name: value for name, value in fields.items() if name != "change_read"}, "action": "tell", "words": "Keep the spacing.", "until": "",
             }), status)
             item = list_records.load(MORTY.id, item.id)
+            self.assertIs(item.state, list_records.ItemState.CLOSED)
+            item = the_list.reopen(MORTY.id, item.id, source="nate")
             _, fields = self.cut_question_form(item, status)
             list_page.deliver(list_page.submit(status.root, urlencode({
                 **{name: value for name, value in fields.items() if name != "change_read"}, "action": "question", "words": "Does the menu fit too?", "until": "",
@@ -9450,6 +9645,171 @@ window.fetch=()=>new Promise(resolve=>{
                 card = detail.split(f'data-question="{question.question_id}">', 1)[1].split("</section>", 1)[0]
                 self.assertIn(f'<h3>Question from nate · <time datetime="{time}">', card)
                 self.assertEqual(detail.count(f'<time datetime="{time}">'), 1)
+
+    def test_feedback_closes_the_question_and_keeps_the_notice(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        list_settings.write_routes(store.folder(), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        kind = new_item_dialog.SubmissionKind.QUESTION
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        words = "Use the wide layout."
+        for case in ("reply", "agent question", "to nate", "approval", "waiting", "park", "active park",
+                     "expired park", "later reply", "linked reply", "no change_read", "filed follow-up"):
+            with self.subTest(case=case):
+                request = new_item_dialog.NewItemRequest(f"r1-{uuid4().hex}-{kind}-{MORTY.id}", kind, MORTY.id,
+                    "Which layout fits?", new_item_dialog.NoEvidence(), page="studio",
+                    page_recipient=new_item_dialog.PageRecipient.SELECTED)
+                question = review_submissions.submit(request)
+                item = list_records.load_question_item(question.path)
+                with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                    self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question", question.id,
+                                                   "--text", "The wide layout fits."]), 0)
+                item = list_records.load(MORTY.id, item.id)
+                self.assertIs(item.state, list_records.ItemState.ANSWERED)
+                if case == "agent question":
+                    _ = the_list.ask_question(MORTY.id, item.id, MORTY, "Which color?", waits=False, request="color")
+                elif case == "approval":
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                        what="Approve the layout.", why="The layout fits.", config=False, requester=MORTY.id, source=MORTY.name)
+                elif case in ("to nate", "waiting"):
+                    sender = OWNER.id if case == "to nate" else list_exchange.Nate.USER
+                    message = list_exchange.Message("next", sender, "Which font?", NOW,
+                                                    recipient=OWNER.id if case == "waiting" else None)
+                    origin = (list_exchange.ConversationOrigin.TO_NATE if case == "to nate"
+                              else list_exchange.ConversationOrigin.FROM_NATE)
+                    turn = list_exchange.ConversationTurn.NATE if case == "to nate" else OWNER.id
+                    conversation = list_exchange.Conversation(origin, message.id, turn, (message,))
+                    with store.locked():
+                        the_list.save_item(store, replace(item, conversation=conversation))
+                elif case == "filed follow-up":
+                    first, = the_list.displayed_exchanges(item)
+                    pending = replace(first, exchange_id="followup:2", question="Which font?",
+                                      answer=list_exchange.QuestionWithoutAnswer.OPEN)
+                    ask = list_exchange.Message("sdlc/C1/first", list_exchange.Nate.USER, "Does it fit?", NOW, recipient=OWNER.id)
+                    reply = list_exchange.Message("sdlc/C1/reply", OWNER.id, "Yes.", NOW, reply_to=ask.id,
+                                                  action=list_exchange.ConversationAction.REPLY)
+                    conversation = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, ask.id,
+                                                              list_exchange.ConversationTurn.NATE, (ask, reply))
+                    with store.locked():
+                        the_list.save_item(store, replace(item, filed_exchanges=(first, pending), conversation=conversation))
+                elif case in ("active park", "expired park"):
+                    until = NOW + timedelta(hours=1 if case == "active park" else -1)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, parked_until=until))
+                if case in ("linked reply", "no change_read"):
+                    _, page, status = self.linked_change_records(item)
+                    _, fields = self.cut_question_form(list_records.load(MORTY.id, item.id), status)
+                    if case == "no change_read":
+                        _ = fields.pop("change_read", None)
+                    change_review.record_review_log(page.review_list, "C1", "Answer: The labels fit.",
+                        page.production, OWNER.id, event_time=NOW + timedelta(minutes=1))
+                else:
+                    _, fields = self.cut_question_form(list_records.load(MORTY.id, item.id), status)
+                if case == "later reply":
+                    entry = list_records.ItemChange(NOW + timedelta(minutes=1), list_records.ReturnedAnswer(
+                        list_records.ReturnedAnswerId("submission/question/extra", "followup:1"), "The labels fit."), OWNER.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, log=(*item.log, entry), unread_since=entry.time))
+                park = case == "park"
+                delivery = list_page.submit(status.root, urlencode({
+                    **fields, "action": "park" if park else "tell", "words": "" if park else words,
+                    "until": "delivered" if park else "",
+                }), status)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    list_page.deliver(delivery)
+                saved = list_records.load(MORTY.id, item.id)
+                if case in ("reply", "expired park"):
+                    self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
+                    state = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                    self.assertEqual((state["reply_chip"], state["reply_pill"]), ("closed", "closed"))
+                else:
+                    self.assertIs(saved.state, list_records.ItemState.ANSWERED)
+                if park:
+                    self.assertIs(saved.parked_until, list_records.ParkUntilDelivered.DELIVERED)
+                else:
+                    self.assertEqual([(note.words, note.state) for note in the_list.feedback_requests(saved).values()
+                                      if note.action == "tell"], [(words, "sent")])
+                self.assertEqual(bool(list_records.unread_answer_ids(saved)), case == "later reply")
+                if case == "agent question":
+                    read = the_list.mark_read(MORTY.id, item.id, source=list_records.PAGE_SOURCE)
+                    self.assertIs(read.state, list_records.ItemState.WORKING)
+                    self.assertIsInstance(read.agent_questions[0].status, list_records.AgentQuestionOpen)
+                    state = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                    self.assertEqual((state["reply_chip"], state["reply_pill"]), ("answering", "answering"))
+                if case in ("linked reply", "no change_read"):
+                    self.assertIs(saved.unread_since, list_records.NoTimestamp.UNSET)
+                    change = review_page.read_linked_changes(status.root, {"sdlc/C1"}, staff.snapshot(), zone=user_zone())
+                    self.assertIsNotNone(review_page.linked_change_answer(change["sdlc/C1"]))
+
+    def test_only_mark_read_gives_works_to_the_linked_changes_of_a_question(self) -> None:
+        answered = self.answered_list_question()
+        store = list_records.item_store(MORTY.id)
+        cases = (("tell", "The menu is too wide.", change_review.ChangeVerdictKind.NONE),
+                 ("read", "", change_review.ChangeVerdictKind.WORKS),
+                 ("read", "The menu fits.", change_review.ChangeVerdictKind.WORKS))
+        for route, (action, words, verdict) in product(list_settings.Route, cases):
+            with self.subTest(route=route, action=action, words=words):
+                routes = {list_settings.Family.CHANGES: list_settings.Route.SOURCE}
+                list_settings.write_routes(list_records.folder(MORTY.id), routes)
+                with store.locked():
+                    the_list.save_item(store, answered)
+                item, page, status = self.linked_change_records(answered)
+                if route is list_settings.Route.MOVED:
+                    # The item itself keeps the change and its verdict.
+                    details = change_move.read("sdlc/C1", page.review_list, item, staff.snapshot()).changes[0].details
+                    list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: route})
+                    for number in range(1, 6):
+                        _ = item_changes.save(page.review_list, item.id, f"Check the window {number}", details.copy(),
+                                              False, key=f"sdlc/C{number}")
+                item = list_records.load(MORTY.id, answered.id)
+                self.assertTrue(item.reviews)
+                _, fields = self.cut_question_form(item, status)
+                with (patch.object(change_review, "_commit"),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                    list_page.deliver(list_page.submit(status.root, urlencode({
+                        **fields, "action": action, "words": words, "until": ""}), status))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, "Read by nate"))
+                rows = {"sdlc/" + row["#"]: row for row in change_review.review_rows(page.review_list)}
+                if route is list_settings.Route.MOVED:
+                    rows = {key: item_changes.cells(saved, key) for key in item.reviews}
+                self.assertEqual({key: change_review.current_verdict(rows[key]).kind for key in item.reviews},
+                                 dict.fromkeys(item.reviews, verdict))
+
+    def test_a_later_reply_reopens_a_read_question(self) -> None:
+        for item in (self.answered_team_question(), self.answered_list_question()):
+            with self.subTest(kind=item.question_kind):
+                closed = the_list.mark_read(MORTY.id, item.id, source=list_records.PAGE_SOURCE)
+                self.assertIs(closed.state, list_records.ItemState.CLOSED)
+                exchanges = the_list.question_item_exchanges(closed)
+                previous = exchanges[-1]
+                reply = list_exchange.Exchange(previous.source, previous.source_key, "followup:2",
+                    list_exchange.Direction.ANSWER_TO_NATE, "Does it fit on a phone?", NOW, list_exchange.Nate.USER,
+                    OWNER.id, list_exchange.ExchangeAnswer("Yes.", NOW + timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+                destination = list_destination.ListDestination(MORTY.id, item.number)
+                if item.question_kind is list_records.QuestionItemKind.TO_NATE:
+                    store = list_records.item_store(MORTY.id)
+                    entry = list_records.ItemChange(NOW, list_records.ReturnedAnswer(
+                        list_records.ReturnedAnswerId("submission/question/extra", "followup:1"), "It fits."), OWNER.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(closed, log=(*closed.log, entry)))
+                    earlier = replace(reply, exchange_id="followup:3", answer=list_exchange.ExchangeAnswer(
+                        "It fits.", NOW - timedelta(minutes=1), list_exchange.AnswerRead.UNREAD))
+                    with the_list.lock_exchange_source(previous.source_key) as source:
+                        _ = the_list.file_exchanges(source, (*exchanges, earlier), item.title,
+                            linked=destination, owner=OWNER.id, members=staff.snapshot())
+                    imported = list_records.load(MORTY.id, item.id)
+                    self.assertTrue(list_records.unread_answer_ids(imported))
+                    self.assertIs(imported.state, list_records.ItemState.CLOSED)
+                with the_list.lock_exchange_source(previous.source_key) as source:
+                    _ = the_list.file_exchanges(source, (*exchanges, reply), item.title,
+                        linked=destination, owner=OWNER.id, members=staff.snapshot())
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, list_records.ItemState.ANSWERED)
+                page = list_page.render(self.root / "reviews", rows_from=list_page.StudioRows.PUBLISHED).decode()
+                row = page.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0]
+                self.assertIn('data-reply-chip="answered"', row)
+                self.assertIn('<small data-new-answer>', row)
 
     def test_followup_button_stays_in_the_row_until_mark_read_closes(self) -> None:
         item = self.answered_team_question()

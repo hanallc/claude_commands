@@ -110,6 +110,13 @@ class SourceFacts:
     config_reads: frozenset[str]
     syntax: ValidPython | InvalidPython = ValidPython()
     scan_scopes: tuple[ScanScope, ...] = ()
+    fixture_tokens: tuple[tuple[str, frozenset[str]], ...] = ()
+
+    def tokens_for_fixture(self, path: str) -> frozenset[str]:
+        for suffix, tokens in self.fixture_tokens:
+            if path.endswith(suffix):
+                return tokens
+        return self.tokens
 
 
 @dataclass(frozen=True)
@@ -122,6 +129,64 @@ class SourceGraph:
 
 def path_tokens(text: str) -> frozenset[str]:
     return frozenset(match.group().removeprefix("./") for match in PATH_TOKEN.finditer(text))
+
+
+def fixture_texts(text: str, tree: ast.Module) -> Iterator[tuple[str, str]]:
+    """Exclude sample imports and sender doubles. Keep other occurrences in the same file."""
+    samples: list[ast.expr] = []
+    data = bytearray(text, "utf-8")
+    offsets = [0]
+    for line in data.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+
+    def omit(node: ast.expr) -> None:
+        if node.end_lineno is not None and node.end_col_offset is not None:
+            start = offsets[node.lineno - 1] + node.col_offset
+            end = offsets[node.end_lineno - 1] + node.end_col_offset
+            data[start:end] = b" " * (end - start)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            function = ast.unparse(node.func)
+            first = node.args[0]
+            if function == "self.write" and len(node.args) == 2:
+                content = node.args[1]
+                values = (content.body, content.orelse) if isinstance(content, ast.IfExp) else (content,)
+                for value in values:
+                    if (isinstance(value, ast.Constant) and isinstance(value.value, str)
+                            and value.value.startswith(("from scripts.", "import scripts."))):
+                        samples.append(value)
+            elif function == "subprocess.CompletedProcess" and ast.unparse(first) == "['send.py']":
+                omit(first)
+            elif function == "subprocess.TimeoutExpired" and ast.unparse(first) == "'send.py'":
+                omit(first)
+            elif function in ("patch", "mock.patch") and ast.unparse(first).endswith(".session_send_argv'"):
+                for keyword in node.keywords:
+                    if keyword.arg == "return_value" and ast.unparse(keyword.value) == "['send.py']":
+                        omit(keyword.value)
+            elif function == "self.executable" and ast.unparse(first) == "self.bin / 'send.py'":
+                omit(first)
+            elif function == "mock.patch.object" and len(node.args) == 3 and ast.unparse(node.args[1]) == "'SEND_SCRIPT'":
+                if ast.unparse(node.args[2]) == "self.bin / 'send.py'":
+                    omit(node.args[2])
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if (ast.unparse(node.targets[0]) == "self.env['MERGE_CHECKPOINT_SEND']"
+                    and ast.unparse(node.value) == "str(self.bin / 'send.py')"):
+                omit(node.value)
+        elif (isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple)
+              and any("self.write(self.bin / name, PY_TOOL_STUB" in ast.unparse(stmt) for stmt in node.body)):
+            for item in node.iter.elts:
+                if isinstance(item, ast.Constant) and item.value == "send.py":
+                    omit(item)
+    # Each special path uses the common text with one additional filter.
+    common = data.decode()
+    if samples:
+        for sample in samples:
+            omit(sample)
+        yield "/test_affected_modules.py", data.decode()
+    if 'if name == "send.py":' in common:
+        yield "/gate_test_support.py", common.replace('if name == "send.py":', 'if name == "":')
+    yield "", common
 
 
 def scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
@@ -360,8 +425,17 @@ def extract_facts(text: str, path: str) -> SourceFacts:
                 reader = ".".join((module.id, *reversed(parts))) in conf_modules
         if reader:
             config_reads.add(Path(first).name.removesuffix(".conf"))
+    variants: tuple[tuple[str, str], ...] = ()
+    if "send.py" in tokens:
+        try:
+            variants = tuple(fixture_texts(text, tree))
+        except RecursionError:
+            # Keep all tokens if the filter cannot process a deep expression.
+            pass
+    fixtures = tuple((suffix, path_tokens(filtered)) for suffix, filtered in variants if filtered != text)
     return SourceFacts(tuple(imports), tokens, frozenset(config_reads),
-                       scan_scopes=source_scan_scopes(walk.definitions, walk.ls_files_calls))
+                       scan_scopes=source_scan_scopes(walk.definitions, walk.ls_files_calls),
+                       fixture_tokens=fixtures)
 
 
 type ExtractionResult = SourceFacts | Exception
