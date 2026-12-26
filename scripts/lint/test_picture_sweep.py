@@ -171,6 +171,13 @@ removal_guard.remove_cleanup = save_after_read
 
     def test_an_interruption_keeps_the_first_removal_record(self) -> None:
         interrupt = """
+def fail_after_write(message, **kwargs):
+    print(message, **kwargs)
+    if message.startswith("removed "):
+        raise BrokenPipeError("output closed")
+
+picture_sweep.print = fail_after_write
+
 def interrupt_second(checked, *args, **kwargs):
     if checked.path == second:
         os._exit(23)
@@ -181,6 +188,8 @@ removal_guard.remove_cleanup = interrupt_second
         printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", interrupt), expected_status=23)
         self.assertEqual([path.name for path in self.pictures.iterdir()], [FREE[1]], printed)
         self.assertIn(f"removed {picture_sweep.CAUSE} {str(rows[0].path)!r}", printed)
+        self.assertIn("output closed", printed)
+        self.assertNotIn(f"kept {str(rows[0].path)!r}", printed)
         self.assertEqual([row["folder"] for row in self.removals()], [str(rows[0].path)], printed)
 
     def test_a_partial_removal_records_the_freed_bytes_and_continues(self) -> None:

@@ -2454,11 +2454,13 @@ def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParen
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
+    from scripts.lint import picture_sweep
+
     if (kind := row_kind(row)) is None:
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
-    if kind is removal_approval.RemovalKind.UNUSED_PICTURE:
+    if row.reason == picture_sweep.REASON:
         return removal_guard.Kept("only the full picture sweep can remove this folder")
     if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
                  else removal_approval.approval_fault(kind)):

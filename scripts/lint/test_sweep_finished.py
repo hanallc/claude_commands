@@ -1416,6 +1416,9 @@ class FinishedFolderTests(unittest.TestCase):
                     row = removal_guard.ListedEntry(removal_guard.Tool.BUILD, path, path, 0,
                                                     removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 0)
                     self.assertEqual(sweep.remove_listed_output(row, guard), expected)
+                    if reason == picture_sweep.REASON:
+                        with mock.patch.object(sys, "platform", "darwin"):
+                            self.assertEqual(sweep.remove_listed_output(row, guard), expected)
 
     def test_only_output_of_a_removed_worktree_is_assessed(self) -> None:
         (self.worktrees / "proof" / "unit" / "present").mkdir(parents=True)

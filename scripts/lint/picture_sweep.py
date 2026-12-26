@@ -1,10 +1,13 @@
 """List and remove old change pictures that no List item or review row names."""
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
+from pathlib import Path
+from typing import Literal
 
 from scripts.lib import conf, file_lock, finished_output, removal_approval, removal_guard, removal_proof
 
@@ -82,6 +85,17 @@ def check_before_delete(name: str, stop_requested: Callable[[], bool]) -> None:
         raise removal_guard.ChangedEntry("a List item names the picture")
 
 
+def report_removal(path: Path, size: int, extent: Literal["whole", "partial"], message: str) -> int:
+    recorded = finished_output.record_sweep_removal(str(path), CAUSE, size, extent, time.time())
+    try:
+        print(message, flush=True)
+    except (OSError, ValueError) as error:
+        print(f"picture sweep: could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}",
+              file=sys.stderr)
+        return 1
+    return int(not recorded or extent == "partial")
+
+
 def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requested: Callable[[], bool]) -> int:
     if not rows or stop_requested():
         return 0
@@ -112,15 +126,13 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
                             raise removal_guard.ChangedEntry("the picture changed since the list was written")
                         removal_guard.remove_cleanup(
                             checked, approval, before_delete=partial(check_before_delete, row.path.name, stop_requested))
-                        print(f"removed {CAUSE} {str(row.path)!r}", flush=True)
-                        if not finished_output.record_sweep_removal(str(row.path), CAUSE, row.size, "whole", time.time()):
-                            status = 1
                 except PictureSweepStopped:
                     break
                 except removal_guard.PartialCleanup as error:
-                    print(f"removed part of {str(row.path)!r}: {removal_guard.single_line(error)}", flush=True)
-                    _ = finished_output.record_sweep_removal(str(row.path), CAUSE, error.bytes_freed, "partial", time.time())
-                    status = 1
+                    message = f"removed part of {str(row.path)!r}: {removal_guard.single_line(error)}"
+                    status |= report_removal(row.path, error.bytes_freed, "partial", message)
                 except (OSError, ValueError, removal_guard.Refused) as error:
                     print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
+                else:
+                    status |= report_removal(row.path, row.size, "whole", f"removed {CAUSE} {str(row.path)!r}")
     return status

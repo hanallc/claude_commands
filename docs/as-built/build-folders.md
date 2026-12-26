@@ -1068,9 +1068,10 @@ Only the full sweep can remove these folders. It holds the picture lock through 
 List writers can save text without the picture lock.
 Immediately before deletion, the sweep searches the saved List items for the picture name again.
 It then checks the stop request and approval. A stop or lost approval ends the batch.
-After each removal, the sweep prints the result and records `unused change picture` in the build log before the next removal.
+After each removal, the sweep records `unused change picture` in the build log.
+It then prints the result before the next removal.
 The record gives the bytes freed and the extent `whole` or `partial`.
-A partial removal or a failed record gives exit status 1. The sweep continues with the other folders.
+A partial removal, a failed record or a print error gives exit status 1. The sweep continues with the other folders.
 
 ### nate's approval of each kind
 
