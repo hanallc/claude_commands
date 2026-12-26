@@ -2650,7 +2650,7 @@ def _stop_recorded(session: str, kind: str = "", *,
         if isinstance(idle_restart, herdr.IdleRestartSource):
             result = _stop(session, kind, exact_native=True, idle_restart=idle_restart, **shared)
         else:
-            if source is not None and base_kind(source.kind) == "producer" and kind in ("claude", "codex"):
+            if source is not None and base_kind(source.kind) == "producer" and kind in {"claude", "codex"}:
                 publication = pane_launch.ProducerProfileStop(source.id, source.current_session, kind)
                 with pane_launch.producer_publication_configuration(publication):
                     _record_launches([session])
