@@ -18092,8 +18092,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             schedule.delay = min(schedule.delay * 2 or first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
             schedule.ordinary_at = at + schedule.delay
         retries[identity] = max(at + 1, min(schedule.ordinary_at, schedule.result_at, schedule.notice_at, expiry))
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_atomic(path, f"{schedule.ordinary_at} {schedule.delay}")
+        review_hold.write_kept_retry(path, schedule.ordinary_at, schedule.delay)
 
 
 def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "",
@@ -19745,7 +19744,26 @@ def check_reply_timers() -> None:
                 return
 
 
+RELEASE_COMMANDS = {"release-worker", "deliver-kept", "release-producer-batch", "check-reply-timers"}
+
+
 def release_entry(argv: list[str]) -> int:
+    if not argv or argv[0] not in RELEASE_COMMANDS:
+        return main(argv)
+    roots = review_hold.state_roots()
+    if not all(root.is_dir() for root in roots):
+        return 0
+    try:
+        with review_hold.without_new_state_roots():
+            status = _run_release_entry(argv)
+    except (FileNotFoundError, SystemExit):
+        if all(root.is_dir() for root in roots):
+            raise
+        return 0
+    return status if all(root.is_dir() for root in roots) else 0
+
+
+def _run_release_entry(argv: list[str]) -> int:
     if argv in (["check-reply-timers"], ["check-reply-timers", "--results-only"]):
         check_result_timers()
         if len(argv) == 1:
