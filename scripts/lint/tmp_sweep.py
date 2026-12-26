@@ -22,6 +22,7 @@ which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) 
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
 retired runs the kind `retired-unit-run` and folders of ended work the kind `ended-work-folder`.
+The sweep judges each Astra review folder separately under `astra-review`.
 Dataclass code uses `dataclass-code`. Only the scratch folder of an ended session that holds no file uses `scratch`.
 Other rows have no removal kind.
 The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
@@ -147,6 +148,7 @@ from scripts.message import sessions  # noqa: E402
 from scripts.agents import remote
 from scripts.mac_test import nextest_log
 from scripts.direct import phase_paths, phase_reservation, recorder_state, work_record
+from scripts.lint import astra_sweep as astra_sweep
 from scripts.lint import ended_work
 from scripts.worktree import worktree_records
 
@@ -1273,7 +1275,8 @@ def entry_uses(paths: Sequence[tuple[str, int, str]], roots: Sequence[str]) -> d
     return uses
 
 
-def last_change(path: str, limit: Limit) -> tuple[float, int] | str:
+def last_change(path: str, limit: Limit, *,
+                inspect: Callable[[os.DirEntry[str], os.stat_result], str] | None = None) -> tuple[float, int] | str:
     """The newest change inside path and its disk blocks, or why it stays: limit.recent when
     something changed at or after limit.since, UNREADABLE when a part of it could not be read. A
     folder's own times count only when it holds nothing. Symbolic links are never followed."""
@@ -1299,6 +1302,8 @@ def last_change(path: str, limit: Limit) -> tuple[float, int] | str:
                     newest = max(newest, info.st_mtime, info.st_ctime if limit.folder_ctime or not folder else 0.0)
                     if newest >= since:
                         return recent
+                    if inspect is not None and (reason := inspect(entry, info)):
+                        return reason
                     if folder:
                         frontier.append(entry.path)
                     elif info.st_nlink <= 1:
@@ -1808,6 +1813,11 @@ class RunData(RemovableEntry):
 
 
 @dataclass(frozen=True, kw_only=True)
+class EndedAstraReview(RunData):
+    """An idle Astra review that no reader needs."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class EndedScratch(RunData):
     """The scratch folder of an ended session. It holds only folders."""
     session: str
@@ -2011,13 +2021,56 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
 
 
 def read_references() -> scratch_references.References:
-    """Read which session folders the notes and the List name."""
+    """Read which folders the notes and the List name."""
     from scripts.lint import scratch_references
 
     found = scratch_references.read()
     if found.fault:
-        report_fault(f"{found.fault}; keeping the folders of ended sessions")
+        report_fault(f"{found.fault}; keeping the folders of ended sessions and Astra reviews")
     return found
+
+
+def astra_review(path: Path, since: float, uses: dict[str, str], panes: PaneRunUse | PaneRunsUnreadable,
+                 workers: WorkerUse, saved: Callable[[], dict[Path, str] | str],
+                 references: Callable[[], scratch_references.References]) -> KeptEntry | EndedAstraReview:
+    name = str(path)
+    if not astra_sweep.NAME.fullmatch(os.fsencode(path.name)):
+        return KeptEntry(name, "unknown Astra folder name")
+    if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
+        return KeptEntry(name, UNREADABLE)
+    if name in uses:
+        return KeptEntry(name, IN_USE, uses[name])
+    if any(Path(folder).is_relative_to(path) for folder in workers.folders):
+        return KeptEntry(name, WORKER_USES)
+
+    def inspect(entry: os.DirEntry[str], info: os.stat_result) -> str:
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or not os.access(entry.path, os.R_OK):
+            return UNREADABLE
+        if entry.name == ".git":
+            work = repo_git_work(Path(entry.path).parent, path)
+            if work is not GitWork.SAVED:
+                return work.value
+        return ""
+
+    try:
+        identity = path.lstat()
+        if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
+            return KeptEntry(name, "the review path is a link or not a folder")
+        own = max(identity.st_ctime, identity.st_mtime)
+        if own >= since:
+            return KeptEntry(name, RECENT_WIDE)
+        change = last_change(name, Limit(since, RECENT_WIDE), inspect=inspect)
+        if isinstance(change, str):
+            return KeptEntry(name, change)
+        pointers = saved()
+        if isinstance(pointers, str):
+            return KeptEntry(name, UNREADABLE, pointers)
+        if reason := pointers.get(path) or astra_sweep.keep_reason(path, panes.record) or references().keep_reason(path.name):
+            return KeptEntry(name, reason)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError, subprocess.TimeoutExpired) as error:
+        return KeptEntry(name, UNREADABLE, removal_guard.single_line(error))
+    newest, size = change
+    return EndedAstraReview(name, str(path.parent), max(own, newest), size, astra_sweep.REASON, identity=identity)
 
 
 class SweepScope(Enum):
@@ -2025,7 +2078,7 @@ class SweepScope(Enum):
 
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
-    scope: SweepScope | EndedScratch = SweepScope.ALL,
+    scope: SweepScope | EndedScratch | EndedAstraReview = SweepScope.ALL,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     pane_use: PaneRunUse | PaneRunsUnreadable | ReadPaneRuns = ReadPaneRuns.CURRENT,
@@ -2043,11 +2096,16 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath((*roots.all(), *(os.path.dirname(unit) for unit in roots.units))), "")
+    astra = unit_runs.ASTRA_RUN_ROOT.parent.resolve() / unit_runs.ASTRA_RUN_ROOT.name
     paths = process_uses_with_lsof(proc, prefix)
     if failure := process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
-                yield KeptEntry(entry.path, failure)
+                if entry.path == str(astra) and entry.is_dir(follow_symlinks=False):
+                    for review in listing(entry.path):
+                        yield KeptEntry(review.path, failure)
+                else:
+                    yield KeptEntry(entry.path, failure)
         return
     assert isinstance(paths, ProcessUsesKnown)
     live = running_session_ids()
@@ -2067,7 +2125,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         report_fault(f"{path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries")
     # The work record decides for the whole folder, so no other rule judges a folder that has one.
     recorded: set[str] = set()
-    candidates = () if isinstance(scope, EndedScratch) else tuple(work_folders(roots))
+    candidates = () if isinstance(scope, RunData) else tuple(work_folders(roots))
     for entry in judge_work(candidates, use, now, paths):
         recorded.add(entry.path)
         yield entry
@@ -2091,16 +2149,38 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     judged = roots.all() + inner + temps + tuple(phase_parents)
     pairs = tuple(str(pair) for root in roots.copies
                   for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies))
-    uses = entry_uses(paths.paths, judged + pairs)
+    uses = entry_uses(paths.paths, judged + pairs + (str(astra),))
     # A temporary folder holds the Claude scratch tree whose project folders are roots.
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
     # Only the first candidate starts the read. The check before each removal reads the changed files again.
     references = cache(read_references)
+
+    @cache
+    def saved() -> dict[Path, str] | str:
+        assert isinstance(pane_use, PaneRunUse)
+        try:
+            return astra_sweep.saved_reviews(pane_use.record)
+        except (OSError, ValueError, RuntimeError) as error:
+            return removal_guard.single_line(error)
+
+    if isinstance(scope, EndedAstraReview):
+        if Path(scope.path).parent == astra and str(astra.parent) in roots.plain:
+            yield astra_review(Path(scope.path), now - wide_idle_seconds(lint_settings=lint_settings), uses,
+                               pane_use, workers, saved, references)
+        return
     for root in judged:
         if isinstance(scope, EndedScratch) and root != scope.root:
             continue
         for entry in roots.entries(root, unreadable_copies=unreadable_copies):
             if isinstance(scope, EndedScratch) and entry.path != scope.path:
+                continue
+            if entry.path == str(astra):
+                if not entry.is_dir(follow_symlinks=False) or root not in roots.plain:
+                    yield KeptEntry(entry.path, ROOT)
+                    continue
+                since = now - wide_idle_seconds(lint_settings=lint_settings)
+                for review in listing(entry.path, unreadable=unreadable_copies):
+                    yield astra_review(Path(review.path), since, uses, pane_use, workers, saved, references)
                 continue
             if entry.path in recorded:
                 continue
@@ -2288,10 +2368,14 @@ def current_work(entry: EndedWorkFolder, now: float, paths: ProcessUsesKnown, ro
     return next(judge_work((entry.work,), use, now, paths), KeptEntry(entry.path, "its run has retired"))
 
 
-def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: float, proc: str, roots: Roots) -> str:
+def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch | EndedAstraReview, now: float, proc: str, roots: Roots) -> str:
     """Return the reason to keep the folder, or an empty string after removal."""
     path = Path(entry.path)
-    if isinstance(entry, EndedScratch):
+    if isinstance(entry, EndedAstraReview):
+        kind = removal_approval.RemovalKind.ASTRA_REVIEW
+        rule = astra_sweep.RULE
+        run = path
+    elif isinstance(entry, EndedScratch):
         kind = removal_approval.RemovalKind.SCRATCH
         rule = ENDED_SCRATCH_RULE
         run = path
@@ -2318,11 +2402,11 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
         nonlocal current_size
         if reason := scratch.borrower_reason(path):
             raise ValueError(reason)
-        if isinstance(entry, EndedScratch):
-            entries = judge_entries(default_roots(), now, proc, scope=entry)
+        if isinstance(entry, (EndedScratch, EndedAstraReview)):
+            entries = judge_entries(roots if isinstance(entry, EndedAstraReview) else default_roots(), now, proc, scope=entry)
             current = next(entries, KeptEntry(entry.path, UNREADABLE))
-            if not isinstance(current, (KeptEntry, EndedScratch)):
-                raise ValueError("the session folder no longer qualifies")
+            if not isinstance(current, (KeptEntry, type(entry))):
+                raise ValueError(f"the {entry.reason} no longer qualifies")
         else:
             uses = process_uses_with_lsof(proc, (str(path),))
             if failure := process_scan_failure(uses):
@@ -2418,7 +2502,7 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
                              if isinstance(entry.maker, removal_guard.UnknownMaker) else entry.maker)
                     _ = plan.add_manual(removal_guard.Tool.TEMPORARY, path, Path(entry.root), entry.size,
                                         entry.reason, maker)
-            if (isinstance(entry, (RetiredRun, EndedWorkFolder, EndedScratch)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
+            if (isinstance(entry, (RetiredRun, EndedWorkFolder, EndedScratch, EndedAstraReview)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
                     and sys.platform == "linux" and conf.read_or_repository("build_folders").text("removal.mode") == "remove"):
                 if not (reason := remove_run_data(entry, now, proc, roots)):
                     continue

@@ -81,6 +81,16 @@ class ReadTests(unittest.TestCase):
                 _ = note.write_text(" " * (100 - cut) + path + " " * cut)
                 self.assertEqual(self.reason(), f"a note names a path in this folder: {note}")
 
+    def test_astra_names_in_notes_and_items(self) -> None:
+        note = self.vault / "review.md"
+        item = self.items / "L1.md"
+        legacy = "20261111T110829Z-2404584"
+        _ = note.write_text(f"/{SESSION}/log and /tmp/claude/astra/behavior-a1_bc234/review.md and {legacy}")
+        _ = item.write_text('---\nid: "L1"\n---\n\nSee consultation-q_31abcd.\n')
+        found = scratch_references.read()
+        for name, source in ((SESSION, note), (legacy, note), ("behavior-a1_bc234", note), ("consultation-q_31abcd", item)):
+            self.assertIn(str(source), found.keep_reason(name))
+
     def test_a_file_that_cannot_be_read_keeps_each_folder(self) -> None:
         damaged = self.items / "L1.md"
         _ = damaged.write_text("---\nid: ")

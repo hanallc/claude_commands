@@ -1,4 +1,4 @@
-"""Find the session folders that an issue, a note or a List record names (List 6245).
+"""Find the Astra reviews and session folders that an issue, a note or a List record names (List 6245).
 
 A session id is a path component when a slash is next to it: `/<id>` or `<id>/scratchpad`. An id alone names no folder.
 Quotes, `*`, a backslash or a brace list can be between them: `/"<id>"/x`, `/{<id>,<id>}/x`.
@@ -22,6 +22,7 @@ from pathlib import Path
 from scripts.issue_score import vault
 from scripts.lib import conf
 from scripts.lib.file_stamps import FileStamp, stat_stamp
+from scripts.lint import astra_sweep
 from scripts.production import list_records, record_store, staff
 
 LIST_FOLDER = "list"
@@ -55,7 +56,7 @@ class FileChanged(OSError):
 
 @dataclass(frozen=True)
 class References:
-    """The file that names each session folder, or the fault that keeps all of them."""
+    """The file that names each folder, or the fault that keeps all of them."""
 
     files: dict[str, str] = field(default_factory=dict)
     fault: str = ""
@@ -111,7 +112,7 @@ def _named_sessions() -> dict[str, str]:
     return named
 
 
-# Each file that this process read: its last stamp, and each session id that a read found in it.
+# Each file that this process read: its last stamp, and each folder name that a read found in it.
 read_files: dict[str, tuple[FileStamp, frozenset[str]]] = {}
 
 
@@ -145,6 +146,7 @@ def _file_sessions(path: Path, stamp: FileStamp, source: Source) -> frozenset[st
         while block := stream.read(BLOCK_BYTES):
             text = text[-OVERLAP_BYTES:] + block
             found |= named_sessions(text)
+            found.update(match.group().decode() for match in astra_sweep.NAME.finditer(text))
         if source is Source.LIST and path.parent.name == LIST_FOLDER:
             _ = stream.seek(0)
             _check_item(path, stream.read())

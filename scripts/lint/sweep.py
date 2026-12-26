@@ -6077,6 +6077,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.IDLE_COPY: IDLE_COPY_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+            kinds.ASTRA_REVIEW: tmp_sweep.astra_sweep.RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
@@ -6145,6 +6146,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
+        if row.reason == tmp_sweep.astra_sweep.REASON:
+            return kinds.ASTRA_REVIEW
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
@@ -6170,6 +6173,7 @@ FULL_SWEEP_REPORT = "newest-full-sweep"
 # The tmp sweep publishes its own list.
 TEMPORARY_KINDS = frozenset({
     removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE,
+    removal_approval.RemovalKind.ASTRA_REVIEW,
     removal_approval.RemovalKind.ENDED_WORK_FOLDER,
     removal_approval.RemovalKind.RETIRED_UNIT_RUN,
 })
