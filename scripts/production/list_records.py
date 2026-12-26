@@ -1177,6 +1177,8 @@ class ListItem:
     display_only: bool = data_field(default=False, compare=False, repr=False)
     # A display row has no messages. It names the questions of nate that wait in its conversation here.
     waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
+    # The open questions of nate on the changes of the item, for the Late mark of a display row.
+    waiting_change_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
     # The agent that nate asked in New item, while that question waits. A display row has no record that names it.
     asked_agent: staff.StaffId | None = data_field(default=None, compare=False, repr=False)
     # A published row has no log, so it carries the result of the_list.nate_waits_for_team.

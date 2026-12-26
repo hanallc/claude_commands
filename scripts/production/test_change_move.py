@@ -540,9 +540,10 @@ class ChangeMoveTests(ListPageFixture):
         everyone, morty = staff.StaffSnapshot((MORTY, OWNER)), staff.StaffSnapshot((MORTY,))
         # The producer of the item is MORTY. The page names the saved recipient of the question.
         for name, members, recipient, agents in (
-                ("producer", everyone, MORTY.id, (MORTY.id, OWNER.id)), ("no unit", morty, MORTY.id, (MORTY.id, MORTY.id)),
-                ("saved recipient", everyone, OWNER.id, (OWNER.id, OWNER.id)),
-                ("recipient not at work", morty, OWNER.id, (MORTY.id, MORTY.id))):
+                ("producer", everyone, MORTY.id, (MORTY.id, OWNER.id)),
+                ("no unit", morty, MORTY.id, (MORTY.id, the_list.NoSecondAgent.RECEIPT_ONLY)),
+                ("saved recipient", everyone, OWNER.id, (OWNER.id, the_list.NoSecondAgent.RECEIPT_ONLY)),
+                ("recipient not at work", morty, OWNER.id, (MORTY.id, the_list.NoSecondAgent.RECEIPT_ONLY))):
             with self.subTest(name=name):
                 asked = replace(prompt, recipient=recipient)
                 with store.locked():
@@ -590,6 +591,12 @@ class ChangeMoveTests(ListPageFixture):
             saved = self.save(item, self.history(item))
             list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
             self.assertEqual([question.question_id for _, question in item_changes.open_questions(saved)], [SLOT])
+            _ = the_list.refresh_list_projections()
+            rows = the_list.display_projected_list_records(lambda row: row.studio.display, lambda _keeper, full, _row: full)
+            shown, = (row for row in rows if row.number == item.number)
+            self.assertTrue(shown.display_only)
+            for found in (shown, r.load(MORTY.id, item.id)):
+                self.assertEqual(the_list.question_late(found, MORTY.id), case != "closed before the move")
             self.assertEqual(orders(ASKED + timedelta(days=1)), [])
             # A change with no item in its table has receipts with the change key.
             receipts = store.folder() / ".question-reminders"

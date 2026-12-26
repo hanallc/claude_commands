@@ -1815,6 +1815,7 @@ class _SavedListProjection(TypedDict):
 _LIST_PROJECTION_VERSION = 15
 _TEAM_TURN = "nate_waits_for_team"
 _ASKED_AGENT = "asked_agent"
+_CHANGE_QUESTIONS = "waiting_change_question_ids"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
@@ -1924,6 +1925,9 @@ def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
     # Version 15 names the New items of nate that wait for a first answer. An older row can lack them.
     if new_item_dialog.KEY_PREFIX.encode() in content:
+        return False
+    # Version 15 also names the open questions on changes. Such an item has record details and a conversation.
+    if b"\nrecord_details:" in content and b"source_slot" in content:
         return False
     # Version 14 names the published changes. Only an item with record details has them.
     if version < 14 and b"\nrecord_details:" in content:
@@ -2072,6 +2076,7 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
                    waiting_question_ids=tuple(cast(list[str], json.loads(fields.get("waiting_question_ids", "[]")))),
+                   waiting_change_question_ids=tuple(cast(list[str], json.loads(fields.get(_CHANGE_QUESTIONS, "[]")))),
                    asked_agent=staff.StaffId(fields[_ASKED_AGENT]) if _ASKED_AGENT in fields else None,
                    marks=read_marks(cast(object, json.loads(fields["marks"]))),
                    published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None,
@@ -2225,6 +2230,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         fields["conversation_turn"] = item.conversation.turn
     if waiting := waiting_new_item_ids(item):
         fields["waiting_question_ids"] = json.dumps(waiting)
+    if on_changes := waiting_change_question_ids(item):
+        fields[_CHANGE_QUESTIONS] = json.dumps(on_changes)
     if native := waiting_native_questions(item):
         fields[_ASKED_AGENT] = native[-1].asked
     if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
@@ -8078,18 +8085,25 @@ def _nate_answered(item: ListItem, native: NativeQuestion) -> datetime | None:
                default=None)
 
 
+def waiting_change_question_ids(item: ListItem) -> tuple[str, ...]:
+    """Return the IDs of the open questions of nate on the changes of the item."""
+    from scripts.production import item_changes
+    return tuple(message.source_slot for _, message in item_changes.waiting_questions(item))
+
+
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     """Tell if a question of nate waits too long.
 
-    A List question is Late after its second order (List 2495). A New item question is Late when it went on
+    A question on the item or on one of its changes is Late after its second order (List 2495). A New item question is Late when it went on
     because of no answer, or when the wait of its present agent ended. It is not Late while an agent waits for nate.
     """
     if item.state is ItemState.CLOSED:
         return False
     receipts = _question_receipts(folder(keeper))
     from_new_item = item.waiting_question_ids or waiting_new_item_ids(item)
+    on_changes = item.waiting_change_question_ids or waiting_change_question_ids(item)
     return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.SECOND).exists()
-                for identity in open_question_ids(item))
+                for identity in (*open_question_ids(item), *on_changes))
             or any(_native_question_late(_holders_path(receipts, item.id, identity), item) for identity in from_new_item))
 
 
@@ -8178,6 +8192,11 @@ def _question_agents(item: ListItem, question: question_record.Question, keeper:
     return first, second
 
 
+class NoSecondAgent(StrEnum):
+    """No other agent can get the second order. It is only a receipt, so the question shows Late and nobody gets a message."""
+    RECEIPT_ONLY = "receipt only"
+
+
 @dataclass(frozen=True)
 class QuestionOrder:
     """One urgent order for a question of nate. The subject names its receipt."""
@@ -8186,7 +8205,7 @@ class QuestionOrder:
     question: question_record.Question
     reminder: QuestionReminder
     first: staff.StaffId
-    second: staff.StaffId
+    second: staff.StaffId | NoSecondAgent
     answer_command: str
 
 
@@ -8205,18 +8224,19 @@ def _question_order_text(place: str, question: question_record.Question, waited:
 
 def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.StaffSnapshot) -> None:
     """Send the order, then save its receipt."""
-    first = members.by_id(order.first)
-    target = first if order.reminder is QuestionReminder.FIRST else members.by_id(order.second)
-    if target is None:
-        return
     receipt = _question_receipt(receipts, order.subject, order.question.question_id, order.reminder)
-    waited = ("it has no answer" if order.reminder is QuestionReminder.FIRST
-              else f"it still has no answer from {first.name if first is not None else 'the first agent'}")
-    text = _question_order_text(order.place, order.question, waited, order.answer_command)
     saved = now().isoformat()
-    # Two orders of one question can go to two agents. The key names the agent and the first agent.
-    key = ":".join(("list-question-late", receipt.name, target.id, order.first))
-    _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
+    agent = order.first if order.reminder is QuestionReminder.FIRST else order.second
+    if not isinstance(agent, NoSecondAgent):
+        first, target = members.by_id(order.first), members.by_id(agent)
+        if target is None:
+            return
+        waited = ("it has no answer" if order.reminder is QuestionReminder.FIRST
+                  else f"it still has no answer from {first.name if first is not None else 'the first agent'}")
+        text = _question_order_text(order.place, order.question, waited, order.answer_command)
+        # Two orders of one question can go to two agents. The key names the agent and the first agent.
+        key = ":".join(("list-question-late", receipt.name, target.id, order.first))
+        _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_text_atomic(receipt, saved + "\n", new_file_mode=0o600)
 
@@ -8732,7 +8752,7 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
 
     The receipt has the number of the List item of the change, so a move of the change sends no second order.
     A change with no item uses its own key. A missing or unreadable item never stops the order.
-    With no unit at work, or with one agent for both orders, only the first order goes.
+    With no unit at work, or with one agent for both orders, the second order has no agent.
     A new question always has its time. With no readable time the question is old, and its first order is due now.
     """
     item: ListItem | None = None
@@ -8751,11 +8771,11 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
     producer = _change_question_producer(item, unit, members, store.owner)
     asked = question.recipient_id(producer)
     first = asked if _at_work(asked, members) else producer
-    if reminder is QuestionReminder.SECOND and unit in (None, first):
-        return None
     reply_command = cast(Callable[[str, str], str], import_module("scripts.review_links.change_page").reply_command)
     place = f"change {key}" + (f" (List item {item.number})" if item is not None else "")
-    return QuestionOrder(subject, place, question, reminder, first, unit or first, reply_command(key, question.question_id))
+    return QuestionOrder(subject, place, question, reminder, first,
+                         NoSecondAgent.RECEIPT_ONLY if unit is None or unit == first else unit,
+                         reply_command(key, question.question_id))
 
 
 def _delivery_question_order(store: record_store.NumberedRecords, key: str, row: Mapping[str, str], delivery: Path,

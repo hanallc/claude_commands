@@ -564,8 +564,8 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (15, "copy", 0), (15, "same", 0), (15, "report", 0), (15, "title", 1),
-            (14, "copy", 0), (14, "same", 0), (14, "step", 0), (14, "feedback", 0), (14, "keyless", 0), (14, "report", 1), (14, "title", 1),
+            (15, "copy", 0), (15, "same", 0), (15, "report", 0), (15, "change question", 0), (15, "title", 1),
+            (14, "copy", 0), (14, "same", 0), (14, "step", 0), (14, "feedback", 0), (14, "keyless", 0), (14, "report", 1), (14, "change question", 1), (14, "title", 1),
             (14, "published change", 0),
             (13, "copy", 0), (13, "same", 0), (13, "step", 0), (13, "feedback", 0), (13, "keyless", 0), (13, "report", 1), (13, "title", 1),
             (13, "published change", 1),
@@ -630,6 +630,17 @@ class TheListTests(unittest.TestCase):
                     store = list_records.item_store(MORTY.id)
                     with store.locked():
                         the_list.save_item(store, item)
+                if change == "change question":
+                    key = "runner/C15"
+                    published = list_records.ListReport(list_records.ReportKind.CHANGE, key, "The switch is blue.")
+                    asked = list_exchange.Message(key + "/14ea165c", list_exchange.Nate.USER, "Which blue?", START,
+                                                  recipient=RUNNER.id, source_slot="14ea165c")
+                    item = replace(list_records.with_report(item, published), record_details={key: {}},
+                                   conversation=list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE,
+                                                                           asked.id, RUNNER.id, (asked,)))
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
                 if change == "parked":
                     _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
                                         "needs_me_sentence": "Which date?"}, source=MORTY.name)
@@ -656,6 +667,8 @@ class TheListTests(unittest.TestCase):
                     data["version"] = version
                     if change == "report":
                         del cast(dict[str, str], data["studio_fields"])["waiting_question_ids"]
+                    if change == "change question":
+                        del cast(dict[str, str], data["studio_fields"])["waiting_change_question_ids"]
                     if version < 14:
                         _ = cast(dict[str, str], data["studio_fields"]).pop("record_details", None)
                     if version < 13 and change == "feedback":
@@ -714,6 +727,8 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "report":
                     self.assertEqual(cast(dict[str, str], repaired["studio_fields"])["waiting_question_ids"], '["I1"]')
+                if change == "change question":
+                    self.assertEqual(cast(dict[str, str], repaired["studio_fields"])["waiting_change_question_ids"], '["14ea165c"]')
                 if change == "feedback":
                     self.assertEqual(cast(dict[str, str], repaired["studio_fields"])["tell_waits"], "true")
                 if change == "later_reports":
@@ -1066,16 +1081,6 @@ class TheListTests(unittest.TestCase):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [BOB.id, OWNER.id])
 
-    def test_question_on_a_change_with_one_agent_for_both_orders_sends_one_order(self) -> None:
-        item = self.change_question()
-        store = list_records.item_store(MORTY.id)
-        the_list.save_item(store, replace(list_records.load(MORTY.id, item.id), producer=OWNER.id))
-        with patch.object(the_list, "_send_assignment_notice") as send:
-            for minutes in (10, 20, 60):
-                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
-                    the_list.remind_unanswered_questions(store, staff.snapshot())
-        self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in send.call_args_list], [OWNER.id])
-
     def test_question_on_a_change_of_a_gone_unit_goes_to_its_showrunner(self) -> None:
         _ = self.change_question()
         store = list_records.item_store(MORTY.id)
@@ -1179,16 +1184,20 @@ class TheListTests(unittest.TestCase):
                             the_list.remind_unanswered_questions(store, staff.snapshot())
                 self.assertEqual(sent, [(BOB.id, 0), (OWNER.id, 10)])
 
-    def test_question_on_a_change_with_no_unit_at_work_sends_one_order_to_the_producer(self) -> None:
-        _ = self.change_question()
+    def test_question_on_a_change_with_one_agent_sends_one_order_and_shows_late(self) -> None:
+        item = self.change_question()
+        asked = question_record.Question("14ea165c", START.isoformat(), "What no longer applies?")
         store = list_records.item_store(MORTY.id)
         members = staff.snapshot()
         keepers = tuple(row for row in members.rows if row.id not in (OWNER.id, RUNNER.id, BOB.id))
         exited = replace(BOB, exited=staff.Exited("2026-11-16T12:00:00-05:00", str(MORTY.id), "The work ended."))
-        for name, rows, producer in (("producer at work", (*keepers, BOB), BOB.id),
-                                     ("producer not in the staff", keepers, MORTY.id),
-                                     ("producer exited", (*keepers, exited), MORTY.id)):
+        for name, rows, saved, producer in (("producer at work", (*keepers, BOB), BOB.id, BOB.id),
+                                            ("producer not in the staff", keepers, BOB.id, MORTY.id),
+                                            ("producer exited", (*keepers, exited), BOB.id, MORTY.id),
+                                            ("producer is the unit", members.rows, OWNER.id, OWNER.id)):
             with self.subTest(name=name):
+                current = replace(list_records.load(MORTY.id, item.id), producer=saved)
+                the_list._save(store, current)  # pyright: ignore[reportPrivateUsage]
                 sent: list[tuple[staff.StaffId, int]] = []
                 minutes = 0
 
@@ -1203,9 +1212,10 @@ class TheListTests(unittest.TestCase):
                     for minutes in (9, 10, 12, 20, 60):
                         with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                             the_list.remind_unanswered_questions(store, replace(members, rows=rows))
-                    # A unit that is at work again gets the second order.
-                    order, = the_list.due_change_question_orders(store, members, START + timedelta(days=1))
-                    self.assertEqual((order.reminder, order.second), (the_list.QuestionReminder.SECOND, OWNER.id))
+                        # After the move, the item holds the question. It shows Late after the second wait.
+                        late = the_list.question_late(replace(current, questions=(asked,)), MORTY.id)
+                        self.assertEqual(late, minutes >= 20, minutes)
+                    self.assertEqual(the_list.due_change_question_orders(store, members, START + timedelta(days=1)), [])
                 self.assertEqual(sent, [(producer, 10)])
 
     def test_question_on_a_change_with_a_verdict_gets_no_order(self) -> None:
