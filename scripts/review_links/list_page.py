@@ -1759,7 +1759,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                                      words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4).replace('<textarea', '<div class="list-composer"><textarea', 1)
-                + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
+                + page_frame.SAVE_WAIT + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + menu + '</div></div></div></form>')
@@ -1824,7 +1824,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
             + mockup_setting(entry) + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE}="words-{key}" '
-            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
+            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>' + page_frame.SAVE_WAIT
             + '<div class="list-composer-bar"><div class="list-actions">' + (approval_buttons or work_buttons(entry))
             + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
@@ -8801,6 +8801,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
 .list-composer :is(.paste-image-previews,.paste-image-status){margin:0 14px 8px}
 .list-composer .paste-image-errors>div{margin:0 14px 8px}
+.list-composer>[data-save-wait]{margin:0 14px 8px}
+[data-feedback-form][data-saved-answer] [data-save-wait]{display:none}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
@@ -10671,7 +10673,7 @@ const repairRequests=(()=>{
   save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields});
   return {payload,resume:false};
  }
- async function send(key,url,hold,resume,onStored){
+ async function send(key,url,hold,resume,onStored,wordsStatus){
   const record=records.get(key),id=record.payload.request;
   if(active.has(key)) throw new Error('This Not fixed request is still sending.');
   active.add(key);
@@ -10734,8 +10736,10 @@ const repairRequests=(()=>{
     undoEndsRequest=false;
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
+   const hasWords=Boolean(record.payload.words.trim());
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    group:'item/'+key,itemName:listItemName(key),buttonName:'Not fixed',hasWords:Boolean(record.payload.words.trim()),allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
+    group:'item/'+key,itemName:listItemName(key),buttonName:'Not fixed',hasWords,
+    closedStatus:hasWords ? wordsStatus : undefined,allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -13563,9 +13567,10 @@ function bindFeedbackForm(form,view=tableView){
     }
     linkedReviewSaveReports.add(saveAttempt,{body,edit,outcomeUnknown:true});
    };
+   const wordsStatus=form.querySelector('[data-save-wait]');
    const post=async()=>{
     if(repair){
-     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
+     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave,wordsStatus);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      // The normal end of a save starts from the state after the press. A refusal keeps the item back.
@@ -13586,10 +13591,11 @@ function bindFeedbackForm(form,view=tableView){
     }};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
+    const hasWords=Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim());
 ''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
-     hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
+     hasWords,closedStatus:hasWords && action!=='approve-plan' ? wordsStatus : undefined,
      allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(response.ok) endUnsaved?.();
     applied=response.ok;

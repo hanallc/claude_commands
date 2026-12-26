@@ -4413,6 +4413,90 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.reload_studio()
         self.studio_review_check(f"await openRow(row({number}));")
 
+    def hold_item_press(self, number: int, action: str, *, full: bool = True) -> None:
+        """Keep the first request in the browser until the test supplies a reply."""
+        self.studio_review_check(r"""
+ const item=row(NUMBER),detail=await openRow(item),action=ACTION;
+ const selector=action==='answer' ? '[data-studio-question-card] [data-review-form]' : '[data-feedback-form]';
+ await until(()=>detail.querySelector(selector));
+ const form=detail.querySelector(selector),box=form.querySelector('textarea'),button=form.querySelector('[value="'+action+'"]');
+ if(FULL) Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ const send=window.fetch,reply=Promise.withResolvers(),sent=Promise.withResolvers();
+ window.reply=reply;
+ window.fetch=(url,options)=>{
+  if(options?.method!=='POST') return send(url,options);
+  window.fetch=send;
+  sent.resolve();
+  return reply.promise.then(response=>response ?? send(url,options));
+ };
+ const words=action==='read' ? '' : 'Use the wide layout.';
+ box.value=words;
+ box.dispatchEvent(new Event('input',{bubbles:true}));
+ button.click();
+ await sent.promise;
+ if(action==='question'){
+  check(!recordIsOpen(item),'Ask closes the item.');
+  await openRow(item);
+ }
+ await paint();
+ const current=recordDetails(item).querySelector(selector),line=current.querySelector('[data-save-wait]');
+ if(!FULL || !words){
+  check(line.hidden && !line.getClientRects().length,'A stored press or a press without words takes no space.');
+  return failures;
+ }
+ check(line.innerText==='Sending your words. Keep this page open.' && line.getClientRects().length,'Show the wait message.');
+ const field=current.querySelector('textarea'),press=current.querySelector('[value="'+action+'"]');
+ const [above,place,below]=[field,line,press].map(node=>node.getBoundingClientRect());
+ check(above.bottom<=place.top && place.bottom<=below.top,'Show the message between the words and the buttons.');
+ check(field.value===words,'Keep the words.');
+ if(action==='tell'){
+  const buttons=current.querySelectorAll('button:not([value="top"])');
+  check([...buttons].every(node=>node.disabled),'Block a second send.');
+ }
+ window.waitLine=line;
+""".replace("NUMBER", str(number)).replace("ACTION", json.dumps(action)).replace("FULL", json.dumps(full)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_item_composer_explains_the_wait_for_unsaved_words(self) -> None:
+        for action, full in (("tell", True), ("question", True), ("read", True), ("tell", False)):
+            with self.subTest(action=action, full=full):
+                item = self.answered_item("Check the page layout")
+                with self.failing_saves() as (origin, errors, _, sends):
+                    self.open_studio_review_fixture(origin, "?show=all#show=all")
+                    self.hold_item_press(item.number, action, full=full)
+                    if action == "tell" and full:
+                        _ = self.studio_evaluate("reply.resolve()")
+                        line = "Your words are not saved yet, because the disk of the Studio is full. Keep this page open until they are saved."
+                        self.studio_wait("document.body.innerText.includes(" + json.dumps(line) + ")")
+                        self.assertIs(self.studio_evaluate("!waitLine.getClientRects().length"), True)
+                        errors.clear()
+                        self.studio_wait("waitLine.hidden && !document.querySelector('[data-saved-text]')")
+                        self.assertEqual(sends, ["tell"])
+                        self.assertIs(self.studio_evaluate("waitLine.hidden && !waitLine.textContent"), True)
+                    else:
+                        _ = self.studio_evaluate("reply.resolve(Response.json({reason:'Press refused.'},{status:400}))")
+                        self.studio_wait("!document.querySelector('form[data-sending]')")
+                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_question_card_explains_the_wait_until_a_refusal(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.hold_item_press(item.number, "answer")
+            self.studio_review_check(r"""
+ const card=waitLine.closest('[data-studio-question-card]');
+ const retry=Promise.withResolvers(),send=window.fetch;
+ window.fetch=(url,options)=>options?.method==='POST' ? retry.promise : send(url,options);
+ reply.resolve(Response.json({reason:'Save failed.'},{status:503}));
+ await until(()=>card.querySelector('[data-saved-text]')?.getClientRects().length);
+ check(!waitLine.getClientRects().length,'The reason replaces the wait message.');
+ retry.resolve(Response.json({reason:'Answer refused.'},{status:400}));
+ await until(()=>card.innerText.includes('Answer refused.'));
+ check(waitLine.hidden && !waitLine.textContent,'The refusal clears the wait message.');
+ check(card.querySelector('textarea').value==='Use the wide layout.','The refusal keeps the words.');
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_tell_stays_on_its_item_until_the_server_saves_it(self) -> None:
         self.check_unsaved_words("tell")

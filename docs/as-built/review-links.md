@@ -6568,13 +6568,20 @@ While a delivery waits, the outbox reads the result after 250 ms, then after 500
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
-The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
-All the fields of the New item dialog are also off during that wait.
-Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
-The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+The agent question box on the List, the Review and Mockups answer boxes and the Kill dialog disable their buttons and make the words read-only.
+The AWS page does the same for the wanted vCPU amounts.
+The New item dialog disables all fields.
+These boxes, except the vCPU fields, show "Sending your words. Keep this page open."
+The List item composer and the question card of an item show the same line for typed words.
+A press without words shows no line.
+An Ask closes the item at the press. If you open the item before the reply, the composer shows the line.
+Go, Approve, choice answers and the rows at the top of Needs me leave at the press without a line.
+After a failed attempt, the reason replaces the line.
+The final reply or Undo removes the line. The box shows a refusal at its usual error location.
+A save that the browser stores shows no line.
 In Review and Mockups, the text goes away when you press Undo, before the reply.
 A Mockups card leaves when the server accepts the send, so it shows the text only until then.
-`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the List item composer, question card and Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
 The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
 `[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
