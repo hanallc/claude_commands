@@ -13292,7 +13292,7 @@ function bindFeedbackForm(form,view=tableView){
    const carriesActionWords=(bugWorks || ['read','park','unpark','unpause','unschedule','top'].includes(action)) &&
     data.get('words').trim();
    const priorityWithWords=action==='top' && Boolean(carriesActionWords);
-   if(priorityWithWords) rememberPriorityWords(data);
+   const prioritySend=priorityWithWords && rememberPriorityWords(data,true);
    const stampAtSubmit=draftStamp;
    let submittedRequestId;
    const clearConfirmedDraft=()=>{
@@ -14023,6 +14023,7 @@ function bindFeedbackForm(form,view=tableView){
     if(unknownRead) reportReadFailure(error);
    }
    finally{
+    if(prioritySend) prioritySend.sending=false;
     answer.end(saved && !notApplied,reply);
     if(hold.restore() || listed) view.applyAction();
     listedHold?.restore();
@@ -14133,17 +14134,19 @@ const readingSavedWords=new Map();
 // Only the last started check of a delivery applies, so a late status reply cannot undo a newer retry.
 const latestActionWordsChecks=new Map();
 const priorityWordsStorage='studio-priority-words/';
-function retainPriorityWords(data){
+function retainPriorityWords(data,sending=false){
  const key=data.get('keeper')+'/'+data.get('id'),identity=data.get('request');
  readingSavedWords.get(key)?.add(identity);
  const records=unresolvedActionWords.get(key) ?? new Map();
- records.set(identity,{data,path:actionPath,priority:true});
+ const record={data,path:actionPath,priority:true,sending};
+ records.set(identity,record);
  unresolvedActionWords.set(key,records);
- return priorityWordsStorage+key+'/'+identity;
+ return {name:priorityWordsStorage+key+'/'+identity,record};
 }
-function rememberPriorityWords(data){
- const name=retainPriorityWords(data);
+function rememberPriorityWords(data,sending=false){
+ const {name,record}=retainPriorityWords(data,sending);
  try{sessionStorage.setItem(name,data.toString());}catch(_){}
+ return record;
 }
 function forgetPriorityWords(key,identity){
  const records=unresolvedActionWords.get(key);
