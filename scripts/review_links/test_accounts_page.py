@@ -8007,6 +8007,10 @@ window.fetch=async(path,options)=>{
    claudeCapacity.push({label,left:'50.0%',picked:false});
   }
   card.dataset.scheduledTargets=JSON.stringify(targets);
+  window.addEventListener('error',event=>failures.push(event.message));
+  window.addEventListener('unhandledrejection',event=>failures.push(String(event.reason)));
+  const worker=members.find(member=>member.id==='worker-1');
+  members.push({...worker,id:'unit-1',name:'gomez',sessionName:'gomez',role:'unit',group:'units'});
   previewFields={actual_account:'codex1'};
   releaseMoveData();await flush();
   frameElement.style.width='1440px';
@@ -8048,6 +8052,32 @@ window.fetch=async(path,options)=>{
    const codex=measure(2);
    if(codex!==start) failures.push(height+' px Codex layout '+codex+' differs from '+start);
    field('[data-move-cancel]').click();
+   for(const id of ['worker-1','unit-1']){
+    document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry=change]').click();await flush();
+    const layout=count=>{
+     const box=dialog.getBoundingClientRect(), save=field('[data-move-submit]').getBoundingClientRect();
+     const cancel=field('[data-move-cancel]').getBoundingClientRect();
+     if(!dialog.open || dialog.querySelectorAll('[name=target]').length!==count) failures.push(id+' has the wrong account count.');
+     if(dialog.scrollHeight>dialog.clientHeight) failures.push(id+' has a scroll bar at '+height+' px.');
+     return [box.x,box.y,box.width,box.height,save.x,save.y,cancel.x,cancel.y].join();
+    };
+    const count=id==='worker-1' ? 2 : 3, initial=layout(count);
+    changeStart='now';
+    await pick('opus');
+    if(layout(7)!==initial || field('[data-move-when]').hidden || !field('[data-move-task-note]').hidden)
+     failures.push(id+' changes the layout or hides When for an immediate start.');
+    changeStart='next task';
+    field('[name=target][value=claude2]').click();await flush();
+    if(id==='worker-1' && (!field('[data-move-when]').hidden || field('[data-move-task-note]').hidden))
+     failures.push('The worker must show only the next task note.');
+    if(layout(7)!==initial) failures.push(id+' moves after the account preview.');
+    effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
+    if(layout(7)!==initial) failures.push(id+' moves after the effort change.');
+    await pick('sol');
+    if(layout(count)!==initial) failures.push(id+' moves after the return to Codex.');
+    field('[data-move-cancel]').click();
+    changeStart='now';
+   }
   }
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

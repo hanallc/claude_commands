@@ -4546,9 +4546,21 @@ function showPilotReset(){
  moveReset.dataset.reset=reset ?? '';
  showMoveReset(label || 'the selected account',target?.[2] ?? '',text ?? '');
 }
+function pilotAccountChoices(targets,targetFamily,wire){
+ const {entry,scope,member,live,family}=pilotEntry;
+ const ready=moveEndpoint.capacity[targetFamily+':'+wire] ?? [];
+ const accounts=targets.filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
+ const worker=liveWorker(member) && targetFamily==='codex';
+ const available=worker ? workerChoices(member,accounts,ready) : accounts;
+ const hidden=entry==='remove' || Boolean(scope.profile_key);
+ const choices=hidden ? [] : available;
+ const keep=member && !worker && !hidden && (!live || targetFamily===family);
+ const options=keep ? [...choices,['','','','default']] : choices;
+ return {accounts,ready,worker,available,hidden,choices,options};
+}
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,account,member,live,role,family,targetFamily}=pilotEntry;
+ const {entry,scope,account,member,role,family,targetFamily}=pilotEntry;
  if(keepsPilotProfile(selectedPilotProfile())) pilotEntry.profileEdited=false;
  const profile=pilotTargetProfile();
  const groupTiming=Boolean(moveAccountButton && (family==='claude' && targetFamily==='claude' || role.role==='worker') &&
@@ -4573,7 +4585,8 @@ function refreshPilotMove(){
   pilotEntry.groupTiming=false;
   moveWhenChoice('now').checked=true;
  }
- moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
+ const {accounts,ready,worker,available,hidden,choices,options}=pilotAccountChoices(pilotMoveTargets(),targetFamily,pilotModelKey);
+ moveTargets=available;
  moveForm.querySelector('[data-move-unavailable]').hidden=true;
  moveForm.querySelector('[data-move-instructions]').hidden=false;
  if(!liveWorker(member)) moveWhen.hidden=Boolean(scope.profile_key);
@@ -4591,23 +4604,18 @@ function refreshPilotMove(){
  if(fableMeasure.disabled) moveForm.elements.namedItem('measure').value='all-models';
  const source=moveWhen.querySelector('[data-move-source]');
  source.textContent=sourceAccount || 'The current account';
- source.style.color=moveTargets.find(([label])=>label===sourceAccount)?.[2] ?? '';
- const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
+ source.style.color=accounts.find(([label])=>label===sourceAccount)?.[2] ?? '';
  const compatible=new Set(ready.map(choice=>choice.label));
  const scheduled=pilotEntry.timing!=='now';
- const worker=liveWorker(member) && targetFamily==='codex';
- if(worker) moveTargets=workerChoices(member,moveTargets,ready);
  const canRun=label=>member?.live ? compatible.has(label || member.account) :
   !profile || pilotEntry.retry?.target.account===label ||
   (scheduled ? pilotAccountFamily(label)===targetFamily : compatible.has(label));
- const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
  const preferred=profile ? undefined : ready.find(choice=>choice.picked)?.label;
  const selected=worker && !choices.some(([label])=>label===account) ? choices[0]?.[0] : account ?? preferred ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
- field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
- const options=member && !worker && !field.hidden && (!live || targetFamily===family) ? [...choices,['','','','default']] : choices;
+ field.hidden=hidden;field.disabled=hidden;
  moveChoices.replaceChildren(...options.map(choice=>{
   const label=choice[0], option=moveChoice(choice,selected,!canRun(label || member.account));
   if(!label) option.lastChild.textContent='Keep current account';
@@ -4984,16 +4992,12 @@ function fixMoveHeight(){
  const {scope,member,liveRole,entry}=pilotEntry;
  const note=moveForm.querySelector('[data-move-capacity-note]');
  let longest=[];
- if(liveRole || liveCodexWorker(member)){
+ if(pilotEntry.live && !accountField.hidden){
   const targets=pilotMoveTargets();
   for(const {family,words} of pilotModels()){
-   const accounts=targets.filter(([label])=>pilotAccountFamily(label)===family);
-   if(liveRole){
-    if(accounts.length>longest.length) longest=accounts;
-   }else for(const wire of words.keys()){
-    const ready=moveEndpoint.capacity[family+':'+wire] ?? [];
-    const choices=workerChoices(member,accounts,ready);
-    if(choices.length>longest.length) longest=choices;
+   for(const wire of words.keys()){
+    const {options}=pilotAccountChoices(targets,family,wire);
+    if(options.length>longest.length) longest=options;
    }
   }
  }
@@ -5018,7 +5022,14 @@ function fixMoveHeight(){
  const instructions=moveHint.parentElement;
  // A worker hint can also describe the account change for all four roles.
  if(liveRole && pilotEntry.role.group==='workers') instructions.style.minHeight='calc(11px + 5*1.45em)';
- const height=moveDialog.offsetHeight;
+ const worker=liveWorker(member);
+ if(worker) showWorkerStart('now');
+ let height=moveDialog.offsetHeight;
+ if(worker){
+  showWorkerStart('next task');
+  height=Math.max(height,moveDialog.offsetHeight);
+  showWorkerStart();
+ }
  instructions.style.minHeight='';
  for(const row of extra) row.remove();
  for(const part of added) part.hidden=true;
