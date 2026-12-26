@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -156,6 +156,13 @@ class ReviewSourceStamps(record_store.DerivedSources):
                 self.pending_loads.add(label)
         except (OSError, ValueError, RuntimeError) as failure:
             log_source_failure(state_root(), utf8_display(f'Could not report the Review source fault: {failure}'))
+
+    def card_read_failed(self, key: str) -> bool:
+        """Only Later reads entries for unrelated keys. File failures have an empty entry."""
+        if not self.notices:
+            return False
+        later = record_store.view_store_path(review_later.path())
+        return any(path != later or not entry or entry == key for path, entry in self.notices)
 
     def skipped_record(self, path: Path, entry: str, error: Exception) -> None:
         self.skipped(path, entry, error)
@@ -2722,7 +2729,7 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
                    states: tuple[ReviewState, ...] = REVIEW_STATES,
                    kinds: tuple[ReviewType, ...] = REVIEW_TYPES,
                    sources: ReviewSourceStamps | None = None,
-                   question_files: frozenset[str] = frozenset()) -> list[ReviewItem]:
+                   question_files: Collection[str] = ()) -> list[ReviewItem]:
     """Read the copies that can match a saved Review key."""
     zone = user_zone()
     kind, _, value = key.partition('/')

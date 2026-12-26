@@ -2756,6 +2756,8 @@ A page load does not wait for a render that only brings news from the files.
   - A pasted link with `list-item` gets an immediate 404 only if its file is absent or the item does not name the key.
     A broken folder link does not prove absence. Another item can name an old report key.
   - Review uses the first publication for uncertain matches, damaged copies and direct navigation that needs a saved address.
+    An invalid Later time delays only the card for that key.
+    List proposals and efficiencies with an L number wait for the first publication.
     A browser can retry a data request while the build runs. A document or frame waits.
   - After publication, Studio uses the published snapshot and the usual List caches. An ordinary Review save needs a published snapshot.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.

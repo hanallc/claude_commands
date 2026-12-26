@@ -70,6 +70,22 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertIn(report.title.encode(), body)
         self.assertEqual(reads.call_count, 1)
 
+    def test_invalid_later_time_delays_only_its_own_question(self) -> None:
+        key = self.question()
+        invalid = self.question("Which font should the page use?")
+        _ = review_later.path().write_text(json.dumps({invalid: "bad"}))
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        with self.assertRaises(review_page.SnapshotNotReady):
+            _ = cache.for_card(invalid)
+        early = cache.for_card(key)
+        before = early.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+        self.assertNotIn(review_page.CARD_ERROR, before)
+        cache.start()
+        published = cache.get()
+        self.assertNotIn(invalid, published.records)
+        self.assertEqual(before, published.linked_card(self.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION))
+
     def test_completed_report_keeps_its_destination_with_an_invalid_later_time(self) -> None:
         keeper = self.prepare_list_handoff()
         list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
@@ -1045,6 +1061,12 @@ class ReviewPageTests(ReviewPageFixture):
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, initialize_on_start=True)
         self.addCleanup(cache.close)
+        for kind in ("proposal", "efficiency"):
+            key = f"{kind}/page-owner/L1"
+            with self.subTest(key=key), patch.object(review_items, "records_by_key", wraps=review_items.records_by_key) as reads:
+                with self.assertRaises(review_page.SnapshotNotReady):
+                    _ = cache.for_card(key)
+                reads.assert_not_called()
         for early in (False, True):
             before = review_page.source_stamp(target)
             with self.subTest(early=early), patch.object(change_review, 'review_snapshot', side_effect=read_then_edit):

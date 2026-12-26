@@ -2240,15 +2240,17 @@ class ReviewSnapshotCache:
         """Use the publication when available. Keep an early read local to this request."""
         if isinstance(self.published(), ReviewSnapshot):
             return self.get()
+        # The List decision readers do not capture a stamp before they read the item.
+        if re.fullmatch(r'(?:efficiency|proposal)/[^/]+/L[1-9][0-9]*', key):
+            raise SnapshotNotReady()
         with self.staff_scope(), item_changes.named((key,)), list_records.held_list_items():
             members = staff.snapshot()
             zone = user_zone()
             sources = ReviewSourceStamps()
             # A List registration can keep the key of the old question file.
-            files = (frozenset((linked.item.id + '.md',)) if isinstance(linked, list_records.ScannedListRow)
-                     else frozenset[str]())
+            files = (linked.item.id + '.md',) if isinstance(linked, list_records.ScannedListRow) else ()
             copies = review_items.records_by_key(self.root, key, members, sources=sources, question_files=files)
-            if not copies or sources.notices:
+            if not copies or sources.card_read_failed(key):
                 raise SnapshotNotReady()
             if (key.startswith('question/') and all(item.state is ReviewState.DONE for item in copies)
                     and not re.fullmatch(r'question/[^/]+/L[1-9][0-9]*[.]md', key)):
