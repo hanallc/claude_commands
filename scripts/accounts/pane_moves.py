@@ -819,14 +819,20 @@ def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str = 
     return _kept_after_switch(move, row, saved, detail)
 
 
-def worker_is_running(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
-    """Check the worker pane even when the session account is unknown."""
+def worker_is_stopped(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool | None:
+    """Return None when the pane cannot confirm whether the worker stopped."""
     if not isinstance(row.parent, staff.ReportsTo):
-        return False
+        # Without a director, the staff hold determines the result.
+        return True
     try:
-        return isinstance(worker_panes.observe_worker(row.parent.id, row, record), worker_panes.OpenWorker)
-    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
+        pane = worker_panes.observe_worker(row.parent.id, row, record)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure, staff.StaffRefused):
+        return None
+    if isinstance(pane, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+        return True
+    if isinstance(pane, worker_panes.OpenWorker):
         return False
+    return None
 
 
 def running_worker_account(row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None:

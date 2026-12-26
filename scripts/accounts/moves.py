@@ -3487,7 +3487,7 @@ def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
 
 class PaneMoves(Protocol):
     def running_worker_account(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None: ...
-    def worker_is_running(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> bool: ...
+    def worker_is_stopped(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> bool | None: ...
 
 
 def _pane_moves() -> PaneMoves:
@@ -3495,7 +3495,7 @@ def _pane_moves() -> PaneMoves:
 
 
 def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime],
-                      stopped: Callable[[str], str]) -> MoveProgress:
+                      stopped: Callable[[str], str | None]) -> MoveProgress:
     """A member that the move did not finish shows as moved when its staff row names the target.
 
     A Codex worker can have the target account before the refusal, so it needs a start after the refusal.
@@ -3508,8 +3508,8 @@ def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex
         state = row.state
         if (_names_target(row, accounts) and isinstance(state, MemberMoveFailed)
                 and (not isinstance(state.target, str) or not state.target.startswith("codex")
-                     or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)):
-            hold = stopped(row.member.reference)
+                     or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)
+                and (hold := stopped(row.member.reference)) is not None):
             row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True,
                                                  kept_stopped=bool(hold), stopped_state=hold))
         members.append(row)
@@ -3826,11 +3826,14 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
         proved = {member: homes[member] for member in starts}
 
         @cache
-        def stopped_state(reference: str) -> str:
+        def stopped_state(reference: str) -> str | None:
             worker = owners[reference]
             if not staff.must_stay_stopped(worker):
                 return ""
-            if _pane_moves().worker_is_running(worker, snapshot):
+            stopped = _pane_moves().worker_is_stopped(worker, snapshot)
+            if stopped is None:
+                return None
+            if not stopped:
                 return ""
             return "paused" if isinstance(worker.paused, staff.Paused) else "exited"
 

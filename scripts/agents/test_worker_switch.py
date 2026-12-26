@@ -731,6 +731,13 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                            {"CODEX_HOME": str(home)}, ["codex"], kind="codex")
                 entry["proc_start"] = "fixture-start"
                 pane_launch.write(pane_launch.record_directory() / f"{self.fixture.world.session}.json", entry)
+                if case == "still running":
+                    uncertain = worker_panes.UncertainWorker(source, "Pane unavailable.")
+                    for observation in (uncertain, OSError("Pane read failed.")):
+                        with patch.object(worker_panes, "observe_worker", side_effect=[observation]) as observe:
+                            self.assertEqual(moves.read_move_progress()[-1].members[0].state, refused)
+                        observe.assert_called_once()
+                        self.assertEqual(moves.read_tracked_move(failed.progress.batch_id), failed)
                 pane = (worker_panes.OpenWorker(source, "w1:p1", "", herdr.AgentStatus.WORKING)
                         if case == "still running" else worker_panes.ClosedWorker(source))
                 with patch.object(worker_panes, "observe_worker", return_value=pane) as observe:
@@ -1505,7 +1512,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             shown = self.press_retry(source)
         else:
             self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
-            shown, = moves.read_move_progress()
+            shown = moves.read_move_progress()[0]
         current = self.current(source)
         self.assertEqual((current.paused, current.exited), (held.paused, held.exited))
         self.assertEqual((len(world.requests), len(world.stops), world.foreground), before)

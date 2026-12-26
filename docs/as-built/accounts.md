@@ -1188,8 +1188,13 @@ If the move saved the target, the session state determines the result.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
-If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved (`moves._settle_held_rows`). It counts the worker as running if its session still runs. Otherwise, it shows the worker as kept stopped. A Codex worker also needs a start after the refusal.
-For a Claude worker, each read of the page checks the pause and the exit again, until the page finds its session on the target. For a Codex worker, the record keeps the first result after its later start.
+Another task can hold the row of a paused or exited worker. A move can also end before it reaches that row.
+If the staff row names the target, `moves._settle_held_rows` checks the worker pane. A Codex worker also needs a start after the refusal.
+An open pane counts as running. A closed or stopped pane counts as kept stopped.
+If the pane check fails or gives no clear result, the page keeps the failure and checks again at the next refresh.
+For a worker without a director, the page uses the staff hold.
+For a Claude worker, the page checks the hold at each refresh until it finds the session on the target.
+For a Codex worker, the record keeps the first confirmed result after its later start.
 If the move did not save its target (`stop_results.NoAccountSaved`), the retry keeps the failure even when the session runs on the target.
 The page keeps **Not moved** until a later move succeeds.
 It counts a live session as running and names its account, even on another account.
