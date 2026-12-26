@@ -223,8 +223,10 @@ A missing result does not change the exit code. Read the page to see if the run 
 
 ## Validate the List
 
-1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` from a worktree.
-2. Read `<folder>/report.json`.
+1. Run each part in its own detached run, from a worktree. Give each part its own report folder.
+   The command is `./scripts/lib/py scripts/list_copy/list_copy.py validate --part <part> --report <folder>`.
+   A detached run has a memory limit of 8 GiB, and the four parts together need more.
+2. Read `<folder>/report.json` of each part.
 3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
