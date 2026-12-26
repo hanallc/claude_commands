@@ -1251,6 +1251,7 @@ class ListPageTests(ListPageFixture):
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
   if(action==='question') check(!row.hidden && chip.dataset.filterCount==='1','Ask question back keeps the item.');
+  check(reply.querySelector('[role=alert]').hidden && reply.querySelector('[data-save-wait]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -1262,11 +1263,17 @@ class ListPageTests(ListPageFixture):
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
+ const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
+ check(closed(),'The closed box says why.');
+ const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
+ check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();
  check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(wait.hidden && !wait.textContent,'The line goes away at a refusal.');
  check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
  check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
  field.value='Use dark blue.';
@@ -1275,6 +1282,11 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+ submit('answer-question',reply);
+ check(closed(),'Each wait says why the box is closed.');
+ finishPost({});
+ await waitForAction(()=>!reply.isConnected);
+ check(notice.hidden && wait.hidden && !wait.textContent,'The line goes away at the reply.');
 """, add_item=False, open_number=item.number)
 
     def browser_answer_sequence(self, steps: str) -> None:
@@ -4058,6 +4070,61 @@ addEventListener('load',async()=>{
             self.studio_wait("reason()===''")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_answer_leaves_the_box_only_with_proof(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        script = list_page.SCRIPT.replace('const savedStudioTop=', 'window.testTable=tableView;\nconst savedStudioTop=', 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ // An answer closes the row at the press. Each call opens the closed row.
+ window.card=()=>{
+  if(!row(1)) return;
+  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+  const detail=recordDetails(row(1));
+  return detail?.querySelector('[data-old-detail]') ? undefined : detail?.querySelector('[data-studio-question-card]');
+ };
+ window.reason=()=>card()?.querySelector('[data-send-status]')?.textContent;
+ window.box=()=>card()?.querySelector('[name=feedback]')?.value;
+ window.confirmed=reply=>Promise.resolve(Response.json({hold_state:'confirmed',...(reply && {reply})},
+  {headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ // The facts of the first reply prove the save.
+ window.reply=confirmed({answer:'',delivery_pending:false,words_saved:true});
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait("!document.sendActive() && box()==='' && reason()===''")
+            # An old line of the save log has no facts.
+            self.studio_review_check("window.reply=confirmed();await ask(1,questionCard,'Which totals?','answer');")
+            self.studio_wait(f"reason()==={json.dumps(page_frame.UNCONFIRMED_SAVE)} && box()==='Which totals?'")
+            # A failed read of the item adds these words to the reason.
+            self.studio_review_check("""
+ testTable.showActionResult(row(1),undefined,'Item 1',{kind:'failure',questionKey:card().dataset.studioQuestionCard,
+  message:reason()+' The item could not refresh.'});
+ settle();
+""")
+            self.studio_wait("reason()==='' && box()===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_unproved_tell_does_not_say_that_its_words_were_not_sent(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.add("Check the chart", number=1)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ window.words=()=>recordDetails(row(1))?.querySelector(itemForm)?.elements.words.value;
+ window.notes=()=>[...(recordDetails(row(1))?.querySelectorAll('[data-send-status]') ?? [])].map(status=>status.textContent);
+ window.reply=Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ await ask(1,itemForm,'Which totals?','tell');
+""")
+            self.studio_wait(f"!document.sendActive() && notes().includes({json.dumps(page_frame.UNCONFIRMED_SAVE)}) && "
+                             + "words()==='Which totals?'")
+            self.assertIs(self.studio_evaluate("document.body.innerText.includes('Your words were not sent.')"), False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_action_removes_only_its_words_from_the_box(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
         actions = ("read", "park-until-delivered", "unpark", "top")
@@ -4087,8 +4154,12 @@ addEventListener('load',async()=>{
    while(!box(typed)) await new Promise(resolve=>setTimeout(resolve,25));
    box(typed).value='Newer words.';box(typed).dispatchEvent(new Event('input',{bubbles:true}));
   }
-  // The page gets this reply when the reply of the server is lost.
-  return lost ? Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true}) : response;
+  if(!lost) return response;
+  // Another page reads and confirms the result before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  return request(address,{cache:'no-store'});
  };
 """)
 

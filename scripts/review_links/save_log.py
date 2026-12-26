@@ -1,4 +1,7 @@
-"""Record the progress of Studio saves without the form text or page token."""
+"""Record the progress of Studio saves without the form text or page token.
+
+The line of a proved save has the short facts of its reply. They have no words.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +10,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -91,6 +95,60 @@ def sends(folder: Path, items: frozenset[str]) -> list[str]:
     return list(reversed(requests))
 
 
+@dataclass(frozen=True)
+class LastRecord:
+    """What the log says about one request."""
+
+    target: Target
+    state: State | Literal["none"]
+    # The first store of the press. A refusal ends that run, so the next store starts a new one.
+    stored: float = 0.0
+    # The end of the run. A confirmation tells only that the page read it.
+    result: Literal["none", "applied", "refused", "kept by rule 3", "undone"] = "none"
+    # The facts of the reply that proves the save. An old line, or a line without proof, has none.
+    reply: dict[str, object] | None = None
+
+    def after(self, entry: Mapping[str, str]) -> LastRecord:
+        press = Target(entry["item"], entry["action"]) if self.state == "none" else self.target
+        state = cast(State, entry["state"])
+        stored, result, reply = self.stored, self.result, self.reply
+        if state == "stored":
+            stored = stored or datetime.fromisoformat(entry["time"]).timestamp()
+            result = "none" if result == "refused" else result
+        elif state == "refused":
+            stored, result, reply = 0.0, state, None
+        elif state != "confirmed":
+            result = state
+            facts = cast(object, entry.get("reply"))
+            reply = cast(dict[str, object], facts) if isinstance(facts, dict) else None
+        elif result == "none":
+            # The line of the result is missing, and it can be a refusal.
+            # The page already read that result, so the press does not run again.
+            result = "applied"
+        return LastRecord(press, state, stored, result, reply)
+
+
+def last_records(folder: Path, requests: Iterable[str]) -> dict[str, LastRecord]:
+    """Return what the log says about each request. The first line of a request names its press."""
+    found = dict.fromkeys(requests, LastRecord(Target("", ""), "none"))
+    named = re.compile("|".join(map(re.escape, found)))
+    try:
+        lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return found
+    for line in lines:
+        if not named.search(line):
+            continue
+        try:
+            entry = cast(dict[str, str], json.loads(line))
+            last = found.get(entry["request_id"])
+            if last is not None:
+                found[entry["request_id"]] = last.after(entry)
+        except (ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
 def end(folder: Path) -> int:
     try:
         return (folder / FILE).stat().st_size
@@ -99,10 +157,13 @@ def end(folder: Path) -> int:
 
 
 def record(folder: Path, request: str, target: Target, state: State, due: float,
-           browser: BrowserDelay | NoBrowserDelay = NoBrowserDelay.ABSENT, *, offset: int = 0) -> None:
+           browser: BrowserDelay | NoBrowserDelay = NoBrowserDelay.ABSENT, *, offset: int = 0,
+           reply: Mapping[str, object] | None = None) -> None:
     now = time.time()
     entry: dict[str, object] = {"time": datetime.fromtimestamp(now, UTC).isoformat(), "request_id": request,
              "item": target.item, "action": target.action, "state": state, "delay_seconds": max(0.0, now - due)}
+    if reply is not None:
+        entry["reply"] = reply
     if isinstance(browser, BrowserDelay):
         entry.update(pressed_ms=browser.pressed_ms, delay_seconds=browser.delay_ms / 1000)
     try:
