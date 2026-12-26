@@ -1288,6 +1288,39 @@ class ListPageTests(ListPageFixture):
                 self.assertEqual(state["reply_pill"], "")
                 self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
 
+        # A prompt without a conversation keeps the existing display word.
+        item_changes.edit_change(page.review_list, "C3", lambda _current, _: replace(item, conversation=None))
+        self.check_fault_state_word(item, status, 3, "Answering")
+
+    def check_fault_state_word(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
+                               number: int, expected: str) -> None:
+        _ = self.press_change(item, status, number, "not works", "The filter resets.")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        page = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
+        word = list_page.ListChip(page["reply_pill"]).label if page["reply_pill"] else page["item_state"]
+        self.assertEqual(word, expected)
+        markup = list_page.render(status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode()
+        row = markup.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0]
+        badge = re.search(r'<span class="list-state [^"]+">([^<]+)</span>', row)
+        assert badge is not None
+        self.assertEqual(badge[1], word)
+
+    def test_fault_after_nate_answers_shows_working_in_the_published_row(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/filters.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which filter?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN, binding=list_exchange.ExchangeBinding(
+                list_exchange.QuestionRecord("initial"), list_exchange.ReplyWithoutEvent.NO_ANSWER))
+        item = self.file_filter_prompt(prompt)
+        answer = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ANSWER, words="The blue filter.", request="answer/" + item.id,
+            reply_to=list_exchange.exchange_message_id(prompt))
+        assert answer is not None
+        self.assertIs(answer.item.state, list_records.ItemState.CLOSED)
+        _, page, status = self.linked_change_records(answer.item)
+        self.move_linked_changes(answer.item, page)
+        self.check_fault_state_word(answer.item, status, 1, "Working")
+
     def test_item_counts_works_and_backfill_closures_and_shows_saved_verdicts(self) -> None:
         item, page, status = self.linked_change_records()
         earlier = merge_records.EARLIER_VERDICT
