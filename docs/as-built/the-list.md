@@ -1381,6 +1381,11 @@ The move changes only the owner and keeps the state, also Closed. Each moved ite
 
 ### Owner move
 
+The owner move reads each phase with no status as open, even when the heading has a dash.
+`owner_mapping.py read` and `show` mark these phases in their rows.
+The `owner_transfer.py` report lists their titles and available item numbers under **Phases with no status**.
+The JSON report sets `no_status` to `true` on each such entry.
+
 `scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
 It writes `<holder>.md` for each showrunner or producer that owns open items.
 - Each row proposes an owner: the member that the unit field names by name or staff ID, else the holder.
