@@ -15083,8 +15083,7 @@ class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
 
     The title tells one item from another. A call with another title can be an edit of a refused item or a
-    different item. It uses the earlier refusal and takes the shared texts and the settings from that draft.
-    After this, only the texts that stay can find the earlier draft (List 2237).
+    different item. It takes the shared texts. The earlier draft keeps its settings until they expire.
     """
     key: review.QuestionKey
     record: Path
@@ -15097,8 +15096,10 @@ class NewItemDraft:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
             with self._locked():
-                kept = _draft_marks(self.record)
-                write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+                refused_at = now().timestamp()
+                marks = {f"{mark.partition('@')[0]}@{refused_at}" if mark.startswith(_SETTINGS_MARK) else mark
+                         for mark in _draft_marks(self.record) | self.marks}
+                write_text_atomic(self.record, "\n".join(sorted(marks)) + "\n", new_file_mode=0o600)
                 if self.refused_record != self.record:
                     console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
                     self._take_marks()
@@ -15122,9 +15123,9 @@ class NewItemDraft:
         return exclusive(folder.with_suffix(".lock"))
 
     def _take_marks(self) -> None:
-        """Take the shared texts and all settings from the earlier draft. Remove that draft when no text stays."""
-        left = {mark for mark in _draft_marks(self.refused_record) - self.marks if not mark.startswith(_SETTINGS_MARK)}
-        if left:
+        """Take only shared texts. Remove the earlier draft when no text stays."""
+        left = _draft_marks(self.refused_record) - {mark for mark in self.marks if not mark.startswith(_SETTINGS_MARK)}
+        if any(not mark.startswith(_SETTINGS_MARK) for mark in left):
             write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
             return
         for key in console_text.draft_field_refusals(self.refused_key):
@@ -15150,9 +15151,20 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
         return console_text.draft_key("list-field", keeper, "new", caller, record.name)
 
     saved: list[tuple[Path, set[str]]] = []
+    config = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    cutoff = (now() - timedelta(minutes=config.whole("refused_add.settings_minutes"))).timestamp()
     for path in sorted(folder.glob("[!.]*")):
         with suppress(OSError):
-            saved.append((path, set(path.read_text(encoding="utf-8").split())))
+            kept: set[str] = set()
+            for mark in _draft_marks(path):
+                if not mark.startswith(_SETTINGS_MARK):
+                    kept.add(mark)
+                else:
+                    # Old settings marks have no refusal time.
+                    setting, _, refused_at = mark.partition("@")
+                    if refused_at and float(refused_at) > cutoff:
+                        kept.add(setting)
+            saved.append((path, kept))
     title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
     record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
     refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
@@ -15164,8 +15176,7 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
                        new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
     """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
 
-    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
-    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    After one refusal, skip the sentence limit and the model. Keep all other checks (List 2474).
     A call that sends a field with an earlier refusal gets no model review. A save clears the
     refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
     A new item clears every refusal of its draft.
@@ -15183,8 +15194,8 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     # Check every field so a refusal in this call does not hide feedback for later fields.
     for name, words, key in sent:
         limit = limits.get(name, "")
-        outcome = console_text.check(words, "list field", key=None if spent else key,
-                                     caller_refused=bool(limit))
+        outcome = (console_text.check_corrected_list_field(words) if spent else
+                   console_text.check(words, "list field", key=key, caller_refused=bool(limit)))
         if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field", name_fixed_rules=False)))):
             reasons.append(f"{name}: {found}")
     if reasons:
