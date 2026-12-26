@@ -30,6 +30,7 @@ from functools import wraps
 from hashlib import file_digest, sha256
 from inspect import currentframe, getsource, signature
 from pathlib import Path
+import py_compile
 import re
 import resource
 import select
@@ -838,12 +839,16 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
-    def descriptor_path(descriptor: int) -> str:
+    def descriptor_path(descriptor: int, answers: dict[str, str]) -> str:
         if sys.platform == "darwin":
             # macOS uses command 50 for F_GETPATH.
             raw = fcntl.fcntl(descriptor, 50, bytes(1024)).split(b"\0", 1)[0]
-            return os.fsdecode(raw)
-        return read_link(f"/proc/self/fd/{descriptor}")
+            path = os.fsdecode(raw)
+        else:
+            path = read_link(f"/proc/self/fd/{descriptor}")
+        if path.startswith("/") and not path.endswith(" (deleted)"):
+            answers[path] = path
+        return path
 
     def refuse(operation: str, path: str) -> None:
         nonlocal reported
@@ -866,7 +871,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
     def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
         try:
             if isinstance(value, int):
-                path = descriptor_path(value)
+                path = descriptor_path(value, answers)
             elif isinstance(value, (str, bytes)):
                 path = value if isinstance(value, str) else os.fsdecode(value)
             else:
@@ -874,7 +879,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             absolute = path
             if not path.startswith("/"):
                 if not isinstance(value, int) and isinstance(directory_fd, int) and directory_fd >= 0:
-                    absolute = os.path.join(descriptor_path(directory_fd), path)
+                    absolute = os.path.join(descriptor_path(directory_fd, answers), path)
                 if not absolute.startswith("/"):
                     absolute = os.path.join(os.getcwd(), absolute)
             resolved = canonical(absolute, answers) if follow_entry else entry_path(absolute, answers)
@@ -969,6 +974,11 @@ if spec is not None and spec.loader is not None:
         sys.modules["sitecustomize"] = module
     spec.loader.exec_module(module)
 """, encoding="utf-8")
+    try:
+        _ = py_compile.compile(str(hook), invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    except (OSError, py_compile.PyCompileError):
+        # Children can still load the source.
+        pass
     previous = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = (str(hook.parent) if previous is None
                                 else os.pathsep.join((str(hook.parent), previous)))

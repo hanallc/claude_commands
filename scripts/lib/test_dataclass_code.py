@@ -25,7 +25,7 @@ SOURCE = "def __create_fn__():\n def __init__(self, a: int) -> None:\n  self.a =
 DAY = 86400
 # The child records each source that dataclasses gives its exec, and compiles it with no cache.
 ACTIVE_CHECK = """
-import builtins, dataclasses
+import builtins, dataclasses, inspect
 installed = getattr(dataclasses, "exec", None)
 sources = []
 def record(source, globals_, locals_):
@@ -36,6 +36,18 @@ dataclasses.exec = record
 class Probe:
     value: int
 print(getattr(installed, "__name__", ""), len(sources), Probe(1).value)
+assert Probe.__doc__ == Probe.__name__
+assert tuple(field.name for field in dataclasses.fields(Probe)) == ("value",)
+assert Probe(1) == Probe(1) and Probe(1) != Probe(2)
+assert repr(Probe(1)) == "Probe(value=1)"
+assert Probe.__match_args__ == ("value",)
+assert tuple(inspect.signature(Probe).parameters) == ("value",)
+assert all(vars(dataclasses.inspect)[name] is value for name, value in vars(inspect).items() if name != "signature")
+
+@dataclasses.dataclass
+class Documented:
+    "Keep this text."
+assert Documented.__doc__ == "Keep this text."
 """
 
 

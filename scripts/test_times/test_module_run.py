@@ -9,6 +9,7 @@ from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_sta
 from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
 import ctypes
+from importlib.util import cache_from_source, source_hash
 from io import StringIO
 from dataclasses import dataclass
 import errno
@@ -641,6 +642,36 @@ except AssertionError:
                          [(0, "refused\n", ""), (0, "refused\n", "")])
         self.assertEqual(config.read_text(), "original\n")
 
+    def test_child_guard_rejects_stale_bytecode_after_a_same_size_edit(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        hook = root / "sitecustomize.py"
+        original, changed = root / "first", root / "other"
+        child = """
+import sys
+try:
+    open(sys.argv[1], "w").close()
+except AssertionError as error:
+    print(error)
+"""
+        source = bytecode_hash = b""
+        children: list[subprocess.CompletedProcess[str]] = []
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            with module_run.guard_live_config(original, root, root / "violations"):
+                source = hook.read_bytes()
+                bytecode_hash = Path(cache_from_source(str(hook))).read_bytes()[8:16]
+                for target in (original, changed):
+                    if target == changed:
+                        stamp = hook.stat().st_mtime_ns
+                        _ = hook.write_bytes(source.replace(os.fsencode(original), os.fsencode(changed)))
+                        os.utime(hook, ns=(stamp, stamp))
+                    result = subprocess.run([sys.executable, "-B", "-c", child, str(target)], cwd=root,
+                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                    children.append(result)
+        self.assertEqual(bytecode_hash, source_hash(source))
+        for target, result in zip((original, changed), children, strict=True):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"write live configuration at {target}", result.stdout)
+
     def test_child_guard_expires_when_the_runner_removes_the_hook(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         protected = root / "config"
@@ -773,6 +804,8 @@ except AssertionError:
         (root / "private").mkdir()
         target = root / "private" / "file"
         target.touch()
+        handle = os.open(target.parent, os.O_RDONLY)
+        self.addCleanup(os.close, handle)
         asked: list[str] = []
         kernel_open = cast(Callable[[str, int, int], int], getattr(message_guard, "_open"))
 
@@ -785,6 +818,8 @@ except AssertionError:
             for pair in pairs:
                 for event, arguments, paths in (
                     ("open", (str(target), "w", os.O_WRONLY), [str(target)]),
+                    ("os.truncate", (handle, 0), []),
+                    ("os.mkdir", ("new", 0o700, handle), []),
                     ("os.remove", (str(target), -1), [str(target.parent)]),
                     ("os.rename", (str(target), str(root / "new"), -1, -1), [str(target.parent), str(root)]),
                 ):
@@ -928,6 +963,38 @@ except AssertionError:
                                 guard(event, args)
                         else:
                             guard(event, args)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has /proc/self/fd")
+    def test_message_guard_tracks_the_current_descriptor_target(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = root / "folder"
+        folder.mkdir()
+        target = folder / "file"
+        target.touch()
+        link = root / "link"
+        link.symlink_to(target)
+        kernel_path = cast(Callable[[str], str], getattr(message_guard, "_kernel_path"))
+
+        def compare(path: str) -> None:
+            self.assertEqual(kernel_path(path), os.path.realpath(path))
+
+        compare(os.path.relpath(target))
+        compare(str(link))
+        with link.open() as stream:
+            handle = stream.fileno()
+            path = f"/proc/self/fd/{handle}"
+            compare(path)
+            moved = folder.rename(root / "moved")
+            compare(path)
+            (moved / "file").unlink()
+            compare(path)
+            with (root / "replacement").open("w") as replacement:
+                _ = os.dup2(replacement.fileno(), handle)
+                compare(path)
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        compare(f"/proc/self/fd/{reader}")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
     def test_guard_refuses_write_when_open_fails_with_emfile(self) -> None:

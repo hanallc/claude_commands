@@ -204,6 +204,13 @@ def _resolved(path: str, answers: dict[str, str]) -> str:
 def _kernel_path(path: str) -> str:
     # The kernel resolves existing paths without the test's replacement file functions.
     if _path_flag:
+        if path.startswith("/proc/self/fd/") and path[len("/proc/self/fd/"):].isdecimal():
+            try:
+                target = _readlink(path)
+                if target.startswith("/") and not target.endswith(" (deleted)"):
+                    return target
+            except (OSError, ValueError):
+                pass
         try:
             descriptor = _open(path, _path_flag | os.O_CLOEXEC)
             try:

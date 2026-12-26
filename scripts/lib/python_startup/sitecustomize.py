@@ -293,6 +293,11 @@ def dataclass_exec(source: str, globals_: dict[str, object], locals_: dict[str, 
     exec(code, globals_, locals_)
 
 
+def _omit_signature(cls: object) -> None:
+    # Python 3.13 then uses the class name alone for the default docstring.
+    raise ValueError(cls)
+
+
 class DataclassCodeFinder:
     """Set `exec` in `dataclasses` to dataclass_exec when a process first imports it."""
 
@@ -309,6 +314,10 @@ class DataclassCodeFinder:
         def exec_module(module: ModuleType) -> None:
             load(module)
             module.__dict__["exec"] = dataclass_exec
+            local_inspect = ModuleType("inspect")
+            vars(local_inspect).update(vars(sys.modules["inspect"]))
+            vars(local_inspect)["signature"] = _omit_signature
+            module.__dict__["inspect"] = local_inspect
 
         vars(loader)["exec_module"] = exec_module
         return spec
