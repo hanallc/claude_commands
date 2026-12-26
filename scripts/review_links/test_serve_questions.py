@@ -1241,7 +1241,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_records, "load", side_effect=load_fails_after_save),
               patch.object(change_page, "send_to_staff") as delivery):
             hold = self.check_held_go_failure(body, 202, {"pending": True})
-        self.assertIsNone(self.server.send_holds.fault(hold), "The Go is saved.")
+        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[2], {"pending": True, "save_applied": True},
+                         "The Go is saved.")
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
         closed = list_records.load(morty.id, item.id).asks[0]

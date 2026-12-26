@@ -1069,9 +1069,9 @@ holds.result("f"*24, wait=10)
                 if seconds:
                     scheduled.set()
 
-        # The third reply waits only for a delivery.
-        outcomes = iter((replace(send_hold.failed("Unavailable"), fault=SaveFault.DISK_FULL), OSError(errno.EROFS, "Read only"),
-                         HeldResponse(202, "application/json", b'{"pending":true}'), OK))
+        # The first reply proves no save. After the fourth reply only a delivery waits, so the save stays applied.
+        outcomes = iter((HeldResponse(202, "application/json", b'{"outcome":"pending"}'), replace(send_hold.failed("Unavailable"), fault=SaveFault.DISK_FULL), OSError(errno.EROFS, "Read only"),
+                         HeldResponse(202, "application/json", b'{"pending":true}'), OSError(errno.ENOSPC, "Disk full"), OK))
 
         def replay(_path: str, _headers: Mapping[str, str], _body: bytes) -> HeldResponse:
             outcome = next(outcomes)
@@ -1083,15 +1083,33 @@ holds.result("f"*24, wait=10)
                             check=lambda path, headers, body, key: send_hold.NotDone())
         self.addCleanup(holds.stop_if_idle)
         key = holds.hold("/review", {}, b"words", 0)["hold"]
-        for fault in (SaveFault.DISK_FULL, SaveFault.WRITE_FAILED, None):
-            with self.subTest(fault=fault):
+        for fault, applied in ((None, False), (SaveFault.DISK_FULL, False), (SaveFault.WRITE_FAILED, False), (None, True),
+                               (SaveFault.DISK_FULL, True)):
+            with self.subTest(fault=fault, applied=applied):
                 self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
                 scheduled.clear()
                 self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
                 self.assertIs(holds.fault(key), fault)
+                self.assertIs(holds.save_applied(key), applied)
                 self.assertTrue(holds.send_now(key))
         self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertIsNone(holds.fault(key))
+        self.assertFalse(holds.save_applied(key))
+
+    def test_a_direct_save_is_applied_from_its_reply_until_its_delivery_ends(self) -> None:
+        holds = Holds(self.folder, Replays())
+        self.addCleanup(holds.stop_if_idle)
+        for reply, applied in ((OK, True), (HeldResponse(202, "application/json", b'{"pending":true}'), True),
+                               (HeldResponse(202, "application/json", b'{"outcome":"pending"}'), False),
+                               (send_hold.failed("Unavailable"), False), (HeldResponse(409, "application/json", b"{}"), False)):
+            key = send_hold.new_hold_id()
+            with self.subTest(reply=reply), holds.direct("/list", {}, key.encode(), key) as direct:
+                assert isinstance(direct, send_hold.DirectSave)
+                self.assertFalse(holds.save_applied(key))
+                direct.result = reply
+                # The handler sent its reply and still delivers the message.
+                self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
+                self.assertIs(holds.save_applied(key), applied)
 
     def test_a_failed_save_still_fails_after_a_restart(self) -> None:
         holds = Holds(self.folder, Replays())

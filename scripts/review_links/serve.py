@@ -7994,6 +7994,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fault = server.send_holds.fault(hold_id)
             if fault is not None:
                 saved = {**saved, "save_failed": True}
+            if server.send_holds.save_applied(hold_id):
+                saved = {**saved, "save_applied": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING, fault=fault)
         elif result is send_hold.HoldState.CONFIRMED:
             self.confirmed_reply(hold_id)

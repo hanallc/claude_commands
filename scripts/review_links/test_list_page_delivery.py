@@ -50,9 +50,13 @@ from scripts.review_links.list_page_test_support import (
 
 NOT_SAVED = "Your words are not saved yet, because the disk of the Studio is full. They stay here until they are saved. You do nothing."
 NO_ANSWER = "Your words are not saved yet, because the Studio does not answer. They stay here until they are saved. You do nothing."
-ANSWER_NOT_SAVED = "Your answer is not saved yet, because the disk of the Studio is full. It stays here until it is saved. You do nothing."
-NO_ANSWER_TO_PRESS = (
-    "Your answer is not saved yet, because the Studio does not answer. It stays here until it is saved. You do nothing.")
+ACTION_NOT_SAVED = "Your action is not saved yet, because the disk of the Studio is full. It stays here until it is saved. You do nothing."
+
+
+def press_not_saved(action: str, *, answers: bool = True) -> str:
+    kind = "answer" if action in ("go", "works") else "action"
+    text = ACTION_NOT_SAVED.replace("Your action", f"Your {kind}")
+    return text if answers else text.replace("the disk of the Studio is full", "the Studio does not answer")
 
 
 class ListPageDeliveryTests(ListPageFixture):
@@ -4518,7 +4522,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def check_unsaved_press(self, action: str, *, answers: bool = True, reloads: bool = False, words: str = "",
                             show: str = "answered") -> None:
         """Press while the save fails. The item shows the reason with the words, and leaves Answered after the save."""
-        line = ((NOT_SAVED if answers else NO_ANSWER) if words else (ANSWER_NOT_SAVED if answers else NO_ANSWER_TO_PRESS))
+        line = ((NOT_SAVED if answers else NO_ANSWER) if words else press_not_saved(action, answers=answers))
         item, press = self.item_to_press(action)
         with self.failing_saves() as (origin, errors, answered, _):
             if not answers:
@@ -4608,7 +4612,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             full.__cause__ = OSError(errno.ENOSPC, "The disk is full.")
             with patch.object(send_hold.Holds, "hold", side_effect=full):
                 self.press_on(item.number, press)
-                self.wait_for_press(item.number, press, count=1, line=ANSWER_NOT_SAVED)
+                self.wait_for_press(item.number, press, count=1, line=ACTION_NOT_SAVED)
             # The next try gets the Undo time.
             self.wait_for_press(item.number, press, count=0, line="")
             undo = "document.querySelector('[data-send-undo]:not([hidden]) button')"
@@ -4625,7 +4629,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 with self.failing_saves() as (origin, errors, _, _):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     self.press_on(item.number, press)
-                    self.wait_for_press(item.number, press, count=1, line=ANSWER_NOT_SAVED)
+                    self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
                     errors.append(list_records.ListError("The test refuses this press."))
                     self.wait_for_press(item.number, press, count=1, line="", active=1)
                     self.studio_wait("document.body.innerText.split('The test refuses this press.').length===2")
@@ -4639,13 +4643,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         item, press = self.item_to_press("read")
         above = "document.querySelector('[data-hidden-action-status]').textContent"
         row = f"""document.querySelector('[data-list-item][data-number="{item.number}"]')"""
-        text = f"Item {item.number}: {ANSWER_NOT_SAVED}"
+        text = f"Item {item.number}: {ACTION_NOT_SAVED}"
         shows_text = f"{above}==={json.dumps(text)}"
         with self.failing_saves() as (origin, errors, _, _):
             self.open_studio_review_fixture(origin, "#show=answered")
             self.studio_wait(row)
             self.press_on(item.number, press)
-            self.wait_for_press(item.number, press, count=1, line=ANSWER_NOT_SAVED)
+            self.wait_for_press(item.number, press, count=1, line=ACTION_NOT_SAVED)
             _ = self.studio_evaluate(row + ".querySelector('.list-toggle').click()")
             self.studio_wait(shows_text)
             browser = self.chrome()

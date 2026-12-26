@@ -45,12 +45,16 @@ _REASONS = {
 }
 
 SCRIPT = f"""const saveFaultReasons=new Map(Object.entries({json.dumps(_REASONS)}));
-""" + r"""/** Say why the words, the answer or the picture is not saved, and what nate does. Without a fault, the save is on its way. */
+""" + r"""/** Name the cause. An older or newer server can give a name that this page does not know. */
+function becauseOf(fault){
+ return ', because '+(saveFaultReasons.get(fault) ?? 'of a fault in the Studio');
+}
+/** Say why the words, the answer, the action or the picture is not saved. Without a fault, the save is on its way. */
 function notSavedText(kind,fault,stored){
  const many=kind==='words',saved='until '+(many ? 'they are' : 'it is')+' saved.';
- // An older or newer server can give a name that this page does not know.
- const reason=fault && ', because '+(saveFaultReasons.get(fault) ?? 'of a fault in the Studio');
- return {words:'Your words are',answer:'Your answer is',picture:'The picture is'}[kind]+' not saved yet'+(reason || '')+'. '+
-  (stored ? (many ? 'They stay' : 'It stays')+' here '+saved+' You do nothing.' : 'Keep this page open '+saved);
+ const stays=stored ? (many ? 'They stay' : 'It stays')+' here '+saved : 'Keep this page open '+saved;
+ if(!fault) return 'The Studio is saving '+(kind==='picture' ? 'the ' : 'your ')+kind+'. '+stays;
+ return (kind==='picture' ? 'The ' : 'Your ')+kind+(many ? ' are' : ' is')+' not saved yet'+becauseOf(fault)+'. '+stays+
+  (stored ? ' You do nothing.' : '');
 }
 """

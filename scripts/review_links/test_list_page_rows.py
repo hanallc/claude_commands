@@ -2855,8 +2855,8 @@ const savedStudioTop=""", 1)
               send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
   await flush();
   check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
-  check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
-   answer+' explains retries only for a failed send');
+  check(notice.textContent.includes('Your answer is saved and waits. You do not need to do anything.')===!unconfirmed,
+   answer+' says that the answer is saved only for a failed send');
   const failure=notice.textContent;
   // A refresh reads the result again, because the server can deliver the answer later.
   const press=JSON.stringify(saveOutbox.lastPress());

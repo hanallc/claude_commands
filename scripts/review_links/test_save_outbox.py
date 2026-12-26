@@ -88,6 +88,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.without_storage = False
         self.pending_reads = 0
         self.failed_reads = 0
+        self.applied_reads = 0
         self.refuse_pictures = False
         self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
@@ -133,6 +134,8 @@ class SaveOutboxTests(unittest.TestCase):
                         return
                     if case.reads <= case.failed_reads:
                         self.reply('{"pending":true,"save_failed":true}', 202, "pending", fault="disk_full")
+                    elif case.reads <= case.applied_reads:
+                        self.reply('{"pending":true,"save_applied":true}', 202, "pending")
                     elif case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
@@ -559,6 +562,37 @@ addEventListener('console-save-changed',()=>{
 """)
         self.check_result()
         self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error other", "", "save_failed disk_full", ""])
+
+    def check_reasons_after_the_save(self, expected: list[str], *, lost: bool) -> None:
+        """Only a delivery waits, and then the connection ends three times. Read each reason that the entry gives."""
+        self.applied_reads = 1
+        self.open_sender("""
+window.unsaved=[];
+addEventListener('console-save-changed',()=>{
+ const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
+ const reason=[entry.unsavedReason,entry.fault].filter(Boolean).join(' ');
+ if(unsaved.at(-1)!==reason) unsaved.push(reason);
+});
+const send=window.fetch.bind(window);
+window.lostRequests=0;
+let reads=0;
+window.fetch=(url,options={})=>{
+ const readsResult=String(url).startsWith('/send-hold/') && options.method!=='POST';
+ if(readsResult) reads++;
+ if(LOST && readsResult && reads===2)
+  return Promise.resolve(Response.json({keep_seconds:3600},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}}));
+ if(reads>1 && lostRequests<3){lostRequests++;return Promise.reject(new TypeError('The server restarts.'));}
+ return send(url,options);
+};
+""".replace("LOST", json.dumps(lost)))
+        self.check_result()
+        self.assertEqual(self.browser.script("return [unsaved,lostRequests];", []), [expected, 3])
+
+    def test_a_restart_while_only_the_delivery_waits_gives_no_reason(self) -> None:
+        self.check_reasons_after_the_save([""], lost=False)
+
+    def test_a_press_that_the_server_lost_gives_its_reason_again(self) -> None:
+        self.check_reasons_after_the_save(["", "no_answer no_answer", ""], lost=True)
 
     def test_a_full_browser_store_does_not_hide_the_reason(self) -> None:
         self.failed_reads = 1000

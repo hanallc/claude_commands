@@ -862,6 +862,7 @@ Its item goes to the end of Needs me, below the heading "Your answers · <n> · 
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
 If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
 For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
+Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
 If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
 `save_fault.py` has one text for each reason:
 
@@ -874,7 +875,8 @@ If the browser cannot store the press, a reload loses it. The last sentences are
 | The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
 | Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
 
-A press that is only on its way shows no reason. After a server restart, a press that failed shows "a fault in the Studio" until its next try.
+After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
+After a server restart, a press that failed shows "a fault in the Studio" until its next try.
 Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
 When the save ends, each tab removes the text at once.
 The text of a row follows the state of the answer without a reload.
@@ -2651,6 +2653,9 @@ A real request failure uses the usual error status.
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once. A changed Review copy does not make it wait.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+  The browser removes the mark when it applies the reply, or when the server confirms the page with `304`.
+  A refresh that an open item holds keeps the mark until a later refresh.
+  After a save, the Review copies are not available until Review checks the save. A load in this time marks a current page as old, and the refresh can confirm it.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
@@ -4271,9 +4276,9 @@ An accepted click does these steps in this order:
    The item becomes read only when it has no other unread change, such as an unread answer, an unread delivery or a newer update.
    When the save cannot confirm folder durability, the List reads the item again.
    If the ask holds this go id, the server keeps the record and continues.
-   When that read fails, the Go is on disk. The page shows “The Go is saved. The server sends it again until it arrives.”
+   When that read fails, the Go is on disk. The page shows that the answer is saved and waits.
    If the save fails, the server reads the item again.
-   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. The server sends it again until it arrives.”
+   If an ask holds this go id, the server keeps the record, and the page shows that the answer is saved and waits.
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At startup and each minute, the server reads the item for each pending record. It removes the record when no ask holds its go id, and keeps it when the read fails.
@@ -4659,6 +4664,7 @@ The body holds the current view. The switch updates the pressed state of both bu
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+If the first read fails, the view shows "The org chart is not here yet, because <reason>. You do nothing." The reasons are the same as for a save.
 
 - Each active producer has a column with its picture and the count of its own queue.
 - Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
@@ -6150,7 +6156,9 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
 - The box marks such a picture and shows "The picture is not saved yet, because <reason>. Keep this page open until it is saved."
   The reasons are the same as for an answer.
-- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- After a refusal by the server, the box shows "The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send."
+  The outbox then sends the picture.
+- If the browser cannot read the file, the box shows "The picture is not saved, because this device cannot read it. Delete it and paste it again."
 - A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
 - A reload keeps the saved pictures of the draft and loses a running upload.
 
@@ -6442,6 +6450,7 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 The reply has `save_failed` while the last try did not save the action. It has no `save_failed` while only a delivery waits.
+The reply has `save_applied` when the server applied the save and only its delivery waits. After a server start, the next try sets it again.
 The header `X-Save-Fault` of this reply, and of each JSON error reply of 500 or more, names the cause. It never has the text of the error or a path.
 It then gives the saved response, so each page shows its normal result.
 The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
@@ -6514,7 +6523,8 @@ It is `no_answer` after a time-out, an error from a proxy or two dropped connect
 A save that waits for an older save of its group gets `server_error` while the server runs, and `no_answer` while the server is down.
 Its `fault` is the name from `X-Save-Fault`, `no_answer`, `no_network` or `older_save`. Without a name, it is `other`.
 If an older save loses its connection, the newer save gets `no_answer`.
-When the page accepts a pending reply that the action is saved, the entry gets `reached`. No later fault gives it a reason.
+When a pending reply says that the server applied the save, the entry gets `reached`. No later fault gives it a reason.
+If the server loses the press, the outbox removes `reached` and sends the press again.
 If the window closes before that, the entry keeps its reason.
 If the server saved a Go but cannot read it back, the result stays pending without `save_failed`.
 The next normal reply removes the reason. Each change sends `console-save-changed`, so each window of the browser shows the same state.

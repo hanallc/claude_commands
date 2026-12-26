@@ -259,16 +259,21 @@ class HeldResponse:
     fault: save_fault.SaveFault = save_fault.SaveFault.OTHER
 
     def needs_retry(self) -> bool:
+        return self.status >= 500 or self._accepted_fields().get("outcome") in ("pending", "unknown") or self.waits_for_delivery()
+
+    def waits_for_delivery(self) -> bool:
+        """Say if the server applied the save and only its delivery waits."""
+        return self._accepted_fields().get("pending") is True
+
+    def _accepted_fields(self) -> dict[str, object]:
+        """Read the reply of a save that has no final result. Each other reply gives no field."""
         if self.status != 202:
-            return self.status >= 500
+            return {}
         try:
             reply = cast(object, json.loads(self.body))
-            if not isinstance(reply, dict):
-                return False
-            fields = cast(dict[str, object], reply)
-            return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
         except ValueError:
-            return False
+            return {}
+        return cast(dict[str, object], reply) if isinstance(reply, dict) else {}
 
 
 # The reply for a press that ended, if no fact proves that its words are saved.
@@ -341,6 +346,11 @@ class DirectSave:
     def finished(self) -> bool:
         return (isinstance(self.result, HeldResponse)
                 and not (self.repeats_failure and self.result.needs_retry()))
+
+    def save_applied(self) -> bool:
+        """Say if the reply proves the save. The handler can still deliver its message."""
+        result = self.result  # The handler can change it during this read.
+        return isinstance(result, HeldResponse) and (result.waits_for_delivery() or result.status < 300 and not result.needs_retry())
 
 
 @dataclass(frozen=True)
@@ -504,6 +514,8 @@ class Holds:
         self._failed_since: dict[str, float] = {}
         # The cause of the last failed try. After a restart, the next try gives it again.
         self._faults: dict[str, save_fault.SaveFault] = {}
+        # The saves that the server applied. Only their delivery waits.
+        self._applied: set[str] = set()
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
         self._picture_waits: dict[str, float] = {}
@@ -739,6 +751,12 @@ class Holds:
                 return None
             # After a restart, the hold file has only the time of the failure.
             return self._faults.get(hold_id, save_fault.SaveFault.OTHER)
+
+    def save_applied(self, hold_id: str) -> bool:
+        """Say if the server applied this save and only its delivery waits. After a restart, the next try gives it again."""
+        with self._lock:
+            direct = self._direct.get(hold_id)
+            return hold_id in self._applied or (direct is not None and direct.save_applied())
 
     def canonical_hold_id(self, hold_id: str, *, wait: float | None = None) -> str:
         """Return the original hold ID for a request that joined it.
@@ -1004,6 +1022,8 @@ class Holds:
             pending = reply is not None and reply.status == 202
             if pending:
                 self.pending_retry(hold_id)
+            if reply is not None and reply.waits_for_delivery():
+                self._applied.add(hold_id)
             fault = reply.fault if reply is not None else save_fault.SaveFault.OTHER
             self._retry_later(hold_id, None if pending else fault)
 
@@ -1430,6 +1450,7 @@ class Holds:
             return
         _ = self._retry_delays.pop(hold_id, None)
         self._forget_failure(hold_id)
+        self._applied.discard(hold_id)
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
@@ -1474,7 +1495,12 @@ class Holds:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            self._retry_later(hold_id, None if isinstance(error, MessagePending) else save_fault.of(error))
+            if isinstance(error, MessagePending):
+                with self._lock:
+                    self._applied.add(hold_id)
+                self._retry_later(hold_id, None)
+            else:
+                self._retry_later(hold_id, save_fault.of(error))
             return False
         try:
             if self._check is not None:

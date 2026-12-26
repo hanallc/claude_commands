@@ -297,22 +297,24 @@ function readImage(file) {
   reader.readAsDataURL(file);
  });
 }
-// Return the saved path. A refused picture stays in the box, and Send gives it to the outbox.
+// Return the saved path, or the text that says why there is none. The picture then stays in the box, and Send gives it to the outbox.
 async function uploadImage(file, signal, nextTry) {
  let body;
- try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); } catch { return ''; }
+ try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); }
+ catch { return {refusal: 'The picture is not saved, because this device cannot read it. Delete it and paste it again.'}; }
  while (!signal.aborted) {
   let fault = 'no_answer';
   try {
    const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'}, body});
-   if (response.ok) return (await response.json()).path;
-   if (response.status < 500) return '';
+   if (response.ok) return {path: (await response.json()).path};
+   if (response.status < 500)
+    return {refusal: 'The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send.'};
    fault = response.headers.get('__FAULT_HEADER__') || 'other';
   } catch {}
   if (fault === 'no_answer' && navigator.onLine === false) fault = 'no_network';
   if (!signal.aborted) await nextTry(fault);
  }
- return '';
+ return {};
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
@@ -394,11 +396,11 @@ function addPreview(found, file, before) {
   await before;
   const saved = await uploadImage(file, controller.signal, nextTry);
   if (!uploads.has(tile)) return;
-  if (!saved) {
-   showFailure('The picture is not saved. Send tries again.');
+  if (!saved.path) {
+   showFailure(saved.refusal);
    return;
   }
-  path = saved;
+  path = saved.path;
   // The draft can change while no box is on the page, so the old form reads it first.
   if (!found.box.isConnected) found.box.dispatchEvent(new Event('read-draft'));
   discard();

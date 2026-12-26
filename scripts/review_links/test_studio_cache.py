@@ -939,6 +939,20 @@ class StudioPageCacheTests(unittest.TestCase):
             refresh.join(10)
             self.assertEqual(self.loaded(case.cache.load("")), (":second:2", "current"))
 
+    def test_a_refresh_confirms_the_kept_page_that_a_load_marks_old(self) -> None:
+        case = self.fixture()
+        read, published = case.inputs.read, True
+        case.cache.inputs = lambda: replace(read(), published=published)
+        with periods(60):
+            page = case.cache.read("")
+            # After a save, the Review copies are not available until Review checks the save.
+            published = False
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            published = True
+            started = time.monotonic()
+            self.assertIs(case.cache.refresh("", started, started + 10), page)
+        self.assertEqual(case.renderer.renders, 1)
+
     def test_a_page_load_after_a_save_waits_for_a_page_that_has_it(self) -> None:
         case = self.fixture()
         with periods(60):
