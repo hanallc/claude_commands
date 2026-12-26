@@ -3174,7 +3174,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 for rows in list_page.StudioRows:
                     page = without_scripts(list_page.render(root, rows_from=rows).decode())
                     self.assertIn("data-new-answer", self.answer_row(page, item.number), rows)
-                fields = self.fields(asked, "answer-question", question_id=question.question_id, answer="words", words="Wide")
+                detail = self.render_sequence_detail(asked)
+                form = detail.split(f'data-agent-reply="{question.question_id}"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                self.assertIn("change_read", fields)
+                self.assertTrue(fields["change_read"])
+                fields.update(action="answer-question", answer="words", words="Wide")
                 _ = list_page.save_action(root, urlencode(fields))
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertNotIn(list_records.ItemMark.NEW_ANSWER, saved.marks)
