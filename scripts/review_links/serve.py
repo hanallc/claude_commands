@@ -3690,6 +3690,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.branch_response(branch_page.without_branches(remaining, deleted), failure=notice.failure, pending_delivery=pending)
 
+    def recover_question_close(self, key: str, fields: dict[str, list[str]], *, browser_signed: bool = False) -> None:
+        """Finish pending answers before the save takes the delivery and question locks."""
+        if not key.startswith(("question/", "submission/question/")) or "feedback_retry" in fields:
+            return
+        try:
+            outcome = fields.get("outcome", [""])[0]
+            if outcome == "read" and not browser_signed:
+                # Read closes a Response. Acknowledging an unread answer only records the read.
+                snapshot = cast(ReviewLinksServer, self.server).review_cache.published()
+                if isinstance(snapshot, review_page.ReviewSnapshot):
+                    item = snapshot.records.get(key)
+                    if item is None or item.type != review_items.ReviewType.RESPONSE or "read" not in item.actions:
+                        return
+                elif not fields["feedback"][0].strip():
+                    return
+            elif outcome not in ("answer", "feedback") or not fields.get("feedback", [""])[0].strip():
+                return
+            if browser_signed or self.signed_review_save(fields):
+                the_list.recover_found_answers()
+        except Exception as error:
+            print(f"review-links found work recovery: {error}", file=sys.stderr)
+
     def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
         server = cast(ReviewLinksServer, self.server)
         try:
@@ -3699,8 +3721,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             key = fields.get("row", [""])[0]
-            moved = "outcome" in fields and moved_saves.is_moved(key) and secrets.compare_digest(
+            signed = "outcome" in fields and secrets.compare_digest(
                 fields.get("token", [""])[0].encode(), change_browser.row_token(browser, key).encode())
+            if signed:
+                self.recover_question_close(key, fields, browser_signed=True)
+            moved = signed and moved_saves.is_moved(key)
             if moved and self.moved_action(key, fields, self.moved_request(body)):
                 return
             token = change_page.studio_request.set(self.moved_request(body) if review_items.moved_change(key) else "")
@@ -5715,6 +5740,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         key = fields['row'][0]
+        self.recover_question_close(key, fields)
         try:
             reserved = server.review_attempts.reservation(attempt) if attempt and replay else ReviewSaveAdmission.UNRECORDED
             # A moved record keeps the reservation until moved_action reads it.

@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
@@ -3239,6 +3239,48 @@ const until=async(test,message)=>{
 
     def test_for_you_retries_a_failed_index_migration_after_server_start(self) -> None:
         self.check_for_you_refusal_answer_reads(legacy=True)
+
+    def test_review_answer_finishes_interrupted_found_work(self) -> None:
+        from scripts.production import list_settings
+        from scripts.production.test_list_questions import WORK
+
+        case = self.review_fixture()
+        keeper = staff.list_keeper_id()
+        folder = list_records.folder(keeper)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        identity = record.path.stem
+        question = the_list.found_work(keeper, identity, case.fixture.unit, WORK, request="found")
+        claim = folder / f".found-work-{identity}-{question.question_id}"
+        before = set(folder.glob("L*.md"))
+        choice = list_records.FoundWorkAnswer.START
+        write = record_store.NumberedRecords.write
+
+        def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
+            if store.folder() == folder and key != identity:
+                raise OSError("Interrupted write")
+            write(store, key, fields, body)
+
+        with (patch.object(record_store.NumberedRecords, "write", interrupt),
+              self.assertRaisesRegex(OSError, "Interrupted write")):
+            _ = the_list.answer_question(keeper, identity, question.question_id, choice, "Use Studio.", "start")
+        pending = cast(dict[str, object], json.loads(claim.read_bytes()))
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
+            body = case.refusal_answer(cache.get(), key, "Keep the draft.")
+            status, reply = self.post(review_page.PAGE_PATH, body)
+            self.assertEqual(status, 200, reply)
+        parent = list_records.load(keeper, identity)
+        self.assertIs(parent.state, list_records.ItemState.CLOSED)
+        child, = set(folder.glob("L*.md")) - before
+        answer = parent.agent_questions[0].status
+        assert isinstance(answer, list_records.AgentQuestionAnswer)
+        self.assertEqual((answer.answer, answer.words, answer.number), (choice, "Use Studio.", pending["number"]))
+        self.assertEqual(child.stem, f"L{answer.number}")
+        self.assertFalse(claim.exists())
 
     def test_refusal_answer_saves_when_the_index_folder_is_unwritable(self) -> None:
         case = self.review_fixture()
