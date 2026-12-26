@@ -4595,6 +4595,8 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 QUESTION_COLOR_RULE = '.question{--type-color:#b99aff}'
 REVIEW_FORM_STYLE = REFUSAL_STYLE + '''
 :is([data-feedback-form],[data-review-form],.list-ask) button:disabled{opacity:.45;cursor:default}
+.list-composer-bar .list-tell>button:is([value="tell"],[value="question"]):disabled:where(:not(dialog *)){
+ color:light-dark(black,var(--ink));background:var(--hover);border-color:currentColor}
 [data-review-form] label,label.review-words-label{display:block;font-weight:600;margin-bottom:6px}
 label.review-words-label{font-size:inherit;color:var(--ink)}
 [data-review-form] textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);

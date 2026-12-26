@@ -427,7 +427,7 @@ main>.workflow-title{margin:0 0 10px}
 #bar .ctl{display:flex;gap:6px;flex:none}
 #bar .ctl button{all:unset;cursor:pointer;min-width:38px;height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--line);text-align:center;font-weight:700;background:#232321}
 #bar .ctl button.play{background:#24559e;border-color:#24559e;min-width:64px}
-#bar .n{flex:none;color:var(--ink-3);font-size:13px;font-weight:700;width:86px}
+#bar .n{flex:none;color:var(--ink-2);font-size:13px;font-weight:700;width:86px}
 #bar .txt{flex:1;min-width:0}#bar .txt b{display:block;font-size:17px}#bar .txt span{color:var(--ink-2);font-size:14px}
 #seq{display:none;gap:14px;margin-top:14px;align-items:flex-start}
 #seq .col{flex:1;min-width:0}
@@ -449,6 +449,7 @@ main>.workflow-title{margin:0 0 10px}
  .pipe::before,#wires .e{animation:none}
  #tok,.node,.box,.stp,.it{transition:none}
 }
+@media(max-width:640px){#bar{position:sticky;left:12px;width:calc(100vw - 24px);margin-left:-20px;flex-wrap:wrap;row-gap:8px}#bar .txt{flex:1 1 100%}}
 </style></head><body>
 <main class="page-wide">
 <h1 class="workflow-title">Workflows <span>one workflow at a time, drawn from the workflow definition file</span></h1>

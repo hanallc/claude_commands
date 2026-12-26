@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import conf
@@ -13,6 +13,7 @@ from scripts.list_copy.inside import PageServer
 from scripts.list_copy.wait import Failed
 from scripts.review_links import serve, settings_page, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
+from scripts.review_links.list_page_test_support import CONTRAST_SCRIPT
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
 
 ADDRESS = "/console/workflow.html"
@@ -26,10 +27,11 @@ class WorkflowPageTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
 
     @contextmanager
-    def workflow_tab(self, fragment: str, *, reduced_motion: bool = False) -> Generator[MarionetteFirefox]:
+    def workflow_tab(self, fragment: str, *, width: int = 1500,
+                     reduced_motion: bool = False) -> Generator[MarionetteFirefox]:
         browser = shared_firefox()
         address = f"http://127.0.0.1:{self.port}{ADDRESS}#{fragment}"
-        with browser.page(address, 1500, 900, reduced_motion=reduced_motion):
+        with browser.page(address, width, 900, reduced_motion=reduced_motion):
             browser.wait_for_load(address)
             yield browser
 
@@ -76,6 +78,16 @@ return charts;
             "Question": {"You ask": 3, "An agent asks": 2, "Ask question back": 4, "Turn into": 2},
             "Plan": {"The normal path": 6, "The sequence of a plan": 8, "Paused": 2},
         })
+
+        with self.workflow_tab("study/normal/0", width=390) as browser:
+            measurements = cast(dict[str, float], browser.script(CONTRAST_SCRIPT + """
+const bar=document.querySelector('#bar').getBoundingClientRect();
+return {left:bar.left,right:bar.right,contrast:contrastRatio(document.querySelector('#num'))};
+""", []))
+            with self.subTest(part="step count"):
+                self.assertGreaterEqual(measurements["contrast"], 4.5)
+            with self.subTest(part="step bar"):
+                self.assertEqual((measurements["left"], measurements["right"]), (12, 378))
 
     def test_next_request_uses_the_new_words_and_the_default_for_a_missing_step(self) -> None:
         first = self.request(ADDRESS)
