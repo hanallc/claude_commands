@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import socket
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from functools import cached_property
 from http.server import ThreadingHTTPServer
@@ -13,7 +13,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links import serve
+from scripts.review_links import change_page, serve
 
 
 class OpenConnections:
@@ -69,12 +69,34 @@ class ReviewLinksTestServer(EndReadsAtClose, serve.ReviewLinksServer):
     # The test removes the served folder after close. Join all request threads before the test removes it.
     daemon_threads: bool = False
 
+    def __init__(self, address: tuple[str, int], root: Path, *, mode: serve.ServerMode = serve.ServerMode.LIVE,
+                 initialize_review: bool = False) -> None:
+        self._new_item_deliveries: list[threading.Thread] = []
+        super().__init__(address, root, mode=mode, initialize_review=initialize_review)
+
+    @override
+    def start_new_item_delivery(self, deliver: Callable[[], object], *,
+                                claim: change_page.MessageDelivery | None) -> threading.Thread | None:
+        worker = super().start_new_item_delivery(deliver, claim=claim)
+        if worker is not None:
+            self._new_item_deliveries.append(worker)
+        return worker
+
+    def finish_new_item_deliveries(self) -> None:
+        while self._new_item_deliveries:
+            worker = self._new_item_deliveries[0]
+            worker.join(TEST_HANG_GUARD_SECS)
+            if worker.is_alive():
+                raise AssertionError("A New item delivery did not finish.")
+            del self._new_item_deliveries[0]
+
     @override
     def server_close(self) -> None:
         super().server_close()
         # A send thread is not a request thread. It can write until the send holds stop.
         if not self.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS):
             raise AssertionError("The send holds did not stop.")
+        self.finish_new_item_deliveries()
 
     @override
     def service_actions(self) -> None:
@@ -83,7 +105,7 @@ class ReviewLinksTestServer(EndReadsAtClose, serve.ReviewLinksServer):
 
 @contextmanager
 def started_review_server(address: tuple[str, int], root: Path, *,
-                          initialize_review: bool = False) -> Generator[serve.ReviewLinksServer]:
+                          initialize_review: bool = False) -> Generator[ReviewLinksTestServer]:
     """Finish startup recovery before handing the server to the test."""
     # The Review root is the served root, as in serve.main, so startup recovery reads no live attachment folder.
     with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):

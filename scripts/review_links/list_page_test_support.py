@@ -47,7 +47,7 @@ from scripts.review_links import (answer_sources, change_browser, change_page, n
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, save_fault, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.change_answer_test_support import answer_as_owner
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
 
@@ -707,7 +707,6 @@ class ListPageFixture(unittest.TestCase):
         saved: list[tuple[int, Mapping[str, object]]] = []
         lost: list[int] = []
         new_item_posts = HandlerCalls()
-        delivery_workers: list[threading.Thread] = []
         notice_recorded = threading.Event()
         probe = r"""<script>
 (async()=>{
@@ -782,16 +781,6 @@ class ListPageFixture(unittest.TestCase):
         probe = probe.replace("__STEP_MS__", str(LIVE_WINDOW_STEP_MS))
 
         @final
-        class TrackedDeliveryServer(serve.ReviewLinksServer):
-            @override
-            def start_new_item_delivery(self, deliver: Callable[[], object], *,
-                                        claim: change_page.MessageDelivery | None) -> threading.Thread | None:
-                worker = super().start_new_item_delivery(deliver, claim=claim)
-                if worker is not None:
-                    delivery_workers.append(worker)
-                return worker
-
-        @final
         class Probe(serve.ReviewLinksHandler):
             @override
             def new_item_post(self) -> None:
@@ -824,7 +813,7 @@ class ListPageFixture(unittest.TestCase):
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               new_item_notice_log(self.root, MORTY.id, recorded=notice_recorded) as log,
-              TrackedDeliveryServer(("127.0.0.1", 0), root) as server):
+              ReviewLinksTestServer(("127.0.0.1", 0), root) as server):
             server.RequestHandlerClass = Probe
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
@@ -838,9 +827,7 @@ class ListPageFixture(unittest.TestCase):
                 server.shutdown()
                 thread.join()
                 self.assertTrue(new_item_posts.wait_until_none_run(), "The New item request did not finish.")
-                for worker in delivery_workers:
-                    worker.join(TEST_HANG_GUARD_SECS)
-                    self.assertFalse(worker.is_alive(), "The New item delivery did not finish.")
+                server.finish_new_item_deliveries()
             marker = '<p id="probe-results">'
             for page in (first_page, result):
                 self.assertIn(marker, page.stdout, page.stderr)
