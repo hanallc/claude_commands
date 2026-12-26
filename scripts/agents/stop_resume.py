@@ -2650,7 +2650,12 @@ def _stop_recorded(session: str, kind: str = "", *,
         if isinstance(idle_restart, herdr.IdleRestartSource):
             result = _stop(session, kind, exact_native=True, idle_restart=idle_restart, **shared)
         else:
-            _record_launches([session])
+            if source is not None and base_kind(source.kind) == "producer" and kind in ("claude", "codex"):
+                publication = pane_launch.ProducerProfileStop(source.id, source.current_session, kind)
+                with pane_launch.producer_publication_configuration(publication):
+                    _record_launches([session])
+            else:
+                _record_launches([session])
             result = _stop(session, kind, **shared)
         after = (None if codex is None else herdr.CodexConversations(
             {identity: pids for identity, pids in codex.live.items() if identity != result.session_id},
