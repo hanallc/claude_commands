@@ -5989,7 +5989,10 @@ def _closed_after_verdict(item: ListItem, key: str, attempt: str) -> bool:
     return False
 
 
-def _return_change_to_team(item: ListItem, moment: datetime) -> ListItem:
+CHANGE_FEEDBACK_STEP = "The team answers your feedback."
+
+
+def _return_change_to_team(item: ListItem, moment: datetime, *, next_step: str) -> ListItem:
     changed = item
     if item.state is ItemState.CLOSED:
         changed = replace(_reopened_item(item), log=(*item.log, ItemChange(moment, Reopened(), PAGE_SOURCE)))
@@ -5997,10 +6000,19 @@ def _return_change_to_team(item: ListItem, moment: datetime) -> ListItem:
         if (conversation is not None and conversation.origin is list_exchange.ConversationOrigin.TO_NATE
                 and conversation.turn is list_exchange.ConversationTurn.NATE):
             changed = replace(changed, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED))
+    fields: LogFields = {}
     if ItemMark.NEEDS_ME in item.marks:
-        changed = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+        changed = with_marks(changed, item.marks - {ItemMark.NEEDS_ME})
+        fields = _mark_log_fields(item, changed)
     elif item.state is not ItemState.WORKING:
-        changed = _start_working(changed, moment, PAGE_SOURCE)
+        changed = _with_working_eta(replace(changed, state=ItemState.WORKING))
+        fields["state"] = changed.state
+    if item.next_step != next_step:
+        changed = replace(changed, next_step=next_step)
+        fields["next_step"] = next_step
+    if fields:
+        entry = ItemChange(moment, FieldChange("Updated", fields), PAGE_SOURCE)
+        changed = replace(changed, log=(*changed.log, entry))
     return changed
 
 
@@ -6012,7 +6024,7 @@ def save_change_feedback(keeper: staff.StaffId, item: ListItem, key: str, tag: s
     if previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
         sync_folder(store.folder())
         return
-    changed = _return_change_to_team(item, moment)
+    changed = _return_change_to_team(item, moment, next_step=CHANGE_FEEDBACK_STEP)
     if changed.state is not ItemState.WORKING:
         changed = _start_working(changed, moment, PAGE_SOURCE)
     changed = replace(changed, eta=EtaStatus.NO_ETA_YET, updated=moment,
@@ -6043,7 +6055,9 @@ def feedback_with_team(receipt: PageRequest, row: Mapping[str, str]) -> bool:
     events = review_events.decode(row.get("Review log", ""))
     for index, event in enumerate(events):
         if event.feedback_request_id == tag:
-            later = events[index + 1:]
+            # Reopening a change can copy an older verdict into the log after this press.
+            copied = change_review.LIST_VERDICT_MARK + "standalone-dated-"
+            later = tuple(e for e in events[index + 1:] if not e.feedback_request_id.startswith(copied))
             if any(e.words.startswith(change_review.WITHDRAWAL_PREFIX) for e in later):
                 return False
             if row.get("Verdict") == change_review.WITHDRAWN:
@@ -6067,7 +6081,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         if item.state is ItemState.CLOSED and _closed_after_verdict(item, key, attempt):
             _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
             return
-        changed = _return_change_to_team(item, moment)
+        changed = _return_change_to_team(item, moment, next_step="The team repairs the change.")
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():
             log += (ItemChange(moment, ChangeVerdict(key, words), CHANGE_VERDICT_SOURCE),)

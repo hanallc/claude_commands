@@ -329,9 +329,11 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - The order names the kind. For a Bug, an Investigation or a Proposal it also says how to answer: with the result or a decision, and with no receipt. It says that the first answer ends the wait, and that the state Working or Queued takes the item. The first message of these kinds has the same text before its command when the report is on the List (`_REPORT_ANSWER_GUIDE`). The copy to the assignee also has it when the copy has the command. A question, a follow-up on a report and a report with no List item do not have this text. A report with no List item has no state to set.
 - A question on a change gets no order when the change has a verdict or its List item is parked.
 - **Send feedback** on a linked change returns the whole item to **Working** with **No ETA yet**.
+  The next step says “The team answers your feedback.”
   The item log holds a `change-feedback` request receipt for each press.
   Only the newest feedback still with the team can cause urgent orders for a finish time.
   A press does not count if the change later gets a verdict or someone withdraws it.
+  When a change reopens, a copy of an earlier verdict does not end the feedback.
   The owner gets the first order after `question_answer.owner_minutes`.
   The producer gets the second order `question_answer.producer_minutes` after the first order.
   If the owner is unavailable, the List producer gets the first order.
@@ -463,6 +465,9 @@ The writer releases the locks in the outermost scope before it clears checks and
 If one verdict or cleanup fails, the List reports the cause and continues with the next change.
 The item stays closed.
 **Does not work** keeps the change open and returns the List item to **Working**.
+The next step says “The team repairs the change.”
+Both actions set the next step in the same write, even when the item is already **Working**.
+A retry keeps any next step that the team wrote after the press.
 The List shows a failed standalone Review verdict as an open change.
 A verdict preserves the linked change's image and other row fields.
 Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.

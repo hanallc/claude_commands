@@ -969,7 +969,7 @@ def linked_change_feedback(item: review_items.ReviewItem, words: str, status: ch
 
     words = new_item_dialog.optional_feedback(words)
     if not words:
-        raise question_record.AnswerRefused('Enter feedback for the showrunner.')
+        raise question_record.AnswerRefused('Enter feedback.')
     with (status.locked(), change_review.checked_review_write(source.path, status.root, check) as checked,
           record_store.list_destination_lock()):
         if isinstance(checked, tuple):
@@ -1752,7 +1752,9 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
             _ = status.request_attempts.pop(attempt, None)
             if studio:
                 status.discard_studio_delivery(page, row)
-            status.write_slots(previous_page, source.rows[0], previous_slots)
+            # A handoff can fail after the item write. Keep the claim so recovery can check the feedback event.
+            if not (team and row.startswith("change-feedback-")):
+                status.write_slots(previous_page, source.rows[0], previous_slots)
             raise
         page = replace(page,saved={**page.saved,'saved':True})
         status.mark_review_saved(page, row, slots, intent)

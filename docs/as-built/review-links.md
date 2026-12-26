@@ -4313,10 +4313,14 @@ Words that the action does not send also keep the row. A row that stays keeps it
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
 - A question on a linked change leaves the change in its place.
 - **Send feedback** on a linked change shows **Working** at once and takes the item out of **Delivered**.
+  The row shows “The team answers your feedback.” as the next step at the press.
   The open item window keeps the item.
   Undo or a failed save restores the previous feedback line for that change.
   The item stays Working while another press is active or if any press saves.
-  If no press saves, the last Undo or failure restores the original item state.
+  Each new or refreshed copy shows the same state.
+  If no press saves, the last Undo or failure restores the original item state and next step.
+  If delivery fails after a save, the item stays Working and the feedback line stays visible.
+  The page shows the failure and **Retry**. The box keeps the words.
   A failed save shows the reason.
 - An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
   After a saved Later in the item window, the row stays away until the refresh after the window closes.
@@ -5905,6 +5909,7 @@ Unselected icons are grey. The selected icon uses green for **Works**, red for *
 An unavailable button has `aria-disabled="true"` and keeps its color. It shows its label on focus and ignores activation.
 The thumbs set or change a verdict without opening the change card.
 The thumbs-down button saves the words from the item box. An empty box saves a verdict without words.
+After **Does not work** saves, the next step says “The team repairs the change.”
 The first reply or a late receipt clears the submitted words if the item box still has them.
 The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
 **Showrunner checks** opens the change card and puts the cursor in its comment box.
@@ -5920,9 +5925,11 @@ Delivery, closure, a later verdict or withdrawal ends the line. An earlier verdi
 A later return to Working does not restore the line.
 The item receipt identifies the press. Feedback without that receipt shows no line.
 For a moved change, one item write saves the feedback, conversation, receipt and state.
+After a write error, recovery checks the change for the feedback event before it sends the words.
 For a separate change log, the server saves the words there first.
 If a recipient still needs a retry, the server keeps the delivery pending even if another relay used all its attempts.
 Without an owner, the page says “Assign an owner before sending feedback.”
+For empty feedback on a linked change, the page says “Enter feedback.”
 For a scheduled item, the page says “Send feedback after the item starts.”
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.

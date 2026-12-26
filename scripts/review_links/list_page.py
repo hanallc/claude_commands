@@ -11512,6 +11512,13 @@ const linkedChangeForms=new WeakSet();
 const pendingChangeVerdicts=new Map();
 const feedbackRows=new Map();
 const changeFeedbackLine=''' + json.dumps(CHANGE_FEEDBACK_LINE) + r''';
+const changeFeedbackStep=''' + json.dumps(the_list.CHANGE_FEEDBACK_STEP) + r''';
+function showFeedbackStep(row,html,sort){
+ const values=JSON.parse(row.dataset.sortValues);
+ row.querySelector('[data-label="Next step"]').innerHTML=html;
+ values[6]=sort;
+ row.dataset.sortValues=JSON.stringify(values);
+}
 function syncFeedbackRows(item,action,saved=false){
  if(!action.sendsFeedback) return;
  const key=action.itemKey;
@@ -11520,24 +11527,28 @@ function syncFeedbackRows(item,action,saved=false){
  let group=feedbackRows.get(key);
  if(!group){
   if(!active) return;
-  group={before:new Map(),saved:false};
+  const {state,marks,needsMe}=item.dataset;
+  const step=item.querySelector('[data-label="Next step"]').innerHTML;
+  const sort=JSON.parse(item.dataset.sortValues)[6];
+  group={before:{state,marks,needsMe,step,sort},rows:new Set(),saved:false};
   feedbackRows.set(key,group);
  }
  group.saved ||= saved;
  if(active){
-  for(const row of new Set([item,rowIn(content,key),...studioCopies(key)])){
-   if(!row || group.before.has(row)) continue;
-   const {state,marks,needsMe}=row.dataset;
-   group.before.set(row,{state,marks,needsMe});
+  for(const row of [item,rowIn(content,key),...studioCopies(key)]) if(row) group.rows.add(row);
+  for(const row of group.rows){
    row.dataset.feedbackPending='true';
    row.dataset.needsMe='false';
+   showFeedbackStep(row,'<p>'+changeFeedbackStep+'</p>',changeFeedbackStep.toLowerCase());
    showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
   }
  }else{
   feedbackRows.delete(key);
-  for(const [row,{state,marks,needsMe}] of group.before){
+  const {state,marks,needsMe,step,sort}=group.before;
+  for(const row of group.rows){
    delete row.dataset.feedbackPending;
    if(group.saved) continue;
+   showFeedbackStep(row,step,sort);
    if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
    showListState(row,state,marks);
   }
@@ -11641,6 +11652,7 @@ function bindLinkedChange(card,view){
  const showPending=()=>{
   const pending=pendingChangeVerdicts.get(card.dataset.studioChange);
   if(pending){
+   syncFeedbackRows(item,pending);
    showPendingVerdict(card,pending);
    if(pending.outcome==='question') showClosedNotes(item);
   }
@@ -11700,12 +11712,12 @@ function bindLinkedChange(card,view){
    for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
    action.stored=false;
   };
-  const endPending=()=>{
+  const endPending=(stored=saved)=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
-   syncFeedbackRows(item,action,saved);
+   syncFeedbackRows(item,action,stored);
    // A saved question keeps its line until the new row arrives.
-   if(!saved){updateNotes();restoreVerdict();}
+   if(!stored){updateNotes();restoreVerdict();}
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
    action.undone=true;
@@ -11748,7 +11760,7 @@ function bindLinkedChange(card,view){
    finished:(_conflict,result)=>{
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
-    endPending();
+    endPending(saved || (action.sendsFeedback && result?.words_saved===true));
     // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
     const newVerdict=saved && action.before.pressed!==action.outcome;
     if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){

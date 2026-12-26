@@ -538,6 +538,60 @@ class ListPageTests(ListPageFixture):
                     self.assertEqual(token.sub("", render()), expected)
                 self.assertNotIn(other.id, [cast(str, call.args[1]) for call in reads.call_args_list])
 
+    def test_linked_change_sets_the_next_step_once_per_press(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        for number, outcome in enumerate(("feedback", "not works", "feedback", "not works"), 1):
+            with self.subTest(number=number, outcome=outcome):
+                state = list_records.ItemState.DELIVERED if number <= 2 else list_records.ItemState.WORKING
+                before = the_list.update(MORTY.id, item.id, {"state": state, "next_step": "Nothing is open."},
+                                         source=OTHER.name)
+                words = "Keep the filter."
+                token = change_page.studio_request.set(uuid4().hex)
+                try:
+                    delivery = self.press_change(item, status, number, outcome, words).delivery
+                finally:
+                    change_page.studio_request.reset(token)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                status.record(delivery)
+                saved = list_records.load(MORTY.id, item.id)
+                step = "The team answers your feedback." if outcome == "feedback" else "The team repairs the change."
+                self.assertEqual((saved.state, saved.next_step), (list_records.ItemState.WORKING, step))
+                self.assertEqual([event.fields["next_step"] for entry in saved.log[len(before.log):]
+                                  if isinstance(event := entry.what, list_records.FieldChange) and "next_step" in event.fields],
+                                 [step])
+                row = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+                self.assertEqual(row.get("next_step_html"), f"<p>{step}</p>")
+                later = the_list.update(MORTY.id, item.id, {"next_step": "Check the filter."}, source=OTHER.name)
+                key = f"sdlc/C{number}"
+                if outcome == "feedback":
+                    with the_list.locked_item(MORTY.id, item.id) as current:
+                        the_list.save_change_feedback(MORTY.id, current, key, delivery.attempt, words, NOW)
+                else:
+                    the_list.apply_linked_change_fault(MORTY.id, item.id, key, delivery.attempt, words)
+                self.assertEqual(list_records.load(MORTY.id, item.id), later)
+
+    def test_feedback_recovery_checks_the_item_write(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        words = "Keep the label."
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            for step in ("_publish_item", "_record_handoffs"):
+                token = change_page.studio_request.set(uuid4().hex)
+                try:
+                    with patch.object(the_list, step, side_effect=OSError(step)), self.assertRaisesRegex(OSError, step):
+                        _ = self.press_change(item, status, 1, "feedback", words)
+                finally:
+                    change_page.studio_request.reset(token)
+                status = change_page.DeliveryStatus(status.root)
+                change_page.recover_pending(status)
+                if step == "_publish_item":
+                    send.assert_not_called()
+            change_page.recover_pending(status)
+            self.assertCountEqual([call.args[0] for call in send.call_args_list], [OTHER.id, MORTY.id])
+            for call in send.call_args_list:
+                self.assertIn(words, cast(str, call.args[2]))
+
     def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
         item, page, status = self.linked_change_records()
         members = staff.snapshot()
@@ -593,6 +647,10 @@ class ListPageTests(ListPageFixture):
         self.assertEqual([event.words for event in review_events.decode(row["Review log"])], ["feedback: " + words])
 
     def test_linked_change_refusals_name_the_action(self) -> None:
+        linked, _, status = self.linked_change_records()
+        with self.assertRaises(question_record.AnswerRefused) as empty:
+            _ = self.press_change(linked, status, 1, "feedback", " ")
+        self.assertEqual(str(empty.exception), "Enter feedback.")
         item = the_list.add(MORTY.id, "Check the filters", owner=OWNER.id, source="nate", changes={
             "state": list_records.ItemState.SCHEDULED,
             "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the result."),
@@ -649,6 +707,13 @@ class ListPageTests(ListPageFixture):
                 continue
             text = f"nate sent feedback on a change of {item.id} and the item has no finish time. Set one now.\n{message}"
             if number == 3:
+                self.assertTrue(team_line())
+                # The page offers no question on Works. Exercise the reopen and question writes directly.
+                change_review.reopen_linked_fault(page.review_list, item_changes.cells(saved, "sdlc/C3"), page.production)
+                page = replace(page, rows=("C3",))
+                question = status.ask(page, "C3", "Which filter?", recipients=(OWNER.id,))
+                assert isinstance(question, change_page.QuestionDelivery)
+                self.assertTrue(status.answer_question(page, "C3", question.question_id, "Both filters."))
                 self.assertTrue(team_line())
             if number == 4:
                 _ = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
@@ -4136,12 +4201,15 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_feedback_returns_the_item_to_working(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, _page, _status, deliveries):
+        with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
+              self.studio_linked_changes_fixture() as (item, _page, _status, deliveries)):
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const undos=()=>[...document.querySelectorAll('[data-send-undo] button')];
  const teamLine=n=>change(n).querySelector('summary .change-feedback')?.textContent==='Your feedback is with the team.';
+ const step=item=>item.querySelector('[data-label="Next step"]').textContent;
+ const previousStep=step(row(1));
  for(const [first,last] of [[2,3],[3,2]]){
   const controls={};
   for(const n of [2,3]){
@@ -4151,15 +4219,62 @@ class ListPageTests(ListPageFixture):
    await ready(()=>undos().some(button=>!before.includes(button)),'Undo for C'+n);
    controls[n]=undos().find(button=>!before.includes(button));
    check(teamLine(n),'C'+n+' shows the line before the save.');
+   check(step(row(1))==='The team answers your feedback.','The row shows the next step at the press.');
   }
+  await window.openCopy(row(1).dataset.key);
+  const copy=await readyLinkedItem();
   controls[first].click();
   check(state()==='Working' && row(1).dataset.feedbackPending==='true','One press still holds Working.');
   check(!teamLine(first) && teamLine(last),'Only the active change keeps the line.');
   controls[last].click();
   check(state()==='Delivered' && !row(1).dataset.feedbackPending,'The last Undo restores Delivered.');
   check(!teamLine(last),'The last Undo restores the title.');
+  check(copy.dataset.state==='Delivered' && !copy.dataset.feedbackPending,'Undo restores the new copy.');
+  check([row(1),copy].every(item=>step(item)===previousStep),'Undo restores the next step in both copies.');
+  close();
   await ready(()=>[2,3].every(n=>!change(n).dataset.changeSaving) && !undos().length,'both confirmed Undo presses');
  }
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ const card=n=>copy.querySelector('[data-studio-change="sdlc/C'+n+'"]');
+ const send=async n=>{
+  const details=card(n).querySelector('details');
+  if(!details.open) details.querySelector('summary').click();
+  const control=()=>card(n).querySelector('button[value="feedback"]');
+  await ready(control,'the feedback form in the copy');
+  const box=control().form.elements.feedback;
+  box.value='Keep C'+n;
+  box.dispatchEvent(new Event('input',{bubbles:true}));
+  control().click();
+ };
+ const post=window.fetch;
+ try{
+  for(const saved of [false,true]){
+   const result=Promise.withResolvers();
+   window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST' &&
+    new URLSearchParams(options.body).get('row')==='sdlc/C4' ? result.promise : post(url,options);
+   await send(4);
+   await send(5);
+   await ready(()=>undos().length===1,'Undo for C5');
+   const reason=saved ? 'Delivery failed.' : 'The change could not save.';
+   const original=card(4);
+   result.resolve(saved ? Response.json({action_feedback:true,words_saved:true,send_failure:reason}) :
+    Response.json({reason},{status:400}));
+   await ready(()=>card(4) && (saved || card(4)!==original) &&
+    card(4).querySelector('[data-change-notice]')?.textContent.includes(reason),'the feedback result');
+   check(copy.dataset.state==='Working' && state()==='Working','C5 keeps both copies Working after the reply.');
+   if(saved){
+    check(card(4).querySelector('[data-review-feedback-retry]'),'The page offers Retry.');
+    check(card(4).querySelector('[data-review-form]').elements.feedback.value==='Keep C4','The box keeps the words.');
+   }
+   undos()[0].click();
+   const expected=saved ? 'Working' : 'Delivered';
+   check(copy.dataset.state===expected && state()===expected,'Undo after the reply restores '+expected+'.');
+   check(teamLine(4)===saved,'The line follows the save result.');
+   await ready(()=>!card(5)?.dataset.changeSaving && !undos().length,'the confirmed Undo for C5');
+  }
+ }finally{window.fetch=post;close();}
+ await refreshList();
  document.querySelector('[data-filter-row="show"] [data-filter-value="delivered"]').click();
  await openRow(row(1));
  await openChange(1);
