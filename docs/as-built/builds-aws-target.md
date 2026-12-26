@@ -2070,7 +2070,8 @@ It keeps regional stacks and reports each CPU image it keeps outside the home re
 Build the disposable image from this checkout on the deployment host.
 The build uses the Nixpkgs revision of the running system on the deployment host.
 It reads `nixpkgsRevision` from `/run/current-system/sw/bin/nixos-version --json`.
-The build uses the same package outputs as the gate tool shell.
+The image uses the gate tool shell’s package outputs except for Python.
+It builds Python with `--enable-optimizations`.
 The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
 
 ```sh

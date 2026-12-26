@@ -5,10 +5,16 @@ let
   system = "x86_64-linux";
   pkgs = source.legacyPackages.${system};
   packages = builtins.fromJSON packagesJson;
+  # Nixpkgs disables profile optimization for reproducible builds. The tests need the speed.
+  optimizedPython = pkgs.python3.override {
+    enableOptimizations = true;
+    reproducibleBuild = false;
+    self = optimizedPython;
+  };
   tools = lib.concatMap (package:
     lib.sort (left: right: toString left < toString right)
       (map (output: package.${output}) (package.meta.outputsToInstall or package.outputs))
-  ) (map (name: pkgs.${name}) packages);
+  ) (map (name: if name == "python3" then optimizedPython else pkgs.${name}) packages);
   metadata = pkgs.writeText "cpu-gate-tools.json" (builtins.toJSON { inherit revision packages; });
   profile = pkgs.runCommand "cpu-gate-tool-profile" { } ''
     mkdir -p "$out/bin"
