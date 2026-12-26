@@ -1053,11 +1053,26 @@ The unused inventory and the removal checks continue to treat the kept copy as i
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
 
+### Change pictures
+
+A full Linux sweep reads the List items and review rows before it publishes the removal list.
+It lists each folder under `<review root>/change-images` that no item or row names and that exceeds `change_image_unclaimed_days`.
+The folder name must have 12 lower-case hexadecimal digits.
+The folder can hold only regular files. The guard refuses links and mounts.
+Each row gives the disk space that the files use.
+
+Removal needs the proof of three lists and nate's approval for this kind.
+When the list has picture rows, the sweep takes `image_reference_lock` once and reads the references again.
+A failed read keeps all pictures. A new reference or a change to the folder keeps that picture.
+The sweep checks the stop request and approval before each removal.
+It holds the lock through the last removal.
+For each folder that goes, the sweep prints one line and records `unused change picture` with extent `whole` in the build log.
+
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are change pictures, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.

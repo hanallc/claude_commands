@@ -10,8 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for cargo-berth-output, ended-work-folder, finished-worktree,
-finished-worktree-equal, idle-worktree-output, old-unit, retired-unit-run, scratch or session.
+Use prove <rule> <list> <list> <list> for each rule in proof_rules().
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -6064,7 +6063,7 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import outside_sweep, session_sweep, tmp_sweep
+    from scripts.lint import outside_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     return {kinds.OUTSIDE: outside_sweep.RULE,
@@ -6077,6 +6076,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.UNUSED_PICTURE: picture_sweep.RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
             **FINISHED_WORKTREE_RULES}
 
@@ -6123,7 +6123,7 @@ CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import session_sweep, tmp_sweep
+    from scripts.lint import picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
@@ -6144,6 +6144,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
+    if row.tool is removal_guard.Tool.BUILD and row.reason == picture_sweep.REASON:
+        return kinds.UNUSED_PICTURE
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -7950,6 +7952,8 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices, *, judge_all: bool = False) -> int:
+    from scripts.lint import picture_sweep
+
     steps = StepTimes()
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
@@ -7958,6 +7962,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     removing = not dry_run and settings.text("removal.mode") == "remove"
     remove_copies = (removing and IDLE_COPY_RULE.proved()
                      and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
+    # A finished worktree can cause the first publication.
+    pictures: list[removal_guard.ListedEntry] = []
+    if sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+        pictures = picture_sweep.picture_rows(plan, stop_requested, steps.step("pictures"))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)
@@ -7986,7 +7994,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # A clone can have the same layout as a repository with a worktree named target/debug.
     if isinstance(plan, removal_guard.RemovalList):
         for path in tuple(plan.rows):
-            if copy_record.in_build_clone(path):
+            if plan.rows[path].reason != picture_sweep.REASON and copy_record.in_build_clone(path):
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
@@ -8029,7 +8037,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                         select=lambda row: row.reason not in (
                             finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
                             FINISHED_WORKTREE_EQUAL_REASON, BERTH_STAGE_REASON, GIT_STAGE_REASON,
-                            UNPROVED_STAGE_REASON),
+                            UNPROVED_STAGE_REASON, picture_sweep.REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):
@@ -8049,6 +8057,9 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         if removing:
             status |= remove_finished_kinds(finished, session_rows, cutoff, notices, steps,
                                             remove_copies=remove_copies)
+            if pictures and not stop_requested():
+                with steps.step("pictures"):
+                    status |= picture_sweep.remove_picture_rows(pictures, stop_requested)
         judged = JudgedOutputs() if judge_all else JudgedOutputs.read()
         with steps.step("parts"):
             try:

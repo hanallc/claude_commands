@@ -1807,7 +1807,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.parts(), (False, False, True, True), printed)
         hook.unlink()
         marker = sweep.worktree_end_marker(landed)
-        for kind in ("unknown", removal_approval.RemovalKind.SESSION.value):
+        for kind in ("unknown", removal_approval.RemovalKind.SESSION.value, removal_approval.RemovalKind.UNUSED_PICTURE.value):
             with self.subTest(kind=kind):
                 _ = marker.write_text(f"{landed}\n{kind}")
                 printed = self.sweep("remove")
