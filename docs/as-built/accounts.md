@@ -1956,7 +1956,8 @@ A document job keeps its saved profile and has no member row.
 The designer and reviewer rows have no button.
 The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
 It names each live session that restarts. A session with its own profile is not named and does not change.
-The window keeps the height of its opening. It opens with room for the names of the sessions, and a long list scrolls.
+The window keeps its initial height. For a role with live sessions, it shows **0 sessions restart** until you make a change.
+It keeps space for up to two names so the hint and **Save** stay in place. Scroll to see more names.
 **Save** does these steps:
 
 1. It saves the role default one time.
