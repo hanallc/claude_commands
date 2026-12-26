@@ -1842,7 +1842,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                 home = destination.home if isinstance(destination, accounts.CodexWorkersAccount) else destination.dir
                 client = herdr.Herdr(herdr.shared_session())
                 pane = previous["applied_pane"] if previous is not None else ""
-                if saved is not None and previous is None:
+                if saved is not None and previous is None and (applied or base_kind(row.kind) != "worker"):
                     candidates = [entry["pane_id"] for entry in client.panes() if entry["session_id"] == applied_id]
                     if len(candidates) == 1:
                         candidate, = candidates
