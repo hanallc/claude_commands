@@ -5298,17 +5298,14 @@ def _remove_unused_image(path: Path, identity: str) -> None:
         image_store.remove_change(change_routing.review_root(), identity)
 
 
-def _edits_text_only(cells: Mapping[str, str], item: Visible | KeepRowText) -> bool:
-    """Whether the edit of this row needs no image.
+def _corrects_hidden_words(cells: Mapping[str, str], item: Visible | KeepRowText) -> bool:
+    """Whether the row has No visible change before and after the edit.
 
-    List 2607: a record entry is text only, so its check steps can go on it with no image.
-    List 6588: a row with No visible change has nothing to show, so its words change with no image.
+    List 6588: such a row has nothing to show, so its words change with no image.
     New check steps make that row visible, and a visible row needs its image.
     """
     from scripts.production import delivery_store
 
-    if record_entry(cells.get(CHECK, ""), hidden=False):
-        return True
     hidden = Visible("", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE).how()
     return isinstance(item, Visible) and all(
         check.removesuffix(".") == hidden for check in (_plain(cells.get(CHECK, "")), item.how()))
@@ -5323,7 +5320,9 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
-        entry = not image and not current_image and _edits_text_only(cells, item)
+        # List 2607: a record entry is text only, so its check steps can go on it with no image.
+        entry = not image and not current_image and (
+            record_entry(_plain(cells.get(CHECK, "")), hidden=False) or _corrects_hidden_words(cells, item))
         if not entry:
             _require_row_image(image or current_image, row)
         resolved_image = "" if entry else _row_image(image or current_image, row)
@@ -8317,7 +8316,7 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
-        if not _edits_text_only(existing, item):
+        if not _corrects_hidden_words(existing, item):
             _require_row_image(options.image or options.output or existing.get(IMAGE, ""), target.row)
 
         image = ""

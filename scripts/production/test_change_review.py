@@ -378,6 +378,17 @@ class ProducerImageRequirementTests(ProducerFixture):
                     self.assertIn("C76: a visible row requires an image", error)
                     self.assertEqual(self.listing.read_text(), text)
 
+    def test_batch_edit_of_a_record_entry_with_no_image_is_refused(self) -> None:
+        text = LIST.replace("| not yet | Launch Hana |", f"| not yet | {delivery_store.ENTRY_CHECKS[0]}. You see: x |", 1)
+        _ = self.listing.write_text(text)
+        batch_file = self.root / "batch.json"
+        _ = batch_file.write_text(json.dumps([{"op": "edit", "production": "top", "list": str(self.listing), "row": "C76",
+                                               "change": "Edited", "check": "Open the page", "see": "A green light"}]))
+        code, _, error = run("batch", "--file", str(batch_file))
+        self.assertEqual(code, 1)
+        self.assertIn("C76: a visible row requires an image", error)
+        self.assertEqual(self.listing.read_text(), text)
+
     def test_batch_names_every_imageless_row_and_writes_nothing(self) -> None:
         _ = self.listing.write_text(LIST)
         before = self.listing.read_bytes(), self.listing.stat().st_mtime_ns
