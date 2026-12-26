@@ -3192,7 +3192,7 @@ const fixtureFetch=window.fetch;
 window.fetch=(path,options)=>{
  if(path!==location.pathname) return Promise.resolve(Response.json({}));
  pageReads.push(new Headers(options.headers).get('If-None-Match'));
- return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+ return Promise.resolve(new Response(REPLY,{status:STATUS,headers:{ETag:'W/"first"'}}));
 };
 </script>"""
         probe = r"""<script>
@@ -3201,13 +3201,19 @@ addEventListener('load',async()=>{
  for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
  await new Promise(resolve=>setTimeout(resolve,200));
  if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ for(let i=0;i<500 && document.querySelector('[data-studio-old]');i++) await new Promise(resolve=>setTimeout(resolve,20));
+ if(document.querySelector('[data-studio-old]')) failures.push('The page that the server confirms still has the old mark.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 });
 </script>"""
-        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+        same_page = json.dumps(current).replace("</", "<\\/")
+        for state, markup, reads, status, reply in (
+                ("old, not changed", old, 1, 304, "null"), ("old, sent again", old, 1, 200, same_page),
+                ("current", current, 0, 304, "null")):
             with self.subTest(page=state):
-                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
+                self.browser_actions(markup, setup.replace("STATUS", str(status)).replace("REPLY", reply),
+                                     probe.replace("EXPECTED", str(reads)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_browser_studio_keeps_words_after_another_session_closes_the_item(self) -> None:
