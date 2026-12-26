@@ -520,9 +520,9 @@ class MarionetteFirefox(Browser):
 
     def open_window(self, kind: Literal["tab", "window"], *, destination: str = "about:blank") -> str:
         """Open a tab or window that shares the current page's storage. Return its Marionette handle."""
-        _ = self.command("Marionette:SetContext", {"value": "chrome"})
-        try:
-            return cast(str, self.script("""
+        with self.stop_on_error():
+            _ = self.command("Marionette:SetContext", {"value": "chrome"})
+            handle = cast(str, self.script("""
 const {NavigableManager} = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
 const {waitForInitialNavigationCompleted} = ChromeUtils.importESModule("chrome://remote/content/shared/Navigate.sys.mjs");
 async function openReadyBrowser(userContextId, kind, destination) {
@@ -544,8 +544,8 @@ async function openReadyBrowser(userContextId, kind, destination) {
 }
 return openReadyBrowser(...arguments);
 """, [self.user_context_id, kind, destination]))
-        finally:
             _ = self.command("Marionette:SetContext", {"value": "content"})
+            return handle
 
     @contextmanager
     def page(self, destination: str, width: int, height: int, *, dark: bool = False,
