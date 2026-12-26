@@ -3715,7 +3715,27 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     origin = review_items.submission_origin(item)
     filing = (new_item_dialog.command_filing(origin.notice) if isinstance(origin, new_item_dialog.ReviewSubmission)
               else new_item_dialog.NoCommandFiling.RECORDED)
-    if response is not None:
+    if isinstance(source, review_items.QuestionSource) and question_route is change_browser.QuestionRouteReading.RESOLVE:
+        question_route = change_browser.shown_question_route(source.record, inputs.members)
+    studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
+                     else NoStudioQuestion.ABSENT)
+    revision = ('' if linked is not None else
+                record_revision(item, inputs.assets, inputs.members, question_route=question_route, studio_target=studio_target))
+    receivers = (linked_change_receivers(item, inputs.members, linked) if linked is not None else
+                 studio_question_receivers(studio_target, inputs.members)
+                 if isinstance(studio_target, review_actions.StudioQuestionTarget)
+                 else review_receivers(item, inputs.members, question_route=question_route))
+    actions = '' if studio_question and not studio_card else form(
+        item, inputs.browser, inputs.words_rows, revision, owner=owner, validator=validator,
+        receivers=receivers, names=names, view=inputs.view, linked=linked, list_action=list_action, list_item=list_item,
+        item_targets=inputs.item_targets, item_link_location=question_location,
+        assignment=assign_menu(item, names) if 'approve' in item.actions else '')
+    if actions and isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)) and 'refusal_card' in source.record.item:
+        question = source.record.item.copy()
+        question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
+                                 if index not in filed_followups]
+        body = change_browser.followup_sections(question, question_link)
+    elif response is not None:
         body = link(section(change_page.filing_words_heading('You asked', filing, names), response.question))
         hides_answer = (isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
                         and len(source.record.item.get('followups', ())) - 1 in filed_followups)
@@ -3782,26 +3802,6 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                 +inputs.assets[item.key]+'</div></section>')
     else:
         body = section('Proposal', item.title)
-    if isinstance(source, review_items.QuestionSource) and question_route is change_browser.QuestionRouteReading.RESOLVE:
-        question_route = change_browser.shown_question_route(source.record, inputs.members)
-    studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
-                     else NoStudioQuestion.ABSENT)
-    revision = ('' if linked is not None else
-                record_revision(item, inputs.assets, inputs.members, question_route=question_route, studio_target=studio_target))
-    receivers = (linked_change_receivers(item, inputs.members, linked) if linked is not None else
-                 studio_question_receivers(studio_target, inputs.members)
-                 if isinstance(studio_target, review_actions.StudioQuestionTarget)
-                 else review_receivers(item, inputs.members, question_route=question_route))
-    actions = '' if studio_question and not studio_card else form(
-        item, inputs.browser, inputs.words_rows, revision, owner=owner, validator=validator,
-        receivers=receivers, names=names, view=inputs.view, linked=linked, list_action=list_action, list_item=list_item,
-        item_targets=inputs.item_targets, item_link_location=question_location,
-        assignment=assign_menu(item, names) if 'approve' in item.actions else '')
-    if actions and isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)) and 'refusal_card' in source.record.item:
-        question = source.record.item.copy()
-        question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
-                                 if index not in filed_followups]
-        body = change_browser.followup_sections(question, question_link)
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
     submission = inputs.assets.get('submission:'+item.key, '')

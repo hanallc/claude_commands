@@ -78,6 +78,7 @@ class ItemLinkTests(unittest.TestCase):
         self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', untagged), ["#2461"])
 
         for words, known, candidates, expected in (
+            ("open(#gpuhana.md)", {"gpuhana"}, (), "open(#gpuhana.md)"),
             ("&quot;#gpuhana.md&quot;", {"gpuhana"}, (), "&quot;#gpuhana.md&quot;"),
             ("#gpuhana-", {"gpuhana"}, ("gpuhana-", "gpuhana"), "[#gpuhana]-"),
             ("#gpuhana-", {"gpuhana", "gpuhana-"}, ("gpuhana-", "gpuhana"), "[#gpuhana-]"),
@@ -216,6 +217,7 @@ class ItemLinkTests(unittest.TestCase):
             "L2 caches",
             "run #812",
             "the #1 cause",
+            "open(L2275.md)",
             "items 1079-1112.log Lists 1079,1112.csv",
             '"#12.md" &quot;#12.md&quot; &#x27;L120.txt&#x27;',
             "<p>Proof: ```</p><ul><li>#12</li></ul><h3>item 2</h3><table><tr><td>L120</td></tr></table><p>```</p>",

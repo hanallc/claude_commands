@@ -5789,6 +5789,24 @@ addEventListener('load',async()=>{
         self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([62], ["gpuhana"]))
         self.assertRegex(self.render_sequence_detail(item), r"See item <a [^>]+>62</a> and <a [^>]+>#gpuhana</a>")
 
+    def test_delivery_lines_and_log_fields_match_the_saved_references(self) -> None:
+        item = self.add("Show separate fields", number=71)
+        target = self.add("The target", number=2275)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        first, words, last = "First ```", "See #2275 and #gpuhana", "then ```"
+        status = f"Done.\nHow: {first}\nWhere: {words}\nProof: {last}"
+        closed = replace(item, state=list_records.ItemState.CLOSED, latest_status=status, closed=NOW, closed_by="nate")
+        added = list_records.FieldChange("Added", {"next_step": first, "latest_status": f"{words} {last}"})
+        logged = replace(item, description="Check the log.", log=(list_records.ItemChange(NOW, added, "nate"),))
+        for place, shown in (("data-list-done", closed), ('class="list-log-panel"', logged)):
+            with self.subTest(place=place):
+                entry = list_page.ListRecord(MORTY.id, shown)
+                facts = list_page.prose_references(entry, list_page.facts_log(entry))
+                self.assertEqual(facts, ([2275], ["gpuhana"]))
+                card = self.render_sequence_detail(shown).split(place, 1)[1].split("</section>", 1)[0]
+                labels = re.findall(r'<a class="list-number-reference"[^>]*>#([^<]+)</a>', card)
+                self.assertEqual(labels, [str(facts[0][0]), facts[1][0]])
+
     def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
         """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
         named = self.add("The named item", number=62)

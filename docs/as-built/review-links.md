@@ -3536,7 +3536,8 @@ The State note, blocker condition and old proposal or change text of a closed im
 The next step shows links in the row, the open item and the top band.
 A number in the top band goes to the item without a dialog.
 A code fence can cross paragraphs, lists, headings and tables in one text.
-Each log row, decision sentence and choice has its own text.
+Each log field, delivery line, decision sentence and choice has its own text.
+A fence in one log row cannot hide links in another row.
 Studio, Review and For you find the targets in the same formatted texts that they link.
 Code, commands, URLs, paths, file names and anchors such as `page.html#2275` and `owner/repo#2275` stay plain.
 

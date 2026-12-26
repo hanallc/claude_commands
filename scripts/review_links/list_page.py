@@ -938,7 +938,7 @@ class VisibleLogField(NamedTuple):
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
                    visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
-                   definition: workflow.Definition, use_new_model: bool) -> str:
+                   definition: workflow.Definition, use_new_model: bool, link: Callable[[str], str]) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -952,12 +952,12 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
             if isinstance(schedule, list_records.ScheduledSeries):
                 body += '<p>' + html.escape(schedule.rule.describe(run.start)) + '</p>'
-            body += item_text_html(run.words, paragraphs=True)
+            body += link(item_text_html(run.words, paragraphs=True))
             if isinstance(schedule, list_records.ScheduledSeries):
                 for exception in schedule.exceptions:
                     if isinstance(exception.run, list_records.ScheduledRun):
                         body += f'<p>Run {exception.number} · {html.escape(short_list_time(exception.run.start, today.tzinfo))}</p>'
-                        body += item_text_html(exception.run.words, paragraphs=True)
+                        body += link(item_text_html(exception.run.words, paragraphs=True))
         if visible_fields:
             body += '<dl>'
             for label_field, field, value in visible_fields:
@@ -972,8 +972,9 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         text = item_names(tuple(link.number for link in dependencies))
                     else:
                         label = "Dependencies"
-                body += f'<dt>{label}</dt><dd>{text}</dd>'
+                body += f'<dt>{label}</dt><dd>{link(text)}</dd>'
             body += '</dl>'
+        return log_row(str(index), change.time, body, today, unread=unread)
     elif isinstance(content, list_records.PageFeedback):
         if (content.assignment_notice or not content.can_deliver()
                 or (content.state == "sent" and (content.action == "follower-start" or the_list.question_picture(content)))):
@@ -1029,10 +1030,10 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         if isinstance(response.answer, list_records.FoundWorkAnswer):
             parts.append(response.answer.label)
         if isinstance(response.number, int):
-            parts.append(f"Item {response.number}")
+            parts.append(link(f"Item {response.number}"))
         if response.words:
-            parts.append(item_text_html(response.words))
-        body = " · ".join(parts)
+            parts.append(link(item_text_html(response.words)))
+        return log_row(str(index), change.time, " · ".join(parts), today, unread=unread)
     elif isinstance(content, list_records.AgentQuestionWithdrawn):
         withdrawal = content.question.status
         assert isinstance(withdrawal, list_records.AgentQuestionWithdrawal)
@@ -1043,14 +1044,15 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
         if isinstance(ask.status, list_records.ChoiceAnswered):
-            body = "Answered " + html.escape(ask.status.answer) + by + ": "
+            body = "Answered " + link(html.escape(ask.status.answer)) + by + ": "
         elif isinstance(ask.details, list_records.ChoiceDetails):
-            body = "Asked nate to choose " + " / ".join(map(html.escape, ask.details.answers)) + by + ": "
+            body = "Asked nate to choose " + " / ".join(link(html.escape(answer)) for answer in ask.details.answers) + by + ": "
         elif isinstance(content, list_records.AskOpened):
             body = "Asked nate for " + ("a go" if ask.kind is list_records.AskKind.GO else "approval") + by + ": "
         else:
             body = f"<strong>{ASK_BUTTONS[ask.kind]}</strong>" + by + ": "
-        body += item_text_html(ask.what) + " → " + target
+        body += link(item_text_html(ask.what)) + " → " + target
+        return log_row(str(index), change.time, body, today, unread=unread)
     elif isinstance(content, list_records.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
         label = "Answer" if content.ask.kind is list_records.AskKind.CHOICE else "Go"
@@ -1066,7 +1068,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = item_text_html(content) + by
     else:
         return ""
-    return log_row(str(index), change.time, body, today, question=question, answerer=answerer, unread=unread)
+    return log_row(str(index), change.time, link(body), today, question=question, answerer=answerer, unread=unread)
 
 
 class ItemLog(NamedTuple):
@@ -1081,7 +1083,7 @@ class ItemLog(NamedTuple):
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[list_records.UnreadAnswerId], *,
-             extra_rows: Sequence[tuple[datetime, str]] = (),
+             extra_rows: Sequence[tuple[datetime, str]] = (), link: Callable[[str], str] = str,
              shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
              show_list_questions: bool = False, model: list_settings.Model | Literal["read"] = "read",
              definition: workflow.Definition = workflow.FIXED) -> ItemLog:
@@ -1129,7 +1131,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                     and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
                 continue
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
-                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model, link=link)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -1145,7 +1147,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
         question_body = log_source_html("nate", names)
         rows.append((asked, log_row(f"{identity}-asked", asked,
-                                   question_body + item_text_html(question.words, paragraphs=True), today,
+                                   question_body + link(item_text_html(question.words, paragraphs=True)), today,
                                    question="Question")))
         if answer is not None:
             answer_entry = answer_entries.get(identity)
@@ -1153,7 +1155,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                         else datetime.fromisoformat(answer.answered_at).astimezone(UTC))
             source = question_answerer(record, question)
             rows.append((answered, log_row(f"{identity}-answered", answered,
-                                           item_text_html(answer.text, paragraphs=True), today,
+                                           link(item_text_html(answer.text, paragraphs=True)), today,
                                            question="Answer", answerer=source_label_html(source, names))))
     rows.reverse()
     rows.extend(extra_rows)
@@ -2104,46 +2106,69 @@ class AnswerLinks:
         return self.links.tags
 
 
+class LinkTexts(list[str]):
+    """Keep each formatted text that the renderer sends to the link reader."""
+
+    def collect(self, markup: str) -> str:
+        if markup:
+            self.append(markup)
+        return markup
+
+
+class LogFacts(NamedTuple):
+    texts: LinkTexts
+    url_candidates: list[list_records.ItemChange]
+
+
 def prose_markups(entry: ListRecord) -> Iterator[str]:
     """Give the HTML of each text in a card's prose that can contain links."""
     item = entry.item
-    texts = [(the_list.item_description(item), True)]
+    if description := the_list.item_description(item):
+        yield item_text_html(description, paragraphs=True)
     for question in item.questions:
-        texts.append((question.words, False))
+        yield item_text_html(question.words)
         if question.answer is not None:
-            texts.append((question.answer.text, False))
+            yield item_text_html(question.answer.text)
     for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST:
             continue
-        texts.extend(((exchange.question, False), (exchange.question, True)))
-        if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
-            texts.extend(((exchange.answer.text, False), (exchange.answer.text, True)))
-    return (item_text_html(words, paragraphs=paragraphs) for words, paragraphs in texts if words)
+        texts = LinkTexts()
+        for paragraphs in (False, True):
+            _ = exchange_question_html(exchange.question, texts.collect, paragraphs=paragraphs)
+            if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+                texts.append(item_text_html(exchange.answer.text, paragraphs=paragraphs))
+        yield from texts
 
 
-def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
+def field_markups(entry: ListRecord, log: LogFacts) -> Iterator[str]:
     """Give the HTML of each other text on a card or its row that can contain links."""
     item = entry.item
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
+    today = datetime.now(UTC)
     progress = item_progress(item, names, schedule_display(item))
-    yield progress.next_step_html()
-    yield from log.rows
-    texts = [progress.latest_status, item.next_step, item.done_when, item.needs_me_sentence]
+    yield from log.texts
+    texts = LinkTexts()
+    if not next_step_in_panel(item):
+        yield progress.next_step_html()
+    _ = progress_fields(item, progress, today, names, workflow.FIXED, texts.collect)
+    delivered = the_list.delivered_status_lines(item)
+    _ = delivery_html(entry, delivered, texts.collect)
+    if not delivered and progress.latest_status:
+        yield field_html("latest_status", progress.latest_status, today, names, definition=workflow.FIXED)
+    if item.needs_me_sentence:
+        yield needs_me_html(item)
+        yield item_text_html(needs_me_items.below_title(item.needs_me_sentence, item.title))
     for ask in item.asks:
-        texts.extend((ask.what, ask.why))
+        _ = ask_fields(ask, "", texts.collect)
         if isinstance(ask.details, list_records.ChoiceDetails):
-            texts.append(ask.details.then)
+            yield item_text_html(ask.details.then)
     for question in item.agent_questions:
-        yield item_text_html(question.words)
-        if isinstance(found := question.subject, list_records.FoundWork):
-            yield html.escape(found.title)
-            yield from (item_text_html(words) for words in (found.words, found.done_when, found.reason))
-    texts.extend(report.words for report in list_records.item_reports(item))
-    for key, details in item.record_details.items():
-        if key.startswith("investigation/"):
-            texts.extend(saved_texts(details))
-    for words in texts:
-        yield item_text_html(words, paragraphs=True)
+        _ = agent_question_fields(question, texts.collect)
+    for report in list_records.item_reports(item):
+        yield review_page.section(report.kind.value, report.words)
+    if item.record_details:
+        texts.extend(investigation_history(entry, today, names, [], texts.collect))
+    yield from texts
     if item.state is list_records.ItemState.CLOSED:
         for key in linked_review_keys(item):
             try:
@@ -2154,23 +2179,15 @@ def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
                 continue
 
 
-def facts_log(entry: ListRecord) -> ItemLog:
-    """Render the log for the row facts. The old model shows each log field, so it holds every number and link."""
+def facts_log(entry: ListRecord) -> LogFacts:
+    """Collect each log field before the renderer joins the fields. The old model shows all fields."""
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
-    return item_log(entry, datetime.now(UTC), names, frozenset(), model=list_settings.Model.OLD)
+    texts = LinkTexts()
+    log = item_log(entry, datetime.now(UTC), names, frozenset(), model=list_settings.Model.OLD, link=texts.collect)
+    return LogFacts(texts, log.url_candidates)
 
 
-def saved_texts(value: object) -> Iterator[str]:
-    """Give each text in the saved fields of a record."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, (Mapping, list, tuple)):
-        fields = cast(Mapping[str, object], value).values() if isinstance(value, Mapping) else cast(Sequence[object], value)
-        for part in fields:
-            yield from saved_texts(part)
-
-
-def prose_references(entry: ListRecord, log: ItemLog) -> tuple[list[int], list[str]]:
+def prose_references(entry: ListRecord, log: LogFacts) -> tuple[list[int], list[str]]:
     markups = (*prose_markups(entry), *field_markups(entry, log))
     return (sorted({number for markup in markups for number in item_links.reference_numbers(markup)}),
             sorted({tag for markup in markups for tag in item_links.reference_tags(markup)}))
@@ -2213,10 +2230,10 @@ def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool
     return linked_html(item_text_html(text, paragraphs=paragraphs), links)
 
 
-def exchange_question_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
+def exchange_question_html(text: str, link: Callable[[str], str], *, paragraphs: bool = False) -> str:
     """Show a filed question. A refused command stays in the closed Refused command detail."""
     def words(part: str) -> str:
-        markup = question_text_html(part, links, paragraphs=paragraphs)
+        markup = link(item_text_html(part, paragraphs=paragraphs))
         return markup if paragraphs else f'<p>{markup}</p>'
 
     if (refused := update_registration.refused_command_text(text, refusal=False)) is None:
@@ -2280,6 +2297,7 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
+    link = partial(linked_html, links=answer_links)
     pictures = the_list.question_pictures(item)
     for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
@@ -2294,12 +2312,12 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
         body = (f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3>'
-                + exchange_question_html(words, answer_links))
+                + exchange_question_html(words, link))
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + exchange_question_html(words, answer_links, paragraphs=True), today,
+                                           + exchange_question_html(words, link, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not list_records.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -2444,23 +2462,28 @@ def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note
             + f'<button type="submit"{description}>{ASK_BUTTONS[ask.kind]}</button>' + help_text + '</form>')
 
 
+def agent_question_fields(question: list_records.AgentQuestion, link: Callable[[str], str]) -> str:
+    subject = question.subject
+    if isinstance(subject, list_records.FoundWork):
+        return (f'<dt>Found work</dt><dd>{link(html.escape(subject.title))}</dd>'
+                + f'<dt>Why</dt><dd>{link(item_text_html(subject.words))}</dd>'
+                + f'<dt>Done when</dt><dd>{link(item_text_html(subject.done_when))}</dd>'
+                + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {link(item_text_html(subject.reason))}</dd>')
+    return f'<dt>Question</dt><dd>{link(item_text_html(question.words))}</dd>'
+
+
 def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, secret: str,
                        names: staff_names.StaffNames, links: AnswerLinks, change_read: str = "") -> str:
     subject = question.subject
     heading = html.escape(f"question-{entry.key.replace('/', '-')}-{question.question_id}")
     asker = names.html(question.asker, owner_name(names.members, question.asker))
-    details = f'<dt>From</dt><dd>{asker}</dd>'
+    details = f'<dt>From</dt><dd>{asker}</dd>' + agent_question_fields(question, partial(linked_html, links=links))
     if isinstance(subject, list_records.FoundWork):
-        details += (f'<dt>Found work</dt><dd>{linked_html(html.escape(subject.title), links)}</dd>'
-                    + f'<dt>Why</dt><dd>{question_text_html(subject.words, links)}</dd>'
-                    + f'<dt>Done when</dt><dd>{question_text_html(subject.done_when, links)}</dd>'
-                    + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {question_text_html(subject.reason, links)}</dd>')
         buttons = "".join(
             f'<button name="action" value="answer-question" data-answer="{choice.value}"'
             + (' data-suggested' if choice is subject.recommended else '')
             + f'>{choice.label}</button>' for choice in list_records.FoundWorkAnswer)
     else:
-        details += f'<dt>Question</dt><dd>{question_text_html(question.words, links)}</dd>'
         buttons = '<button name="action" value="answer-question" data-answer="words" data-needs-words disabled>Answer</button>'
     note = "The work waits for your answer." if isinstance(subject, list_records.WaitingWork) else "The work continues."
     signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
@@ -2486,6 +2509,12 @@ def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tup
     return tuple(dict.fromkeys(recipients))
 
 
+def ask_fields(ask: list_records.Ask, recipient: str, link: Callable[[str], str]) -> str:
+    return (f'<dl><dt>What</dt><dd>{link(item_text_html(ask.what))}</dd>'
+            + f'<dt>Who needs it</dt><dd>{recipient}</dd>'
+            + f'<dt>Why</dt><dd>{link(item_text_html(ask.why))}</dd></dl>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, links: AnswerLinks,
               change_read: str = "") -> str:
     """Show open approvals, choices and the target of each Go.
@@ -2507,9 +2536,8 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, lin
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
             + f'<h3 id="{box_id}">{ASK_HEADINGS[ask.kind]}</h3>'
-            + f'<dl><dt>What</dt><dd>{linked_html(item_text_html(ask.what), links)}</dd>'
-            + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
-            + f'<dt>Why</dt><dd>{linked_html(item_text_html(ask.why), links)}</dd></dl>'
+            + ask_fields(ask, f"{names.html(member.id, member.name)}, {staff_role_html(member, names)}",
+                         partial(linked_html, links=links))
             + approval_form(entry, ask, secret, note_id=box_id+"-note",
                             note=ASK_NOTES[ask.kind].format(agent=agents), change_read=change_read)
             + '</section>')
@@ -3551,7 +3579,7 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
 
 
 def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                          rows: list[tuple[datetime, str]]) -> list[str]:
+                          rows: list[tuple[datetime, str]], link: Callable[[str], str]) -> list[str]:
     """Show each moved report and put its original owner and events in the item log."""
     item = entry.item
     sections: list[str] = []
@@ -3577,7 +3605,7 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
         prefix = html.escape(key, quote=True)
         owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
         body = f" <small>— {owner}</small>" + item_text_html(record.title)
-        rows.append((filed, log_row(prefix, filed, body, today)))
+        rows.append((filed, log_row(prefix, filed, link(body), today)))
         for index, event in enumerate(record.log):
             if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
                 continue
@@ -3585,8 +3613,44 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
             body = f" <small>— {speaker}</small>" + pasted_image.render_joined_words(
                 event.words, lambda words: item_text_html(words, paragraphs=True))
             moment = review_items.aware(event.time, zone)
-            rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
+            rows.append((moment, log_row(f"{prefix}-{index}", moment, link(body), today)))
     return sections
+
+
+def progress_fields(item: list_records.ListItem, progress: ListProgress, today: datetime,
+                    names: staff_names.StaffNames, definition: workflow.Definition, link: Callable[[str], str]) -> str:
+    question = the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY
+    return ''.join(
+        f'<section class="list-field-{field}"><h3>'
+        + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
+        + link(progress.next_step_html() if field == "next_step"
+               else field_html(field, value, today, names, definition=definition))
+        + '</section>'
+        for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
+        if (field != "next_step" or next_step_in_panel(item))
+        and (value or not (question or the_list.closed_import(item))))
+
+
+def delivery_html(entry: ListRecord, delivered: tuple[str, ...], link: Callable[[str], str]) -> str:
+    """Read each delivery line as one text."""
+    item = entry.item
+    study = delivered_study(entry)
+    report_url = the_list.study_report_link(item) if study else ""
+    lines: list[str] = []
+    for line in delivered:
+        label, _, text = line.partition(": ")
+        if report_url and label == "Proof":
+            continue
+        lines.append(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>')
+    if report_url:
+        report_text = item.proofs[-1].words
+        anchor = html.escape(report_text)
+        if report_url.lower().startswith(("http://", "https://")):
+            before, _, after = report_text.partition(report_url)
+            anchor = html.escape(before) + item_url_html(report_url, report_url) + html.escape(after)
+        lines.append('<p><span>Report</span><span>' + anchor + '</span></p>')
+    return ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
+            + ''.join(map(link, lines)) + '</section>') if lines else ''
 
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
@@ -3615,15 +3679,16 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                 markup = (f'<section class="list-question"><h3>nate · {time_html(change.time, today)}</h3>'
                           + linked_html(item_text_html(feedback.words, paragraphs=True), answer_links) + '</section>')
                 cards.append(QuestionCard(markup, change.time, True, ()))
+    link = partial(linked_html, links=answer_links)
     shown_cards, logged_rows = shown_question_cards(cards)
     evidence_sections = [report_evidence]
     if item.record_details and (plan_shown or not item.display_only):
-        evidence_sections.extend(investigation_history(entry, today, names, logged_rows))
+        evidence_sections.extend(investigation_history(entry, today, names, logged_rows, link))
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
                            and (item.state is not list_records.ItemState.CLOSED or bool(replies)))
-    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
+    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows, link=link,
                    shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions, definition=definition)
     log_id = 'log-' + entry.key.replace('/', '-')
     asked = asked_words(item)
@@ -3657,15 +3722,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
                   + linked_html(field_html("latest_status", latest_status, today, names, definition=definition), answer_links)
                   + '</section>')
-    fields = ''.join(
-        f'<section class="list-field-{field}"><h3>'
-        + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + linked_html(progress.next_step_html() if field == "next_step"
-                      else field_html(field, value, today, names, definition=definition), answer_links)
-        + '</section>'
-        for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "next_step" or next_step_in_panel(item))
-        and (value or not (question or the_list.closed_import(item))))
+    fields = progress_fields(item, progress, today, names, definition, link)
     # Item 1029: the question card shows the question, so the description does not repeat it.
     if repeats_question(the_list.item_description(item), asked) and any(
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
@@ -3689,24 +3746,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
     lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
-    study = delivered_study(entry)
-    report_url = the_list.study_report_link(item) if study else ""
-    lines: list[str] = []
-    for line in delivered:
-        label, _, text = line.partition(": ")
-        if report_url and label == "Proof":
-            continue
-        lines.append(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>')
-    if report_url:
-        report_text = item.proofs[-1].words
-        anchor = html.escape(report_text)
-        if report_url.lower().startswith(("http://", "https://")):
-            before, _, after = report_text.partition(report_url)
-            anchor = html.escape(before) + item_url_html(report_url, report_url) + html.escape(after)
-        lines.append('<p><span>Report</span><span>' + anchor + '</span></p>')
-    done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
-            + ''.join(linked_html(line, answer_links) for line in lines) + '</section>') if lines else ''
-    history = "".join(linked_html(row, answer_links) for row in log.rows)
+    done = delivery_html(entry, delivered, link)
+    history = log.markup
     count = history.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=bool(replies),
