@@ -71,7 +71,7 @@ PART = Part("flow", (EAST, WEST), (
     update("rules.8.show", "flow.second", "--latest-status", "The example is open."),
     Operation("rules.8.restore", (), RestoreFile(WORKFLOW_FILE)),
 
-    # No tool sends the steps Design and Reporting. These two operations prove only the writer and the page.
+    # Start Design from Writing and Reporting from Investigating.
     step("steps.design", "flow.code", EAST, WorkStep.DESIGN, "validation"),
     step("steps.writing", "flow.code", EAST, WorkStep.WRITING, "pass_record"),
     step("steps.reviewing", "flow.code", EAST, WorkStep.REVIEWING, "pass_record"),
