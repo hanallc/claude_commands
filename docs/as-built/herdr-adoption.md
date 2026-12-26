@@ -160,7 +160,7 @@ Every Claude launch writes trust before starting Claude. The target account does
 
 - `trust_claude_launch(folder, config_dir)` calls the shared `_write_claude_trust` writer.
   The writer sets `projects[key].hasTrustDialogAccepted` in the target account's `.claude.json`.
-  It holds `accounts.claude_config_lock` across the read and atomic replacement.
+  It holds `file_lock.claude_config_lock`, the lock folder of Claude, across the read and atomic replacement.
   It preserves other settings and writes the file with private permissions.
   An explicit `CLAUDE_CONFIG_DIR` selects its own `.claude.json`. Otherwise Claude uses `$HOME/.claude.json`.
 - `repository_trust_key(folder)` gives the exact repository key from `git rev-parse --git-common-dir`.

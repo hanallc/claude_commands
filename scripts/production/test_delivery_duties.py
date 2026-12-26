@@ -278,7 +278,7 @@ class CourierProgramTests(StaffTestCase):
             with self.assertRaises(courier_index.CourierAbsent) as absent:
                 _ = courier_index.find_courier()
             self.assertEqual(str(absent.exception), "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin")
-            with (patch.object(courier_index, "courier_program", return_value=str(elsewhere)),
+            with (patch.object(courier_index, "COURIER_PROGRAM", str(elsewhere)),
                   self.assertRaises(courier_index.CourierAbsent) as absent):
                 _ = courier_index.find_courier()
             self.assertEqual(str(absent.exception), f"{elsewhere} is not found")
@@ -287,7 +287,7 @@ class CourierProgramTests(StaffTestCase):
                 install(program)
                 self.assertEqual(courier_index.find_courier(), str(program))
             install(elsewhere)
-            with patch.object(courier_index, "courier_program", return_value=str(elsewhere)):
+            with patch.object(courier_index, "COURIER_PROGRAM", str(elsewhere)):
                 self.assertEqual(courier_index.find_courier(), str(elsewhere))
 
 

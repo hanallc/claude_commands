@@ -28,7 +28,8 @@ from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, Folder, NoAppliedCheck, NoOuterBindingBlock, RenameNotApplied
 from scripts.style import declarations
 
-from scripts.style.ledger_test_support import (remove_generation_schema, LedgerTestCase, PARENT_FILE, MOVED_FILE, TWIN_FILE, PARENT, style_unit_id)
+from scripts.style.ledger_test_support import (LAST_DECISION_REFUSAL, remove_generation_schema, remove_ledger_guards, LedgerTestCase, PARENT_FILE,
+                                               MOVED_FILE, TWIN_FILE, PARENT, style_unit_id)
 
 
 @final
@@ -97,11 +98,14 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertIsInstance(remaining.state, style_ledger.Filed)
         self.assertEqual(remaining.build_ticket, style_ledger.BuildTicket("1"))
         self.assertEqual(ledger.bulk_refusals("1"), rows)
-        _ = bulk_release(ledger, "1", {kept: "all refused"})
-        self.assertEqual(ledger.ticket_get("1")["finding_ids"], [])
-        released, = ledger.named_held((kept,))
-        self.assertIsInstance(released.state, style_ledger.Filed)
-        self.assertIsInstance(released.build_ticket, style_ledger.NoBuildTicket)
+        # The ticket keeps its last finding.
+        before = self.ledger_contents(ledger)
+        with self.assertRaisesRegex(style_ledger.LedgerError, LAST_DECISION_REFUSAL):
+            _ = bulk_release(ledger, "1", {kept: "all refused"})
+        self.assertEqual(self.ledger_contents(ledger), before)
+        self.assertEqual(ledger.ticket_get("1"), ticket_before)
+        self.assertEqual(ledger.named_held((kept,)), (remaining,))
+        self.assertEqual(ledger.bulk_refusals("1"), rows)
         with closing(sqlite3.connect(ledger.database)) as connection:
             self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0],
                              max(MIGRATIONS))
@@ -209,7 +213,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 case = StyleLedgerFindingsTests()
                 case.setUp()
                 try:
-                    ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),))
+                    ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),), kept=True)
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], "#[inject] " + current)
                     _ = case.commit("Change the parameter and add an attribute before release")
@@ -232,7 +236,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 case = StyleLedgerFindingsTests()
                 case.setUp()
                 try:
-                    ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
+                    ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),), kept=True)
                     finding, = ledger.proposal_findings(issue)
                     case.write(case.sources[0], current)
                     _ = case.commit("Change the current outer parameter before release")
@@ -375,7 +379,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_bulk_release_persists_terminal_admission_without_a_saved_build_base(self) -> None:
         source = "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n"
-        ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),))
+        ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),), kept=True)
         finding, = ledger.proposal_findings(issue)
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE tickets SET base='' WHERE id='1'")
@@ -766,7 +770,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_bulk_release_records_a_blocked_binding_and_keeps_it_visible_to_refill(self) -> None:
         source = "fn label(checkout_info: usize) -> usize {\n    map(|g| g + 1)\n}\n"
-        ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),))
+        ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),), kept=True)
         finding, = ledger.proposal_findings(issue)
         reason = "rename blocked by outer binding 'checkout_info' at line 1"
         released = bulk_release(ledger, "1", {finding.finding_id: reason})
@@ -1540,11 +1544,18 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     self.assertEqual(self.held_rows(ledger.database), before)
                 else:
                     original = originals[0]
+                    folded, = ledger.named_held((original.finding_id,))
+                    assert isinstance(folded.state, style_ledger.Withdrawn)
+                    assert isinstance(folded.state.by, style_ledger.DuplicateOf)
+                    before = self.held_rows(ledger.database)
                     result = self.cli("held", "add", "--rule", rule, "--path", original.path,
                                       "--line", str(original.line), "--text", original.text, "--kind", original.kind,
                                       "--before", original.before, "--after", original.after,
-                                      "--rule-blob", original.rule_blob, "--ticket", original.ticket)
-                    self.assertEqual(result.stdout, original.finding_id + "\n")
+                                      "--rule-blob", original.rule_blob, "--ticket", original.ticket, success=False)
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn(f"{original.finding_id}: the finding stays withdrawn: it is equal to finding "
+                                  + f"{folded.state.by.finding_id}\n", result.stderr)
+                    self.assertEqual(self.held_rows(ledger.database), before)
                     ledger.file_held(original.finding_id, issue)
                     added = ledger.hold(rule, original.path, 4, "fn item_4() {}", "restructure", "Separate test item.",
                                         f"Move item_4 into the inline tests module in {parent}.", self.blob(rule), "outside")
@@ -2064,7 +2075,8 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         for state in ("unfiled", "filed", "built", "withdrawn"):
             with self.subTest(state=state):
                 with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                    _ = connection.execute("UPDATE held_findings SET state=? WHERE finding_id=?", (state, ids[0]))
+                    _ = connection.execute("UPDATE held_findings SET state=?,duplicate_of=? WHERE finding_id=?",
+                                           (state, ids[1] if state == "withdrawn" else "", ids[0]))
                 before = self.held_rows(ledger.database)
                 result = self.cli("held", "replace", "--id", ids[0], "--after", "new", success=False)
                 self.assertEqual(result.returncode, 2)
@@ -2329,7 +2341,9 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_held_built_at_a_merge_refuses_a_merge_without_the_build_ticket_checkpoint(self) -> None:
         ledger, finding_id, _, checkpoint = self.checkpointed_type_findings()
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            put_back = remove_ledger_guards(connection, "guard_ticket_decision")
             _ = connection.execute("UPDATE tickets SET finding_ids='[]' WHERE id='1'")
+            put_back()
         before = self.held_rows(ledger.database)
         result = self.cli("held", "built", "--id", finding_id, "--commit", self.initial_tip, "--by", "nate",
                           success=False)
@@ -2649,9 +2663,13 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(connection.execute("SELECT person_read_by FROM held_findings").fetchone(), ("",))
 
     def test_an_unfiled_finding_withdrawn_by_a_newer_judgment_reads_and_lists_as_judged_again(self) -> None:
-        finding_id = self.hold_finding(self.rule("read"), 2)
+        rule = self.rule("read")
+        finding_id = self.hold_finding(rule, 2)
         ledger = self.ledger()
         with closing(sqlite3.connect(ledger.database)) as connection:
+            _ = connection.execute('INSERT INTO judgments(id,rule,rule_blob,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,input_scope,declared_scope) '
+                                   + "VALUES (7,?,?,'',?,?,'clean','','later','test','2000','file','rule')",
+                                   (rule, self.blob(rule), self.sources[0], self.initial_tip))
             _ = connection.execute("UPDATE held_findings SET state='withdrawn',withdrawn_by=7 WHERE finding_id=?",
                                    (finding_id,))
             connection.commit()

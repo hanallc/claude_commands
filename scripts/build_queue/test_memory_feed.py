@@ -62,6 +62,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
 from scripts.lib import build_folders, conf, journal_files, process_start, process_stop, socket_test_support, test_hang_guard, waits
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -69,7 +70,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
 from scripts.production import land_queue, land_runs, merge_bisect, merge_group_record, staff
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
@@ -144,6 +145,28 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def merge_checkout(self, repository: str, branch: str) -> staff.LiveDoc:
+        checkout = self.root / f"checkout-{repository}"
+        environment = fixture_git_environment(self.root)
+        for args in (["init", "-q", "-b", branch, str(checkout)],
+                     ["-C", str(checkout), "remote", "add", "origin", f"https://example.invalid/{repository}.git"]):
+            _ = subprocess.run(["git", *args], env=environment, check=True, capture_output=True,
+                               timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        doc = checkout / "production.md"
+        _ = doc.write_text("## Production Context\n")
+        return staff.LiveDoc(FIXTURE_MACHINE, doc)
+
+    def test_merge_repository_follows_the_document_when_a_production_name_is_reused(self) -> None:
+        owner = fixture_member("showrunner", name="sdlc", doc=self.merge_checkout("claude", "main"))
+        archive = self.merge_archive
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot((owner,))), "the tools in ~/.claude")
+        doc = self.merge_checkout("cargo-liner", "main")
+        members = staff.StaffSnapshot((replace(owner, doc=doc),))
+        self.assertEqual(archive.repository_label(owner.name, members), "cargo-liner")
+        doc.path.unlink()
+        self.assertEqual(archive.repository_label(owner.name, members), "an unknown repository")
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot(())), "an unknown repository")
+
     def test_merge_group_names_the_order_or_main_fix(self) -> None:
         group = self.merge_group_fixture(queued=True)
         row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
@@ -4932,12 +4955,15 @@ class BuildsMergeGroupTests(unittest.TestCase):
         return cast(dict[str, object], result["result"]).get("value")
 
     def merge_group_browser(self, *, handoff: bool = False, finish: bool = False,
-                            shared_commit: bool = False) -> Chrome:
+                            shared_commit: bool = False, repository: str = "") -> Chrome:
         browser = shared_chrome(self)
         fixture = MemoryFeedTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=shared_commit, queued=handoff)
+        if repository:
+            doc = fixture.merge_checkout(repository, group.pinned.merge_branch)
+            _ = fixture_member("showrunner", name=group.pinned.production, doc=doc)
         feeds: list[_MergeFeedRows] = []
         idle = captured_reading() if handoff else None
         if idle is not None:
@@ -5038,7 +5064,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
         ]"""), [False, True, [["prepare"], ["release"]]])
 
     def test_the_merge_icon_shows_the_merge_group_hover(self) -> None:
-        browser = self.merge_group_browser()
+        browser = self.merge_group_browser(repository="claude")
         center = cast(list[float], self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
           icon.scrollIntoView({block: 'center'});
@@ -5124,19 +5150,28 @@ class BuildsMergeGroupTests(unittest.TestCase):
         })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
-        browser = self.merge_group_browser()
+        for repository, title in (("claude", "Merge group for the tools in ~/.claude"),
+                                  ("cargo-liner", "Merge group for cargo-liner"),
+                                  ("", "Merge group for an unknown repository")):
+            with self.subTest(repository=repository):
+                browser = self.merge_group_browser(handoff=True, repository=repository)
+                self.check_merge_group_hover(browser, title)
+
+    def check_merge_group_hover(self, browser: Chrome, title: str) -> None:
         self.assertEqual(self.evaluate(browser, """(() => {
-          const group = {id: "g", repository: "the tools in ~/.claude", runner: "linus", changes: 63, units: 9,
+          const waiting = fixtureReadings[0].waiters.find(row => row.merge_group).merge_group;
+          const running = fixtureReadings.at(-1).walk.find(row => row.merge_group).merge_group;
+          const group = {id: "g", repository: running.repository, runner: "linus", changes: 63, units: 9,
             merged: 25, sent_back: 1, pending: 37, since: 1000, waiting: false, round: 52,
             now: "Test run 52 runs now. It tests main with none of the waiting changes."};
           const rows = value => mergeGroupFields(value, 1000 + 7260).map(line => [line.label, line.value]);
-          return [rows(group), rows({...group, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
+          return [rows(group), rows({...group, repository: waiting.repository, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
             mergeGroupLabel(group)];
         })()"""), [
-            [["Merge group for the tools in ~/.claude", ""],
+            [[title, ""],
              ["Changes", "63 from 9 units"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
              ["Started", "2h 1m ago"], ["", "Test run 52 runs now. It tests main with none of the waiting changes."]],
-            [["Merge group for the tools in ~/.claude", ""],
+            [[title, ""],
              ["Changes", "63 from 1 unit"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
              ["Started", "2h 1m ago"], ["Last test run", "52"], ["", "Waits for the merge unit to start test run 53"]],
             "Merge group: 63 changes"])
@@ -5250,7 +5285,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
     def test_the_merge_change_fallback_opens_the_list_item_in_studio(self) -> None:
         browser = self.merge_group_browser()
         target = item_links.ItemLinkTarget("fixture-producer", 2467, "Change alpha", closed=False)
-        markup = item_links.link_html("L2467", lambda _number: target, item_links.ItemLinkLocation.STUDIO_PAGE)
+        markup = item_links.link_html("L2467", item_links.LinkTargets({2467: target}, frozenset()),
+                                      item_links.ItemLinkLocation.STUDIO_PAGE)
         expected = unescape(markup.split(' href="', 1)[1].split('"', 1)[0])
         self.assertEqual(self.evaluate(browser, """(() => {
           window.studioCard = undefined;

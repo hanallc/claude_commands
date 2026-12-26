@@ -527,7 +527,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits.
 
     An idle outage ends when a queue step works on the Mac, when no step waits, or when the Mac is off.
-    An install hold with its own alert also ends it. A GitHub job or a lost connection does not.
+    An install hold with its own alert also ends it. A GitHub job keeps the outage.
+    After a lost connection, the wait for the first idle message starts again.
     """
     from scripts.build_queue import mac_install_hold
     from scripts.mac_test import eligibility, mac_test
@@ -559,6 +560,12 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             outage = previous.get("continuing_outage", previous)
             if outage["state"] != "idle":
                 outage = None
+            if (previous["state"] in ("unreachable", "unreadable")
+                    and not isinstance(reading, MacUnreachable | MacStateUnreadable)
+                    and (outage is None or not outage["messaged"])):
+                saved["idle_recovered_at"] = now
+            elif "idle_recovered_at" in previous:
+                saved["idle_recovered_at"] = min(previous["idle_recovered_at"], now)
         if silent:
             saved["silent_at"] = now
         if isinstance(mirror_busy, eligibility.MirrorBusyBackoff):

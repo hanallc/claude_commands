@@ -36,6 +36,7 @@ from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase, 
 from scripts.build_targets import target_config
 from scripts.direct import step_record
 from scripts.lib import conf
+from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture, fake_memory_readings, memory_gate_shell_environment
 from scripts.message import send
 from scripts.buildlog.test_index import use_test_log
@@ -1045,8 +1046,94 @@ done
             self.watch(now)
         idle.assert_called_once()
 
+    def test_the_first_idle_message_waits_for_a_full_interval_after_recovery(self) -> None:
+        alert = self.paths.state / "alert.json"
+        backoff = self.paths.mac_state / "unreachable_until"
+        for cause, loss, busy in (
+                ("free", "30000", ""), ("claim_idle", "30000", ""), ("blocked", "invalid", ""),
+                ("claim_idle", "30000", "mirror"), ("claim_idle", "30000", "github"), ("disk", "30000", "")):
+            with self.subTest(cause=cause, busy=busy), \
+                 mock.patch.object(mac_idle, "notify_outage", side_effect=REAL_NOTIFY_OUTAGE), \
+                 mock.patch.object(mac_idle, "notify_build_queue", return_value=True) as send:
+                self.forget_outage()
+                mac_idle.write_record(self.paths.state / "idle.json", {"since": 1000})
+                if cause == "claim_idle":
+                    _ = self.claim()
+                elif cause == "blocked":
+                    self.block()
+                elif cause == "disk":
+                    step_record.write(step_record.StepRecord(
+                        self.call.call_id, self.call.pid, self.call.start, Path(self.call.repo), "test",
+                        step_record.NamedPackage(self.call.package), step_record.NatedevOnly("disk"),
+                        step_record.StepState.WAITING_MAC, self.call.updated))
+                mac_idle.watch_once(self.paths, 1000)
+                self.assertEqual(mac_idle.read_record(alert)["cause"], cause)
+                if busy == "github":
+                    self.forget_outage()
+                _ = backoff.write_text(loss)
+                mac_idle.watch_once(self.paths, 1120)
+                mac_idle.watch_once(self.paths, 1300)
+                backoff.unlink()
+                send.reset_mock()
+                recovered = 1000 + 389 * 60 if cause == "free" else 1600
+                if busy == "mirror":
+                    _ = eligibility.mirror_busy_path("fixture/hana").write_text("1640")
+                if busy == "github":
+                    (self.paths.mac_state / "claims/research.json").unlink()
+                    with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+                        mac_idle.watch_once(self.paths, recovered)
+                    _ = self.claim()
+                else:
+                    mac_idle.watch_once(self.paths, recovered)
+                if busy:
+                    self.assertEqual(mac_idle.read_record(alert)["state"], "busy")
+                    mac_idle.watch_once(self.paths, recovered + 60)
+                mac_idle.watch_once(self.paths, recovered + 179)
+                send.assert_not_called()
+                self.assertIsNone(mac_idle.view_alert_line(recovered + 179, user_zone()))
+                mac_idle.watch_once(self.paths, recovered + 180)
+                line = mac_idle.view_alert_line(recovered + 180, user_zone()) or ""
+                self.assertIn("3 min", line)
+                send.assert_called_once()
+                self.assertIn(line, cast(str, send.call_args_list[0].args[0]))
+            eligibility.mirror_busy_path("fixture/hana").unlink(missing_ok=True)
+            (self.paths.mac_state / "claims/research.json").unlink(missing_ok=True)
+            (self.paths.mac_state / "block.json").unlink(missing_ok=True)
+
+    def test_a_remaining_idle_claim_counts_from_its_own_work(self) -> None:
+        _ = self.claim()
+        for reservation in ("block", "newer claim"):
+            with self.subTest(reservation=reservation), mock.patch.object(mac_idle, "notify_outage", return_value=True) as send:
+                self.forget_outage()
+                mac_idle.write_record(self.paths.state / "idle.json", {"since": 1120})
+                if reservation == "block":
+                    self.block(start=1120)
+                    path = self.paths.mac_state / "block.json"
+                else:
+                    path = self.claim(name="other", since=1100, work_idle_since=1120)
+                mac_idle.watch_once(self.paths, 1120)
+                path.unlink()
+                mac_idle.watch_once(self.paths, 1180)
+                send.assert_called_once()
+                self.assertIn("MAC IDLE 3 min", mac_idle.view_alert_line(1180, user_zone()) or "")
+
+    def test_recovery_keeps_the_block_notice_when_the_idle_message_has_not_been_sent(self) -> None:
+        machine = self.machine_notices()
+        self.block()
+        sent_at = int(self.push_at())
+        self.step(updated=datetime.fromtimestamp(sent_at, timezone.utc).isoformat())
+        self.watch(sent_at)
+        machine.assert_called_once()
+        self.unreachable()
+        self.watch(sent_at + 60)
+        (self.paths.mac_state / "unreachable_until").unlink()
+        self.watch(sent_at + 120)
+        self.watch(self.push_at(sent_at + 120))
+        machine.assert_called_once()
+
     def test_a_lost_connection_beside_a_github_job_does_not_end_the_idle_outage(self) -> None:
         _, idle, sent_at = self.sent_outage()
+        start = mac_idle.read_record(self.paths.state / "alert.json")["since"]
         backoff = self.paths.mac_state / "unreachable_until"
         now = sent_at
         for lost in ("10000000", "invalid"):
@@ -1061,6 +1148,7 @@ done
         for now in range(now + 60, now + 600, 60):
             self.watch(now)
         idle.assert_called_once()
+        self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["since"], start)
 
     def test_a_github_job_keeps_the_sent_idle_block_message(self) -> None:
         machine = self.machine_notices()
@@ -1110,6 +1198,7 @@ done
         self.assertIsInstance(mac_idle_alert.read_alert(path), dict)
         for field, value, reason in (
                 ("all_waiting", -1, "invalid all_waiting"), ("silent_at", "soon", "invalid silent_at"),
+                ("idle_recovered_at", -1, "invalid idle_recovered_at"),
                 ("continuing_outage", 1, "invalid continuing_outage: saved reading is not an object"),
                 ("continuing_outage", {**good, "since": -1}, "invalid continuing_outage: invalid since")):
             with self.subTest(field=field, value=value):

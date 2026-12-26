@@ -768,6 +768,9 @@ The group heading says "Stops work now · <n> · oldest first". The oldest reque
 The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
+The title, the reason and the other sentences of each row link item numbers and `#tag` words. A command and an answer button have no link.
+An item link opens the item dialog. A tag link shows the List filtered for that tag.
+The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
@@ -799,6 +802,9 @@ After a reload, a press that is on its way shows "The Studio is saving your answ
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
 Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
 When the save ends, each tab removes the text at once.
+While a press of the page is not saved, the page refreshes all other items (List 6338).
+The item of the press keeps its row, its words and its text, and shows its other changes after the save.
+A page with such a press does not reload for a new script before the save ends.
 The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
@@ -1008,7 +1014,8 @@ A refresh that fails keeps the files of the last good reading. While no page is 
 The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
 A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery of a local run, the worker saves an incomplete copy and keeps the original live trace.
+After a reload, the worker continues the same live trace for each matching local reservation.
+It saves an incomplete copy of an abandoned trace and keeps the live file.
 For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
 The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
 The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
@@ -1667,7 +1674,10 @@ This includes the Question, List handoff index and exchange receipt.
 A change to another entry in the same folder still triggers a check.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
-Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
+A close command or an answer from nate that closes a question gives Works to each active linked change without a verdict.
+A withdrawal leaves the verdicts unchanged.
+The change log shows `nate` for a page answer and `nate, recorded by <agent name>` for an answer that an agent records.
+If a verdict or cleanup fails, the writer reports the cause and continues with the next change.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.
@@ -2667,7 +2677,9 @@ A page load does not wait for a render that only brings news from the files.
     A Studio load that needs a new page starts the Studio render at once.
   - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
   - A stop of the server ends each wait, and the job does not run.
-  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
+  - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
+    The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
+  - The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -3542,14 +3554,25 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-Descriptions, questions, answers, and Review change text link existing item numbers.
-The forms are `item N`, `#N`, `List N`, and `LN`.
+These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
+The What, Why and Then of an ask, the sentence for nate, a report and its evidence link them too.
+The answer and the waiting reason of a linked review and the Question and Answer of an old closed import link them too.
+These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
+Review change text links them too.
+The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
+A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
+A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
+The forms of an item number are `item N`, `items N, N and N`, `List N`, and `#N` and `LN` with two digits or more.
+These numbers name no item: a run number (`run #812`), a line range (`lines L10-L20`), `list 5 reasons`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+An item has no link to itself.
+An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
-An open card updates its links and hover titles when the targets change.
+An open card updates its links and hover titles when the targets change, and when a named tag appears or goes away.
 Filed questions use Review's item lookup for their links and card updates.
-On the full Review page, a link opens the console on Studio.
+On the full Review page, a link opens the console on Studio. There, a tag link shows the List filtered for that tag.
+A page outside Studio, such as Builds, shows an item with no List behind it. There, an item link shows the other item in the same place, and a tag link opens Studio with the List filtered for that tag.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
@@ -6031,7 +6054,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index. It is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -6050,6 +6073,8 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
+    This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its links names this. An open card thus shows its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
@@ -6753,7 +6778,8 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
+The first sweep starts after the port is open. On natedev, it is the start job after the check of the List index (`start_order.py`).
+The Mac checks no List index, so its first sweep does not wait.
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.

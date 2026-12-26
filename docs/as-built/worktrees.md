@@ -88,7 +88,9 @@ The unused-folder sweep ends each finished worktree with the same function. Afte
 The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
-- the checkout has no uncommitted or untracked file;
+- The checkout has no uncommitted or untracked file.
+- No tracked file has the `assume-unchanged` or `skip-worktree` flag.
+- The Git directory of the worktree contains none of `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply`.
 - the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again. An unchanged copy of the [settings template](#settings-template-copy) does not keep the checkout;
 - the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
 - each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it. The sweep accepts equal changes only when HEAD has them;
