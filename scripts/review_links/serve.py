@@ -3708,7 +3708,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             elif outcome not in ("answer", "feedback") or not fields.get("feedback", [""])[0].strip():
                 return
             if browser_signed or self.signed_review_save(fields):
-                the_list.recover_found_answers()
+                from scripts.review_links.answer_sources import filed_question_row
+
+                root = cast(ReviewLinksServer, self.server).review_cache.root
+                target = review_items.read_reply_target(root, key, staff.snapshot())
+                if isinstance(target.source, review_items.QuestionSource):
+                    row = filed_question_row(target.source.record)
+                    if row is not None:
+                        the_list.recover_item_answers(row)
         except Exception as error:
             print(f"review-links found work recovery: {error}", file=sys.stderr)
 

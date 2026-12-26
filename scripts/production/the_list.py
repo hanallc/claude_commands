@@ -12335,6 +12335,11 @@ def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
             raise ListError(f"Retry the change after the saved answer for {item.id} {q.question_id}.")
 
 
+def recover_item_answers(row: ScannedListRow) -> None:
+    """Finish saved answers on one item before the question save takes its locks."""
+    _finish_item_answers(row.keeper, row.item)
+
+
 def recover_found_answers() -> None:
     """Finish saved answers before the server selects pending messages."""
     def claims(keeper: staff.StaffId) -> list[tuple[staff.StaffId, Path]]:

@@ -3251,20 +3251,27 @@ const until=async(test,message)=>{
         record = case.file_refusal(case.fixture.unit)
         key = review_items.question_record_key(record)
         identity = record.path.stem
-        question = the_list.found_work(keeper, identity, case.fixture.unit, WORK, request="found")
-        claim = folder / f".found-work-{identity}-{question.question_id}"
-        before = set(folder.glob("L*.md"))
+        other = case.file_refusal(case.fixture.unit, "other", command="mv draft saved")
         choice = list_records.FoundWorkAnswer.START
         write = record_store.NumberedRecords.write
 
-        def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
-            if store.folder() == folder and key != identity:
-                raise OSError("Interrupted write")
-            write(store, key, fields, body)
+        def interrupt_answer(parent: str) -> Path:
+            question = the_list.found_work(keeper, parent, case.fixture.unit, WORK, request="found")
 
-        with (patch.object(record_store.NumberedRecords, "write", interrupt),
-              self.assertRaisesRegex(OSError, "Interrupted write")):
-            _ = the_list.answer_question(keeper, identity, question.question_id, choice, "Use Studio.", "start")
+            def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
+                if store.folder() == folder and key != parent:
+                    raise OSError("Interrupted write")
+                write(store, key, fields, body)
+
+            with (patch.object(record_store.NumberedRecords, "write", interrupt),
+                  self.assertRaisesRegex(OSError, "Interrupted write")):
+                _ = the_list.answer_question(keeper, parent, question.question_id, choice, "Use Studio.", "start")
+            return folder / f".found-work-{parent}-{question.question_id}"
+
+        unrelated = interrupt_answer(other.path.stem)
+        saved = unrelated.read_bytes()
+        claim = interrupt_answer(identity)
+        before = set(folder.glob("L*.md"))
         pending = cast(dict[str, object], json.loads(claim.read_bytes()))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -3273,6 +3280,7 @@ const until=async(test,message)=>{
             body = case.refusal_answer(cache.get(), key, "Keep the draft.")
             status, reply = self.post(review_page.PAGE_PATH, body)
             self.assertEqual(status, 200, reply)
+        self.assertEqual(unrelated.read_bytes(), saved)
         parent = list_records.load(keeper, identity)
         self.assertIs(parent.state, list_records.ItemState.CLOSED)
         child, = set(folder.glob("L*.md")) - before
