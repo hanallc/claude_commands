@@ -606,6 +606,8 @@ def active_questions(item: ListItem) -> tuple[question_record.Question, ...]:
 
 def _reply_questions(item: ListItem) -> tuple[question_record.Question, ...]:
     """Include archived questions for late answers. A replacement has no archive entry."""
+    if item.state is not ItemState.CLOSED:
+        return item.questions
     known = {q.question_id for q in item.questions}
     return (*item.questions, *(entry.what.question for entry in item.log
                                if isinstance(entry.what, QuestionClosed) and entry.what.question.question_id not in known))
@@ -6659,7 +6661,8 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
             live = repaired if isinstance(repaired, datetime) else moment
             status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
         schedule = NoSchedule.UNSET if bug else item.schedule
-        item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
+        if bug or item.conversation is not None:
+            item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
         return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE,
                        latest_status=status, next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET, schedule=schedule)
 

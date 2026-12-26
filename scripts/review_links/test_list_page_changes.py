@@ -1723,15 +1723,15 @@ class ListPageTests(ListPageFixture):
 
     def test_reopened_enhancement_saves_the_late_answer_of_an_old_question(self) -> None:
         report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.ENHANCEMENT)
-        item, page, _ = self.linked_change_records(report)
+        item, page, status = self.linked_change_records(report)
         self.move_linked_changes(item, page)
         old = question_record.Question("Q1", (NOW - timedelta(hours=1)).isoformat(), "Old question?", recipient=OWNER.id)
         item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, questions=(old,), conversation=None))
         delivered = list_records.load(MORTY.id, item.id)
         _ = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
                                   request="works", revision=delivered.repair_revision)
+        self.assertFalse(the_list.has_open_question(list_records.load(MORTY.id, item.id)))
         reopened = the_list.reopen(MORTY.id, item.id, source="nate")
-        self.assertFalse(the_list.open_question_ids(reopened))
         with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
             self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
                                             "--question", "Q1", "--text", "The old answer."]), 0)
@@ -1739,6 +1739,8 @@ class ListPageTests(ListPageFixture):
         self.assertIs(saved.state, reopened.state)
         self.assertIn("Q1", list_records.unread_answer_ids(saved))
         self.assertFalse(the_list.open_question_ids(saved))
+        _ = list_question_delivery.ask_work(MORTY.id, item.id, "sdlc/C9", OWNER.id, "Which width?", status)
+        self.assertEqual(the_list.open_question_ids(list_records.load(MORTY.id, item.id)), {"Q2"})
 
     def test_closed_native_reply_moves_to_answered(self) -> None:
         prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
