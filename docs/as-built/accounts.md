@@ -1028,10 +1028,21 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
+A group move leaves an idle worker on its existing account selection.
+A worker without a saved account follows its group.
+A move of one idle worker saves the target account for its next assignment without a move claim.
+This also applies when the worker has no pane.
+The move checks the worker again after it saves the account.
+If a new task already runs on the target account, the move sends no prompt.
+A Codex worker uses the selected workers account.
+A profile edit or role restart with an operation ID takes a claim before it closes an idle pane.
+If the idle worker has no pane, that operation saves no account.
+The next assignment resumes the conversation only for the same run and phase.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker has nothing to move if it has no active dispatch and no live detached run. A paused or exited worker is an exception: the move saves its account. If that worker has no launch record and no transcript to resume, it has nothing to move.
+A worker without a pane reports `nothing to move` if it has no active dispatch or live detached run.
+A move of a paused or exited worker saves its account if the worker has a conversation to resume.
+Otherwise, the move reports `nothing to move`.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -1619,8 +1630,8 @@ An active producer records a dated start from a native hook only when its staff 
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 
-All staff members use the same account move path.
-The move saves its claim in `member-move-claims/<native_row_key>` beside the role map.
+A move of one idle worker needs no claim to save its account.
+A move that needs a claim saves it in `member-move-claims/<native_row_key>` beside the role map.
 Each latest request includes a `generation`. The reader uses an empty string if the value is absent or is not text.
 The claim records `hand_move` for a native hand move.
 A later hand move ends an earlier hand request.
@@ -1943,7 +1954,9 @@ For a worker with a closed pane, **Keep current account** leaves the launch sele
 The scheduled result shows the account that the next launch would use.
 A test member must use the test account for its family.
 
-An account move keeps the profile. A later group move replaces the account pin.
+An account move keeps the profile.
+A later group move replaces the account pin unless it skips the member.
+A move of all Claude workers leaves an idle worker’s saved account unchanged.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
 **Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
