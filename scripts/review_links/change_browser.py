@@ -729,6 +729,15 @@ def render_rebuilds() -> bytes:
         REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed"))
 
 
+def showrunner_option(name: str, count: int, names: staff_names.StaffNames) -> str:
+    """Render one option in the Showrunner menu."""
+    label = "Owner unavailable" if name == "unrouted" else name
+    value = html.escape(name)
+    style = names.style(name, prop="--staff-color")
+    return (f'<option data-showrunner="{value}" data-count="{count}"{style} value="{value}">'
+            + f'{html.escape(label)} ({count})</option>')
+
+
 def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
     started, read_at = time.perf_counter(), time.time()
     settings = conf.read("review_links")
@@ -744,9 +753,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
     for name in names:
         count = (sum(item.tab == name and item.waiting for item in prepared.changes) if kind == "changes"
                  else sum(item.tab == name for item in prepared.questions))
-        label = "Owner unavailable" if name == "unrouted" else name
-        menus.append(f'<option data-showrunner="{html.escape(name)}" '
-                     + f'data-count="{count}"{names_read.style(name)} value="{html.escape(name)}">{html.escape(label)} ({count})</option>')
+        menus.append(showrunner_option(name, count, names_read))
     cards = (''.join(section(item, feedback_rows, prepared.record, names=names_read) for item in prepared.changes)
              if kind == "changes"
              else ''.join(question_section(item, browser, feedback_rows, names_read) for item in prepared.questions))

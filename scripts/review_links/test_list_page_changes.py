@@ -65,6 +65,80 @@ class ListPageTests(ListPageFixture):
  check(detail.width>0 && detail.right<item.getBoundingClientRect().right && fits(),'The open card fits inside the row.');
 """)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_list_role_contrast_in_light_and_exact_colors_in_dark(self) -> None:
+        _ = self.add("Check the names")
+        names = staff_names.StaffNames(staff.StaffSnapshot((OWNER,)))
+        options: dict[str, str] = {}
+        for color in (names.colors["role.showrunner"], "#fffefa", "#00ff00"):
+            names.colors["role.showrunner"] = color
+            options[color] = change_browser.showrunner_option(OWNER.name, 1, names)
+        self.browser_row_expansion(r"""
+ const item=rows[0],row=item.querySelector('.list-row');
+ const context=document.createElement('canvas').getContext('2d');
+ const rgb=color=>{
+  context.fillStyle=color;
+  context.fillRect(0,0,1,1);
+  return [...context.getImageData(0,0,1,1).data].slice(0,3);
+ };
+ const luminance=color=>{
+  const [r,g,b]=rgb(color).map(byte=>byte/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+  return 0.2126*r+0.7152*g+0.0722*b;
+ };
+ const background=node=>{
+  const color=getComputedStyle(node).backgroundColor;
+  return color==='rgba(0, 0, 0, 0)' ? background(node.parentElement) : color;
+ };
+ const ink=node=>getComputedStyle(node).webkitTextFillColor;
+ const checkContrast=(node,label)=>{
+  const paper=luminance(background(node)),text=luminance(ink(node));
+  const ratio=(Math.max(paper,text)+0.05)/(Math.min(paper,text)+0.05);
+  check(ratio>=4.5,label+' contrast='+ratio);
+ };
+ const heading=item.closest('table').querySelector('th[data-list-producer] button');
+ const menu=document.createElement('select');
+ document.body.append(menu);
+ for(const [color,markup] of Object.entries(__OPTIONS__)){
+  menu.innerHTML=markup;
+  const option=menu.options[0];
+  for(const theme of ['dark','contrast','light']){
+   document.documentElement.dataset.theme=theme;
+   const actual=getComputedStyle(option).color;
+   if(theme==='light'){
+    const owner=row.querySelector('[data-label="Owner"] .staff-name'),original=owner.style.color;
+    owner.style.color=color;
+    check(actual===ink(owner),'The Showrunner menu matches the owner for '+color);
+    owner.style.color=original;
+    const ratio=1.05/(luminance(actual)+0.05);
+    check(ratio>=4.5,'Showrunner '+color+' contrast='+ratio);
+   }else check(String(rgb(actual))===String(rgb(color)),theme+' changed the Showrunner color '+color);
+  }
+ }
+ for(const [label,configured] of [['Owner','#a379fd'],['Producer','#7ed341']]){
+  const name=row.querySelector('[data-label="'+label+'"] .staff-name');
+  for(const color of new Set([name.style.color,configured,'#fffefa','#00ff00'])){
+   name.style.color=color;
+   if(label==='Producer') heading.style.setProperty('--producer-label-color',color);
+   document.documentElement.dataset.theme='dark';
+   check(String(rgb(ink(name)))===String(rgb(color)),label+' changed in dark mode');
+   if(label==='Producer') check(ink(heading)===ink(name),'The dark heading matches the producer.');
+   document.documentElement.dataset.theme='light';
+   if(label==='Producer'){
+    checkContrast(heading,'Producer heading '+color);
+    check(ink(heading)===ink(name),'The light heading matches the producer.');
+   }
+   for(const open of [false,true]){
+    row.classList.toggle('open',open);
+    checkContrast(name,label+' '+color+' open='+open);
+   }
+   row.classList.remove('open');
+   row.setAttribute('data-record-highlight','');
+   checkContrast(name,label+' '+color+' highlighted');
+   row.removeAttribute('data-record-highlight');
+  }
+ }
+""".replace("__OPTIONS__", json.dumps(options)), window_size=(1440, 900))
+
     def test_a_late_picture_keeps_the_revision_of_the_change_card(self) -> None:
         item, _, status = self.linked_change_records()
         self.save_linked_change_request(item, status, "C1", "question", "Image:")
