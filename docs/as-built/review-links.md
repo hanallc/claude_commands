@@ -6561,7 +6561,7 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. If the reason of the refusal is too long for that space, the record has the words and a short fixed reason, `LONG_REFUSAL`. The Accounts page, Tell and Ask use it.
+With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. If the reason of the refusal is too long for that space, the record has the words and a short fixed reason, `LONG_REFUSAL`. For a Tell or an Ask, `KEPT_WORDS` adds that the words are still in the box. The Accounts page, Tell and Ask use it.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.

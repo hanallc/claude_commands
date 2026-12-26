@@ -5,6 +5,8 @@ from scripts.review_links import save_fault, send_hold
 UNCONFIRMED_SAVE = "The server did not confirm the save."
 # A full browser store has space for the words of a refused save, but not for a long reason.
 LONG_REFUSAL = "The server refused the save. The browser had no space for the reason."
+# The List page puts the words of a refused Tell or Ask back in their box. An Accounts save has no words.
+KEPT_WORDS = " Your words are still in the box."
 
 SCRIPT = r'''window.saveOutbox || (() => {
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
@@ -425,8 +427,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const stored=read(entry.key);
   if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
   const headers=reply.headers.filter(([name])=>name.toLowerCase()==='content-type');
+  const reason=LONG_REFUSAL+(new URLSearchParams(entry.body).has('words') ? KEPT_WORDS : '');
   // In a full browser store, the refusal takes the space of its press. The words with the short reason are smaller than the press.
-  for(const kept of [reply,{...reply,headers},{status:reply.status,headers,body:JSON.stringify({reason:LONG_REFUSAL})}])
+  for(const kept of [reply,{...reply,headers},{status:reply.status,headers,body:JSON.stringify({reason})}])
    try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:kept}));return;}
    catch{localStorage.removeItem(entry.key);}
  }
@@ -649,4 +652,5 @@ SCRIPT = r'''window.saveOutbox || (() => {
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
     "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
-    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE)).replace("LONG_REFUSAL", repr(LONG_REFUSAL))
+    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE)).replace("LONG_REFUSAL", repr(LONG_REFUSAL)).replace(
+    "KEPT_WORDS", repr(KEPT_WORDS))

@@ -4772,6 +4772,8 @@ window.fetch=async(url,options)=>{
             self.open_studio_review_fixture(origin, "#show=answered")
             self.send_words(item.number, "tell", words)
             self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+            # A new tab has the storage of the browser, but not the storage of the closed tab. It cannot ask the server for the reason.
+            _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
             # A different console page gets the refusal. That page has only the outbox and does not show the words.
             self.chrome().navigate(origin + "/console/health")
             _ = self.studio_evaluate(save_outbox.SCRIPT + """
@@ -4785,7 +4787,8 @@ for(let size=2**23;size>=1;size/=2)
             self.open_studio_review_fixture(origin, "#show=answered")
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
-            self.studio_wait(f"document.body.textContent.includes({json.dumps(save_outbox.LONG_REFUSAL)})")
+            self.studio_wait("recordDetails(document.querySelector('[data-number=\"" + str(item.number)
+                             + f"\"]')).textContent.includes({json.dumps(save_outbox.LONG_REFUSAL + save_outbox.KEPT_WORDS)})")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_newer_words_stay_in_the_box_while_the_save_fails(self) -> None:
