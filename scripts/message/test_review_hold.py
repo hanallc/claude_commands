@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -191,6 +191,8 @@ class ProducerBatchTests(unittest.TestCase):
             "CONF_DIR": str(config), "USER_ZONE": "UTC",
             "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         })))
+        for state_root in review_hold.state_roots():
+            state_root.mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(use_local_timer())
         _ = self.enterContext(mock.patch.object(review_hold, "time", side_effect=lambda: self.clock))
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
@@ -743,6 +745,71 @@ class ClearReviewHoldTests(StaffTestCase):
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[2:], ["release-producer-batch", row.id])
         self.assertEqual(hold.state_path.read_bytes(), saved)
+
+
+class StateRootTests(unittest.TestCase):
+    root: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(self.root / "send.conf")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+
+    def test_late_release_leaves_the_removed_home_absent(self) -> None:
+        from scripts.message import send
+
+        with mock.patch.dict(os.environ):
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                home = Path(directory)
+                os.environ.update(HOME=directory, XDG_STATE_HOME=str(home / "state"))
+                (home / "state").mkdir()
+                (home / ".local/state").mkdir(parents=True)
+                (review_hold.release_inbox() / "owner").touch()
+            with self.assertRaises(FileNotFoundError):
+                _ = review_hold.release_inbox()
+            self.assertFalse(home.exists())
+            for command in (["release-worker"], ["deliver-kept", STAFF_ID],
+                            ["release-producer-batch", STAFF_ID], ["check-reply-timers"]):
+                with self.subTest(command=command), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(send.release_entry(command), 0)
+                    self.assertEqual(errors.getvalue(), "")
+                    self.assertFalse(home.exists())
+
+    def test_late_pause_operations_leave_the_removed_home_absent(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        operations: dict[str, Callable[[], AbstractContextManager[object]]] = {
+            "pause_lock": lambda: review_hold.pause_lock(STAFF_ID),
+            "try_pause_lock": lambda: review_hold.try_pause_lock(STAFF_ID),
+            "mark_kept": lambda: nullcontext(review_hold.mark_kept(STAFF_ID)),
+            "mark_native_waiter": lambda: nullcontext(review_hold.mark_native_waiter(STAFF_ID, STAFF_ID)),
+            "director_release_lock": lambda: review_hold.director_release_lock(STAFF_ID, key, wake_on_unlock=True),
+            "wait_for_release_turn": lambda: nullcontext(review_hold.wait_for_release_turn(BATCH_KEY)),
+        }
+        for name, operation in operations.items():
+            with self.subTest(operation=name), mock.patch.dict(os.environ):
+                with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    home = Path(directory)
+                    os.environ.update(HOME=directory, XDG_STATE_HOME="")
+                    (home / ".local/state").mkdir(parents=True)
+                    with operation() as result:
+                        self.assertIsNot(result, False)
+                with self.assertRaises(FileNotFoundError), operation():
+                    self.fail("The pause operation accepted a removed home.")
+                self.assertFalse(home.exists())
+
+    def test_first_send_creates_both_state_roots(self) -> None:
+        from scripts.message import send
+
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            home = Path(directory)
+            with mock.patch.dict(os.environ, {"HOME": directory, "XDG_STATE_HOME": str(home / "state")}):
+                with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+                    _ = send.release_entry(["--help"])
+                self.assertEqual(result.exception.code, 0)
+                (review_hold.release_inbox() / "owner").touch()
+                with review_hold.try_pause_lock(STAFF_ID) as acquired:
+                    self.assertTrue(acquired)
 
 
 class ReleaseScopeTests(unittest.TestCase):

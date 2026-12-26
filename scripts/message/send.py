@@ -19745,7 +19745,24 @@ def check_reply_timers() -> None:
                 return
 
 
+RELEASE_COMMANDS = {"release-worker", "deliver-kept", "release-producer-batch", "check-reply-timers"}
+
+
 def release_entry(argv: list[str]) -> int:
+    if not argv or argv[0] not in RELEASE_COMMANDS:
+        return main(argv)
+    roots = review_hold.state_roots()
+    if not all(root.is_dir() for root in roots):
+        return 0
+    try:
+        return _run_release_entry(argv)
+    except FileNotFoundError:
+        if all(root.is_dir() for root in roots):
+            raise
+        return 0
+
+
+def _run_release_entry(argv: list[str]) -> int:
     if argv in (["check-reply-timers"], ["check-reply-timers", "--results-only"]):
         check_result_timers()
         if len(argv) == 1:
@@ -19790,6 +19807,9 @@ def main(argv: list[str]) -> int:
         _ = Path(marker).write_text("real sender refused\n")
         print("REFUSED: real scripts/message/send.py is forbidden in tests", file=sys.stderr)
         return 1
+    if not argv or argv[0] not in RELEASE_COMMANDS:
+        for root in review_hold.state_roots():
+            root.mkdir(parents=True, exist_ok=True)
     user_target = f"--to={USER}" in argv or any(left == "--to" and right == USER for left, right in zip(argv, argv[1:]))
     has_template = "--text-id" in argv or any(value.startswith("--text-id=") and value != "--text-id=" for value in argv)
     if user_target and not has_template and argv[:1] != ["retire"]:
