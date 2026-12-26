@@ -8253,6 +8253,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
+    def need_recovery(self, server: ReviewLinksServer) -> None:
+        if self.command == "GET" and server.delivery_status.startup_recovery_pending.is_set():
+            server.studio_cache.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
+
+    def held_review_outcome(self, server: ReviewLinksServer, hold_id: str) -> ReviewSaveOutcome:
+        outcome = server.review_attempts.outcome(hold_id, server.delivery_status)
+        if outcome is ReviewSaveAttemptState.PENDING:
+            self.need_recovery(server)
+        return outcome
+
     def confirmed_reply(self, hold_id: str) -> None:
         """Say that a page read the result. Add `reply` only if the facts of that result prove the save."""
         server = cast(ReviewLinksServer, self.server)
@@ -8260,7 +8270,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         facts = server.send_holds.confirmed_facts(hold_id)
         if facts is not None and facts.get("review_save_record") is True:
             try:
-                receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+                receipt = self.held_review_outcome(server, hold_id)
             except (OSError, ValueError) as error:
                 print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
                 receipt = ReviewSaveAttemptState.UNKNOWN
@@ -8290,6 +8300,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except TimeoutError:
                 result = send_hold.HoldState.PENDING
         if result is send_hold.HoldState.PENDING:
+            self.need_recovery(server)
             saved = server.saved_repair(hold_id) if preview else {}
             if preview and server.send_holds.plan_pending(hold_id):
                 saved = {"plan_pending": True}
@@ -8330,7 +8341,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields = cast(dict[str, object], json.loads(result.body))
             if fields.pop('review_save_record', False) is True:
                 try:
-                    receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+                    receipt = self.held_review_outcome(server, hold_id)
                 except (OSError, ValueError) as error:
                     print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
                     self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)

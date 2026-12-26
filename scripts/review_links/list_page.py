@@ -3101,19 +3101,23 @@ class ListLinks:
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
         """Read the links and reference fields for a single item."""
         folder = list_records.list_folder_identity(keeper)
-        # A detail can arrive while the server prepares this folder. Share the first read.
-        with _link_lock:
-            load = _folder_loads[folder]
-        with load:
+
+        def published() -> the_list.ListProjectionLinks | None:
             with _link_lock:
                 saved = _published_links.get(folder)
-            if saved is not None and saved[0] == the_list.list_link_version(folder):
-                index = saved[1]
-            else:
-                index, version = the_list.folder_projection_links(keeper)
-                if version is not None:
-                    with _link_lock:
-                        _published_links[folder] = version, index
+            return saved[1] if saved is not None and saved[0] == the_list.list_link_version(folder) else None
+
+        index = published()
+        if index is None:
+            with _link_lock:
+                load = _folder_loads[folder]
+            with load:
+                index = published()
+                if index is None:
+                    index, version = the_list.folder_projection_links(keeper)
+                    if version is not None:
+                        with _link_lock:
+                            _published_links[folder] = version, index
 
         @cache
         def read(number: int) -> list_records.ListItem | list_records.ListSummary | None:

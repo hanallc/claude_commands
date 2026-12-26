@@ -2776,7 +2776,8 @@ A page load does not wait for a render that only brings news from the files.
   - The server restores held sends before it starts the recovery threads.
     The threads for deliveries, captures, Review words, refusal answers and image answers wait for the same quiet time.
     They have no turn in the job order. They can run together.
-    A request for the Review build or Studio render ends their wait. The same 15-second limit applies.
+    A request for the Review build or Studio render ends their wait.
+    A request for a pending send result also ends the wait during startup recovery. The same 15-second limit applies.
     A stop cancels recovery work that still waits. The next start checks interrupted sends again.
 - Before the first Review publication, Studio reads a linked card or its image as an item read.
   The read does not start the Review build. Its snapshot serves one request and has no publication version.
