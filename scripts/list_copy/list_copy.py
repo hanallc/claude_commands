@@ -100,7 +100,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     validate = commands.add_parser("validate", help="run the fixed List operations on a fresh copy")
     _ = validate.add_argument("--report", type=Path, required=True)
-    _ = validate.add_argument("--parent", type=Path)
     _ = validate.add_argument("--part", choices=validation.PART_NAMES, default=validation.ALL_PARTS, help="run only this part")
     _ = validate.add_argument("--first", type=int, default=validation.ALL_OPERATIONS,
                               help="run only this number of operations from the start of each part; 0 runs all of them")
@@ -109,10 +108,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     _ = compare.add_argument("new", type=Path)
     proof = commands.add_parser("prove", help="prove that nothing leaves a sealed copy")
     _ = proof.add_argument("--report", type=Path, required=True, help="the folder for the report and the pictures")
-    _ = proof.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     complete = commands.add_parser("full", help="test the List cutover on two equal copies and write its page")
     _ = complete.add_argument("--report", type=Path, required=True, help="the folder for the page and its files")
-    _ = complete.add_argument("--parent", type=Path, help="the folder that holds the copies during the run")
     _ = complete.add_argument("--approved", type=Path,
                               help="the folder of the approved report; without it, the page is not ready for Go")
     _ = complete.add_argument("--changes", type=Path, metavar="FILE",
@@ -121,7 +118,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
     _ = complete.add_argument("--stays", action="append", type=int, default=[], metavar="NUMBER",
                               help="the number of an item for a known fault that the move does not repair")
     program = commands.add_parser("run", help="run one program on a fresh copy")
-    _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
     for choice in (validate, program, proof, complete):
         _ = choice.add_argument("--new-base", action="store_true",
@@ -147,8 +143,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     settings = manifest.read()
     # A stop signal ends the block, so the run removes its copy and releases its base.
     with (cancellation.exit_on_signal(),
-          fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
-                     new_base=cast(bool, options.new_base)) as copy):
+          fresh_copy(settings, code=CODE, new_base=cast(bool, options.new_base)) as copy):
         if command == "validate":
             return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
                                        first=cast(int, options.first))
