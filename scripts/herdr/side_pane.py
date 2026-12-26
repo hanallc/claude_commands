@@ -161,8 +161,7 @@ def _context() -> tuple[herdr.Herdr, list[pane_reader.PaneIdentity], CallerPane]
     return client, panes, _caller(panes)
 
 
-def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", cwd: Path | str = ".",
-         delivery: worker_panes.ReplyToCaller | worker_panes.TranscriptReply = worker_panes.REPLY_TO_CALLER) -> SidePane:
+def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", cwd: Path | str = ".") -> SidePane:
     client, panes, caller = _context()
     current = _find(client, panes, caller, label)
     if isinstance(current, (OpenSidePane, UnknownSidePane)):
@@ -191,8 +190,7 @@ def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", c
     result = _find(client, fresh, caller, label)
     if question and isinstance(result, OpenSidePane):
         # The agent just launched in this call, so it holds no draft and needs no composer check.
-        text = f"{question}\n{caller.reply_command}" if isinstance(delivery, worker_panes.ReplyToCaller) else question
-        client.prompt_terminal(result.pane, result.terminal, text)
+        client.prompt_terminal(result.pane, result.terminal, question)
         if policy.settings.kind == "codex":
             deadline = monotonic() + config.number("pane_agent_start_seconds")
             while True:

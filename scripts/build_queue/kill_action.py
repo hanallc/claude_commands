@@ -158,7 +158,7 @@ def candidate(step: admission_records.RunningStep, reservation: admission_record
     verify = isinstance(step.verify, admission_records.VerifyCall)
     if (machine != "natedev" or ci or step.ci_runner or step.mac_placement or not step.session_id
             or admission_records.execution_host(step, machine) != machine
-            or not memory_admit.running_has_reservation(step)
+            or not admission_records.running_has_reservation(step)
             or not isinstance(step.measured, admission_records.MeasuredMemory)
             or isinstance(step.execution, execution_identity.ObservedExecution)
             and not isinstance(step.execution.identity, execution_identity.ProcessExecution)
@@ -1366,7 +1366,7 @@ def live_targets(reads: LiveReads) -> dict[str, KillTarget | GateKillTarget | Tr
     if machine != "natedev":
         return {}
     explanation = reads.view.explanation
-    steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
+    steps = (entry.step for entry in explanation.running if admission_records.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
     verify_owners = [owner for entry in explanation.running

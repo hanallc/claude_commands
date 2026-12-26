@@ -94,6 +94,21 @@ class AlertsPageTests(unittest.TestCase):
         self.assertEqual(body.count('class="chip"'), 2)
         self.assertEqual(body.count("<table class=\"alerts\">"), len(registry.SECTIONS))
 
+    def test_the_index_and_the_details_show_groups_and_alerts_from_a_to_z(self) -> None:
+        alert = next(iter(registry.alerts()))
+        titles = ("Other", "zone 10", "disk", "Zone 2", "AWS")
+        names = ("queue 10", "Queue 9", "alarm", "Zeta")
+        groups = tuple(registry.Section(title, tuple(replace(alert, number=100 * place + part, name=name)
+                                                     for part, name in enumerate(names)))
+                       for place, title in enumerate(titles))
+        with patch.object(registry, "SECTIONS", groups):
+            body = alerts_page.render(5_000.0).decode()
+        shown = ["AWS", "disk", "Other", "Zone 2", "zone 10"]
+        self.assertEqual(re.findall(r'data-section-link>([^<]+)</a>', body), shown)
+        self.assertEqual(re.findall(r'<span class="title">([^<]+)</span>', body), shown)
+        self.assertEqual(re.findall(r'<i class="pad"></i>([^<]+)</span>', body),
+                         ["alarm", "Queue 9", "queue 10", "Zeta"] * len(shown))
+
     def test_an_ended_record_shows_the_row_as_working(self) -> None:
         active.record(21, SPEND)
         body = alerts_page.render(10_000.0).decode()
@@ -416,9 +431,8 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-filter="red"]').click();
   check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
    'restore the rows and the open sections');
-  q('#alerts-aws th[data-sort="name"] .sort').click();
   const names=all('#alerts-aws tr[data-state]').map(row=>row.dataset.sortName);
-  check(JSON.stringify(names)===JSON.stringify([...names].sort((a,b)=>a.localeCompare(b))),'sort by name');
+  check(JSON.stringify(names)===JSON.stringify([...names].sort()),'sort by name from the start');
   check(all('th[data-sort="name"]').every(head=>head.getAttribute('aria-sort')==='ascending'),'mark the sorted head');
   q('#alerts-aws th[data-sort="name"] .sort').click();
   check(q('#alerts-aws th[data-sort="name"]').getAttribute('aria-sort')==='descending','reverse the sort');

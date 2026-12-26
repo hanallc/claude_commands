@@ -91,7 +91,7 @@ def review_role_refusal(owner: staff.StaffRow, role: WorkerRole | WorkerRoleUnav
         return None
     merge = serving_merge_unit(owner.id)
     route = f"unit {merge.name}" if merge is not None else "a unit with the assigned work"
-    return AdmissionRefused(f"{owner.name}: only review and astra-reviewer can run here. Send write work to {route}.")
+    return AdmissionRefused(f"{owner.name}: only a reviewer can run here. Send write work to {route}.")
 
 
 def review_run_refusal(owner: staff.StaffRow, run: Path, paths: EnrolledPaths, *artifacts: Path) -> AdmissionRefused | None:
@@ -121,40 +121,9 @@ class DispatchRun:
     directory: Path
 
 
-@dataclass(frozen=True)
-class StaffWorker:
-    parent: StaffId
-    name: WorkerName
-    role: WorkerRole
-    dispatch_run: DispatchRun
-
-
-@dataclass(frozen=True)
-class ReplyToCaller:
-    """Send the answer to the caller with the message command."""
-
-
-@dataclass(frozen=True)
-class TranscriptReply:
-    """Read the answer from the consultation transcript."""
-
-
-REPLY_TO_CALLER = ReplyToCaller()
-
-
-@dataclass(frozen=True)
-class ConsultationPane:
-    label: str
-    cwd: Path
-    question: str = ""
-    delivery: ReplyToCaller | TranscriptReply = REPLY_TO_CALLER
-
-
 class HolderRun(Enum):
     CURRENT = "holder's run"
 
-
-PaneTarget = StaffWorker | ConsultationPane
 
 CLAIMED_WORKING_DIR_ENV = "UNIT_CLAIMED_WORKING_DIR"
 
@@ -1065,13 +1034,16 @@ class PassRuns:
         self._record = record
         self._read = cache(run_state)
         self._directories = worker_run_directories(record, scanned=scanned, read=self._read)
+        self._found: dict[staff.StaffId, tuple[Path, ...]] = {}
 
     def of(self, row: staff.StaffRow) -> tuple[Path, ...]:
         """Return the worker's primary run and every other run that has a pass for the worker."""
-        found = self._directories.by_worker.get(row.id)
-        if not found:
-            raise ValueError(f"worker {row.name}: run is unknown")
-        return self.with_primary(row, found[0])
+        if row.id not in self._found:
+            found = self._directories.by_worker.get(row.id)
+            if not found:
+                raise ValueError(f"worker {row.name}: run is unknown")
+            self._found[row.id] = self.with_primary(row, found[0])
+        return self._found[row.id]
 
     def dispatches(self, row: staff.StaffRow) -> tuple[
             progress_history.ActiveDispatch | progress_history.NoActiveDispatch | progress_history.ActiveDispatchUnavailable, ...]:
@@ -2578,7 +2550,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
             existing = worker_admission.find_worker(record, parent, name.value)
             if existing is not None and existing.is_document_worker:
                 return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-                                        "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID.")
+                                        staff.DOCUMENT_JOB_CONTINUE_HELP)
             if (not held.active or held.parent != parent or held.name != name
                     or (existing is None and held.bound)
                     or (existing is not None and not held.owns(existing))

@@ -9,13 +9,13 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from scripts.buildlog.store import root as buildlog_root
 from scripts.build_queue import admission_records, memory_trace
 from scripts.build_queue.memory_files import CHART_FOLDER
 from scripts.lib.atomic_file import write_rebuildable_locked_atomic
-from scripts.lib.build_steps import MEMORY_CHART_STEPS
+from scripts.lib.build_steps import GATE_STEPS, MEMORY_CHART_STEPS
 
 
 type ReservationsByOwner = dict[str, list[tuple[admission_records.Reservation, admission_records.ExplainedRunningStep]]]
@@ -50,10 +50,12 @@ class ProgramMemoryPeakRun(TypedDict):
 
 
 class ProgramMemoryView(TypedDict):
+    whole_machine: NotRequired[Literal[True]]
     live: ProgramMemoryRun
     past: ProgramMemoryRun | None
     peak_run: ProgramMemoryPeakRun | None
-    compile_reserve: ProgramMemoryReserve
+    part_name: Literal["Compile", "Test"]
+    compile_reserve: ProgramMemoryReserve | None
     test_reserve: ProgramMemoryReserve | None
 
 
@@ -85,12 +87,15 @@ class _LiveTraceRead:
 
 @dataclass(frozen=True)
 class _PastRun:
-    reservation_id: str
+    file: memory_trace.SealedTraceFile
     started_at_ms: int
-    ended_at_ms: int
     peak_bytes: int
     test_reserve_bytes: int | None
     run: ProgramMemoryRun
+
+    @property
+    def ended_at_ms(self) -> int:
+        return self.file.ended_at_ms
 
 
 @dataclass(frozen=True)
@@ -119,7 +124,7 @@ def _test_reserve_bytes(trace: memory_trace.MemoryTrace) -> int | None:
 
 
 def _program_memory_run(trace: memory_trace.MemoryTrace, policy: memory_trace.MemoryTracePolicy,
-                        now_ms: int, *, past: bool = False) -> ProgramMemoryRun:
+                        now_ms: int, *, run: Literal["local", "remote", "past"]) -> ProgramMemoryRun:
     charts = memory_trace.project_trace(trace, policy)
     test_start = trace.test_start
     started = isinstance(test_start, memory_trace.TestStarted)
@@ -132,11 +137,15 @@ def _program_memory_run(trace: memory_trace.MemoryTrace, policy: memory_trace.Me
     elif (isinstance(trace.state, memory_trace.TraceLimit)
           or now_ms > trace.header.scope_started_at_ms + last_ms + trace.header.max_gap_ms):
         state = "stopped"
-    return {"compile": _program_memory_phase(charts.compile, "complete" if started else state, test_ms),
-            "test": (_program_memory_phase(charts.test, state if started else "not_started")
-                     if trace.header.records_tests else None),
-            "hana_crate_bands": tuple((band.start_ms, band.end_ms) for band in charts.hana_crate_bands) if past else (),
-            "hana_compile_ms": charts.hana_compile_ms if past else 0}
+    compile_phase = _program_memory_phase(charts.compile, "complete" if started else state, test_ms)
+    test_phase = (_program_memory_phase(charts.test, state if started else "not_started")
+                  if trace.header.records_tests else None)
+    if run == "remote" and state == "sampling":
+        active = test_phase if started and test_phase is not None else compile_phase
+        active["duration_ms"] = max(active["duration_ms"], now_ms - trace.header.scope_started_at_ms - test_ms)
+    return {"compile": compile_phase, "test": test_phase,
+            "hana_crate_bands": tuple((band.start_ms, band.end_ms) for band in charts.hana_crate_bands) if run == "past" else (),
+            "hana_compile_ms": charts.hana_compile_ms if run == "past" else 0}
 
 
 class ProgramMemoryFeed:
@@ -183,19 +192,30 @@ class ProgramMemoryFeed:
         except (OSError, ValueError, RecursionError):
             return None
 
-    def _peak_run(self, live: memory_trace.TraceHeader, now_ms: int) -> _PastRun | None:
+    def _peak_run(self, live: memory_trace.TraceHeader, now_ms: int, failed_scans: set[str]) -> _PastRun | None:
         """Return the run of this shape with the highest memory peak inside the age limit."""
         key = live.shape_key
+        if key in failed_scans:
+            return None
         cutoff = now_ms - self.store.policy.past_run_max_age_days * 86_400_000
         folder = _trace_file_stamp(self.store.shape_folder(key))
         history = self.past.get(key, _ShapeHistory(None, frozenset(), ()))
         if history.folder != folder:
-            files = self.store.finished_files(key, ended_since_ms=cutoff)
-            runs, failed = self._rising_peaks(key, files - history.files, history.runs)
+            try:
+                files = self.store.finished_files(key, ended_since_ms=cutoff)
+            except OSError as error:
+                failed_scans.add(key)
+                print(f"builds: cannot scan {self.store.shape_folder(key)}: {error}", file=sys.stderr)
+                return None
+            # A removed peak can expose an older run that the cache discarded.
+            if any(run.ended_at_ms >= cutoff and run.file not in files for run in history.runs):
+                runs, failed = self._rising_peaks(key, files, ())
+            else:
+                runs, failed = self._rising_peaks(key, files - history.files, history.runs)
             # The next refresh reads the failed files again.
             history = self.past[key] = _ShapeHistory(None if failed else folder, files - failed, runs)
         return next((run for run in reversed(history.runs)
-                     if run.ended_at_ms >= cutoff and run.reservation_id != live.reservation_id), None)
+                     if run.ended_at_ms >= cutoff and run.file.reservation_id != live.reservation_id), None)
 
     def _rising_peaks(self, key: str, unread: Iterable[memory_trace.SealedTraceFile], runs: tuple[_PastRun, ...]
                       ) -> tuple[tuple[_PastRun, ...], frozenset[memory_trace.SealedTraceFile]]:
@@ -226,31 +246,46 @@ class ProgramMemoryFeed:
             return None
         if trace is None or (peak := trace.peak_bytes) is None or peak <= above_bytes:
             return None
-        return _PastRun(file.reservation_id, trace.header.scope_started_at_ms, file.ended_at_ms, peak, _test_reserve_bytes(trace),
-                        _program_memory_run(trace, self.store.policy, file.ended_at_ms, past=True))
+        return _PastRun(file, trace.header.scope_started_at_ms, peak, _test_reserve_bytes(trace),
+                        _program_memory_run(trace, self.store.policy, file.ended_at_ms, run="past"))
 
-    def views(self, owners: Iterable[str], reservations: ReservationsByOwner,
-              now: float, local_host: str) -> list[tuple[int, str, ProgramMemoryView]]:
+    def views(self, owners: Iterable[str | admission_records.RunningStep], reservations: ReservationsByOwner,
+              now: float, local_host: str, *, refreshed_at: float) -> list[tuple[int, str, ProgramMemoryView]]:
         """Return the row index, the reservation id and the chart of each row that has a trace."""
         now_ms = int(now * 1000)
+        refresh_ms = int(refreshed_at * 1000)
         active: set[str] = set()
+        failed_scans: set[str] = set()
         views: list[tuple[int, str, ProgramMemoryView]] = []
         for index, owner in enumerate(owners):
-            entries = reservations.get(owner, ())
-            if len(entries) != 1:
-                continue
-            reservation, entry = entries[0]
-            reservation_id = reservation.get("reservation_id", "")
-            if (reservation["step"] not in MEMORY_CHART_STEPS or not reservation.get("scoped", False) or not reservation_id
-                    or admission_records.execution_host(entry.step, local_host) != local_host
-                    or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
-                continue
+            if isinstance(owner, admission_records.RunningStep):
+                reservation_id = owner.trace_id
+                gate_test = owner.step in GATE_STEPS
+                need = 0
+                started = owner.started_at
+            else:
+                entries = reservations.get(owner, ())
+                if len(entries) != 1:
+                    continue
+                reservation, entry = entries[0]
+                reservation_id = reservation.get("reservation_id", "")
+                step = reservation["step"]
+                job = reservation.get("job")
+                gate_test = step in GATE_STEPS and job is not None and job.step in admission_records.GATE_CHART_JOBS
+                if step not in MEMORY_CHART_STEPS and not gate_test:
+                    continue
+                if (not reservation.get("scoped", False) or not reservation_id
+                        or admission_records.execution_host(entry.step, local_host) != local_host
+                        or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
+                    continue
+                need = reservation["need"]
+                started = entry.admitted_at
             active.add(reservation_id)
             live = self._read_live(reservation_id)
-            if (live is None or live.header.compile_reserve_bytes != reservation["need"]
-                    or not int(entry.admitted_at * 1000) <= live.header.scope_started_at_ms <= now_ms):
+            if (live is None or live.header.compile_reserve_bytes != need
+                    or not int(started * 1000) <= live.header.scope_started_at_ms <= now_ms):
                 continue
-            peak_run = self._peak_run(live.header, now_ms)
+            peak_run = self._peak_run(live.header, now_ms, failed_scans)
             test_reserve: ProgramMemoryReserve | None = None
             if (known := _test_reserve_bytes(live)) is not None:
                 test_reserve = {"bytes": known, "source": "live"}
@@ -258,10 +293,16 @@ class ProgramMemoryFeed:
                   and peak_run.test_reserve_bytes is not None):
                 test_reserve = {"bytes": peak_run.test_reserve_bytes, "source": "past"}
             view: ProgramMemoryView = {
-                "live": _program_memory_run(live, self.store.policy, now_ms),
+                "live": (_program_memory_run(live, self.store.policy, refresh_ms, run="remote")
+                         if isinstance(owner, admission_records.RunningStep)
+                         else _program_memory_run(live, self.store.policy, now_ms, run="local")),
                 "past": peak_run.run if peak_run is not None else None,
                 "peak_run": {"kind": "saved", "started_at_ms": peak_run.started_at_ms} if peak_run is not None else None,
-                "compile_reserve": {"bytes": reservation["need"], "source": "live"}, "test_reserve": test_reserve}
+                "part_name": "Test" if gate_test else "Compile",
+                "compile_reserve": {"bytes": need, "source": "live"} if need else None,
+                "test_reserve": test_reserve}
+            if isinstance(owner, admission_records.RunningStep) and not owner.mac_placement:
+                view["whole_machine"] = True
             views.append((index, reservation_id, view))
         self.live = {key: value for key, value in self.live.items() if key in active}
         return views

@@ -2771,6 +2771,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    program_memory: NotRequired[str]
     item: admission_records.ItemRecord
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
@@ -4796,7 +4797,7 @@ class OutsideQueueScan:
         self.children: dict[int, list[int]] = {}
         for pid, process in processes.items():
             self.children.setdefault(process.parent, []).append(pid)
-        sources = [source for step in inputs.running if gate.running_has_reservation(step)
+        sources = [source for step in inputs.running if admission_records.running_has_reservation(step)
                                 and isinstance(step.measured, admission_records.MeasuredMemory)
                                 and isinstance(source := step.measured.anonymous_source, admission_records.ScopeSource)]
         self.admitted_scopes = {source.directory for source in sources}
@@ -5436,7 +5437,7 @@ def build_tool_ram(running: Sequence[admission_records.RunningStep], queued_use:
     charged: set[int] = set()
     for step in running:
         memory = step.measured
-        if isinstance(memory, admission_records.MeasuredMemory) and gate.running_has_reservation(step):
+        if isinstance(memory, admission_records.MeasuredMemory) and admission_records.running_has_reservation(step):
             source = memory.anonymous_source
             if isinstance(source, admission_records.ScopeSource):
                 excluded.add(source.directory)
@@ -5504,7 +5505,7 @@ def queue_tool_ram(room: admission_records.MemoryRoom, inputs: admission_records
                    waiters: Sequence[admission_records.RankedWaiter]) -> BuildToolRam:
     """Read build tools with the queued charges from the same pass."""
     running = inputs.running
-    reserved = (step for step in running if gate.running_has_reservation(step))
+    reserved = (step for step in running if admission_records.running_has_reservation(step))
     steps = {gate.reservation_owner(reservation, step): (step, reservation)
              for step, reservation in zip(reserved, inputs.reservations, strict=True)}
     ci = gate.ci_readings(step.measured for step in running)
@@ -5834,7 +5835,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     by_owner: dict[str, tuple[admission_records.RunningStep, admission_records.Reservation]] = {}
     steps_by_owner: dict[str, list[admission_records.RunningStep]] = {}
     trace_reservations: program_memory_feed.ReservationsByOwner = {}
-    reserved_steps = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
+    reserved_steps = (entry for entry in explanation.running if admission_records.running_has_reservation(entry.step))
     reservations = tuple(zip(explanation.decided_from.reservations, reserved_steps, strict=True))
     for reservation, entry in reservations:
         owner = gate.reservation_owner(reservation, entry.step)
@@ -5851,7 +5852,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
     reserved = gib(sum(run.bytes for run in captured.runs))
-    trace_owners: list[str] = []
+    trace_owners: list[str | admission_records.RunningStep] = []
+    trace_rows: list[list[RunRow | MacBuildRow]] = []
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
@@ -5966,12 +5968,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_owners.append(hold.memory.owner)
-    if program_memory is not None:
-        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
-            try:
-                walk[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
-            except OSError as error:
-                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
+            trace_rows.append([walk[-1]])
     if step_cpu is not None:
         for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
@@ -6133,6 +6130,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
                 replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
+            if program_memory is not None and step.trace_id and not step.mac_placement:
+                trace_owners.append(step)
+                trace_rows.append([remote_row])
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
@@ -6382,6 +6382,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     else:
         with staff.supplied_snapshot(staff_display.members):
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
+        mac_charts: dict[str, list[RunRow | MacBuildRow]] = {}
         mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         call_ids = {build.pid: call_id for build in mac_reading.builds
                     if not kill_action.mac_ci(build) and build.gate_placement not in mac_steps
@@ -6414,10 +6415,25 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
+                if program_memory is not None and placed.trace_id and not kill_action.mac_ci(build):
+                    if placed.trace_id not in mac_charts:
+                        mac_charts[placed.trace_id] = []
+                        trace_owners.append(placed)
+                        trace_rows.append(mac_charts[placed.trace_id])
+                    mac_charts[placed.trace_id].append(mac_row)
                 merge_notes = step_merge_fields(placed)
                 if "merge_group" in merge_notes:
                     mac_row["merge_group"] = merge_notes["merge_group"]
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
+    if program_memory is not None:
+        for index, reservation_id, view in program_memory.views(
+                trace_owners, trace_reservations, explanation.now, host_name(), refreshed_at=memory_now):
+            try:
+                chart_path = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
+                for chart_row in trace_rows[index]:
+                    chart_row["program_memory"] = chart_path
+            except OSError as error:
+                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]

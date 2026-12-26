@@ -25,6 +25,25 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 
 
+class RunningStepTests(unittest.TestCase):
+    def test_step_without_a_trace_id_keeps_the_old_wire_bytes(self) -> None:
+        legacy = (
+            b'{"kind":"RunningStep","session_id":"","session_name":"fixture","step":"build","folder":"tree",'
+            b'"promise":0,"measured":{"kind":"RemoteMemoryUnavailable","reason":"remote"},"pid":42,'
+            b'"run":{"kind":"NoLiveBuildRun"},"started_at":0.0,"unit":"","project":"",'
+            b'"execution":{"kind":"ExecutionNotStarted"},"assignment_host":"","assignment_target":"",'
+            b'"assignment_key":"","placement_candidates":[],"gate_targets":null,"confirmed_guest":null,'
+            b'"counter":{"kind":"NoCounter","reason":"no current counter","token_wait":{"kind":"NoTokenWait"}},'
+            b'"remote_use":{"kind":"NoRemoteUse","reason":"the queue did not read a remote use record"},'
+            b'"mac_placement":"","package":{"kind":"PackageNotRecorded"},'
+            b'"route":{"kind":"LocalRequired","reason":"a direct cargo command runs where it starts"},'
+            b'"ci_runner":"","github_run":{"kind":"GitHubRunNotRecorded"},"what":"",'
+            b'"remote_claim":{"kind":"NoProviderClaim"},"owner_run":{"kind":"NoLiveBuildRun"},"item":null}'
+        )
+        step = codec.parse_snapshot_value(cast(object, json.loads(legacy)), records.RunningStep)
+        self.assertEqual(json.dumps(codec.snapshot_value(step), separators=(",", ":")).encode(), legacy)
+
+
 class MemoryLoanTests(unittest.TestCase):
     def test_only_unreserved_growth_counts_toward_the_loan(self) -> None:
         runs = (

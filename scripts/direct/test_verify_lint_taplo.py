@@ -217,6 +217,7 @@ run_lint_sequence
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_workspace_taplo_check()
         self.assertIn("Cargo.toml is not formatted", result.stdout + result.stderr)
+        self.assertFalse((self.root / "runtime/lint-sweep").exists(), "a background sweep can outlive this test")
 
     def test_unformatted_toml_remains_a_cached_tree_failure(self) -> None:
         cache = self.enable_cache()

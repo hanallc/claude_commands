@@ -7220,9 +7220,9 @@ class HerdrTests(unittest.TestCase):
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
         for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
                          "agents/member_launch.py", "agents/remote.py", "agents/staff_record.py", "agents/stop_results.py",
-                         "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
-                         "production/development_roles.py", "production/production_doc.py", "production/production_names.py",
-                         "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
+                         "agents/worker_lifecycle.py", "message/address.py", "message/session_send.py", "whoami/note_file.py",
+                         "production/development_roles.py", "production/document_callers.py", "production/production_doc.py",
+                         "production/production_names.py", "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             _ = shutil.copy2(Path(herdr.__file__).resolve().parents[1] / relative, destination)
@@ -7630,13 +7630,13 @@ class HerdrTests(unittest.TestCase):
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": panes}}))
         first = ["pane", "process-info", "--pane", "first"]
         self.configure_herdr(first, json.dumps({"result": {"process_info": {"shell_pid": 11}}}))
-        scan = pane_reader.CodexProcessScan(self.proc, [(33, ["codex"])], [], [])
 
         def placement() -> pane_reader.HerdrProcessPlacements:
             shells = pane_reader.LivePanePlaces("fixture").shells()
             return pane_reader.HerdrProcessPlacements({33: shells[11]})
 
         for fallback in (False, True):
+            scan = pane_reader.CodexProcessScan(self.proc, [(33, ["codex"])], [], [])
             self.log.unlink(missing_ok=True)
             with (self.subTest(fallback=fallback), operation_deadline.within(time.monotonic() + 30),
                   patch.object(pane_reader, "codex_process_scan", return_value=scan),

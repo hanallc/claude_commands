@@ -410,8 +410,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         first_attempt = True
         concurrent = Barrier(2, timeout=5)
 
-        def review_part(reply: Path, _log: Path, target: str, _cwd: Path, _lock: file_lock.ExclusiveLock) -> int:
-            self.assertEqual(target, "consultation-pane")
+        def review_part(reply: Path, _log: Path, _cwd: Path, _lock: file_lock.ExclusiveLock) -> int:
             tests = self.part_tests(reply.parent)
             test_file = tests[0].split("::", 1)[0]
             attempts.setdefault(test_file, []).append(reply.parent)
