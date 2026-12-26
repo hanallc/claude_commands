@@ -1103,11 +1103,32 @@ It then prints the result before the next removal.
 The record gives the bytes freed and the extent `whole` or `partial`.
 A partial removal, a failed record or a print error gives exit status 1. The sweep continues with the other folders.
 
+### Old base folder of a List copy
+
+The full sweep on natedev checks `shared_copy.folder` from the List copy settings.
+The kind `left-list-base` stays off until it has a proof of three lists and nate's approval.
+The list gives the allocated size and fingerprint of each free base.
+The reason reads “The test copy of the List made this folder. No run uses it now.”
+
+| Base lock file | Result |
+| --- | --- |
+| A run holds the lock. | The base stays. |
+| The file is missing or unreadable. | The sweep prints the reason and keeps the base. |
+| The file is readable and the lock is free. | The sweep lists the base even if the file is empty. |
+
+The sweep tests the lock under `bases.lock` and releases both locks before it measures the base.
+Each wait for `bases.lock` has the limit `disk_cleanup.lock_wait_seconds`. A timeout keeps the base.
+Only the full sweep can remove a listed base. It takes both locks again for one base at a time.
+A changed fingerprint keeps the base. The sweep checks for a stop and checks permission again before removal.
+The List copy code removes the folder with its private Git data and then removes the lock file.
+The build log records each whole or partial removal. A partial removal gives exit status 1.
+The sweep continues with the next base unless it gets a stop request.
+
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are change pictures, `aws-test-package`, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `aws-test-package`, `left-list-base`, `unused-picture`, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.

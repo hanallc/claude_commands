@@ -14,13 +14,16 @@ import importlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.accounts import accounts, moves, refusals
+from scripts.accounts import accounts, moves, pane_moves, refusals
+from scripts.accounts.pane_moves import ChangeStart
+from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
@@ -207,7 +210,8 @@ def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bo
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
-                        scope: moves.ProfileMoveScope | None = None) -> dict[str, object]:
+                        scope: moves.ProfileMoveScope | None = None,
+                        change_start: ChangeStart = ChangeStart.NOT_KNOWN) -> dict[str, object]:
     """Give the form the requested values and the native evidence separately."""
     result_rows: list[dict[str, object]] = []
     preview_id = moves.profile_preview_digest(report["preview_id"])
@@ -235,7 +239,9 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision)
         if profile_key:
             row.update(profile_key=profile_key, next_job=True)
-        if admitted:
+        if not admitted:
+            row["change_start"] = change_start
+        else:
             status = item["status"]
             observed = item.get("observed_profile")
             observed_account = item.get("observed_account", "")
@@ -250,6 +256,11 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                      else "failed" if status == "rolled back" else "pending")
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
                        request_id=request_id or report["request_id"], preview_id=preview_id)
+            if state == "pending" and status == "confirmed" and not item["reason"]:
+                row["reason"] = "The page cannot confirm the selected model and account."
+            short = accounts.move_reason_sentence(item.get("short_reason") or str(row["reason"]))
+            if short != row["reason"]:
+                row["short_reason"] = short
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
             if target is not None:
@@ -331,12 +342,27 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
         return report
 
 
+def _change_start(request: AccountsMoveRequest, report: moves.ModelPreview) -> ChangeStart:
+    """Read when the change of one member starts. An open move or a worker that cannot be read gives no promise."""
+    record = staff.initial_snapshot()
+    row = record.by_id(staff.StaffId(request.scope.member))
+    members = report.get("members", [])
+    if row is None or len(members) != 1:
+        return ChangeStart.NOT_KNOWN
+    [member] = members
+    try:
+        return pane_moves.change_start(row, record, member, request.target.account)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError):
+        return ChangeStart.NOT_KNOWN
+
+
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     """Validate one Accounts action and use the shared move controller."""
     if not request.scope.member and not request.target.model and not moves.is_profile_pilot_registry(
             models_registry.preview_snapshot().path):
         raise ValueError("Use the configured pilot registry to move test members of a role.")
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
+    change_start = ChangeStart.NOT_KNOWN
     if saved is not None and saved.result:
         report = _move_report(saved)
         _verify_move_family(request, report)
@@ -364,10 +390,13 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                 if not report["eligible"]:
                     raise ValueError(report["reason"])
                 report = _save_next_job(request, report, retry=saved is not None)
+            elif request.scope.member and not request.profile_key:
+                change_start = _change_start(request, report)
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,
-                               preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope)
+                               preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope,
+                               change_start=change_start)
 
 
 def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str, object] | None:

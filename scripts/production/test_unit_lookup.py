@@ -1287,6 +1287,22 @@ print(observed.row.id)
         self.assertIs(current.state(old), UnitState.STANDING_BY)
         self.assertEqual((history.read_bytes(), history.stat().st_mtime_ns), before)
 
+    def test_unit_folders_use_their_own_run_ids(self) -> None:
+        expected: dict[str, unit_lookup.HeldRun] = {}
+        for name in ("first", "second"):
+            tree = self.root / name
+            history = self.record(name, tree, 1.0)
+            session = fixture_runtime_id(name)
+            folder = self.held_folder(history, session) / "unit"
+            folder.mkdir()
+            row = staff.snapshot().by_current_session(session)
+            assert row is not None
+            _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": row.id, "run_id": name}))
+            _ = staff.set_run(row.id, staff.OpenRun(folder))
+            expected[session] = unit_lookup.HeldRun(history, tree, UnitState.RUNNING, folder)
+        runs = unit_lookup.HeldRunLookup()
+        self.assertEqual({session: runs.unfinished_held_run(session) for session in expected}, expected)
+
     def test_unfinished_held_run_uses_the_staff_worktree(self) -> None:
         old = self.record("old-run", self.root / "old", 1.0, "run_finished")
         current = self.record("different-run-id", self.root / "new", 2.0)
@@ -1359,7 +1375,7 @@ print(observed.row.id)
 
     def test_held_history_read_failures_are_unknown_and_cached(self) -> None:
         history = self.record("run", self.root / "tree", 1.0)
-        _ = self.held_folder(history, fixture_runtime_id("director"))
+        folder = self.held_folder(history, fixture_runtime_id("director"))
         for contents in (b"not JSON\n", b"\xff\n", b'{"event_type":"not_run_started"}\n',
                          b'{"event_type":"not_run_started","working_dir":"/tree"}\n\xff\n'):
             with self.subTest(contents=contents):
@@ -1372,6 +1388,13 @@ print(observed.row.id)
                 history.unlink()
                 self.assertEqual(runs.unfinished_held_run(fixture_runtime_id("director")), found)
         self.assertIsInstance(unit_lookup.HeldRunLookup().unfinished_held_run(fixture_runtime_id("director")), unit_lookup.HeldRunUnknown)
+
+        state = folder / unit_runs.STATE_FILE
+        _ = state.write_text("{")
+        self.assertEqual(cast(unit_lookup.HeldRunUnknown,
+                              unit_lookup.HeldRunLookup().unfinished_held_run(fixture_runtime_id("director"))).path, state)
+        state.unlink()
+        self.assertIsInstance(unit_lookup.HeldRunLookup().unfinished_held_run(fixture_runtime_id("director")), unit_lookup.NoUnfinishedRun)
 
     def test_unfinished_staff_pointer_run_precedes_an_alphabetically_earlier_run(self) -> None:
         first = self.record("a-run", self.root / "a-tree", 1.0)

@@ -2453,9 +2453,10 @@ def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParen
 
 
 def full_sweeps() -> dict[str, str]:
-    from scripts.lint import aws_package_sweep, picture_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep
 
-    return {picture_sweep.REASON: "picture", aws_package_sweep.REASON: aws_package_sweep.LABEL}
+    return {picture_sweep.REASON: "picture", base_sweep.REASON: "base",
+            aws_package_sweep.REASON: aws_package_sweep.LABEL}
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -6071,7 +6072,7 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import aws_package_sweep, outside_sweep, picture_sweep, session_sweep, tmp_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, outside_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     return {kinds.OUTSIDE: outside_sweep.RULE,
@@ -6084,6 +6085,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.LEFT_LIST_BASE: base_sweep.RULE,
             kinds.UNUSED_PICTURE: picture_sweep.RULE,
             kinds.AWS_TEST_PACKAGE: aws_package_sweep.RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
@@ -6132,7 +6134,7 @@ CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import aws_package_sweep, picture_sweep, session_sweep, tmp_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
@@ -6153,6 +6155,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
+    if row.tool is removal_guard.Tool.BUILD and row.reason == base_sweep.REASON:
+        return kinds.LEFT_LIST_BASE
     if row.tool is removal_guard.Tool.BUILD and row.reason == picture_sweep.REASON:
         return kinds.UNUSED_PICTURE
     if row.tool is removal_guard.Tool.BUILD and row.reason == aws_package_sweep.REASON:
@@ -6326,6 +6330,8 @@ class FirstRun:
 
     def show(self) -> None:
         print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
+        if self.kind is removal_approval.RemovalKind.LEFT_LIST_BASE:
+            print(removal_approval.SweepCause.LEFT_LIST_BASE)
         judged = self.finished_worktrees
         for index, (row, size) in enumerate(zip(self.rows, self.sizes, strict=True)):
             print(f"{removal_guard.single_line(str(row.path))}\t{size_text(size)}\t{row.reason}")
@@ -7958,7 +7964,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices, *, judge_all: bool = False) -> int:
-    from scripts.lint import aws_package_sweep, picture_sweep
+    from scripts.lint import aws_package_sweep, base_sweep, picture_sweep
 
     steps = StepTimes()
     root = build_folders.build_root()
@@ -7971,9 +7977,12 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # A finished worktree can cause the first publication.
     separate = full_sweeps()
     packages: list[removal_guard.ListedEntry] = []
+    bases: list[removal_guard.ListedEntry] = []
     pictures: list[removal_guard.ListedEntry] = []
     if sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
         pictures = picture_sweep.picture_rows(plan, stop_requested, steps.step("pictures"))
+        if not stop_requested():
+            bases = base_sweep.base_rows(plan, stop_requested)
         if not stop_requested():
             packages = aws_package_sweep.package_rows(plan, cutoff, stop_requested, steps.step("AWS packages"))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
@@ -8070,6 +8079,9 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             if pictures and not stop_requested():
                 with steps.step("pictures"):
                     status |= picture_sweep.remove_picture_rows(pictures, stop_requested)
+            if bases and not stop_requested():
+                with steps.step("bases"):
+                    status |= base_sweep.remove_base_rows(bases, stop_requested)
             if packages and not stop_requested():
                 with steps.step("AWS packages"):
                     status |= aws_package_sweep.remove_package_rows(packages, cutoff, stop_requested)
