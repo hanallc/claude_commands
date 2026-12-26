@@ -78,6 +78,7 @@ class ItemLinkTests(unittest.TestCase):
         self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', untagged), ["#2461"])
 
         for words, known, candidates, expected in (
+            ("&quot;#gpuhana.md&quot;", {"gpuhana"}, (), "&quot;#gpuhana.md&quot;"),
             ("#gpuhana-", {"gpuhana"}, ("gpuhana-", "gpuhana"), "[#gpuhana]-"),
             ("#gpuhana-", {"gpuhana", "gpuhana-"}, ("gpuhana-", "gpuhana"), "[#gpuhana-]"),
             ("#gpuhana/#hanadocs", {"gpuhana", "hanadocs"}, ("gpuhana", "hanadocs"), "[#gpuhana]/[#hanadocs]"),
@@ -172,6 +173,7 @@ class ItemLinkTests(unittest.TestCase):
             ("review item 2262.", (2262,), f"review item {anchor}2262</a>."),
             ("Lists 1079 and 1112", (1079, 1112), f"Lists {link1079} and {link1112}"),
             ("Lists 1079, 9999, and 1112", (1079, 9999, 1112), f"Lists {link1079}, 9999, and {link1112}"),
+            ("items 1079-1112.", (1079, 1112), f"items {link1079}-{link1112}."),
             ("items 120", (120,), f"items {low_link(120, '120')}"),
             *((f"items 1079{join}1112", (1079, 1112), f"items {link1079}{join}{link1112}") for join in (" to ", "-", "–")),
             ("item 1079/1112", (1079, 1112), f"item {link1079}/{link1112}"),
@@ -214,6 +216,9 @@ class ItemLinkTests(unittest.TestCase):
             "L2 caches",
             "run #812",
             "the #1 cause",
+            "items 1079-1112.log Lists 1079,1112.csv",
+            '"#12.md" &quot;#12.md&quot; &#x27;L120.txt&#x27;',
+            "<p>Proof: ```</p><ul><li>#12</li></ul><h3>item 2</h3><table><tr><td>L120</td></tr></table><p>```</p>",
             "list 5 reasons",
             "lists 12 and 22",
             "items 5 or items 12",

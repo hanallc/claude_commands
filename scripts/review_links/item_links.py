@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from itertools import groupby
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple, Protocol
@@ -27,8 +26,6 @@ _MARKUP = re.compile(
 _LINE_TAGS = frozenset({"br", "div", "li", "p", "pre", "section", "h1", "h2", "h3", "h4", "h5", "h6"})
 # A backtick in one of these blocks does not pair with a backtick in the next block.
 _BLOCK_TAGS = _LINE_TAGS - {"br", "pre"} | {"dd", "dt", "summary", "td"}
-# Paragraphs can share a fence. Each field, list entry or section contains a separate text.
-_TEXT_BOUNDARIES = _BLOCK_TAGS - {"p"}
 _BACKTICK_RUN = re.compile(r"`+")
 # A run of this length or more is a fence.
 _FENCE_LENGTH = 3
@@ -36,7 +33,7 @@ _ADDRESS_TOKEN = re.compile(r"""[^\s<>"'`]+""")
 _ADDRESS_MARKER = re.compile(
     r"""
     [/\\]
-    | (?:^|[\[(])(?:\#[\w-]+|l?[0-9]+)\.[\w-]
+    | ^(?:[\[(]|&(?:quot|apos|\#(?:34|39|x22|x27));)*(?:\#[\w-]+|l?[0-9]+(?:[-–,][0-9]+)*)\.[\w-]
     | ^[\[(]*[a-z][a-z0-9+.-]*:[^.,:;!?)]
     | (?:^|(?<=[\w\])]))\?(?=[\w%#=])
     | (?<=[\w\])])\#(?=[\w%])
@@ -53,7 +50,7 @@ _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
 _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
     r"(?<![\w#&])(?:color|pr|attempt|bug|step|runs?|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
-    + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
+    + r"|(?:github|(?<![.-])[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
     + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
     re.IGNORECASE,
 )
@@ -96,7 +93,7 @@ _REFERENCE = re.compile(
             |(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)l?[0-9]{1,3}(?!\w))*(?!\w)
         | l[0-9]{1,3}[-–]l?[0-9]{1,3}(?!\w)
         | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
-        | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
+        | (?<![:-])[\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+caches?\b
         | (?:items|lists)[ \t]+(?P<sequence>[0-9]+(?!\w)
@@ -362,7 +359,6 @@ class TextSegment:
     end: int
     starts_line: bool
     block: int
-    text_id: int
 
 
 def _text_references(text: str, segment: TextSegment, start: int, end: int) -> Iterator[ItemReference]:
@@ -389,11 +385,11 @@ def _text_tags(text: str, segment: TextSegment, start: int, end: int) -> Iterato
 
 
 def _text_segments(markup: str) -> Iterator[TextSegment]:
-    start, starts_line, block, text_id = 0, True, 0, 0
+    start, starts_line, block = 0, True, 0
     for tag in _MARKUP.finditer(markup):
         text = markup[start:tag.start()]
         if text:
-            yield TextSegment(start, tag.start(), starts_line, block, text_id)
+            yield TextSegment(start, tag.start(), starts_line, block)
         if "\n" in text:
             starts_line = not text.rsplit("\n", 1)[1].strip()
         elif text.strip():
@@ -404,17 +400,15 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
             starts_line = False
         name = (tag["tag"] or "").lower()
         block += name in _BLOCK_TAGS
-        text_id += name in _TEXT_BOUNDARIES
         start = tag.end()
     if start < len(markup):
-        yield TextSegment(start, len(markup), starts_line, block, text_id)
+        yield TextSegment(start, len(markup), starts_line, block)
 
 
 def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Iterator[R]]) -> Iterator[R]:
     segments = list(_text_segments(markup))
-    spans = (span for _, group in groupby(segments, key=lambda segment: segment.text_id)
-             for span in _code_spans([(segment.block, run) for segment in group
-                                      for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)]))
+    spans = _code_spans([(segment.block, run) for segment in segments
+                         for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
     code = next(spans, None)
     for segment in segments:
         text = markup[segment.start:segment.end]

@@ -1070,9 +1070,13 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
 
 
 class ItemLog(NamedTuple):
-    markup: str
+    rows: tuple[str, ...]
     url_candidates: list[list_records.ItemChange]
     unit_label: str
+
+    @property
+    def markup(self) -> str:
+        return "".join(self.rows)
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
@@ -1156,7 +1160,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     if (extra_rows or answers.difference(unread_answers) or any(map(list_records.is_change_history, item.log))
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
-    return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
+    return ItemLog(tuple(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
 
 
 def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) -> str:
@@ -2123,16 +2127,17 @@ def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     progress = item_progress(item, names, schedule_display(item))
     yield progress.next_step_html()
-    yield log.markup
+    yield from log.rows
     texts = [progress.latest_status, item.next_step, item.done_when, item.needs_me_sentence]
     for ask in item.asks:
         texts.extend((ask.what, ask.why))
         if isinstance(ask.details, list_records.ChoiceDetails):
             texts.append(ask.details.then)
     for question in item.agent_questions:
-        texts.append(question.words)
+        yield item_text_html(question.words)
         if isinstance(found := question.subject, list_records.FoundWork):
-            texts.extend((found.title, found.words, found.done_when, found.reason))
+            yield html.escape(found.title)
+            yield from (item_text_html(words) for words in (found.words, found.done_when, found.reason))
     texts.extend(report.words for report in list_records.item_reports(item))
     for key, details in item.record_details.items():
         if key.startswith("investigation/"):
@@ -2142,7 +2147,8 @@ def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
     if item.state is list_records.ItemState.CLOSED:
         for key in linked_review_keys(item):
             try:
-                yield from (investigation_text(report) for report in imported_investigation(key))
+                for report in imported_investigation(key):
+                    yield from investigation_text(report)
             except ValueError:
                 # The index keeps the item. The open card shows the message of the damaged record.
                 continue
@@ -2188,7 +2194,7 @@ def review_answer_targets(entry: ListRecord, reviews: ReviewDisplay, links: Answ
         return ()
     item = entry.item
     details = [*waiting_reasons(item, reviews, change_keys),
-               _report_review_details(item, reviews, change_keys=change_keys)]
+               *_report_review_details(item, reviews, change_keys=change_keys)]
     if (isinstance(report := list_records.ask_report(item), list_records.ListReport)
             and (review := reviews.get(report.evidence_key)) is not None
             and isinstance(review.source, review_items.InvestigationSource)):
@@ -2445,16 +2451,16 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
     asker = names.html(question.asker, owner_name(names.members, question.asker))
     details = f'<dt>From</dt><dd>{asker}</dd>'
     if isinstance(subject, list_records.FoundWork):
-        details += (f'<dt>Found work</dt><dd>{html.escape(subject.title)}</dd>'
-                    + f'<dt>Why</dt><dd>{item_text_html(subject.words)}</dd>'
-                    + f'<dt>Done when</dt><dd>{item_text_html(subject.done_when)}</dd>'
-                    + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {item_text_html(subject.reason)}</dd>')
+        details += (f'<dt>Found work</dt><dd>{linked_html(html.escape(subject.title), links)}</dd>'
+                    + f'<dt>Why</dt><dd>{question_text_html(subject.words, links)}</dd>'
+                    + f'<dt>Done when</dt><dd>{question_text_html(subject.done_when, links)}</dd>'
+                    + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {question_text_html(subject.reason, links)}</dd>')
         buttons = "".join(
             f'<button name="action" value="answer-question" data-answer="{choice.value}"'
             + (' data-suggested' if choice is subject.recommended else '')
             + f'>{choice.label}</button>' for choice in list_records.FoundWorkAnswer)
     else:
-        details += f'<dt>Question</dt><dd>{item_text_html(question.words)}</dd>'
+        details += f'<dt>Question</dt><dd>{question_text_html(question.words, links)}</dd>'
         buttons = '<button name="action" value="answer-question" data-answer="words" data-needs-words disabled>Answer</button>'
     note = "The work waits for your answer." if isinstance(subject, list_records.WaitingWork) else "The work continues."
     signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
@@ -2462,7 +2468,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
         signature = the_list.ListQuestionRouting(names.members).question_back_receiver(entry.keeper, entry.item).signature
     buttons += '<button name="action" value="question" data-needs-words disabled>Ask question back</button>'
     return (f'<section class="list-ask" aria-labelledby="{heading}"><h3 id="{heading}">Question to you</h3>'
-            + f'<dl>{linked_html(details, links)}</dl><p>{note}</p>'
+            + f'<dl>{details}</dl><p>{note}</p>'
             + f'<form method="post" data-agent-reply="{question.question_id}" aria-labelledby="{heading}">'
             + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
@@ -3418,16 +3424,17 @@ def review_disclosure(row: ChangeSummary | investigation.Investigation, content:
             + f'<span{title_class}>{html.escape(row.title)}</span>' + label + '</summary>' + content + '</details>')
 
 
-def investigation_text(report: investigation.Investigation) -> str:
-    return "".join(f"<h4>{label}</h4>" + item_text_html(words, paragraphs=True, review_labels=True)
-                   for label, text in (("Question", report.question), ("Answer", report.answer))
-                   if (words := history_text(text)))
+def investigation_text(report: investigation.Investigation) -> Iterator[str]:
+    return (f"<h4>{label}</h4>" + item_text_html(words, paragraphs=True, review_labels=True)
+            for label, text in (("Question", report.question), ("Answer", report.answer))
+            if (words := history_text(text)))
 
 
 def investigation_box(reports: tuple[investigation.Investigation, ...], links: AnswerLinks) -> str:
     if not reports:
         return ""
-    rows = (f"<li>{review_disclosure(report, linked_html(investigation_text(report), links))}</li>" for report in reports)
+    rows = (f"<li>{review_disclosure(report, ''.join(linked_html(text, links) for text in investigation_text(report)))}</li>"
+            for report in reports)
     return ('<section class="list-investigations"><h3>Investigation</h3>'
             + '<ul class="link-table">' + ''.join(rows) + '</ul></section>')
 
@@ -3544,7 +3551,7 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
 
 
 def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                          rows: list[tuple[datetime, str]]) -> str:
+                          rows: list[tuple[datetime, str]]) -> list[str]:
     """Show each moved report and put its original owner and events in the item log."""
     item = entry.item
     sections: list[str] = []
@@ -3579,7 +3586,7 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
                 event.words, lambda words: item_text_html(words, paragraphs=True))
             moment = review_items.aware(event.time, zone)
             rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
-    return "".join(sections)
+    return sections
 
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
@@ -3609,8 +3616,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                           + linked_html(item_text_html(feedback.words, paragraphs=True), answer_links) + '</section>')
                 cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
+    evidence_sections = [report_evidence]
     if item.record_details and (plan_shown or not item.display_only):
-        report_evidence += investigation_history(entry, today, names, logged_rows)
+        evidence_sections.extend(investigation_history(entry, today, names, logged_rows))
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
@@ -3697,8 +3705,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             anchor = html.escape(before) + item_url_html(report_url, report_url) + html.escape(after)
         lines.append('<p><span>Report</span><span>' + anchor + '</span></p>')
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
-            + ''.join(lines) + '</section>') if lines else ''
-    count = log.markup.count(' data-log-index="')
+            + ''.join(linked_html(line, answer_links) for line in lines) + '</section>') if lines else ''
+    history = "".join(linked_html(row, answer_links) for row in log.rows)
+    count = history.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=bool(replies),
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
@@ -3706,14 +3715,14 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                        agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
-            + "".join(linked_html(text, answer_links) for text in (needs_me, done, report, report_evidence) if text) + asks
+            + linked_html(needs_me, answer_links) + done + linked_html(report, answer_links)
+            + "".join(linked_html(text, answer_links) for text in evidence_sections if text) + asks
             + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + page_frame.counted_fold_html(f'{log_id}-panel', 'Log', count,
-                                           record_table.log_panel(html.escape(log_id, quote=True),
-                                                                  linked_html(log.markup, answer_links)))
+                                           record_table.log_panel(html.escape(log_id, quote=True), history))
             + '</div></div>')
 
 
@@ -3911,24 +3920,24 @@ def validation_result(report: list_records.ListReport, number: int, review: revi
 
 
 def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
-                           change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
+                           change_keys: frozenset[str] = NO_CHANGE_KEYS) -> tuple[str, ...]:
     for report in list_records.item_reports(item):
         if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
             continue
         if (isinstance(review.source, review_items.ChangeSource)
                 and report.evidence_key in item.record_details and change_store.moved()):
             if result := linked_validation_result(item, review):
-                return result
+                return (result,)
             continue
         words = review_items.list_reply(review)
         if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
             # The report already shows the native investigation answer.
             words = ''
-        details = review_page.answer_section(words) if words else ''
-        details += validation_result(report, item.number, review)
+        details = tuple(text for text in (review_page.answer_section(words) if words else '',
+                                          validation_result(report, item.number, review)) if text)
         if details:
             return details
-    return ''
+    return ()
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
@@ -3981,7 +3990,7 @@ def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: dat
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
         links += "".join(linked_html(reason, answer_links) for reason in waiting_reasons(item, reviews, change_keys))
-        links += linked_html(_report_review_details(item, reviews, change_keys=change_keys), answer_links)
+        links += "".join(linked_html(text, answer_links) for text in _report_review_details(item, reviews, change_keys=change_keys))
     return '<div data-list-review-links>' + links + '</div>'
 
 
@@ -4296,7 +4305,8 @@ def import_details(number: int, keys: Sequence[str]) -> str:
     sections: list[str] = []
     for key in keys:
         if key.startswith("investigation/"):
-            sections.extend(investigation_text(report) for report in imported_investigation(key))
+            for report in imported_investigation(key):
+                sections.extend(investigation_text(report))
             continue
         if key.startswith("proposal/"):
             text = imported_proposal(key)
@@ -4358,7 +4368,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
     answer_links = AnswerLinks(entry.keeper, links, item.number)
-    sections = linked_html(_report_review_details(item, reviews), answer_links) + closed_note(item, names, today.tzinfo)
+    sections = "".join(linked_html(text, answer_links) for text in _report_review_details(item, reviews))
+    sections += closed_note(item, names, today.tzinfo)
     menu = work_item_menu(entry, names.members, definition=definition)
     if replies:
         sections += panel_questions(entry, item.questions, today, replies.list_ids, names,

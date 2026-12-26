@@ -4,7 +4,8 @@ import json
 import shutil
 import unittest
 
-from scripts.review_links import change_browser, change_page, page_frame, test_change_page
+from scripts.production import update_registration
+from scripts.review_links import change_browser, change_page, item_links, page_frame, test_change_page
 from scripts.review_links.browser_test_support import firefox_probe_results
 
 
@@ -35,6 +36,15 @@ class MovedChangeTests(unittest.TestCase):
 
 
 class QuestionCodeTests(unittest.TestCase):
+    def test_each_choice_has_its_own_fences(self) -> None:
+        parts = update_registration.QuestionParts(ask="Which report?", context="", items=[], recommend="",
+                                                  choices=["First ```", "Read #2275 and #gpu.", "Last ```"])
+        question = update_registration.OutstandingItem(since="2026-11-15T08:00", text=parts["ask"], parts=parts)
+        target = item_links.ItemLinkTarget("keeper", 2275, "Check the report", False)
+        links = item_links.LinkTargets({2275: target}, frozenset({"gpu"}))
+        _, choices = change_browser.question_parts(question, targets=links)
+        self.assertRegex(choices, r"<span>Read <a [^>]+>#2275</a> and <a [^>]+>#gpu</a>\.</span>")
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test")
     def test_adjacent_code_blocks_stay_in_one_numbered_item(self) -> None:
         self.check_adjacent_code_blocks("\r\n")

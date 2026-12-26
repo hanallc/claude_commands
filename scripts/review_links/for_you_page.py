@@ -5,7 +5,7 @@ import hashlib
 import html
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
 from functools import partial
@@ -48,7 +48,8 @@ class ActionDetails(NamedTuple):
     rebuild: str
 
 
-def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) -> ActionDetails:
+def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo,
+                   link: Callable[[str], str]) -> ActionDetails:
     """Show the request time, the place that no instruction names, and the rebuild history."""
     asked = row.request_time(zone)
     stamp = 'Not recorded'
@@ -70,11 +71,11 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) 
     for request in row.requests:
         name = names.html(request.requester_reference, request.requested_by or 'Not recorded')
         when = request_stamp(request.created_at, zone)
-        text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
+        text = ('<span>' + link(html.escape(request.reason)) + '</span>' if request.reason
                 else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
         why.append(f'<li>{text}<small>{name} · {when}</small></li>')
     history = '<ul class="rebuild-why">' + ''.join(why) + '</ul>' if why else ''
-    comparison = (f'<p>{html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)}</p>'
+    comparison = (f'<p>{link(html.escape(row.reason or rebuild_row.CHANGES_NOT_READ))}</p>'
                   if row.reason or not why else '')
     reason = '<section><h3>Why</h3>' + history + comparison + '</section>'
     if not row.running_revision:
@@ -85,16 +86,22 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) 
 
 def _linked_texts(row: ForYouRow) -> Iterator[str]:
     """Give the HTML of each text of a row that can name items and tags. A command is not one of them."""
-    texts = [row.title, row.waits, *(request.reason for request in row.requests)]
-    if (decision := row.decision) is not None:
-        texts.extend((decision.approves, decision.after_go, decision.if_nothing))
+    yield html.escape(row.title)
+    yield html.escape(row.waits)
     if row.refusal is not None:
-        texts.extend((row.refusal.context, *(answer.effect for answer in row.refusal.answers)))
+        yield change_page.inline_html(row.refusal.context)
+        yield from (change_page.inline_html(answer.effect) for answer in row.refusal.answers)
+    elif stop_kind(row) == GO_KIND:
+        yield f'<p>{html.escape(row.reason)}</p>'
+    elif row.is_question_card:
+        yield _refusal_body(row.reason).reason
+    elif row.kind == "rebuild":
+        yield from (html.escape(request.reason) for request in row.requests)
+        yield html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)
+    elif (decision := row.decision) is not None:
+        yield from (html.escape(sentence) for sentence in (decision.approves, decision.after_go, decision.if_nothing))
     else:
-        # A Go row and a rebuild row show the reason in one paragraph. A question and an action row split it.
-        texts.append(row.reason)
-        yield _refusal_body(row.reason).reason if row.is_question_card else change_browser.question_paragraphs(row.reason)
-    yield from (f'<p>{html.escape(text)}</p>' for text in texts)
+        yield change_browser.question_paragraphs(row.reason)
 
 
 def _item_targets(rows: tuple[ForYouRow, ...],
@@ -179,12 +186,8 @@ class RefusalParts(NamedTuple):
 
 def refusal_parts(refusal: update_registration.RefusalCard, *,
                   receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                  targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
-                  link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
+                  link: Callable[[str], str] = str) -> RefusalParts:
     """Render the context, the answer buttons, and the command detail of one refusal."""
-    def link_prose(markup: str) -> str:
-        return item_links.link_html(markup, targets, link_location)
-
     choices: list[RefusalChoice] = []
     for index, answer in enumerate(refusal.answers):
         style = ' class="primary"' if index == 0 else ''
@@ -194,11 +197,11 @@ def refusal_parts(refusal: update_registration.RefusalCard, *,
         else:
             disabled = '' if answerable else ' disabled'
             control = f'<button type="button"{style}{choice}{disabled}>{html.escape(answer.label)}</button>'
-        effect = link_prose(change_page.inline_html(answer.effect))
+        effect = link(change_page.inline_html(answer.effect))
         choices.append(RefusalChoice(html.escape(answer.label), control, effect))
     note = update_registration.refusal_command_cut_note(refusal.omitted)
     cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
-    context = link_prose(change_page.inline_html(refusal.context))
+    context = link(change_page.inline_html(refusal.context))
     # The permission check reason is raw check text, so it stays in the closed detail with the command.
     detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
                                                reason=change_page.inline_html(refusal.reason))
@@ -207,11 +210,10 @@ def refusal_parts(refusal: update_registration.RefusalCard, *,
 
 def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
                     receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                    targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
-                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
+                    link: Callable[[str], str] = str) -> str:
     """Render the shared refusal card in Review."""
-    parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, targets=targets, link_location=link_location)
-    heading = item_links.link_html(html.escape(title), targets, link_location)
+    parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, link=link)
+    heading = link(html.escape(title))
     answers = ''.join(f'<div>{choice.control}<p>{choice.effect}</p></div>' for choice in parts.choices)
     return (f'<div class="refusal-card"><h2>{heading}</h2><div class="refusal-context"><p>{parts.context}</p></div>'
             + f'<div class="refusal-answers">{answers}</div>'
@@ -364,7 +366,7 @@ def card(row: ForYouRow, *,
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
             tools, status = close, delivery_status or question_link(row)
-        parts = refusal_parts(row.refusal, answerable=bool(row.question_href), targets=targets)
+        parts = refusal_parts(row.refusal, answerable=bool(row.question_href), link=link)
         effects = ''.join(f'<p>{choice.label}: {choice.effect}</p>' for choice in parts.choices)
         reason = f'<p>{parts.context}</p>{effects}'
         answers = ''.join(choice.control for choice in parts.choices)
@@ -380,7 +382,7 @@ def card(row: ForYouRow, *,
         reason = link(legacy.reason)
         controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
-        shared = action_details(row, names, zone)
+        shared = action_details(row, names, zone, link)
         action_facts = shared.facts
         if shared.rebuild:
             details = shared.rebuild
@@ -388,12 +390,12 @@ def card(row: ForYouRow, *,
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                          ("If you do nothing:", decision.if_nothing))
             details = '<div class="for-you-facts">' + "".join(
-                f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
+                f'<p><strong>{label}</strong> {link(html.escape(sentence))}</p>' for label, sentence in sentences) + '</div>'
         else:
-            details = change_browser.question_paragraphs(row.reason)
+            details = link(change_browser.question_paragraphs(row.reason))
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-        reason = link(details) + f'<p class="for-you-instruction">{html.escape(where)}</p>'
+        reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
         if kind == REBUILD_KIND and row.completion == "automatic":
             outcome = "The row closes by itself"
         elif row.completion == "automatic" and not row.card_kind.check:

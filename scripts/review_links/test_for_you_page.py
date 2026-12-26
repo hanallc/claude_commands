@@ -352,6 +352,7 @@ class ForYouStudioTests(ListPageFixture):
         for kind, row, fields, texts in (
             ("manual", action, "", 3),
             ("word", replace(action, tab="Release", decision=decision), "", 5),
+            ("decision fences", replace(action, decision=WordDecision("First ```", words, "Last ```")), "", 3),
             ("rebuild", replace(action, key="rebuild/mac", kind="rebuild", requests=(request,)), "", 4),
             ("legacy", question, "", 3),
             ("refusal", replace(question, refusal=replace(refusal, context=words, answers=(effect,))), "", 4),
@@ -365,6 +366,11 @@ class ForYouStudioTests(ListPageFixture):
                 if kind in ("manual", "word", "rebuild"):
                     self.assertIn("echo #3184 #gpuhana</code>", card)
         _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        second = self.add("The other report", number=3185)
+        pair = replace(question, refusal=replace(refusal, context=f"**#{item.number}/#{second.number}**"))
+        snapshot = for_you.ForYouSnapshot((pair,), (), members=names.members)
+        shown = for_you_page.render(snapshot=snapshot).decode()
+        self.assertRegex(shown, r"<strong><a [^>]+>#3184</a>/<a [^>]+>#3185</a></strong>")
         plain = (action.title, action.waits)
         for (title, waits), reasons, reads, numbers, tags in (
             (plain, (words,) * 4, 1, 4, 4),

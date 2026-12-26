@@ -3535,7 +3535,9 @@ Studio links existing items and tags in these texts.
 The State note, blocker condition and old proposal or change text of a closed import stay plain.
 The next step shows links in the row, the open item and the top band.
 A number in the top band goes to the item without a dialog.
-A code fence can cross paragraphs in one text. It ends at the text boundary, including the end of a log row.
+A code fence can cross paragraphs, lists, headings and tables in one text.
+Each log row, decision sentence and choice has its own text.
+Studio, Review and For you find the targets in the same formatted texts that they link.
 Code, commands, URLs, paths, file names and anchors such as `page.html#2275` and `owner/repo#2275` stay plain.
 
 A `#tag` word links to a tag that an item has. The word starts with a letter and can include digits, underscores and hyphens.
