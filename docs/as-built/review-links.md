@@ -1471,7 +1471,10 @@ If the browser sent no copy, the item shows this text under **Attachments**.
 
 > There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page.
 
-A late picture removes the message. The server keeps the result after a restart.
+Each item that needs the same missing page copy shows the message.
+A late page copy removes the message from all those items.
+A late picture removes the message only from its item.
+The server keeps the result after a restart.
 Questions do not show the message.
 When Send includes `defer_capture`, the server saves the capture intent with the native item.
 It links the List draft to that item.
@@ -1480,7 +1483,7 @@ The private capture store retains the snapshot until Firefox finishes or the cap
 After a restart, it resumes a pending snapshot from that store.
 Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
 Firefox waits for its profile writes. A busy disk can delay the picture past the 15-second limit.
-If the capture fails after Send, the item shows the saved reason under **Attachments**.
+If the server links the capture to an item, the item shows the saved failure reason under **Attachments**.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
 The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.

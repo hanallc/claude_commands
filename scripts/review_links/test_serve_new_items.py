@@ -5474,6 +5474,69 @@ addEventListener('DOMContentLoaded', async () => {
                             self.assertNotIn(line, content)
                             self.assertIn('alt="Attachment 1"', content)
 
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.receipt_alert_minutes=60\n")
+            for method, order in (("alert", (0, 1)), ("alert", (1, 0)), ("empty", (0, 1)), ("empty", (1, 0)),
+                                  ("null", (0, 1))):
+                with self.subTest(method=method, order=order):
+                    state = request.page_state
+                    assert state is not None
+                    draft = replace(request, request_id="r6-" + uuid4().hex,
+                                    page_state=replace(state, include_screenshot=method == "null"))
+                    key = draft.request_id + uuid4().hex
+                    headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                    if method != "null":
+                        headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: key})
+                    holds: list[str] = []
+                    identities: list[str] = []
+                    for words in ("First layout.", "Second layout."):
+                        body = self.new_item_body(replace(draft, words=words))
+                        if method == "null":
+                            fields = cast(dict[str, object], json.loads(body))
+                            body = json.dumps({**fields, "capture_key": key, "defer_capture": None}).encode()
+                        status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
+                        self.assertEqual(status, 202, reply)
+                        hold = str(reply["hold"])
+                        holds.append(hold)
+                        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                        self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                        status, _, reply = self.held_result(endpoint)
+                        self.assertEqual(status, 200, reply)
+                        _ = cache.get()
+                        row = next(item for item in the_list.records(keeper.id)
+                                   if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == reply["key"])
+                        identities.append(list_page.ListRecord(keeper.id, row).key)
+                    self.assertNotEqual(identities[0], identities[1])
+                    paths = [f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png" for hold in holds]
+                    for index in order:
+                        if method == "alert":
+                            _ = server.send_holds.update_picture_alert(holds[index], send_hold.StoredAlert(since=0, sent="prior"))
+                            check_alerts()
+                        elif method == "empty":
+                            options = {"Content-Type": "image/png", "X-No-Page-Copy": "1"}
+                            self.assertEqual(self.held_http("POST", paths[index], b"", headers=options)[0], 200)
+                    for identity in identities:
+                        with self.subTest(item=identity):
+                            self.assertIn(line, detail(identity))
+                    check_alerts(stopped=True)
+                    with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                        server.page_captures.expire()
+                        for identity in identities:
+                            restored = server.item_detail_build(identity)
+                            assert isinstance(restored, item_details.ItemDetail)
+                            with self.subTest(restart=identity):
+                                self.assertIn(line, restored.body().decode())
+                        if method == "null":
+                            continue
+                        if method == "alert":
+                            status, _, result = self.held_http("POST", paths[order[0]], base64.b64decode(PNG),
+                                                              headers={"Content-Type": "image/png"})
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            self.assertNotIn(line, detail(identities[order[0]]))
+                            self.assertIn(line, detail(identities[order[1]]))
+                        post_copy(key)
+                        for identity in identities:
+                            self.assertNotIn(line, detail(identity))
+
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096
         _, cache, request = self.page_bug_fixture()

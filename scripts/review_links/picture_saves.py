@@ -234,7 +234,7 @@ def _list_notice(owner: staff.StaffId, label: str, key: str, line: str, *, quest
 
 
 def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: str,
-            media_type: str, data: bytes, *, picture_arrived: Callable[[str], None], no_copy: bool,
+            media_type: str, data: bytes, *, picture_arrived: Callable[[str, str], None], no_copy: bool,
             too_large: bool = False) -> dict[str, str]:
     if not send_hold.valid_hold_id(hold) or not re.fullmatch("[1-9][0-9]*", number):
         raise InvalidPicture("Invalid picture address.")
@@ -250,7 +250,7 @@ def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: st
                 target = current["target"]
                 if index == current["count"] and "page_copy_key" in current and target["kind"] == "submission":
                     if result["result"] == "stored":
-                        picture_arrived(current["page_copy_key"])
+                        picture_arrived(current["page_copy_key"], target["submission"])
                     elif no_copy and not data and not too_large:
                         holds.missing_copy(current["page_copy_key"], target["submission"])
                 holds.record_picture(hold, number, {**result, "notice": "pending"})
