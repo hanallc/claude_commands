@@ -3592,6 +3592,7 @@ An item has no link to itself.
 An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
+While the rows still load, the dialog says "Loading the item…" and the next batch reads that row first. It says that an item is not on the List only after all rows are loaded.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
 An open card updates its links and hover titles when the targets change, and when a named tag appears or goes away.
 Filed questions use Review's item lookup for their links and card updates.
