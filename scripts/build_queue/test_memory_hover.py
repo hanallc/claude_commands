@@ -92,6 +92,7 @@ def program_memory_fixture(*, started: bool, with_past: bool = True) -> program_
                  "test": test_phase if started else not_started, "hana_crate_bands": (), "hana_compile_ms": 0},
         "past": past if with_past else None,
         "peak_run": {"kind": "saved", "started_at_ms": PEAK_RUN_START_MS} if with_past else None,
+        "part_name": "Compile",
         "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
         "test_reserve": ({"bytes": 3 * GIB, "source": "live"} if started else
                          {"bytes": 4 * GIB, "source": "past"} if with_past else None),

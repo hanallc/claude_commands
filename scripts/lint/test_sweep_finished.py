@@ -3295,7 +3295,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         unused_days = conf.read_or_repository("build_folders").whole("folders.unused_days")
         remove.assert_called_once_with(path, unused_before=self.now - unused_days * sweep.DAY_SECONDS,
-                                       check_checkout=mock.ANY)
+                                       check_checkout=mock.ANY, caller_records=True)
         self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         for removed in (path, path.with_suffix(".lock"), build_folders.lease_path(path)):
             self.assertFalse(os.path.lexists(removed), removed)
@@ -3353,6 +3353,21 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
+
+    def test_expired_copy_whose_reflog_alone_names_a_commit_stays(self) -> None:
+        path, commit = self.unpublished_copy(1)
+        self.assertEqual(worktrees.git(path, "checkout", "--detach", self.commit).returncode, 0)
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
+        self.assertIn(f"kept {str(path)!r}: {reason}: {commit[:12]}; owner: unit; ", printed)
+        send.assert_called_once_with(((path, reason),), mock.ANY)
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        _ = worktrees.git(self.source, "branch", "saved", commit)
+        _, printed = self.run_sweep("remove")
+        self.assertNotIn(f"kept {str(path)!r}", printed)
 
     def test_expired_copy_with_equal_changes_on_main_stays(self) -> None:
         path, head = self.unpublished_copy(1)
@@ -3412,6 +3427,24 @@ sys.exit(status)
                     self.assertEqual(observed[path], reason)
                 self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), tip)
                 self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
+
+    def test_retired_copy_with_an_own_commit_beside_its_head_stays(self) -> None:
+        path, other = self.unpublished_copy(1)
+        _ = worktrees.git(path, "checkout", "--detach", self.commit)
+        _ = (path / "source.txt").write_text("the work at HEAD")
+        head = commit_repository(path, "The work at HEAD")
+
+        def check() -> checkout_safety.CheckedRetiredHead | None:
+            return finished_output.check_numbered_checkout(path, path, observed.__setitem__, delete_started=False, retired=True)
+
+        observed: dict[Path, checkout_safety.WorktreeKeepReason] = {}
+        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, f"no branch or other ref holds: {other[:12]}; owner: unit"):
+            _ = check()
+        self.assertEqual(observed, {path: checkout_safety.WorktreeKeepReason.OWN_COMMITS})
+        _ = worktrees.git(self.source, "branch", "saved", other)
+        checked = check()
+        assert checked is not None
+        self.assertEqual(checked.commit, head)
 
     def test_retired_copy_survives_failed_write_wrong_ref_and_changed_head(self) -> None:
         inbox = self.notice_inbox()

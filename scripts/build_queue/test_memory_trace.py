@@ -382,6 +382,10 @@ class MemoryTraceTests(unittest.TestCase):
         _ = self.finished("no-summary", ended_at_ms=NOW_MS + 3,
                           coverage=traces.IncompleteRun(traces.IncompleteReason.NO_NEXTTEST_COMPLETION))
         _ = self.store.start(self.header("restarted"))
+        # The service stopped after the seal and before it saved the close.
+        _ = self.finished("sealed-before-restart")
+        _ = self.store.resume_remote(self.header("sealed-before-restart"))
+        self.assertEqual(self.store.peaks_for({"sealed-before-restart"}), {})
         malformed = self.root / "finished" / KEY / f"{NOW_MS + 4}-malformed.jsonl"
         _ = malformed.write_bytes(b"bad\n")
         runs = self.whole_runs()

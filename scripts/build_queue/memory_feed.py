@@ -5851,7 +5851,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
     reserved = gib(sum(run.bytes for run in captured.runs))
-    trace_owners: list[str] = []
+    trace_owners: list[str | admission_records.RunningStep] = []
+    trace_rows: list[RunRow] = []
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
@@ -5966,12 +5967,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_owners.append(hold.memory.owner)
-    if program_memory is not None:
-        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
-            try:
-                walk[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
-            except OSError as error:
-                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
+            trace_rows.append(walk[-1])
     if step_cpu is not None:
         for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
@@ -6133,6 +6129,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
                 replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
+            if program_memory is not None and step.trace_id:
+                trace_owners.append(step)
+                trace_rows.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
@@ -6180,6 +6179,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             groups.setdefault(group, []).append(row)
         else:
             walk.append(row)
+    if program_memory is not None:
+        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
+            try:
+                trace_rows[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
+            except OSError as error:
+                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     walk.sort(key=lambda row: row["started_at"])
     for name, group_members in groups.items():
         amount = sum(row["used"] for row in group_members if isinstance(row["used"], float))

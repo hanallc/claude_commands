@@ -791,6 +791,7 @@ class StandingTests(StandingCopyFixture):
         self.assertNotEqual(Path(result["snapshot"]), moved)
 
     def test_claude_and_codex_workers_use_their_unit_owner(self) -> None:
+        self.publish_head()
         unit = next(row for row in staff.local_snapshot().rows if row.kind == "unit")
         worker = fixture_worker("builds-impl", unit.id)
         for variable in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):

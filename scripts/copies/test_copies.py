@@ -908,7 +908,7 @@ class GoneUnitLockTests(unittest.TestCase):
         with mock.patch.object(store, "append_line", replace_after_sync):
             status, _, errors = self.remove(self.showrunner_session)
         self.assertNotEqual(status, 0)
-        self.assertIn("kept:", errors)
+        self.assertIn(f"kept {self.unit}: ", errors)
         self.assertIn(str(target), errors)
         self.assertEqual(len(records), 2)
         self.assertFalse(earlier.exists())
@@ -1700,6 +1700,7 @@ class StandingTests(StandingCopyFixture):
                                         "gate-tests@example.invalid", {"Cargo.toml": "[workspace]\n", "other.txt": "content"}).checkout
         other = other.rename(other.with_name("other-repository"))
         _ = self.git(other, "remote", "set-url", "origin", "https://example.invalid/other.git")
+        self.publish_head(self.source, other)
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as first:
             pass
         with copies.standing(self.owner_id, other, copies.CommittedSource("HEAD")) as second:

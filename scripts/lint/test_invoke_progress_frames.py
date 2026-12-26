@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from typing import override
 import unittest
 
@@ -106,7 +107,7 @@ class InvokeRunFolderTests(unittest.TestCase):
         return {path for path in self.root.rglob("*") if not path.is_dir() and not path.is_relative_to(home)}
 
     def start(self, cwd: Path | None = None, **environment: str) -> process_supervisor.ManagedProcess[str]:
-        """Start a step and return while its stand-in Cargo waits."""
+        """Start a step and return while its stand-in Cargo waits and the log of the step exists."""
         process = self.enterContext(process_supervisor.launch(
             ["bash", "-c", CALLER, "run-folder", str(INVOKE)], cwd=cwd or self.root,
             env={**self.environment, **environment}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
@@ -116,6 +117,11 @@ class InvokeRunFolderTests(unittest.TestCase):
         readable, _, _ = select.select([ready], [], [], TEST_HANG_GUARD_SECS)
         self.assertTrue(readable, "the stand-in Cargo did not start")
         _ = os.read(ready, 64)
+        # The shell starts Cargo and the program that makes the log at the same time.
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while not any(path.name.startswith("lint_invoke.") for path in self.files()):
+            self.assertLess(time.monotonic(), deadline, "the step made no log")
+            time.sleep(0.01)
         return process
 
     def kill(self, process: process_supervisor.ManagedProcess[str]) -> str:

@@ -5261,6 +5261,14 @@ class RowWrite[Result]:
     after: Callable[[], None]
 
 
+def named_review_lists() -> Generator[Path]:
+    """Give each review list that a showrunner's document names. It can be outside lists_directory()."""
+    for member in staff.initial_snapshot().find(kind="showrunner"):
+        if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
+            if named := _line_value(member.doc.path):
+                yield Path(named).expanduser()
+
+
 @item_changes.session
 def _remove_unused_image(path: Path, identity: str) -> None:
     """Remove an image only after all known review lists release it."""
@@ -5273,11 +5281,7 @@ def _remove_unused_image(path: Path, identity: str) -> None:
                                             for saved in item_changes.index().items.values()
                                             for details in saved.item.record_details.values()):
                 return
-            for member in staff.initial_snapshot().find(kind="showrunner"):
-                if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
-                    named = _line_value(member.doc.path)
-                    if named:
-                        paths.add(Path(named).expanduser())
+            paths.update(named_review_lists())
             if any(row.get(IMAGE) == identity for source in paths for row in review_rows(source)):
                 return
         except (ChangeReviewError, OSError, UnicodeError) as error:
