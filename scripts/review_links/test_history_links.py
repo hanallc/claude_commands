@@ -36,7 +36,7 @@ class HistoryLinkTests(ListPageFixture):
             ("efficiency/3", list_records.ReportKind.EFFICIENCY, "an efficiency"),
             ("question/4", list_records.ReportKind.QUESTION, "a question"),
             ("runner/C5", list_records.ReportKind.CHANGE, "a change"),
-            ("other/6", list_records.ReportKind.TASK, "a review"),
+            ("other/6", list_records.ReportKind.TASK, "an old item"),
         ):
             with self.subTest(key=key):
                 report = list_records.ListReport(kind, key, "" if kind is list_records.ReportKind.CHANGE else "Hidden")

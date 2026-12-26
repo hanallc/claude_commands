@@ -45,12 +45,12 @@ def _kind(key: str) -> str:
     prefix, separator, _ = key.partition("/")
     if separator and prefix in ("investigation", "proposal", "efficiency", "question"):
         return prefix
-    return "change" if review_items.change_key(key) else "review"
+    return "change" if review_items.change_key(key) else "old item"
 
 
 def _count(kind: str, count: int) -> str:
     if count == 1:
-        article = "an" if kind in ("investigation", "efficiency") else "a"
+        article = "an" if kind in ("investigation", "efficiency", "old item") else "a"
         return f"{article} {kind}"
     return f"{count} efficiencies" if kind == "efficiency" else f"{count} {kind}s"
 
