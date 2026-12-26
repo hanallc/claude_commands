@@ -4462,8 +4462,10 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         if (answer is list_exchange.QuestionWithoutAnswer.CLOSED and not studio_refusal_close
                 and not _reopened_closed_question(item)):
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
+    # A question that nate closed on a refusal card stays Closed.
     if returns and (item.state is ItemState.WORKING or item.state is ItemState.CLOSED and (
-            origin.kind is QuestionItemKind.FROM_NATE or unread_answer_ids(changed) - unread_answer_ids(item))):
+            origin.kind is QuestionItemKind.FROM_NATE
+            or not studio_refusal_close and unread_answer_ids(changed) - unread_answer_ids(item))):
         return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
     if not studio_refusal_close and closed_question_left_working(changed):
         return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now(), closing_source)
