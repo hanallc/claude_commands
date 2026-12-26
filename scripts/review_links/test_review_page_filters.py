@@ -2,8 +2,8 @@
 from __future__ import annotations
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, issues as issue_store, change_review, change_routing, footer_counts,
-    investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list,
+    change_move, change_review, change_routing, footer_counts, issues as issue_store, list_destination, list_records,
+    list_settings, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list,
     unrouted_alert, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -489,6 +489,50 @@ class ReviewPageTests(ReviewPageFixture):
             self.assertFalse(read.for_you(now))
             self.assertEqual(review_later.times()[key], until)
 
+    def test_feedback_reply_after_a_verdict_keeps_the_reviewed_change(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        path = self.fixture.review_list
+        verdict = 'not works: The margin is too narrow.'
+        day = date(2026, 12, 20)
+        members = staff.snapshot()
+        renamed = replace(members, rows=tuple(replace(member, name='new-owner') if member.id == self.fixture.showrunner_id
+                                              else member for member in members.rows))
+        retired = replace(members, rows=tuple(member for member in members.rows if member.id != self.fixture.unit.id))
+        for row, moved, current in (('C1', False, renamed), ('C2', True, retired)):
+            with self.subTest(row=row, moved=moved):
+                key = 'page-owner/' + row
+                words = f'The margin in {row} is wider now.'
+                snapshot = review_page.build_snapshot(self.root)
+                feedback = change_page.answer_row(self.fixture.page, row)['Change']
+                body = self.card_body(snapshot, key, 'feedback', feedback)
+                delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                change_page.deliver(delivery, self.status)
+                request = self.status.slots(delivery.page, row).question
+                assert isinstance(request, change_page.OpenFeedback)
+                item, = (entry for entry in the_list.records(keeper) if isinstance(entry.report, list_records.ListReport)
+                         and entry.report.evidence_key == key)
+                if moved:
+                    history = change_move.read(key, path, item, staff.snapshot())
+                    change_move.save(keeper, item.id, history, datetime.now(user_zone()))
+                    routes = {list_settings.Family.CHANGES: list_settings.Route.MOVED}
+                    list_settings.write_routes(list_records.folder(keeper), routes)
+                _ = change_review.record_verdict(path, row, verdict, day, self.fixture.production)
+                before = list_records.load(keeper, item.id)
+                with staff.supplied_snapshot(current):
+                    self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
+                    self.assertEqual(self.status.slots(delivery.page, row).question,
+                                     change_page.CompletedFeedback(request.question_id, request.text, words))
+                    saved, = (entry for entry in change_review.review_snapshot(path).reviewed if entry['#'] == row)
+                    self.assertEqual((saved['Verdict'], saved['Date']), (verdict, day.isoformat()))
+                    after = list_records.load(keeper, item.id)
+                    self.assertEqual(after.state, before.state)
+                    if moved:
+                        page = self.studio_item_detail(keeper, after)
+                    else:
+                        page = change_page.render(replace(self.fixture.page, rows=(row,)), self.status).decode()
+                    self.assertIn(words, page)
+
     def test_linked_change_renders_feedback_answer_from_the_delivery_slot(self) -> None:
         page = self.fixture.page
         key = 'page-owner/C1'
@@ -821,7 +865,7 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertIn(f'investigation/{waiting.owner}/{waiting.id}', {entry['key'] for entry in entries})
         self.assertEqual(set(entries[0]), {'key', 'id', 'type', 'owner', 'sourceOwner', 'ownerName',
                                         'title', 'state', 'filed', 'updated', 'hiddenUntil', 'sourceName', 'urgency', 'ownerHtml', 'sourceHtml'})
-        self.assertEqual([entry['updated'] for entry in entries], [item.times.updated.isoformat() for item in active])
+        self.assertEqual([entry['updated'] for entry in entries], [item.times.revision for item in active])
         encoded = review_page.index_json(entries)
         self.assertNotIn('<', encoded)
         self.assertNotIn('&', encoded)
@@ -2301,11 +2345,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        details = list_page.review_links(report_item, review_records, the_list.now())
+        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS, 0)
+        details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
         self.assertNotIn(result_html, list_page.review_links(
-            list_records.load(keeper.id, other.id), review_records, the_list.now()))
+            list_records.load(keeper.id, other.id), review_records, the_list.now(), links))
         self.assertEqual(sum(self.studio_item_detail(keeper.id, item).count(result_html)
                              for item in the_list.records(keeper.id)), 1)
 
@@ -2870,7 +2915,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             before = results()
         self.assertEqual(results(), before, 'Counts, /next and The List keep the same results.')
         now = datetime.now(user_zone())
-        expected_news = frozenset(item.key+'/'+item.times.updated.isoformat() for item in review_items.read(self.root)
+        expected_news = frozenset(item.key+'/'+item.times.revision for item in review_items.read(self.root)
                                   if item.for_you(now) and review_page.listed_in_review(item))
         self.assertEqual(review_page.waiting_items(console.NewsRequest(self.root)), expected_news,
                          'Console news and the nav new mark keep the same records and revisions.')

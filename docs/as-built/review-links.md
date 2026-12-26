@@ -768,33 +768,15 @@ The group heading says "Stops work now · <n> · oldest first". The oldest reque
 The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
+The title, the reason and the other sentences of each row link item numbers and `#tag` words. A command and an answer button have no link.
+An item link opens the item dialog. A tag link shows the List filtered for that tag.
+The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
-
-#### Saved answers that wait
-
-A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
-The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-Until the server has the answer, the text is "Your answer is not saved yet. The page tries again."
-If the server has the answer but cannot save it, the text is "Your answer is not saved yet. The server tries again."
-The text of a row follows the state of the answer without a reload.
-An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
-`waiting_presses.py` joins two sources:
-
-- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
-- The browser lists the answers in its own save outbox.
-
-The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
-A press that is only in one browser does not show on a different device before the server has it.
-If the server refuses the answer, the item goes back to its place with its buttons.
-The words of a Tell or an Ask that the server has not saved show in the box of their item, not as a saved answer.
-The Needs me chip, the total line and the Studio menu count leave out the saved answers.
-`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -875,6 +857,94 @@ The entry marks a retained count as stale.
 A partial count stays visible only until the next read result.
 The browser saves only confirmed counts for this console origin.
 A zero count hides the entry even if the count is stale.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+For a press that gives no answer, such as Close, the text says "Your action is saved and waits".
+If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
+For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
+Go, No, Works, Not fixed, Tell, Ask, the answer to a question and **Later** give an answer. Each other press gives no answer. Without words, its text starts with "Your action is not saved yet".
+If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
+`save_fault.py` has one text for each reason:
+
+| Cause | Reason in the text |
+| --- | --- |
+| The browser has no network. | "because this device has no network" |
+| The server does not reply, or natedev does not reply to the Mac. | "because the Studio does not answer" |
+| An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
+| The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
+| The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
+| Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
+
+After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
+After a server restart, a press that failed shows "a fault in the Studio" until its next try.
+Tabs that share browser storage can read the press before the server has it.
+When the save ends, each tab removes the text at once.
+While a press of the page is not saved, the page refreshes all other items (List 6338).
+The item of the press keeps its row, its words and its text, and shows its other changes after the save.
+A page with such a press does not reload for a new script before the save ends.
+The text of a row follows the state of the answer without a reload.
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that sends the press shows its usual result until a save fails.
+After a reload, the item shows whether the browser still sends the answer or the server holds it.
+If the save fails, the item shows the cause in each window that knows the press.
+This applies to these presses, under each filter:
+
+- Go, No, Works, Not fixed, Retry, Mark read, Close, Park and Unpark
+- Tell, Ask, the answer to a question and **Later**
+- **Start now**, **Schedule**, the end of a schedule and **Clear**
+- **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a plan approval, a sequence change and **Send words**
+- A mockup choice, the removal of a picture, and a change of the title, the description or a tag
+- Works, Does not work, Mark read and the feedback on a linked change
+
+`waitingPress` in `waiting_presses.py` is the one place that reads a stored save as a press. A new List action shows the text without more code.
+An item with no message box shows the text at its status line.
+A move in the queue of the Org view shows the text only in the List view.
+A damaged press file is an exception after a restart of the server. The server cannot read the press, so its list does not have the answer.
+Other browsers then show the item with its buttons. The browser that holds the press still shows the saved answer.
+The producer gets one alert for the damaged file. See “Receipts for held saves”.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The browser stores each refusal before it gives the reason to the page.
+One reader in a window claims the requests and replies that share a hold.
+The browser marks pending requests when it clears that refusal.
+If two windows send the same press, the second window can lose its reply.
+A late reply can then show the reason once more after a reload.
+A Studio frame that shows only an item reads the refusal when that item opens.
+If a picture row is absent, the List shows the reason for the refused deletion.
+If the sender closes before it gets the reply, the open List reads the refusal.
+When the page returns words to a draft, it removes the refusal.
+If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
+Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+A refused tag stays in its field only until the next reload.
+After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
+If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
+A failed Undo of a title shows the reason without creating a draft.
+For other presses without an editor draft, the browser removes the refusal five seconds after the page gets the reply.
+If the page or frame closes sooner, the next List can show the reason again.
+Two open windows can each show the same refusal.
+A refused title or description keeps its own draft and reason through each reload.
+When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
+A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
+The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
+Each change in the editor updates that draft until nate saves again or cancels the edit.
+A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
+If a different window changed the refused text, it stays.
+If the page closes the item, or if the status line did not show the text, the text stays.
+If you open a closed item through Builds, the item can hide the words that the page returned.
+The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
+
+#### Other console parts
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -983,7 +1053,8 @@ A refresh that fails keeps the files of the last good reading. While no page is 
 The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
 A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery of a local run, the worker saves an incomplete copy and keeps the original live trace.
+After a reload, the worker continues the same live trace for each matching local reservation.
+It saves an incomplete copy of an abandoned trace and keeps the live file.
 For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
 The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
 The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
@@ -1642,7 +1713,10 @@ This includes the Question, List handoff index and exchange receipt.
 A change to another entry in the same folder still triggers a check.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
-Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
+A close command or an answer from nate that closes a question gives Works to each active linked change without a verdict.
+A withdrawal leaves the verdicts unchanged.
+The change log shows `nate` for a page answer and `nate, recorded by <agent name>` for an answer that an agent records.
+If a verdict or cleanup fails, the writer reports the cause and continues with the next change.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.
@@ -2638,6 +2712,9 @@ A real request failure uses the usual error status.
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once. A changed Review copy does not make it wait.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+  The browser removes the mark when it applies the reply, or when the server confirms the page with `304`.
+  A refresh that an open item holds keeps the mark until a later refresh.
+  After a save, the Review copies are not available until Review checks the save. A load in this time marks a current page as old, and the refresh can confirm it.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
@@ -2654,7 +2731,9 @@ A page load does not wait for a render that only brings news from the files.
     A Studio load that needs a new page starts the Studio render at once.
   - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
   - A stop of the server ends each wait, and the job does not run.
-  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
+  - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
+    The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
+  - The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -3291,7 +3370,8 @@ The reader converts old Added, Updated, Parked, Closed, and feedback entries to 
 An old entry keeps its text if the reader cannot parse it.
 The reader requires the fields for each event.
 The reader applies the same field rules to log values and item values.
-Typed feedback and request receipts require the List page source.
+Studio feedback and request receipts require a List page source.
+A message with the origin `Owner move` requires the source `Owner move`.
 All entries use the same label column width.
 The log shows feedback words and delivery status.
 Answer and Mark read store explicit events.
@@ -3374,6 +3454,9 @@ If the server saves the words of the answer but refuses the answer, the reason s
 That box does not keep the item in Questions to me when nate answers its last open question.
 A question that is still open then returns with the next refresh.
 **Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
+A Tell and a mockup answer also show this reason and keep their words.
+If another page already read the result, the card behaves as after a normal save when the server proves the save. Without this proof, the card keeps the words and shows the same reason.
+The check clears only words that are equal to the saved words. Newer words stay in the box.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -3529,14 +3612,51 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-Descriptions, questions, answers, and Review change text link existing item numbers.
-The forms are `item N`, `#N`, `List N`, and `LN`.
+Studio links existing items and tags in these texts.
+
+- The status, next step, done text, closing words, Description, questions, answers and log rows
+- The What, Why and Then of an ask, the sentence for nate, a report and its evidence
+- The answer and waiting reason of a linked review and the Question and Answer of an old closed import
+- Review change text
+
+The State note, blocker condition and old proposal or change text of a closed import stay plain.
+The next step shows links in the row, the open item and the top band.
+A number in the top band goes to the item without a dialog.
+A code fence can cross paragraphs, lists, headings and tables in one text.
+Each log field, delivery line, decision sentence and choice has its own text.
+A fence in one log row cannot hide links in another row.
+Studio, Review and For you find the targets in the same formatted texts that they link.
+Code, commands, URLs, paths, file names and anchors such as `page.html#2275` and `owner/repo#2275` stay plain.
+
+A `#tag` word links to a tag that an item has. The word starts with a letter and can include digits, underscores and hyphens.
+A tag with a space or a digit at the start gets no tag link.
+For `#gpuhana-`, the exact tag wins if it exists. Otherwise, the link to `gpuhana` excludes the final hyphen.
+Both tags in `#gpuhana/#hanadocs` can link. The prefix in `see:#gpuhana` stays plain.
+A press on a tag link filters the List for that tag and removes the other filters.
+It opens no row. An open row stays open if its item has the tag.
+
+The matcher links each written item number in these forms.
+
+- `item N`, `List N` and `item 2262/2263`
+- `#N` and `LN` with at least two digits, including `#2275/#2281` and `see:#2275`
+- Sequences with commas or `and`, such as `items 1079, 1112 and 2262` and `Lists 2268 and 2517`. A number with one or two digits in a sequence stays plain
+- A single number with at least three digits after `items`
+- Both ends of `items 2281 to 2292`, `items 2281-2292` and `items 2281–2292`
+
+A range and a pair such as `item 2262/2263` link only if both numbers have at least three digits. Thus, `item 3/7` and `items 1 to 3` stay plain.
+
+Lowercase `lists` is no label, because it is also a verb. Lowercase `list` with one or two digits stays plain.
+The matcher skips `run #812`, `lines L10-L20`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+An item has no link to itself.
+An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
+While the rows still load, the dialog says "Loading the item…" and the next batch reads that row first. It says that an item is not on the List only after all rows are loaded.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
-An open card updates its links and hover titles when the targets change.
+An open card updates its links and hover titles when the targets change, and when a named tag appears or goes away.
 Filed questions use Review's item lookup for their links and card updates.
-On the full Review page, a link opens the console on Studio.
+On the full Review page, a link opens the console on Studio. There, a tag link shows the List filtered for that tag.
+A page outside Studio, such as Builds, shows an item with no List behind it. There, an item link shows the other item in the same place, and a tag link opens Studio with the List filtered for that tag.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
@@ -3550,8 +3670,7 @@ Closing the dialog returns focus to the Studio link that opened it.
 
 The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
 It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
-It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
-After `items`, commas and `and` join a sequence. The matcher links each existing item in the sequence.
+It skips `#N` after `color`, `PR`, or `attempt`, also each number of a pair such as `PR #812/#813`. It skips `LN` after a filename or before `cache`.
 Other numbers stay as text.
 
 List and Mockups questions share one delivery record for each question and recipient.
@@ -3655,6 +3774,7 @@ The server reads a date as midnight in the user zone.
 The writer checks a new parking time against the current time under the List lock.
 The writer checks a Park retry against the parking condition in the receipt or the event with the same request ID.
 After an unconfirmed Park save, the List retries once with the same request ID, token, and deadline.
+If the reply is “The server did not confirm the save.”, the List does not retry. It reads the item for the receipt.
 The List uses `frame_retry_seconds` for the retry delay and `page_request_timeout_seconds` for each request.
 A new preset click uses a fresh request ID and calculates the deadline at the time of the click.
 **Retry words** sends the saved words without changing the parking time.
@@ -3950,7 +4070,8 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
+It retries an alerted notice if the record lists missing recipients or sets `typed_words` to true.
+It also retries alerted Studio save notices, **Start now** messages and owner move messages.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4075,19 +4196,16 @@ Words that the action does not send also keep the row. A row that stays keeps it
   If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
-  A Tell or an Ask brings its row back while the server has not saved its words, also after a reload.
-  The item then shows one of these texts above its box:
-  - The server cannot save the words: "Your words are not saved yet. The server tries again."
-  - The server does not reply: "The server does not answer. Your words are still here. The page tries again."
-  - The server replies with an error, so it does not have the words: "Your answer is not saved yet. The page tries again."
-
-  While the item is not open, the text shows above the rows, with the item number.
-  The box shows the words read-only, and Tell and Ask are off. The words are not a draft.
+  Each press of the list in "Saved answers that wait" brings its row back while its save fails, also after a reload.
+  The item then shows the text with the reason, from "Saved answers that wait", in the box of its ask or above its message box.
+  While the item is not open, the text shows above the rows, with the item number. It needs no loaded row.
+  The box shows the words read-only. Tell, Ask and the button of the press are off. The words are not a draft.
   Other presses on the item, for example a Go, do not send these words.
   A newer draft stays in the box, with the text above it.
-  A later action on the item does not remove the text above the rows. After Tell, Ask, Mark read and Works, the row also stays.
+  A later action on the item does not remove the text above the rows. The row also stays while a press is not saved.
   When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
   A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
+  A new press with these words ends the old reason, in the item and above the rows. A new refusal shows its own reason.
   A save that only waits for a delivery shows none of these texts, and its row stays away.
   A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
@@ -4185,6 +4303,7 @@ A Go, No or choice press removes the request and updates the count before the se
 In Needs me, the row leaves with its last request. Under a different filter, the row stays and only the count changes.
 The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
+If the page cannot confirm the save, the row and the item show only “The server did not confirm the save.”
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The same write saves a pending notice with the request ID `<ask id>-no`.
@@ -4257,9 +4376,9 @@ An accepted click does these steps in this order:
    The item becomes read only when it has no other unread change, such as an unread answer, an unread delivery or a newer update.
    When the save cannot confirm folder durability, the List reads the item again.
    If the ask holds this go id, the server keeps the record and continues.
-   When that read fails, the Go is on disk. The page shows “The Go is saved. The server sends it again until it arrives.”
+   When that read fails, the Go is on disk. The page shows that the answer is saved and waits.
    If the save fails, the server reads the item again.
-   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. The server sends it again until it arrives.”
+   If an ask holds this go id, the server keeps the record, and the page shows that the answer is saved and waits.
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At startup and each minute, the server reads the item for each pending record. It removes the record when no ask holds its go id, and keeps it when the read fails.
@@ -4612,6 +4731,7 @@ Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Close receipt keeps the draft and reports that the save is unconfirmed.
 When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+It does not retry after “The server did not confirm the save.”
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Close, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
@@ -4644,6 +4764,7 @@ The body holds the current view. The switch updates the pressed state of both bu
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+If the first read fails, the view shows "The org chart is not here yet, because <reason>. You do nothing." The reasons are the same as for a save.
 
 - Each active producer has a column with its picture and the count of its own queue.
 - Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
@@ -4692,6 +4813,19 @@ The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.
+
+#### Messages from an owner move
+
+The item log shows one entry for the message to the former owner.
+The delivery result replaces the waiting state in that entry.
+For example, the log shows one of these lines before the message text.
+
+- Message for workqueue — Owner move
+- Message sent to workqueue — Owner move
+- Message could not reach workqueue — Owner move
+
+Studio excludes this message from **Retry words** and does not forward it to the producer as words of nate.
+The answer to the Plan check shows the time in the user zone in the same format as the log.
 
 #### Move question history on a copy
 
@@ -6021,7 +6155,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index. It is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -6040,6 +6174,8 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
+    This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its links names this. An open card thus shows its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
@@ -6133,8 +6269,11 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
 - The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
 - After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
-- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
-- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- The box marks such a picture and shows "The picture is not saved yet, because <reason>. Keep this page open until it is saved."
+  The reasons are the same as for an answer.
+- After a refusal by the server, the box shows "The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send."
+  The outbox then sends the picture.
+- If the browser cannot read the file, the box shows "The picture is not saved, because this device cannot read it. Delete it and paste it again."
 - A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
 - A reload keeps the saved pictures of the draft and loses a running upload.
 
@@ -6426,6 +6565,8 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 The reply has `save_failed` while the last try did not save the action. It has no `save_failed` while only a delivery waits.
+The reply has `save_applied` when the server applied the save and only its delivery waits. After a server start, the next try sets it again.
+The header `X-Save-Fault` of this reply, and of each JSON error reply of 500 or more, names the cause. It never has the text of the error or a path.
 It then gives the saved response, so each page shows its normal result.
 The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
 All callers with the same ID share the entry and the promise of its reply.
@@ -6495,26 +6636,46 @@ Its `unsavedReason` is `save_failed` after a pending reply with `save_failed`.
 It is `server_error` after an error reply (500 or more) with a JSON body.
 It is `no_answer` after a time-out, an error from a proxy or two dropped connections in sequence. A reload drops one connection, so one drop does not count.
 A save that waits for an older save of its group gets `server_error` while the server runs, and `no_answer` while the server is down.
+Its `fault` is the name from `X-Save-Fault`, `no_answer`, `no_network` or `older_save`. Without a name, it is `other`.
+If an older save loses its connection, the newer save gets `no_answer`.
+When a pending reply says that the server applied the save, the entry gets `reached`. No later fault gives it a reason.
+If the server loses the press, the outbox removes `reached` and sends the press again.
+If the window closes before that, the entry keeps its reason.
+If the server saved a Go but cannot read it back, the result stays pending without `save_failed`.
 The next normal reply removes the reason. Each change sends `console-save-changed`, so each window of the browser shows the same state.
 The `hold` of an entry shows that the server has the press. The outbox removes it if the server lost the press.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal under `console-refused:<id>` until a page takes it. The Accounts page, Tell and Ask use it.
+With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. The Accounts page, Tell and Ask use it.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
-The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+All the fields of the New item dialog are also off during that wait.
+Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
+The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+In Review and Mockups, the text goes away when you press Undo, before the reply.
+A Mockups card leaves when the server accepts the send, so it shows the text only until then.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
+`[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
+During a New item Retry, Close and Cancel still work.
 After a refusal, the box is open again with the same words.
 After a lost connection, the outbox sends the same request again with the same request ID.
 The box stays closed until the server replies, and the outage page names the press.
 The wanted vCPU amounts do not use the outbox. After a lost connection, their fields open at once with the same amounts.
-A refused Kill keeps its words. The next Kill dialog of that run shows them.
+The Kill dialog stores its words for each run in the `sessionStorage` of the browser tab.
+The next Kill dialog of that run shows typed words, and the words of a Kill that was refused, undone or has no reply.
+This is also true after a reload. The dialog of another run does not show them.
+An accepted Kill removes its sent words. Other stored words stay until the tab closes.
+A returned picture goes back only to the dialog of its own run. When the box holds another run, the picture waits for the next dialog of its run.
+A reload removes a waiting picture.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.
@@ -6566,7 +6727,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. If the reply proved the save, the file also keeps its short facts. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6589,10 +6750,29 @@ The server writes the browser delay once before it records confirmation.
 A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
 A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
-Another tab uses the stored reply or reports success without details. It does not send the action again.
+If the file has the facts of the reply, both also have `reply`. It has the state, `words_saved` and the delivery state with its key, but no words.
+For a Review save, the server adds the fields from the record of the save.
+The delivery state can be old. For a pending delivery, the page uses the key to read the present result. It shows no success before the delivery.
+The facts of a press that did not apply include its reason. The reason can name an earlier answer choice. The page shows it, and the save log does not have it.
+A reply with status 202, the state `pending`, `send_failure`, `words_receipt: false` or lost words gives no facts. An old confirmation mark also has none.
+Another tab uses its stored reply, or `reply`. Without them, the page says “The server did not confirm the save.” and keeps the words. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
-The sweep keeps each file that the server cannot read.
+The sweep keeps each file that the server cannot read, and a refusal beside such a file.
+The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
+The action possibly ran before the damage, so the server checks its receipt first and gives no Undo time for that POST.
+Only for such a POST, the server reads the save log for the request ID. The log then decides what the server does:
+
+- Stored: the receipt check uses the first stored time. If it finds no receipt, the action runs.
+- Applied or kept, or confirmed with no result line: the action does not run again.
+  If the check finds no receipt or only a refusal, the server writes a confirmation mark. It copies the facts of the reply from the log line.
+  An old line, a `kept by rule 3` line and a missing result line have no facts, so they do not prove that the words are saved.
+- Undone: the server writes an Undo mark, and the action does not run.
+- Refused, no line, or a line for a different item or action: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
+
+If the server cannot read the log, the POST gets HTTP 503 and the damaged file stays. The browser tries again.
+If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
+The producer gets one alert for a damaged file. See “Receipts for held saves”.
 
 ### Pictures after the words
 
@@ -6677,6 +6857,7 @@ The browser uses Unix milliseconds for the first press. It measures the delay th
 Only the first confirmation of a released hold records `pressed_ms` and the browser delay in `delay_seconds`.
 The server accepts a confirmation for a missing hold without a log entry.
 A 4xx response records `refused`. The log excludes the words and the page token.
+An `applied` line has the short facts of the reply in `reply` if they prove the save.
 If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
 The token stays the same after a restart, so an open page can save and a held New item can leave.
@@ -6732,7 +6913,8 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
+The first sweep starts after the port is open. On natedev, it is the start job after the check of the List index (`start_order.py`).
+The Mac checks no List index, so its first sweep does not wait.
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
@@ -7082,6 +7264,15 @@ An applied save with a missing picture also uses `save.receipt_alert_minutes`. T
 That alert names the item and gives the count of the pictures that arrived.
 It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
 With no known owner, it goes to the holder of `unrouted_alert_recipient`.
+A damaged press file also uses `save.receipt_alert_minutes`. The limit starts at the last write of the file.
+The server finds the item, the action and the last state of the request in `.review-link-save-log.jsonl`.
+That alert gives these three values, the time of the file and its full path.
+It asks the producer to apply the press for nate if the item does not have it. The browser can send the press again.
+It goes to the producer of the item. With no known item, it goes to the holder of `unrouted_alert_recipient`.
+Only the natedev server gives this alert.
+A file with incomplete fields is also damaged. A temporary read fault is not.
+`.review-link-holds-damaged.json` beside the hold folder keeps the state of these alerts, so a restart and the sweep do not remove it.
+The server removes the state of a file that is gone or readable. It never writes to the damaged file for an alert.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
@@ -7225,8 +7416,18 @@ After `console_down.after_seconds` (10 seconds) of failures, the outage page cov
 Any HTTP 200 health reply clears the count, even if it arrives late.
 A slow server or a short restart can thus finish without an outage page.
 
-The page shows the outage time and tells the user that builds repairs the console.
-It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+The page shows the outage time. `data-cause` on the dialog selects the rest of the text. The last health result or a network event of the browser sets it.
+
+| `data-cause` | Fact | Text |
+| --- | --- | --- |
+| `console_down` | The health check answers HTTP 503 with `console_down`. | The console is down, and builds repairs it. |
+| `no_network` | No answer arrives, and `navigator.onLine` is false. | This device cannot reach the console, because it has no network. The Repair and Ask rows are hidden. |
+| `no_answer` | No answer arrives, and the device has a network. | This device cannot reach the console. If the console is down, builds repairs it. |
+
+The text changes while the page is open when the network state or the health result changes.
+A change to or from `console_down` on an open page starts the outage time again at that moment. A change between `no_network` and `no_answer` keeps it.
+A 5xx health reply without the code `console_down` clears the count before the outage page opens. It changes nothing on an open outage page.
+For `console_down` and `no_answer`, the page adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
 The page shows the button, item and time of the last press without a final reply, and whether it includes words.
 The last press comes from the browser store. A press that the browser cannot store comes from the open page, and a reload loses it.
 The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.

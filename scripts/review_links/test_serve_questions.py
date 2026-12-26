@@ -1086,7 +1086,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
                 self.assertFalse(list_records.load(morty.id, item.id).asks[0].is_open)
 
-    def check_held_go_failure(self, body: str, reason: str) -> None:
+    def check_held_go_failure(self, body: str, status: int, fields: Mapping[str, object]) -> str:
+        """Press Go. The first try gives this reply, and the server keeps the press. Return its hold ID."""
         failures: list[send_hold.HeldResponse] = []
         defer = send_hold.DirectSave.defer_reply
 
@@ -1099,16 +1100,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             code, marker, reply = self.held_http("POST", go_ledger.GO_PATH, body.encode(),
                                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
         failure, = failures
-        self.assertEqual((failure.status, json.loads(failure.body)), (503, {"reason": reason}))
+        self.assertEqual((failure.status, json.loads(failure.body)), (status, fields))
         self.assertEqual((code, marker), (202, "held"), reply)
         self.assertIn(reply["hold"], self.server.send_holds.open_saves())
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        return cast(str, reply["hold"])
 
     def test_list_go_removes_the_ledger_record_when_the_list_save_fails(self) -> None:
         morty, _unit, item, _ask, body = self.go_fixture()
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(change_page, "send_to_staff") as delivery):
-            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+            _ = self.check_held_go_failure(body, 503, {"reason": "The Go could not be saved. Try again."})
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(list_records.load(morty.id, item.id), item)
@@ -1124,7 +1126,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return load(keeper, identity)
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
-            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+            _ = self.check_held_go_failure(body, 503, {"reason": "The Go could not be saved. Try again."})
         # An older server stored no save beside this record, so the next start has only the record.
         shutil.rmtree(self.root / send_hold.HOLD_FOLDER)
         kept, = self.go_ledger_records()
@@ -1141,7 +1143,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_server_start_finishes_a_stored_go_one_time(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
         with patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")):
-            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+            _ = self.check_held_go_failure(body, 503, {"reason": "The Go could not be saved. Try again."})
         self.assertTrue(list_records.load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(sorted(self.restart_and_recover_goes()), sorted([unit.id, morty.id]))
         entry, = self.go_ledger_records()
@@ -1216,7 +1218,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         body = urlencode({"keeper": morty.id, "id": item.id, "ask": other.ask_id, "token": token, "page": "page"})
         with (patch.object(the_list, "_save", side_effect=atomic_file.AtomicDurabilityUnconfirmed("The write failed.")),
               patch.object(change_page, "send_to_staff") as delivery):
-            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+            _ = self.check_held_go_failure(body, 503, {"reason": "The Go could not be saved. Try again."})
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [entry])
         self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
@@ -1238,7 +1240,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(the_list, "_save", side_effect=save_then_fail),
               patch.object(list_records, "load", side_effect=load_fails_after_save),
               patch.object(change_page, "send_to_staff") as delivery):
-            self.check_held_go_failure(body, "The Go is saved. The server sends it again until it arrives.")
+            hold = self.check_held_go_failure(body, 202, {"pending": True})
+        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[2], {"pending": True, "save_applied": True},
+                         "The Go is saved.")
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
         closed = list_records.load(morty.id, item.id).asks[0]

@@ -282,7 +282,9 @@ Its record answers the next reads at once for `peer.not_reached_seconds`.
 The stop hook then permits the stop. It reports no anomaly.
 
 The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
-It uses the event ID and start time for `the_list.record_step` on each retry.
+It uses the same event ID and start time on each retry.
+`images.py register --list-item` sets Design on a code item at Writing.
+`review_link.py` sets Reporting on the caller’s only Working study or the study that `--list-item` selects.
 
 Without a map, the commands use `<staff id>.json`.
 `add` appends one normalized text item. `add --after <work>` stores `{"text", "after"}`; an item without a wait stays a string.
@@ -692,8 +694,10 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A batch checks its text edits before any list write.
   The review log records the reason if the model is unavailable.
   `--image` accepts a PNG path or a registered image id.
-  `batch` checks all edits before any list write and names every row without an image.
+  `batch` checks all edits before any list write and names every row that needs an image and has none.
   `edit` keeps an existing image and requires an image when the row has none.
+  A row with “No visible change” needs no image while it keeps “Nothing to check” and “No change on any page or output”. Its Change text keeps that label.
+  In `edit`, a record entry with no check steps can receive them without an image. In `batch`, it needs one.
   Edit and verdict cleanup remove an image only when no row in any known review list names it.
   An image reference lock protects the reference scan and image removal.
   Row writers hold the same lock from the image check through the list write.

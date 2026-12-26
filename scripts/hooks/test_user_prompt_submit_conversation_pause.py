@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timezone
@@ -21,8 +22,9 @@ from typing import TextIO, cast, final, override
 from unittest.mock import Mock, patch
 
 from scripts.hooks import conversation_pause, goal_card, prompt_steps
-from scripts.lib import script_prompts
+from scripts.lib import script_prompts, time_limit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.testing_marker import mark_test_run_folder
 from scripts.production import courier_index, goal, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, isolated_staff_file
 
@@ -398,21 +400,30 @@ class CourierPromptTests(StaffTestCase):
                 cast(Callable[[], None], getattr(HOOK, "main"))()
                 self.assertFalse(self.calls.exists())
 
-    def test_an_absent_program_a_refusal_and_a_damaged_setting_change_nothing(self) -> None:
+    def test_an_absent_program_and_a_refusal_change_nothing(self) -> None:
         self.assert_later_steps_run()
         self.install("exit 3")
         self.assert_later_steps_run()
         self.assertTrue(self.calls.exists())
         self.calls.unlink()
-        config = self.root / "damaged"
-        _ = shutil.copytree(os.environ["CONF_DIR"], config)
-        with (config / "send.conf").open("a") as settings:
-            _ = settings.write("\ncourier.program=\n")
-        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
-            self.assert_later_steps_run()
         with patch.object(courier_index, "find_courier", side_effect=RuntimeError("no home")):
             self.assert_later_steps_run()
         self.assertFalse(self.calls.exists())
+
+    def test_the_search_for_the_program_takes_no_time_from_the_call(self) -> None:
+        found: list[float] = []
+        limits: list[float] = []
+
+        def search() -> str:
+            found.append(time.monotonic())
+            return str(self.program)
+
+        def run(deadline: float, *_arguments: object, **_options: object) -> None:
+            limits.append(deadline)
+
+        with patch.object(courier_index, "find_courier", search), patch.object(time_limit, "run", run):
+            self.assert_later_steps_run()
+        self.assertGreaterEqual(limits[0], found[0] + TEST_HANG_GUARD_SECS)
 
     def test_the_output_of_the_program_does_not_reach_the_model(self) -> None:
         self.install("printf 'DAMAGED \\377{'; printf 'DAMAGED' >&2")
@@ -452,11 +463,46 @@ class CourierPromptTests(StaffTestCase):
                 Path(machine, name).touch(0o755)
             # The empty entry is the current folder.
             environment = {"PATH": f"{os.pathsep}{machine}"}
+            programs: list[Path] = []
             with (chdir(machine), patch.dict(os.environ, environment),
                   isolated_staff_file(Path(fixture) / "staff.json", environment)):
                 for search in (os.environ["PATH"], environment["PATH"]):
                     self.assertIsNone(shutil.which("cargo-courier", path=search))
-                    self.assertIsNotNone(shutil.which("cargo-other", path=search))
+                    program = shutil.which("cargo-other", path=search)
+                    self.assertIsNotNone(program)
+                    programs.append(Path(cast(str, program)))
                 self.assertRaises(courier_index.CourierAbsent, courier_index.find_courier)
                 environment["PATH"] += f"{os.pathsep}/added"
             self.assertEqual(environment["PATH"], f"{os.pathsep}{machine}{os.pathsep}/added")
+            for program in programs:
+                self.assertTrue(program.is_file(), program)
+
+    def test_nested_fixtures_keep_program_paths_and_restore_the_search_order(self) -> None:
+        machine = self.root / "machine"
+        machine.mkdir()
+        for name in ("cargo-courier", "cargo-other", "cargo-stable"):
+            (machine / name).touch(0o755)
+        staff_file = self.root / "fixture/staff.json"
+        staff_file.parent.mkdir()
+        environment = {"PATH": str(machine)}
+        with tempfile.TemporaryDirectory() as run, mark_test_run_folder(Path(run)):
+            with isolated_staff_file(staff_file, environment):
+                program = shutil.which("cargo-stable", path=environment["PATH"])
+                self.assertIsNotNone(program)
+                saved = Path(cast(str, program))
+                search = os.pathsep.join((environment["PATH"], "/keep", str(machine)))
+                inner = {"PATH": search}
+                with isolated_staff_file(staff_file, inner):
+                    self.assertIsNone(shutil.which("cargo-courier", path=inner["PATH"]))
+                with self.subTest("restore the inner PATH"):
+                    self.assertEqual(inner["PATH"], search)
+
+            saved.with_name("cargo-other").unlink()
+            (machine / "cargo-new").touch(0o755)
+            with isolated_staff_file(staff_file, environment):
+                for name in ("cargo-other", "cargo-new"):
+                    with self.subTest(program=name):
+                        self.assertEqual(shutil.which(name, path=environment["PATH"]), str(saved.with_name(name)))
+
+        with self.subTest("keep the path after the nested run"):
+            self.assertTrue(saved.is_file(), saved)

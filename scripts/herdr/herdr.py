@@ -2923,12 +2923,19 @@ class Herdr(pane_reader.HerdrReader):
         if isinstance(children, PaneRunning):
             raise HerdrFailure("the shell has a background job")
         try:
-            screen = self.read(pane, 10, joined=True, ansi=False)
+            screen = self.read(pane, 10, joined=True, ansi=True)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HerdrFailure(f"cannot read the screen: {error}") from error
-        prompt = screen.rstrip().split("\n")[-1]
-        if not re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
-            raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
+        empty = re.compile(r"[^>%$#❯]*(?<!\s)[%$#❯]")
+        if empty.fullmatch(plain_screen(screen).rstrip().split("\n")[-1]):
+            return
+        # zsh prints a bold reverse % and spaces after a partial line, then the prompt on the next row.
+        # A joined read puts both on one line. Typed text cannot have this mark at the line start.
+        line = screen.rstrip("\r\n ").split("\n")[-1]
+        mark = re.match(r"(?:\x1b\[[0-9;:]*m| )*\x1b\[1m\x1b\[7m%\x1b\[0m +", line)
+        if mark and empty.fullmatch(plain_screen(line[mark.end():])):
+            return
+        raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
 
     def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
         """Raise a failure if the saved terminal stays open."""
@@ -3130,6 +3137,20 @@ class Herdr(pane_reader.HerdrReader):
         return (session_folder.member_for(owner, membership) if isinstance(owner, staff.StaffRow)
                 else session_folder.FolderOwner.UNSTAFFED)
 
+    def _pane_holds_name(self, agent_name: str, pane: str, terminal: str) -> bool:
+        """Return if Herdr keeps the name for this terminal. Refuse a different holder."""
+        try:
+            with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
+                agent = pane_reader.json_object(self.result("agent", "get", agent_name).get("agent"), "herdr agent get")
+        except HerdrFailure as error:
+            if error.code != "agent_not_found":
+                raise
+            return False
+        agent_terminal = agent.get("terminal_id")
+        if (agent.get("pane_id") != pane if agent_terminal is None else agent_terminal != terminal):
+            raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
+        return True
+
     def _start_claude(self, name: str, pane: str, arguments: list[str],
                       source: ClaudePaneLaunch | ClaudePaneData, deadline: float, *, program: str,
                       restart_pane: ScopedRestartPane | RegularPaneStart = RegularPaneStart.CURRENT) -> None:
@@ -3140,16 +3161,7 @@ class Herdr(pane_reader.HerdrReader):
             agent_name = _agent_name(name)
             with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                 terminal = terminal or self.command_terminal(pane)
-            try:
-                with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
-                    agent = pane_reader.json_object(self.result("agent", "get", agent_name).get("agent"), "herdr agent get")
-            except HerdrFailure as error:
-                if error.code != "agent_not_found":
-                    raise
-            else:
-                agent_terminal = agent.get("terminal_id")
-                if (agent.get("pane_id") != pane if agent_terminal is None else agent_terminal != terminal):
-                    raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
+            _ = self._pane_holds_name(agent_name, pane, terminal)
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
             # A new pane can close before the caller sees the launch error.
@@ -3282,17 +3294,24 @@ class Herdr(pane_reader.HerdrReader):
                 if kind == "codex":
                     command = member_launch.codex_command(agent_arguments, operation="interactive")
                     kind, agent_arguments = command.program, command.arguments
+                agent_name = _agent_name(name)
                 while True:
                     if codex_switch_terminal:
                         forget_pane_evidence(self.session, pane)
                         if self.command_terminal(pane) != codex_switch_terminal:
                             raise HerdrFailure(f"{pane}: the switch terminal changed", "wrong_target")
-                    result = self.start_command(
-                        self.argv("agent", "start", _agent_name(name), "--kind", kind, "--pane", pane,
-                                  "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
-                        kind, pane, max(0, deadline - time.monotonic()),
-                    )
                     try:
+                        # Herdr keeps the name of the stopped agent until it sees the shell.
+                        if codex_switch_terminal and (
+                                self._pane_holds_name(agent_name, pane, codex_switch_terminal)
+                                or deadline <= time.monotonic()):
+                            raise HerdrFailure(f"{agent_name}: the name was not free before the start deadline",
+                                               "agent_pane_busy")
+                        result = self.start_command(
+                            self.argv("agent", "start", agent_name, "--kind", kind, "--pane", pane,
+                                      "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
+                            kind, pane, max(0, deadline - time.monotonic()),
+                        )
                         pane_reader.require_success(result, f"start agent {name}")
                     except HerdrFailure as error:
                         if error.code != "agent_pane_busy" or deadline <= time.monotonic():
@@ -4635,6 +4654,8 @@ def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Truste
             if target.exists():
                 target.chmod(0o600)
             write_text_atomic(target, json.dumps(settings, indent=2), new_file_mode=0o600)
+    except file_lock.ClaudeLockRefused:
+        raise
     except (OSError, UnicodeError, ValueError) as error:
         return UnreadableTrustFile(folder, target, type(error).__name__)
     return Trusted(folder, target, project_key)

@@ -1240,7 +1240,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
             with (self.busy_review_repository(listing),
                   patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
-                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",), "bob")
                 self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
             self.verdict_tick()
             saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])
@@ -2788,7 +2788,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=keeper.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets[2403]
+        target = review_page.build_snapshot(self.root).item_targets.items[2403]
         self.assertEqual(target.keeper, alias)
         fragment = page_frame.list_item_fragment(target.keeper, target.number, only_item=True)
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
@@ -2813,7 +2813,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=main.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets.get(item.number)
+        target = review_page.build_snapshot(self.root).item_targets.target(item.number)
         assert target is not None, "The main List item must have a link."
         self.assertEqual((target.keeper, target.title), (alias, item.title))
         fragment = page_frame.list_item_fragment(alias, item.number, only_item=True)

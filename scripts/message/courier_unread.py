@@ -33,7 +33,7 @@ TOLD = "courier-unread.told"
 LOCK = "courier-unread.lock"
 PUSH_SECONDS = 30
 # cargo-courier refuses a claim with another state.
-CLAIM_STATES = frozenset(("prepared", "submitting", "uncertain", "rejected", "confirmed"))
+CLAIM_STATES = frozenset(("prepared", "submitting", "uncertain", "rejected", "confirmed", "direct"))
 # The phone shows a short text. The file of the message has the complete one.
 ALERT_LENGTH = 160
 
@@ -102,7 +102,7 @@ def _late_alerts(mailbox: str, now: float) -> dict[str, str]:
     for _saved, path in sorted(late):
         try:
             message = cast(_Message, json.loads(path.read_text(encoding="utf-8")))
-            # The notices of cargo-courier for the sender of a message are not urgent.
+            # Senders usually get routine notices. The duty holder must read urgent notices even as the sender.
             if message["from"]["identity"].get("reason") == "service_notice" and message["priority"] == "urgent":
                 alerts[path.stem] = message["body"]
         except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):

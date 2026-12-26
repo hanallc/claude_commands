@@ -725,6 +725,37 @@ const savedStudioTop=""", 1)
         self.check_go_kept_the_answer_unread(item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_item_link_waits_for_the_rows_that_still_load(self) -> None:
+        items = [self.add(f"Studio item {number}", number=number) for number in range(1, 42)]
+        self.add_after(items[0], 41)
+        # The rows below the first screen do not arrive before the press.
+        script = list_page.SCRIPT.replace("const savedStudioTop=", r"""
+ const rowsHeld=new Promise(resolve=>{window.releaseRows=resolve;}),fixtureFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  if(options?.headers?.['X-Studio-Rows']) await rowsHeld;
+  return fixtureFetch(path,options);
+ };
+const savedStudioTop=""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            for number, ending in ((41, "dialog.querySelector('[data-list-item][data-number=\"41\"]')"),
+                                   (99, "status()==='Item #99 is not on the List'")):
+                with self.subTest(number=number):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(f"const number={number},ended=()=>{ending};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const status=()=>dialog.querySelector('[data-list-linked-overlay] [role="status"]')?.textContent;
+ const link=(await openRow(row(1))).querySelector('[data-sequence-number="41"] [data-list-linked-card]');
+ link.href=link.href.replace('L41','L'+number);
+ check(!row(41),'The row is not loaded at the press.');
+ link.click();
+ await paint();
+ check(status()==='Loading the item…','The item says that it loads: '+status());
+ window.releaseRows();
+ await until(ended,late('the end of the wait'));
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_sequence_change_shows_the_reason_of_a_failed_read(self) -> None:
         item, other = self.answered_item("Check the menu"), self.add("Read the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
@@ -1290,7 +1321,7 @@ const savedStudioTop=""", 1)
  later.elements.words.value='';
  later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  later.requestSubmit(later.querySelector('[value="unpause"]'));
- const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'HTTP 404' : 'The item is closed.');
+ const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'The server response is unreadable.' : 'The item is closed.');
  if(action==='park') lose();
  else refuse({status:200,applied:false,reason:'The item is closed.'});
  await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
@@ -1379,6 +1410,58 @@ const savedStudioTop=""", 1)
  close();
  await until(()=>row(1)!==old);
 """)
+
+    def check_unsaved_question(self, item: list_records.ListItem, box: str, press: str, words: str) -> None:
+        """Press in the box of a question while the server cannot save. The item comes back with the reason until the save."""
+        line = ("Your words are not saved yet, because of a fault in the Studio. They stay here until they are saved. You do nothing."
+                if words else
+                "Your answer is not saved yet, because of a fault in the Studio. It stays here until it is saved. You do nothing.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(f"const BOX={json.dumps(box)},PRESS={json.dumps(press)},WORDS={json.dumps(words)};" + r"""
+ const send=window.fetch;
+ window.savesFail=true;
+ window.fetch=(path,options={})=>savesFail && options.method==='POST' ? Promise.resolve(Response.json({reason:'Fault.'},{status:500})) :
+  send(path,options);
+ const item=row(NUMBER),box=()=>recordDetails(item).querySelector(BOX);
+ await openRow(item);
+ await until(()=>box()?.querySelector(PRESS));
+ if(WORDS){
+  const field=box().querySelector('textarea');
+  field.value=WORDS;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }else box().querySelector('[data-later-toggle]').click();
+ box().querySelector(PRESS).click();
+ check(item.hidden,'The item leaves at the press.');
+""".replace("NUMBER", str(item.number)))
+            row = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"]')"
+            self.studio_wait(f"!{row}.hidden && [...recordDetails({row})?.querySelectorAll('[data-saved-text]') ?? []]"
+                             + f".some(line=>line.textContent==={json.dumps(line)})")
+            _ = self.studio_evaluate("savesFail=false;window.dispatchEvent(new Event('online'))")
+            self.studio_wait("![...document.querySelectorAll('[data-saved-text]')].some(line=>line.getClientRects().length)"
+                             # The refresh after a saved Later shows the row again.
+                             + (f" && (!{row} || {row}.hidden)" if words else ""))
+            self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_later_on_a_question_comes_back_until_the_server_saves_it(self) -> None:
+        item = self.studio_team_question(refusal=update_registration.RefusalCard(
+            "The draft is old.", "The move needs approval.", "Bash", "mv draft.md archive/", 0,
+            (update_registration.RefusalAnswer("Approve the move", "The draft moves to the archive."),
+             update_registration.RefusalAnswer("Keep the draft", "The draft stays in its folder."))))
+        self.check_unsaved_question(item, "[data-studio-question-card]", '[data-later-preset="soon"]', "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_answer_to_a_question_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_question(self.studio_team_question(), "[data-studio-question-card]", '[value="answer"]',
+                                    "Use the wide layout.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reply_to_an_agent_comes_back_until_the_server_saves_it(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Choose the color", number=1)
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.check_unsaved_question(item, "[data-agent-reply]", '[value="answer-question"]', "Use blue.")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answer_keeps_the_item_for_its_other_studio_question(self) -> None:
@@ -2673,7 +2756,7 @@ const savedStudioTop=""", 1)
         closed = the_list.close(MORTY.id, closed.id, "Done.", source="nate")
         self.assertEqual((len(the_list.open_asks(closed)), the_list.answerable_asks(closed, members)), (1, ()))
         entry = next(entry for entry in list_page.records(include_closed=True) if entry.item.id == closed.id)
-        self.assertEqual(list_page.ask_boxes(entry, "secret", names), "")
+        self.assertEqual(list_page.ask_boxes(entry, "secret", names, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)), "")
 
     def test_withdrawn_ask_loses_its_button_and_cannot_grant_a_go(self) -> None:
         item = self.add("Merge the needsme unit", number=1)
@@ -2738,7 +2821,12 @@ const savedStudioTop=""", 1)
  const section=document.querySelector('[data-stops-now]'),cards=section.querySelector('[data-for-you-cards]');
  cards.innerHTML=ROW_MARKUP;
  const card=cards.querySelector('[data-action^="list-go/"]');
- for(const answer of ['go','no']){
+ for(const [answer,reply,text] of [
+  ['go',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  ['no',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  // Another page confirmed this press, and no fact proves the save.
+  ['go',{hold_state:'confirmed',headers:{'X-Send-Hold-Outcome':'confirmed'}},UNCONFIRMED_SAVE],
+ ]){
   const restored=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
     if(card.hidden) return;
@@ -2751,10 +2839,10 @@ const savedStudioTop=""", 1)
   card.querySelector('[data-go-box-form="'+answer+'"] button').click();
   check(requests.length===before+1,answer+' starts one POST');
   check(card.hidden,answer+' hides the request before the reply');
-  finishPost({reason:'The server refused this answer.',status:409});
+  finishPost(reply);
   await restored;
   const failure=card.querySelector('[data-go-failure]');
-  check(failure?.textContent.startsWith('Not sent: The server refused this answer.'),answer+' shows the failure on its row');
+  check(failure?.textContent.startsWith(text),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
@@ -2798,8 +2886,8 @@ const savedStudioTop=""", 1)
               send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
   await flush();
   check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
-  check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
-   answer+' explains retries only for a failed send');
+  check(notice.textContent.includes('Your answer is saved and waits. You do not need to do anything.')===!unconfirmed,
+   answer+' says that the answer is saved only for a failed send');
   const failure=notice.textContent;
   // A refresh reads the result again, because the server can deliver the answer later.
   const press=JSON.stringify(saveOutbox.lastPress());
@@ -2838,7 +2926,7 @@ const savedStudioTop=""", 1)
   check(notice.checkVisibility() && notice.textContent.startsWith('The sender has not confirmed delivery.'),
    answer+' reports a refused read of its result');
  }
-""".replace("ROW_MARKUP", json.dumps(row)), add_item=False)
+""".replace("ROW_MARKUP", json.dumps(row)).replace("UNCONFIRMED_SAVE", json.dumps(page_frame.UNCONFIRMED_SAVE)), add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_needs_me_count_includes_stops_once(self) -> None:

@@ -86,11 +86,38 @@ and owner; for types and modules the whole unchanged item) follows to the new
 file and goes on; a finding whose subject is proved gone is withdrawn. Every
 other changed finding waits for judgment. A cell verdict never carries this way. A ticket that holds the same change again takes the
 finding over, so the finding is judged at the new file and goes on. A judgment
-of the changed file by another ticket that does not hold the finding (for a
-followed finding, any later judgment of its new file) settles
-it: filing withdraws an unfiled finding (`judged again in judgment <id>`), and
+of the changed file by another ticket that does not hold the finding settles it,
+except a `held` one. For a followed finding, any later judgment of its new file by
+another ticket settles it, except a `held` one. When a judgment settles a finding,
+filing withdraws an unfiled finding (`judged again in judgment <id>`), and
 refill waives an approved one (`<file> judged again in judgment <id> without
-it`). The withdrawal applies to every unfiled finding, of any family.
+it`). The withdrawal applies to every unfiled finding, of any family. After a `held`
+judgment the older finding stays, whatever findings the later ticket has.
+
+A ticket that holds the same change again opens a finding without a decision that
+a later judgment withdrew. It also opens a finding whose declaration was gone. A
+finding withdrawn into a fold or another finding opens when that finding does not
+exist, was withdrawn for a new rule text, or would open too. The finding becomes
+unfiled and belongs to that ticket. The hold refuses each other withdrawn finding
+and prints the reason. A filed finding that a later judgment withdrew stays closed.
+
+**Ledger guards.** The ledger refuses each change that can lose a finding:
+
+1. A finding is never deleted. A judgment that withdrew a finding is not deleted.
+2. A finding is withdrawn only for a recorded reason: an equal finding, a removed
+   declaration, a new rule text, a separated fold, or a `clean`, `exception`,
+   `fixed` or `waived` judgment.
+3. A ticket keeps at least one decision with a finding.
+
+When a judgment changes to `held`, each finding that it withdrew opens again.
+Each finding that an earlier `clean` or `waived` judgment of the same ticket,
+rule and path withdrew opens too. For the ticket name `outside`, only the changed
+judgment counts. A finding with a second recorded reason stays withdrawn.
+
+The guards are SQL triggers that each open of the ledger makes. Never remove a
+guard on a live ledger. To close a finding with a text as the reason, waive it.
+To give a file back, use `ticket yield --path`: it keeps every finding.
+`docs/as-built/style-showrunner.md` names the triggers.
 
 ## Fix sequencing
 
@@ -731,8 +758,9 @@ The gate records and refuses a rename it cannot prove.
 Use the reviewed merge route and `held built --commit <merge> --by <person>` for a rename without an applied check.
 
 Use `style_ledger.py ticket yield --repo <unit-worktree> --id <ticket> --path <file>` to yield work by file.
-This clears the ticket's verdicts and unfiled findings at that path.
-For a proposal ticket, it releases all findings at that path.
+This clears the ticket's verdicts at that path. Every finding stays.
+A finding that such a verdict withdrew opens again, unless it has a second recorded reason.
+For a proposal ticket, it releases all findings at that path. Each finding keeps its state. A later ticket can build a `filed` one.
 The command refuses to release every remaining finding or to release work that a kept finding may need.
 A `path`
 attribute that mounts a file across crates refuses when either crate holds a
@@ -877,8 +905,8 @@ File held changes with `style_proposals.py file --repo <style checkout>
 `**Proposals:**` line and the parent from `showrunners.py parent <style showrunner name>`.
 Run filing after each checkpoint with held cells and each no-change notice
 with held findings. Findings held by assigned or checkpointed tickets wait.
-Findings judged under an older rule text stay unfiled until a judgment under
-the current text judges their cell again; then filing withdraws them.
+Filing withdraws each finding judged under an older rule text. No new judgment is
+necessary.
 A `skipped <issue>: <reason>` line means that filing cannot write that
 decision. When filing new findings, those findings stay unfiled. When
 refreshing an open decision, its findings stay filed and the file stays as it
@@ -886,23 +914,21 @@ was. The other decisions still file. When it skips one or more decisions,
 `file` exits 1. Fix the named decision file as the reason tells, then run
 `file` again. A `skipped <finding>: rule changed since judged` line names one
 finding, not a decision, and does not change the exit status.
-Its cell has no judgment under the current text yet: a refill judges the stale cell,
-and the next `file` withdraws the finding.
+The current catalog does not have the rule of that finding. The finding stays unfiled.
 
-Filing first withdraws each filed finding whose site has an `exception` as the
-newest judgment under its rule's current text, when the finding was judged
-under an older text. `withdrawn` is its own state, not `waived`, and the
-finding records that judgment's row. A finding that an open ticket builds is
-kept. The judgment must also be newer than the finding's own judgment.
-An unfiled finding judged under an older text is withdrawn when the newest
-judgment at its site uses the current text. Any verdict withdraws it, and the
-finding records that row. It has no decision, so no decision changes.
-An unfiled finding of an open ticket waits for that ticket. A decision whose
-findings are all withdrawn closes with a reason that names them
-and the judgment rows. A decision that keeps other findings shows only those,
+Filing first withdraws each filed or unfiled finding judged under an older rule
+text. The finding records the new rule text. `withdrawn` is its own state, not
+`waived`. The step drops each queued or assigned ticket that uses the older text.
+It keeps a finding that a checkpointed or merged ticket builds.
+Under an unchanged rule text, filing withdraws an unfiled finding that a later
+judgment settles (**Judge again**). The finding records that judgment's row. An
+unfiled finding of an assigned or checkpointed ticket waits for that ticket.
+A decision whose findings are all withdrawn closes with a reason that names them
+and why each was withdrawn. A decision that keeps other findings shows only those,
 and `complete` closes it when they are built or waived.
 `style_proposals.py withdraw --repo <style checkout> --proposals <folder>
 [--dry-run]` runs this step alone. It prints
+`withdraw <finding> <rule> <path>:<line>: rule body changed to <blob>` or
 `withdraw <finding> <rule> <path>:<line>: judgment <row> <verdict> under <blob>`,
 a `kept` line with the ticket, a `close` line per decision and a `totals` line.
 The dry run prints the same lines and writes nothing. A decision that it cannot
@@ -1132,7 +1158,7 @@ change, a new waive included, so a later `file` never erases it. A second
 unwaive records the newer person. When a decline set the cell's newest
 judgment to `waived`, unwaive sets it back to `held`.
 Unwaive refuses an id that names no finding or more than one, a finding that is
-not waived, a finding judged under an older rule text (`file` skips it), a
+not waived, a finding judged under an older rule text (`file` would withdraw it), a
 finding that an open ticket judged or builds, and a blank `--by`. It also
 refuses a finding whose decision is declined, because the next `file` waives it
 again: answer the decline again first. It strips `--by`. A refusal writes

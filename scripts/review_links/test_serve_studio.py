@@ -94,7 +94,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_studio_builds_only_for_changes_to_the_inputs_it_uses(self) -> None:
         case = self.review_fixture()
         keeper, identity, key, _, _ = case.linked_question_copies()
-        linked = case.fixture.file_user_question("Check the link", question=f"Should we change {identity}?")
+        linked = case.fixture.file_user_question("Check the link", question=f"Should we change item {identity[1:]}?")
         answer_sources.file_saved_question(update_registration.read_question_record(case.question_path(linked)),
                                            staff.snapshot())
         unrelated = case.question("Unlinked question")
@@ -146,7 +146,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
             number = int(identity[1:])
-            targets = {**snapshot.item_targets, number: replace(snapshot.item_targets[number], title="New target")}
+            items = snapshot.item_targets.items
+            targets = replace(snapshot.item_targets, items={**items, number: replace(items[number], title="New target")})
             with (self.subTest(change="inline question target"),
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
@@ -1351,6 +1352,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with (patch.object(change_page, "send_to_staff", side_effect=offline),
               patch.object(change_page, "alert_delivery_failures", return_value=True)):
             code, reply = self.post(studio_page.PAGE_PATH, urlencode({**fields, "action": "tell"}))
+            # The server answers before it sends. The send must fail before the patches end.
+            self.assertTrue(self.list_posts.wait_until_none_run())
         self.assertEqual(code, 200, reply)
         return keeper, item.id, studio_page.PAGE_PATH, urlencode({**fields, "action": "retry-words"})
 
@@ -1374,6 +1377,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 with capture_sender("send_to_staff"), failure, redirect_stderr(StringIO()) as errors:
                     code, reply = self.post(path, retry)
                     self.assertTrue(self.go_posts.wait_until_none_run())
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                 self.assertEqual(code, 200, reply)
                 result = cast(dict[str, object], json.loads(reply))
                 saved = list_records.load(keeper.id, identity)
@@ -1557,12 +1561,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 else:
                     keeper, identity, path, form = self.undelivered_words("Tell")
                     code, reply = self.post(path, form)
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     self.assertEqual(code, 200, reply)
                     self.answer_list_question(keeper, identity, "The menu is ready.")
                     form += self.shown_answer_read(keeper, identity)
                 self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, identity)))
                 sends = sent.call_count
                 self.recover_saved_action(path, form, attempt)
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 saved = list_records.load(keeper.id, identity)
                 self.assertFalse(list_records.unread_answer_ids(saved))
                 words = ([question.words for question in saved.questions] if action == "card" else
@@ -1661,7 +1667,8 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
                 self.assertTrue(evaluate("""
 recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
 """))
-                waiting = "Your words are not saved yet. The server tries again."
+                waiting = ("Your words are not saved yet, because of a fault in the Studio. "
+                           + "They stay here until they are saved. You do nothing.")
                 self.assertTrue(evaluate(f"titleWait(()=>waitingText()==={json.dumps(waiting)})"))
             # The page shows no refusal, and the waiting text goes away after the save.
             self.assertEqual(evaluate("""
@@ -1884,7 +1891,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
 const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 heldFetch.newId=()=>'a'.repeat(24);
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1896,11 +1903,11 @@ tagSaves.set(key,{edits:[edit],latest:edit});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
 (async()=>{
  await saveListTag(key,edit,{},false);
- const reason=tagErrors.get(key);
+ const reason=tagErrors.get(key).message;
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
-  if(options.method==='POST') return Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  if(options.method==='POST') return Response.json({state:'saved',answer:'',delivery_pending:false,detail_unavailable:true});
   if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
   return Response.json({tags:['red']});
  };
@@ -1917,7 +1924,8 @@ const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 const row=document.createElement('div');
 let drawing=false;
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},
+ apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1943,13 +1951,13 @@ window.fetch=(url,options)=>{
  const saved=await newer;
  replies.read.resolve(Response.json({tags:[]}));
  await older;
- const late=[tagErrors.get(key) ?? '',row.dataset.tags];
+ const late=[tagErrors.get(key)?.message ?? '',row.dataset.tags];
  replies.red=Promise.withResolvers();
  replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
  replies.read=Promise.withResolvers();
  replies.read.resolve(Response.json({tags:['blue']}));
  await queueTagSave(key,'add-tag','red');
- const refused=tagErrors.get(key) ?? '';
+ const refused=tagErrors.get(key)?.message ?? '';
  for(const tag of ['red','blue']) replies[tag]=Promise.withResolvers();
  const slow=queueTagSave(key,'add-tag','red'), quick=queueTagSave(key,'add-tag','blue');
  replies.blue.resolve(Response.json({tags:['blue']}));

@@ -1,9 +1,14 @@
 """Keep a browser save until the server confirms the result."""
 
-from scripts.review_links import send_hold
+import json
+
+from scripts.review_links import save_fault, send_hold
+
+UNREADABLE_SAVE = "The server response is unreadable."
+UNCONFIRMED_SAVE = "The server did not confirm the save."
 
 SCRIPT = r'''window.saveOutbox || (() => {
- const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER;
+ const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
@@ -15,9 +20,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new WeakSet();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
+ // Frames in this window share the same reader. Other windows can show the same refusal.
+ const refusalGraceMs=5000,readers=new Map(),shown=new Set();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
  const unavailable=Symbol('storage unavailable');
+ // The last state of these entries did not fit in the browser store.
+ const unwritten=new WeakSet();
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
  let draftDatabase;
@@ -135,6 +144,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sendPictures(entry){
   entry.confirmed=true;
   update(entry);
+  // The words arrived, so the press does not wait now.
+  changed();
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
@@ -142,7 +153,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function waiting(){
   let keys;
   try{keys=Object.keys(localStorage);}catch{return [];}
-  return keys.filter(key=>key.startsWith(prefix)).map(read)
+  return keys.filter(key=>key.startsWith(prefix))
+   .map(key=>unwritten.has(active.get(key)) ? active.get(key) : read(key))
    .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
  }
  function unanswered(){
@@ -162,8 +174,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return Boolean(restore);
  }
  function write(entry){
-  try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
-  catch{return false;}
+  try{localStorage.setItem(entry.key,JSON.stringify(entry));unwritten.delete(entry);return true;}
+  catch{unwritten.add(entry);return false;}
  }
  function read(key){
   try{return JSON.parse(localStorage.getItem(key));}catch{return unavailable;}
@@ -171,6 +183,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function update(entry){
   if(!entry.stored) return;
   const saved=read(entry.key);
+  if(saved?.refusalRead) entry.refusalRead=true;
   if(saved && saved!==unavailable && !saved.final) write(entry);
   else if(saved?.final && entry.final && (entry.confirmed || entry.refused)) write(entry);
  }
@@ -182,12 +195,19 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!entry.stored || read(entry.key)===unavailable) return;
   try{localStorage.removeItem(entry.key);changed();}catch{}
  }
+ function faultOf(reply){return reply?.headers.get(faultHeader);}
  // Each window reads this reason: 'save_failed' from the server, 'server_error', 'no_answer' or none.
- function mark(entry,unsavedReason){
+ // The server names the cause of a failed save in the fault header. An older server gives no name.
+ function mark(entry,unsavedReason,named){
+  if(entry.reached) unsavedReason=undefined;
+  const fault=!unsavedReason ? undefined : unsavedReason==='no_answer' ? navigator.onLine===false ? 'no_network' : 'no_answer' :
+   named || 'other';
+  const same=save=>save.unsavedReason===unsavedReason && save.fault===fault;
   // A different window can write its own reason, so compare also with the stored entry.
   const saved=entry.stored ? read(entry.key) : null;
-  if(entry.unsavedReason===unsavedReason && (!saved || saved===unavailable || saved.unsavedReason===unsavedReason)) return;
+  if(same(entry) && (!saved || saved===unavailable || same(saved))) return;
   entry.unsavedReason=unsavedReason;
+  entry.fault=fault;
   update(entry);
   changed();
  }
@@ -218,17 +238,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(older.length){
     // A server that runs can still give no answer to one save. That is a failure of this save.
     // In an outage the newer save cannot arrive either, so do not count the try.
-    const accepted=await sendOlder(older).catch(async()=>await serverRuns(entry.timeout) ? false : null);
+    const {accepted,fault,lost}=await sendOlder(older).catch(async error=>{
+     const late=error.name==='TimeoutError';
+     return {accepted:await serverRuns(entry.timeout) ? false : null,fault:late ? 'older_save' : undefined,lost:!late};
+    });
     if(accepted===false) olderFailures++;
     if(accepted===null || !accepted && olderFailures<=olderTries){
      // A reload also drops these requests one time, as below.
-     if(accepted===false || drops++) mark(entry,accepted===null ? 'no_answer' : 'server_error');
+     if(accepted===false || drops++) mark(entry,accepted===null || lost ? 'no_answer' : 'server_error',fault);
      failed(entry);
      await retryAfter(delays[Math.min(attempt,delays.length-1)]);
      continue;
     }
    }
-   let code,signal,errorReply=false,closed=false,firstDrop=false;
+   let code,signal,errorReply,closed=false,firstDrop=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
    const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
@@ -253,9 +276,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
      // Fetch can resolve before the last byte arrives.
      const body=await answered(response.clone().text());
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
-     const reply=json && response.status!==204 ? JSON.parse(body) : null;
+     const refusal=entry.keepRefusal && response.status>=400 && response.status<500 &&
+      (stage==='post' || stage==='result' && outcome==='result');
+     let reply=null;
+     if((json || refusal) && response.status!==204){
+      try{reply=JSON.parse(body);}catch(error){if(!refusal) throw error;}
+     }
      code=reply?.code;
-     errorReply=Boolean(reply);
+     errorReply=reply ? response : undefined;
      if(stage==='post' && response.status===403 && code==='stale_token' &&
         ['/console/review/new-item','/console/studio/new-item'].includes(entry.path)){
       const draft=JSON.parse(entry.body);
@@ -275,11 +303,18 @@ SCRIPT = r'''window.saveOutbox || (() => {
       if(fresh.status<500) return response;
       throw new Error();
      }
+     if(refusal && (typeof reply?.reason!=='string' || !reply.reason.trim())){
+      const headers=new Headers(response.headers);
+      headers.set('Content-Type','application/json');
+      return Response.json({...(typeof reply==='object' ? reply : {}),reason:UNREADABLE_SAVE},{status:response.status,headers});
+     }
      if(stage==='picture'){
       if(response.status===200 && ['stored','unreadable'].includes(reply?.result)) return response;
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202){
-       mark(entry,reply.save_failed ? 'save_failed' : undefined);
+       // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
+       if(reply.save_applied && !entry.reached){entry.reached=true;update(entry);}
+       mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response));
        return response;
       }
       if(stage==='post' && state==='held'){mark(entry);return response;}
@@ -293,7 +328,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      }
     }
    }catch{
-    errorReply=false;
+    errorReply=undefined;
     firstDrop=signal?.reason?.name!=='TimeoutError' && !drops++;
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
     closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
@@ -301,7 +336,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(stage!=='picture' && !closed){
     // A reload also drops its request one time. Only a second drop shows an outage.
     // Only this server sends an error with a JSON body.
-    if(stage!=='confirm' && !firstDrop) mark(entry,errorReply ? 'server_error' : 'no_answer');
+    if(stage!=='confirm' && !firstDrop) mark(entry,errorReply ? 'server_error' : 'no_answer',faultOf(errorReply));
     failed(entry,code);
    }
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
@@ -325,7 +360,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(older.length) headers.set(olderHeader,older.join(' '));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
-   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal}),group};
+   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal:true,itemKey:keepRefusal.item}),group};
   active.set(entry.key,entry);
 
   if(batch){
@@ -352,6 +387,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const response=await exchange(entry,entry.path,{...options,method:'POST',headers:entry.headers,body:entry.body},'post',options.signal);
   if(response.headers.get('X-Send-Hold')==='held'){
    entry.hold=(await response.clone().json()).hold;
+   linkHold(entry);
    update(entry);
    // The server has the press now, so each window can say that it is saved.
    changed();
@@ -386,6 +422,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    else if(entry.leftAt && !document.hidden && window===window.top && !active.has(event.key)) void send(entry);
   }catch{}
  });
+ function finalReply(entry){return entry.final || read(entry.key)?.final || replies.get(entry.key);}
  // A window that closes writes to its entries. A visible window then continues their retries with the same request IDs.
  addEventListener('pagehide',()=>{
   for(const entry of active.values()){
@@ -394,38 +431,177 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }
  });
  function saved(entry){
-  const reply=entry.final || read(entry.key)?.final || replies.get(entry.key);
-  return reply ? new Response(reply.body,reply) :
-   Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  const reply=finalReply(entry);
+  // Without a reply, nothing proves that the server has the words. The page keeps them.
+  return reply ? new Response(reply.body,reply) : Response.json({reason:UNCONFIRMED_SAVE},{status:503});
  }
- // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
- function storeRefusal(entry){
-  const stored=read(entry.key);
-  if(!entry.stored || !stored || stored===unavailable || stored.final) return;
-  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:entry.final}));}catch{}
+ function handlesRefusal(id){return readers.has(id) || shown.has(id);}
+ // The hold can have both stored replies and requests that still wait for the same reply.
+ function joinedIds(hold,clear=false){
+  const ids=new Set([hold]);
+  try{
+   for(const key of Object.keys(localStorage)){
+    if(!key.startsWith(prefix) && !key.startsWith(refusedPrefix)) continue;
+    const record=read(key);
+    if(record?.hold!==hold) continue;
+    if(key.startsWith(refusedPrefix)) ids.add(key.slice(refusedPrefix.length));
+    else{
+     ids.add(record.id);
+     if(clear && !record.final){
+      record.refusalRead=true;
+      const live=active.get(key);
+      if(live) live.refusalRead=true;
+      write(record);
+     }
+    }
+   }
+  }catch{}
+  return ids;
  }
- function takeRefusals(path){
+ async function replyFields(response){
+  return {status:response.status,headers:[...response.headers],
+   body:response.body===null ? null : await response.clone().text()};
+ }
+ function linkHold({id,hold}){
+  if(!hold) return;
+  const reader=readers.get(hold) ?? readers.get(id);
+  if(reader){
+   readers.set(id,reader);
+   reader.hold=hold;
+   for(const joined of joinedIds(hold)) readers.set(joined,reader);
+  }
+ }
+ function offerRefusal(){
+  window.dispatchEvent(new Event('console-refusal-ready'));
+ }
+ // The browser keeps the refusal until a page shows its reason.
+ function storeRefusal(entry,reply){
+  const {id,hold,path,body,hasWords,itemKey,key}=entry;
+  if(!entry.keepRefusal || entry.refusalRead || shown.has(id) || shown.has(hold) || read(key)?.refusalRead) return;
+  const save=reply=>localStorage.setItem(refusedPrefix+id,JSON.stringify({path,hold,body,hasWords,itemKey,reply}));
+  try{save(reply);}
+  catch{
+   // The browser store is full. The refusal takes the space of its press, which is larger.
+   try{
+    localStorage.removeItem(key);
+    save({...reply,headers:reply.headers.filter(([name])=>name.toLowerCase()==='content-type')});
+   }catch{if(entry.stored) write(entry);}
+  }
+  if(!handlesRefusal(id) && !handlesRefusal(hold)) queueMicrotask(offerRefusal);
+ }
+ function refusalReason(record){
+  try{
+   const reason=JSON.parse(record.reply.body)?.reason;
+   return typeof reason==='string' ? reason.trim() : '';
+  }catch{return '';}
+ }
+ function refusalShown(id){
+  if(!id) return;
+  const reader=readers.get(id);
+  const hold=reader?.hold || read(refusedPrefix+id)?.hold || id;
+  const ids=joinedIds(hold,true);
+  ids.add(id);
+  for(const key of ids){
+   shown.add(key);
+   try{localStorage.removeItem(refusedPrefix+key);}catch{}
+  }
+  reader?.release();
+ }
+ function storedRefusal(id){
+  const direct=read(refusedPrefix+id);
+  if(direct?.reply) return {...direct,id};
+  try{
+   for(const key of Object.keys(localStorage)){
+    if(!key.startsWith(refusedPrefix)) continue;
+    const record=read(key);
+    if(record?.hold===id) return {...record,id:key.slice(refusedPrefix.length)};
+   }
+  }catch{}
+ }
+ // The request and its joined hold have one reader in this window.
+ function readHere(id,view){
+  const entry=find(id) ?? storedRefusal(id);
+  if(readers.has(id) || readers.has(entry?.hold)) return response=>response;
+  let timer,received=false;
+  function release(){
+   view.clearTimeout(timer);
+   view.removeEventListener('pagehide',release);
+   for(const [key,reader] of readers) if(reader===receive) readers.delete(key);
+   if(!received && view!==window) queueMicrotask(offerRefusal);
+  }
+  function receive(response){
+   if(readers.get(id)!==receive) return response;
+   received=true;
+   if(response.ok || response.headers.get('X-Send-Hold-Outcome')==='undone'){release();return response;}
+   // The refusal itself is the draft until the editor saves or cancels it.
+   if(view.heldFetch?.itemPress?.(entry)?.edits) return response;
+   timer=view.setTimeout(()=>refusalShown(id),refusalGraceMs);
+   return response;
+  }
+  receive.release=release;
+  readers.set(id,receive);
+  linkHold({id,hold:entry?.hold || id});
+  view.addEventListener('pagehide',release,{once:true});
+  return receive;
+ }
+ function editMatches(id,words){
+  const record=read(refusedPrefix+id);
+  if(!record || record===unavailable) return false;
+  try{
+   const pair=JSON.parse(new URLSearchParams(record.body).get('words'));
+   return Array.isArray(pair) && pair.length===2 && pair[1]===words;
+  }catch{return false;}
+ }
+ function updateEdit(id,words){
+  if(!id) return;
+  const key=refusedPrefix+id,record=read(key);
+  if(!record || record===unavailable) return;
+  const fields=new URLSearchParams(record.body);
+  try{
+   const [before]=JSON.parse(fields.get('words'));
+   fields.set('words',JSON.stringify([before,words]));
+   localStorage.setItem(key,JSON.stringify({...record,body:fields.toString()}));
+  }catch{}
+ }
+ function refusals(path){
   let keys;
   try{keys=Object.keys(localStorage).filter(key=>key.startsWith(refusedPrefix));}catch{return [];}
   return keys.flatMap(key=>{
-   const refused=read(key);
-   if(refused?.path!==path) return [];
-   localStorage.removeItem(key);
-   return [{id:key.slice(refusedPrefix.length),body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   const id=key.slice(refusedPrefix.length),refused=read(key);
+   if(refused?.path!==path || handlesRefusal(id) || handlesRefusal(refused.hold) || typeof refused.body!=='string') return [];
+   try{
+    const response=new Response(refused.reply.body,refused.reply);
+    const reason=refusalReason(refused);
+    return !response.ok ? [{...refused,id,response,reason}] : [];
+   }catch{return [];}
+  });
+ }
+ function takeRefusals(path){
+  return refusals(path).filter(({id,hold})=>{
+   if(handlesRefusal(id) || handlesRefusal(hold)) return false;
+   refusalShown(id);
+   return true;
   });
  }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
   if(outcome==='confirmed'){
-   mark(entry);
-   const reply=saved(entry);
-   if(!entry.pictures?.length) remove(entry);
-   else{
-    entry.accepted=true;
-    entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
-    void confirm(entry);
+   const proof=!finalReply(entry) && (await response.clone().json()).reply;
+   if(!proof){
+    mark(entry);
+    const reply=saved(entry);
+    // Nothing proves the save, so a page that did not wait for this reply gets the words back.
+    if(!finalReply(entry)) storeRefusal(entry,await replyFields(reply));
+    if(!entry.pictures?.length) remove(entry);
+    else{
+     entry.accepted=true;
+     entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
+     void confirm(entry);
+    }
+    return reply;
    }
-   return reply;
+   // The server proves the save, so this is the final reply of the press.
+   response=Response.json(proof);
   }
   entry.accepted=response.ok;
   const returned=!response.ok && returnPictures(entry);
@@ -439,10 +615,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
    return response;
   }
   entry.delay=Math.max(0,Date.now()-entry.pressedAt);
-  entry.final={status:response.status,headers:[...response.headers],
-   body:response.body===null ? null : await response.clone().text()};
+  entry.final=await replyFields(response);
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(!response.ok && outcome!=='undone') storeRefusal(entry,entry.final);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -468,6 +643,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.body===undefined){remove(entry);return response;}
     // The server lost this press, so no window can say that it is saved.
     delete entry.hold;
+    delete entry.reached;
     update(entry);
     changed();
     if(missing) await retryAfter(delays[Math.min(missing-1,delays.length-1)]);
@@ -477,7 +653,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
     return finish(entry,again);
    }
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
-   if(onPending && await onPending(response)) onPending=null;
+   const told=onPending && await onPending(response);
+   if(told) onPending=null;
+   if(told===true){
+    // The page read in the reply that the server has the press.
+    entry.reached=true;
+    update(entry);
+   }
    // The server can answer at once while a delivery waits.
    await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
@@ -526,7 +708,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function serverRuns(timeout){
   return window.fetch('/console/health',{cache:'no-store',signal:AbortSignal.timeout(timeout)}).then(answer=>answer.ok,()=>false);
  }
- // Return true when the server accepted each older save. Throw when the server gives no answer.
+ // Say if the server accepted each older save, with the cause of a failure. Throw when the server gives no answer.
  async function sendOlder(saves){
   for(const older of saves){
    const {id,path,headers,body,timeout}=older;
@@ -534,14 +716,16 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const signal=AbortSignal.timeout(timeout);
    if(!hold){
     const response=await window.fetch(path,{method:'POST',headers,body,signal});
-    if(response.status>=500) return false;
+    if(response.status>=500) return {accepted:false,fault:faultOf(response)};
     if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
-   if(hold && !hasUndoHere(older) && (await window.fetch(base+hold+'/send',
-    {method:'POST',headers:{[requestHeader]:id},signal})).status>=500) return false;
+   if(hold && !hasUndoHere(older)){
+    const release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    if(release.status>=500) return {accepted:false,fault:faultOf(release)};
+   }
   }
-  return true;
+  return {accepted:true};
  }
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;
@@ -554,10 +738,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
     // Its requests never settle either, so stop them. The next attempt uses this window.
     const closing=new AbortController();
     frameSignals.set(entry,closing.signal);
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{
+     senders.delete(entry);returns.delete(entry);closing.abort();done();
+    },{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
-    onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>true)]));
+    onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>'closed')]));
    }
    const previous=entry.slot && slots.get(entry.slot);
    const begin=()=>deliver(entry,options,onHeld,onPending);
@@ -577,8 +763,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
   });
  }
  function resumeHold(id,seconds,onPending){
-  const entry=find(id);
-  if(entry) return send(entry,undefined,undefined,onPending);
+  const entry=find(id) ?? waiting().find(save=>save.hold===id);
+  if(entry){
+   linkHold(entry);
+   return send(entry,undefined,undefined,onPending);
+  }
+  const refusal=storedRefusal(id);
+  if(refusal?.reply){
+   try{return saved({final:refusal.reply});}catch{}
+  }
   if(replies.has(prefix+id)) return saved({key:prefix+id});
   return send({id,key:prefix+id,hold:id,timeout:(seconds ?? 30)*1000},undefined,undefined,onPending);
  }
@@ -593,12 +786,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
    .sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order);
   for(const entry of entries) void send(entry);
  }
+ // A sequence can read a hold before the page resumes its sends.
+ for(const entry of waiting()) if(entry.refusalRead) shown.add(entry.hold || entry.id);
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,readHere,refusals,handlesRefusal,refusalShown,editMatches,updateEdit,
+  wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id) || storedRefusal(id)),
+  resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
-    "OLDER_HEADER", repr(send_hold.OLDER_HEADER))
+    "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
+    "UNREADABLE_SAVE", json.dumps(UNREADABLE_SAVE)).replace("UNCONFIRMED_SAVE", json.dumps(UNCONFIRMED_SAVE))

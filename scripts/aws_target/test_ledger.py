@@ -37,7 +37,7 @@ from scripts.aws_target.ledger import send_limit_event
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, write_settled_bill,
 )
-from scripts.build_queue import memory_feed
+from scripts.build_queue import aws_bill_categories, memory_feed
 from scripts.build_targets import target_config
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
@@ -47,6 +47,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
 from scripts.production import duty_alert, staff
 from scripts.production.staff_test_support import duty_holder_fixture
+from scripts.test_times import show
 
 COST_HOLDER = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES, "cost-holder")
 LIMIT_HOLDER = duty_holder_fixture(staff.Duty.AWS_NOTICES, "limit-holder")
@@ -693,6 +694,49 @@ class LedgerTests(CostFixture):
                 self.assertEqual(aws_costs.read_saved_costs(now), full)
                 self.assertEqual(aws_costs.read_saved_costs(now), full)
 
+    def test_builds_prices_use_the_checked_launch_rows_of_the_report(self) -> None:
+        start = self.start + 2 * 86400
+        now = start + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                'box', start, now, Decimal(1), Decimal(0), ledger.GateTerminated(now, 'i-box'),
+                'm7a.4xlarge', region='us-east-2'))
+        launch = {'attempt': 'box', 'time': now - 600, 'result': 'launched', 'instance_type': 'm7a.4xlarge',
+                  'unit': 'tools', 'availability_zone': 'us-east-2a'}
+        for report in (aws_costs.read_saved_costs, aws_bill_categories.read_report):
+            directory = self.root / report.__name__
+            self.book.stage_gate_start(directory, self.settings, now)
+            book = ledger.CostLedger(directory)
+            with (mock.patch.object(aws_costs, 'ssh_target_state_directory', return_value=directory),
+                  mock.patch.object(aws_bill_categories, 'ssh_target_state_directory', return_value=directory),
+                  mock.patch.object(aws_costs, 'job_names', return_value={}),
+                  mock.patch.object(config, 'account_settings_path', return_value=self.settings)):
+
+                snapshot = ledger.CostLedger.read_snapshot
+
+                def append_before_pricing(source: ledger.CostLedger) -> ledger.LedgerEvidence:
+                    store.append_line(source.launch_history_path, launch)
+                    return snapshot(source)
+
+                with self.subTest(report=report, change='append'):
+                    before = report(now)['days']
+                    with mock.patch.object(ledger.CostLedger, 'read_snapshot', new=append_before_pricing):
+                        self.assertEqual(report(now)['days'], before)
+
+                with self.subTest(report=report, change='older index row'):
+                    store.append_line(book.launch_history_path, {'attempt': 'box', 'time': now, 'result': 'finished'})
+                    bill = ledger.ChargeRead('2026-01-15', now, self.start, self.start + 86400,
+                                             Decimal(1), Decimal(0), Decimal(0), ())
+                    write_settled_bill(directory, bill, self.settings)
+                    _ = book.report_launch_rows(0)
+                    index = book.launch_history_path.with_suffix('.index.sqlite').resolve()
+                    with closing(sqlite3.connect(index)) as db, db:
+                        db.execute('UPDATE rows SET launch_at = ? WHERE position = 0', (now - 1800,)).close()
+                    run, = report(now)['days'][0]['runs_list']
+                    self.assertEqual(run['cost_usd'], '0.17')
+
     def test_report_retries_a_bill_replacement_once(self) -> None:
         now = self.start + 2 * 86400
         self.inventory(self.start)
@@ -709,14 +753,30 @@ class LedgerTests(CostFixture):
         def replace_bill(versions: Iterable[tuple[Path, ledger._SpendingFileVersion | ledger._SpendingFileMissing]]) -> bool:  # pyright: ignore[reportPrivateUsage]
             nonlocal calls
             calls += 1
-            if calls == 2:
-                write_settled_bill(book.directory, replace(bill, actual_usd=Decimal(12)), self.settings)
+            if calls in replacements:
+                write_settled_bill(book.directory, replace(bill, actual_usd=Decimal(replacements[calls])), self.settings)
             return check(versions)
 
+        replacements = {2: 12}
         with mock.patch.object(ledger, '_spending_versions_match', side_effect=replace_bill):
             corrected = book.spend_days(settings, now)
         self.assertNotEqual(original, corrected)
         self.assertEqual(corrected, book.spend_days(settings, now))
+
+        def saved_days() -> list[tuple[str, str]]:
+            with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db:
+                with closing(db.execute("SELECT digest, body FROM kept_report_day WHERE kind = 'spend'")) as rows:
+                    return cast(list[tuple[str, str]], rows.fetchall())
+
+        saved = saved_days()
+        calls = 0
+        replacements = {2: 23, 4: 34}
+        with mock.patch.object(ledger, '_spending_versions_match', side_effect=replace_bill):
+            days = book.spend_days(settings, now)
+        self.assertEqual(next(day.usd for day in days if day.day == bill.day), Decimal(23))
+        self.assertEqual(saved_days(), saved)
+        newest = book.spend_days(settings, now)
+        self.assertEqual(next(day.usd for day in newest if day.day == bill.day), Decimal(34))
         with mock.patch.object(book, 'report_day_inputs', side_effect=ledger.SpendingInputsChanged('changed')) as read:
             with self.assertRaises(ledger.SpendingInputsChanged):
                 _ = book.spend_days(settings, now)
@@ -1535,6 +1595,21 @@ class LedgerTests(CostFixture):
             state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(now, 'i-closed'))
         changed = ledger.gate_compute_intervals(reader.read_snapshot().evidence, now + 1, 60)
         self.assertEqual((first[0].usd, changed[0].usd), (Decimal('.25'), Decimal('.5')))
+
+        with self.subTest(launch='recovered after the billing stop'):
+            recovered = replace(booking, attempt='recovered', state=ledger.GateRunning('i-recovered'))
+            with self.book.transaction() as state:
+                state.gate_reservations.append(recovered)
+            self.book.record_gate_runtime(recovered.attempt, 'i-recovered', ledger.GateRuntimeObservation(now, 'shutting-down'))
+            store.append_line(self.book.launch_history_path, {'attempt': recovered.attempt, 'time': now + 398,
+                              'result': 'launched', 'instance_type': recovered.instance_type})
+            self.book.resolve_gate(recovered.attempt, ledger.GateTerminated(now + 398, 'i-recovered'))
+            priced = self.book.read_gate_booking(recovered.attempt)
+            assert priced is not None and isinstance(priced.state, ledger.GateTerminated)
+            with mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state):
+                cost = show.gate_costs()['gate-recovered']
+            assert isinstance(cost, Decimal)
+            self.assertEqual((priced.state.at - priced.at, cost), (0, Decimal(0)))
 
     def test_bill_change_restores_the_reconciliation_floor_for_the_daily_cap(self) -> None:
         self.costs({'daily_limit_usd': '20'})
@@ -3397,7 +3472,8 @@ class LedgerTests(CostFixture):
         self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
         ended = book.read_gate_booking(running.attempt)
         assert ended is not None
-        self.assertEqual(ended.state, outcome)
+        self.assertEqual(ended.state, replace(outcome, at=interrupted_at))
+        self.assertEqual(ended.termination_observed_at, outcome.at)
         self.assertEqual(ended.spot_interruption_observed_at, interrupted_at)
 
     def test_migration_refuses_source_live_and_existing_targets(self) -> None:
@@ -8173,6 +8249,14 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(decode.call_count, 2)
             self.assertEqual(tuple(updated.records), (first, second))
             self.assertEqual(decode.call_count, 4)
+
+        for read in (reader.read_page_launch_history, reader.read_report_launch_history):
+            with self.subTest(read=read):
+                _ = path.write_text(before + '\n' + '{"time":')
+                self.assertEqual(tuple(read().records), (first,))
+                with path.open('a') as stream:
+                    _ = stream.write('20, "notes":["second"]}')
+                self.assertEqual(tuple(read().records), (first, second))
 
     def test_journal_rebuilds_after_the_last_indexed_row_changes_before_growth(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path

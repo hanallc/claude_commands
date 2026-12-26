@@ -1414,6 +1414,31 @@ class SendTests(SendFixture):
                 self.assertEqual(self.relayed, delivered)
                 self.relayed.clear()
 
+    def test_urgent_send_reaches_a_producer_at_once_while_nate_types(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        before = "Report before nate types."
+        after = "Report while nate types."
+        self.assertEqual(self.send_producer(before).outcome, "kept")
+        original, = FakeProducerTimers(self.root).active_callbacks()
+        review_hold.record_user_prompt(key, at.timestamp() + 57)
+        self.run_producer_callback(at + timedelta(seconds=60), original)
+        self.assertEqual(self.relayed, [])
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=62)):
+            self.assertEqual(self.send_producer(after).outcome, "kept")
+            self.assertEqual(self.relayed, [])
+            result = self.send_producer("Check the build.", "--urgent")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        urgent, = self.relayed
+        self.assertTrue(send.agent_text(urgent, via_relay=True).startswith("URGENT:"))
+        self.assertEqual(urgent.text.count("Check the build."), 1)
+        batch = self.batch_text(urgent)
+        self.assertEqual(batch.count(before), 1)
+        self.assertEqual(batch.count(after), 1)
+        self.release_producer_batch(at + timedelta(seconds=120))
+        self.assertEqual(self.relayed, [urgent])
+
     def test_a_producer_group_costs_one_transport_call_and_keeps_sent_order(self) -> None:
         at = self.producer_batch()
         calls: list[float] = []

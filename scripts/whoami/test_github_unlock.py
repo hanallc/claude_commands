@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -345,6 +345,48 @@ class GitHubUnlockTests(unittest.TestCase):
             with patch.object(subprocess, "run", side_effect=[cache(), subprocess.CompletedProcess(SSH_COMMAND, 255, "", "")]):
                 (self.state / "natedev.attempt").unlink()
                 self.assertEqual(github_unlock.publish_when_due(), github_unlock.PeerReadFailed("natedev"))
+
+    def test_the_mac_reads_natedev_again_after_a_failed_read(self) -> None:
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
+        failed = subprocess.CompletedProcess(SSH_COMMAND, 255, "", "")
+        read = peer_reply()
+        with (patch.object(remote, "local_machine", return_value="old-mac-host"),
+              patch.object(remote, "other_machine", return_value="natedev"),
+              patch.object(sys, "argv", ["github_unlock.py", "publish"]),
+              patch.object(github_unlock, "datetime", FixtureClock)):
+            for elapsed, reply in ((timedelta(0), read), (timedelta(days=1), failed),
+                                   (timedelta(days=1, minutes=4), None), (timedelta(days=1, minutes=5), failed),
+                                   (timedelta(days=1, minutes=9), None), (timedelta(days=1, minutes=10), read),
+                                   (timedelta(days=1, minutes=15), None), (timedelta(days=2, minutes=9), None),
+                                   (timedelta(days=2, minutes=10), read)):
+                with (self.subTest(elapsed=elapsed),
+                      patch.object(FixtureClock, "now", return_value=FixtureClock.fromtimestamp(
+                          (AT + elapsed).timestamp(), timezone.utc)),
+                      patch.object(subprocess, "run", side_effect=[] if reply is None else [cache(), reply]) as run,
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(github_unlock.main(), int(reply is failed))
+                    self.assertEqual(run.call_count, 0 if reply is None else 2)
+                    self.assertEqual(errors.getvalue(), "GitHub unlock: could not read status from natedev\n"
+                                     if reply is failed else "")
+
+    def test_a_stopped_peer_read_repeats_after_five_minutes(self) -> None:
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
+        reply = peer_reply()
+        with (patch.object(remote, "local_machine", return_value="old-mac-host"),
+              patch.object(remote, "other_machine", return_value="natedev"),
+              patch.object(github_unlock, "datetime", FixtureClock)):
+            for elapsed, replies in ((timedelta(0), [cache(), KeyboardInterrupt()]), (timedelta(minutes=4), []),
+                                     (timedelta(minutes=5), [cache(), reply]), (timedelta(minutes=10), [])):
+                with (self.subTest(elapsed=elapsed),
+                      patch.object(FixtureClock, "now", return_value=FixtureClock.fromtimestamp(
+                          (AT + elapsed).timestamp(), timezone.utc)),
+                      patch.object(subprocess, "run", side_effect=replies) as run):
+                    if elapsed:
+                        self.assertIs(github_unlock.publish_when_due(), github_unlock.PublishResult.COMPLETE)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt):
+                            _ = github_unlock.publish_when_due()
+                    self.assertEqual(run.call_count, len(replies))
 
     def test_failed_probe_leaves_cache_unknown(self) -> None:
         with (patch.object(github_unlock, "datetime", FixtureClock),

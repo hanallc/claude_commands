@@ -5665,9 +5665,25 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
 
+    def screen_read(self, screen: str) -> Callable[..., str]:
+        """Return the styled screen only to a styled read."""
+        def read(_pane: str, _lines: int, *, joined: bool, ansi: bool) -> str:
+            self.assertTrue(joined)
+            return screen if ansi else herdr.plain_screen(screen)
+        return read
+
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        mark = " " * 96 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("wrapped", "natedev worktree% echo " + "x" * 190 + "%"),
+                             ("mark and draft", mark + "natedev worktree% echo 50%"),
+                             ("draft ends in the prompt", "natedev worktree% echo natedev worktree%"),
+                             ("mark and draft ends in the prompt", mark + "natedev worktree% echo natedev worktree%"),
+                             ("typed mark", "natedev worktree% echo hello\n% natedev worktree%"),
+                             ("pasted mark", "natedev worktree% echo hello\n\x1b[7m%\x1b[0m natedev worktree%"),
+                             ("unsent space", mark + "natedev worktree% " + chr(160)),
+                             ("text before mark", "x" + mark[1:] + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
@@ -5682,7 +5698,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 terminal = "old" if case == "replacement" else "term-one"
                 errors = io.StringIO()
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "read", side_effect=self.screen_read(screen)) as read,
                       patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
                     if case == "unreadable":
                         read.side_effect = herdr_types.HerdrFailure("screen unavailable")
@@ -5696,7 +5712,12 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_empty_prompt_closes_an_idle_shell(self) -> None:
-        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+        # Herdr returned these colors for the partial line of a stopped Codex.
+        colors = "\x1b[0m\x1b[38;2;16;16;16m\x1b[48;2;240;240;240m"
+        mark = colors + " " * 96 + "\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
+        shorter = " " * 60 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 82
+        for prompt in ("%", "natedev .claude%", "mac .claude%", mark + "natedev worktree%",
+                       shorter + "natedev worktree%", mark + "natedev " + "long-folder-" * 18 + "%"):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
                 listing = self.listing()
                 def close(*arguments: str) -> str:
@@ -5705,7 +5726,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                     return ""
 
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "read", side_effect=self.screen_read(prompt)),
                       patch.object(client, "run", side_effect=close)):
                     self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
@@ -9751,6 +9772,19 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(json.loads(target.read_text()),
                          {"theme": "dark", "projects": {str(main): {"history": ["kept"], "hasTrustDialogAccepted": True}}})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_a_refused_settings_lock_names_the_lock_and_the_next_step(self) -> None:
+        folder = self.root / "worktree"
+        self.trust_git(folder, folder, self.root / "main")
+        target = self.root / "target.json"
+        _ = target.write_text("{}")
+        lock = self.root / "target.json.lock"
+        _ = lock.write_text("not empty")
+        with self.assertRaises(herdr_types.HerdrFailure) as refused:
+            herdr.trust_claude_launch(folder, herdr.ClaudeTrustFile(target))
+        self.assertIn(f"{lock}: the lock path of {target} is a file with content. "
+                      + "Look at the content, remove the file, then start again.", str(refused.exception))
+        self.assertEqual((target.read_text(), lock.read_text()), ("{}", "not empty"))
 
     def test_failed_first_trust_publication_leaves_no_target_and_a_rerun_recovers(self) -> None:
         folder = self.root / "worktree"

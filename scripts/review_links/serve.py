@@ -76,7 +76,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_log, settings_zone
+from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_fault, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
@@ -1922,15 +1922,19 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 
 def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
-    """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait."""
+    """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait.
+    Without this page, a page load waits for the first render, so only the later jobs wait."""
     descriptor = os.environ.pop(STUDIO_PAGE_FD, None)
-    if descriptor is None:
-        return
-    try:
-        cache.inherit_page(int(descriptor))
+    if descriptor is not None:
+        try:
+            cache.inherit_page(int(descriptor))
+            cache.readers.start_order.hold()
+            return
+        except (OSError, ValueError, KeyError) as error:
+            print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
+    if cache.warm_start:
+        cache.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
         cache.readers.start_order.hold()
-    except (OSError, ValueError, KeyError) as error:
-        print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
 
 
 def save_read_rows() -> None:
@@ -2466,7 +2470,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             reason = f"The Mac cannot connect to {staff.OWNER_MACHINE}. Nothing was sent. Your words stay on this page."
-            self.json_response(503, {"reason": reason, "error": reason})
+            self.json_response(503, {"reason": reason, "error": reason}, fault=save_fault.SaveFault.NO_ANSWER)
             return True
         # A held answer has the time to the end of Undo, and not the setting.
         if post and status == 200 and (route.path == settings_page.PAGE_PATH or hold and route.path.endswith("/undo")):
@@ -7051,7 +7055,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if not self.keep_unproved(error):
                     self.browser_failure(400, str(error), error)
             case list_page.GoSavedUnsent():
-                self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
+                # The List has the answer, so this is no failed save. The server repeats the request until the read succeeds.
+                print(f"review-links List Go: {error}", file=sys.stderr)
+                self.json_response(202, {"pending": True})
             case _:
                 self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
 
@@ -7757,7 +7763,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.held_response(held["hold"], result)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(held["hold"])
         elif not stopped:
             self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         elif self.accepts_html_without_metadata():
@@ -7920,7 +7926,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if review_attempt:
                                 review_attempt = send_hold.action_id(key)
                         if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                            self.confirmed_reply()
+                            self.confirmed_reply(key)
                             return
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
@@ -7948,8 +7954,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
-    def confirmed_reply(self) -> None:
-        self.json_response(404 if self.command == "GET" else 200, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+    def confirmed_reply(self, hold_id: str) -> None:
+        """Say that a page read the result. Add `reply` only if the facts of that result prove the save."""
+        server = cast(ReviewLinksServer, self.server)
+        fields: dict[str, object] = {"hold_state": "confirmed"}
+        facts = server.send_holds.confirmed_facts(hold_id)
+        if facts is not None and facts.get("review_save_record") is True:
+            try:
+                receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+            except (OSError, ValueError) as error:
+                print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
+                receipt = ReviewSaveAttemptState.UNKNOWN
+            facts = ({**{name: value for name, value in facts.items() if name != "review_save_record"}, **receipt.reply_fields()}
+                     if isinstance(receipt, SavedReviewAttempt) else None)
+        if facts is not None:
+            # A page that needs more than these facts reads the item again.
+            details: dict[str, object] = {} if "words_saved" in facts else {"detail_unavailable": True}
+            fields["reply"] = {"answer": "", "delivery_pending": False, **details, **facts}
+        self.json_response(404 if self.command == "GET" else 200, fields, hold_outcome="confirmed")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
@@ -7979,11 +8001,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
-            if server.send_holds.save_failed(hold_id):
+            fault = server.send_holds.fault(hold_id)
+            if fault is not None:
                 saved = {**saved, "save_failed": True}
-            self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
+            if server.send_holds.save_applied(hold_id):
+                saved = {**saved, "save_applied": True}
+            self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING, fault=fault)
         elif result is send_hold.HoldState.CONFIRMED:
-            self.confirmed_reply()
+            self.confirmed_reply(hold_id)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
@@ -7999,6 +8024,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def held_response(self, hold_id: str, result: send_hold.HeldResponse) -> None:
         """Give the page the response of a released send."""
         server = cast(ReviewLinksServer, self.server)
+        if result.body == send_hold.CONFIRMED_BODY:
+            self.json_response(result.status, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+            return
         if result.body.startswith(b'{"review_save_record": true'):
             fields = cast(dict[str, object], json.loads(result.body))
             if fields.pop('review_save_record', False) is True:
@@ -8030,22 +8058,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def json_response(self, status: int, fields: Mapping[str, object], *,
                       hold: send_hold.HoldHeader | None = None,
-                      hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+                      hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None,
+                      fault: save_fault.SaveFault | None = None) -> None:
+        """Send this reply. A reply about a failed save names its cause in a header."""
+        if fault is None and status >= 500:
+            # The handler sends this reply while it handles the error of the save.
+            fault = save_fault.of(sys.exception())
         if hold is send_hold.HoldHeader.HELD and isinstance(key := fields.get("hold"), str):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
-                self.confirmed_reply()
+                self.confirmed_reply(key)
                 return
         if hold is None:
             fields = self.save_answer_read(status, fields)
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
             response = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
-                                              kept=fields.get("kept") is True)
+                                              kept=fields.get("kept") is True, fault=fault or save_fault.SaveFault.OTHER)
             if self.direct_save.defer_reply(response):
                 return
         self.send_response(status)
         if fields.get("kept") is True:
             self.send_header("X-Save-Kept", "1")
+        if fault is not None:
+            self.send_header(save_fault.HEADER, fault)
         if hold is not None:
             self.send_header("X-Send-Hold", hold.value)
         if hold_outcome is not None:
@@ -8277,7 +8312,7 @@ class StudioSendHolds(send_hold.Holds):
             if not send_hold.valid_hold_id(path.stem):
                 continue
             saved = self._saved(path)
-            if (saved is not send_hold.BadFile.UNREADABLE and saved["state"] == "released"
+            if (not isinstance(saved, send_hold.NoHold) and saved["state"] == "released"
                     and saved["status"] == LEGACY_INTERRUPTED_RESULT.status
                     and self.result(path.stem, wait=0) == LEGACY_INTERRUPTED_RESULT):
                 _ = self._record_outcome(path.stem, LEGACY_INTERRUPTED_RESULT)
@@ -8423,7 +8458,7 @@ class MacSendHolds(StudioSendHolds):
             try:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
             except OSError as error:
-                return self._keep(hold_id, f"The press file cannot be written: {error}.")
+                return self._keep(hold_id, f"The press file cannot be written: {error}.", save_fault.of(error))
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
         form = base64.b64decode(saved["body"])
         if route.path in LIST_ACTION_PATHS:
@@ -8436,17 +8471,21 @@ class MacSendHolds(StudioSendHolds):
                 # natedev has the press now. The hold that it names has the result.
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
+                if hold and cast(dict[str, object], json.loads(result.body)).get("save_applied") is True:
+                    with self._lock:
+                        self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
+            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
-            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.")
+            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
+                              send_hold.HoldState.PENDING if hold else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
                   + "The Mac kept its words.", file=sys.stderr)
-        # The picture receipt reads the ID that natedev uses.
+        # The picture receipt reads the ID that natedev uses. Keep the state "applying": Undo must not succeed now.
         with self._turn(hold_id), self._lock:
-            self._active[hold_id] = {**saved, "request_id": held or hold_id}
+            self._active[hold_id] = {**self._active[hold_id], "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 
@@ -8459,11 +8498,14 @@ class MacSendHolds(StudioSendHolds):
         except ValueError:
             answer = None
         if fields.get("x-send-hold-outcome") == "confirmed":
-            # A page of natedev already read this result. The press is saved.
+            # A page of natedev already read this result, so this is no refusal. Only its facts prove the save.
             status = 200
+            answer = cast(dict[str, object], answer).get("reply") if isinstance(answer, dict) else None
+            body = json.dumps(answer).encode() if isinstance(answer, dict) else send_hold.CONFIRMED_BODY
         # The hold address answers without the X-Save-Kept header.
         kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
-        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept)
+        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept,
+                                        save_fault.read(fields.get(save_fault.HEADER.lower())))
         named = fields.get(HOLD_ID_HEADER.lower(), "")
         return (result, status == 202 and fields.get("x-send-hold") in ("held", "pending"),
                 named if send_hold.valid_hold_id(named) else "")
@@ -8479,13 +8521,13 @@ class MacSendHolds(StudioSendHolds):
             atomic_file.sync_folder(self._refusals.parent)
             atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
-    def _keep(self, hold_id: str, reason: str) -> bool:
+    def _keep(self, hold_id: str, reason: str,
+              fault: save_fault.SaveFault | Literal[send_hold.HoldState.PENDING]) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
         if hold_id not in self._reported:
             self._reported.add(hold_id)
             print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
-        with self._lock:
-            self._retrying.add(hold_id)
+        self._retry_later(hold_id, None if fault is send_hold.HoldState.PENDING else fault)
         return False
 
 
@@ -8512,10 +8554,12 @@ class FixtureSendHolds(StudioSendHolds):
         with self._lock:
             other = self._undo_writes.get(hold_id)
             write: Future[send_hold.UndoResult] | None = None
-            if other is None and (timer := self._timers.pop(hold_id, None)) is not None:
+            saved = self._active.get(hold_id)
+            if (other is None and saved is not None and saved["state"] == "pending"
+                    and (timer := self._timers.pop(hold_id, None)) is not None):
                 if timer.finished.is_set():
                     # An early release already canceled the timer. Preserve its time if Undo fails.
-                    self._active[hold_id]["due"] = time.time()
+                    saved["due"] = time.time()
                 timer.cancel()
                 write = Future()
                 self._undo_writes[hold_id] = write
@@ -9146,7 +9190,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self._pending_action_words.add(path)
 
     def check_review_words(self) -> None:
-        """A List stop starts the time limit of each open save and each missing picture again."""
+        """A List stop starts the time limit of each open save, missing picture and damaged file again."""
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
                 receipt_alert.check_saves(self.send_holds, stopped=True)
@@ -9837,7 +9881,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 review_words_pending = bool(self._unapplied_retries or self._pending_action_words)
             if ((review_words_pending or self.delivery_status.has_first_messages()
                  or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves()
-                 or self.send_holds.picture_waits())
+                 or self.send_holds.picture_waits() or self.send_holds.damaged_files())
                     and (self.review_words_recovery is None or not self.review_words_recovery.is_alive())):
                 self.review_words_recovery = self.start_recovery_thread("Review words recovery", self.check_review_words)
 
