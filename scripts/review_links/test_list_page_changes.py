@@ -627,6 +627,7 @@ class ListPageTests(ListPageFixture):
         assert isinstance(delivery, change_page.MessageDelivery)
         status.record(delivery)
         request, = the_list.records(MORTY.id)
+        self.assertEqual(request.title, 'Check the change "Keep the List filters and scroll position"')
         for closed in (False, True):
             with self.subTest(closed=closed):
                 if closed:
@@ -1369,16 +1370,36 @@ class ListPageTests(ListPageFixture):
 
     def test_verdict_after_a_check_on_a_closed_item(self) -> None:
         item, page, status = self.closed_item_with_changes()
-        for number, outcome in enumerate(("works", "not works"), 1):
+        for number, outcome in ((3, "validate"), (1, "works"), (2, "not works")):
             with self.subTest(outcome=outcome):
                 row = f"C{number}"
-                self.save_linked_change_request(item, status, row, "validate", "Check the filters.")
+                feedback = "" if outcome == "validate" else "Check the filters."
+                self.save_linked_change_request(item, status, row, "validate", feedback)
                 validation = status.slots(page, row).validation
                 assert isinstance(validation, change_page.ValidationRequested)
                 result = change_review.save_verdict(page.review_list, row, "not works: The filters reset.",
                                                     page.production, validation_id=validation.attempt)
                 self.assertIsInstance(result, change_review.VerdictSaved)
                 self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.CLOSED)
+                if outcome == "validate":
+                    request, = the_list.records(MORTY.id)
+                    assert isinstance(request.report, list_records.ListReport)
+                    self.assertEqual(request.report.words, "Explain why a recipient is selected")
+                    words = "Check the filters again."
+                    delivery = self.press_change(item, status, number, outcome, words).delivery
+                    assert isinstance(delivery, change_page.MessageDelivery)
+                    self.assertNotEqual(delivery.attempt, validation.attempt)
+                    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                        change_page.deliver(delivery, status)
+                    self.assertEqual([call.args[0] for call in send.call_args_list], [OWNER.id])
+                    self.assertIn(words, cast(str, send.call_args.args[2]))
+                    items = the_list.records(MORTY.id, include_closed=True)
+                    self.assertCountEqual([entry.id for entry in items], [item.id, request.id])
+                    updated, = the_list.records(MORTY.id)
+                    self.assertEqual(updated.id, request.id)
+                    assert isinstance(updated.report, list_records.ListReport)
+                    self.assertEqual(updated.report.words, words)
+                    continue
                 _ = self.press_change(item, status, number, outcome, "")
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/" + row)).words, outcome)
