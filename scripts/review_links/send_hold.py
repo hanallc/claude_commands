@@ -697,7 +697,8 @@ class Holds:
                 return saved
             elif saved["state"] in ("released", "confirmed", "undone", "closing"):
                 if saved["state"] == "released":
-                    _ = _refused(saved), base64.b64decode(saved["body"], validate=True)
+                    _ = (saved["status"] + saved["released_at"], saved["content_type"],
+                         base64.b64decode(saved["body"], validate=True))
                 return saved
         except FileNotFoundError:
             return NoHold.ABSENT

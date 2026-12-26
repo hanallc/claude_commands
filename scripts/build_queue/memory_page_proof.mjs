@@ -2574,11 +2574,13 @@ try {
                   await openWords(killRef);
                   assert.deepEqual(await evaluate('[...new Set(pictureRuns)]'), [killRef], 'The next dialog of the run gets its pictures.');
                   await cancel();
+                  await reload();
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a refused Kill.');
                   // An upload that ends after Cancel gives an input event to the closed box.
                   await type(words + ' With a picture.');
                   assert.equal(await shownWords(killRef), words + ' With a picture.', 'The closed box keeps a late picture.');
                   await reload();
-                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'A reload keeps the words of a refused Kill.');
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'A reload keeps the late picture.');
                   assert.equal(await shownWords(outsideRef), '', 'The dialog of another run shows no words.');
                   assert.equal(await shownWords(killRef), words + ' With a picture.', 'The words stay with their run.');
                   return;

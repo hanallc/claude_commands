@@ -826,7 +826,9 @@ class HoldsTests(unittest.TestCase):
         for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}'),
                              ("3" * 24, b'{"state": "pending", "body": "d29yZHM="}'),
                              ("4" * 24, b'{"state": "applying", "body": "d29yZHM="}'), ("5" * 24, b'{"state": "released"}'),
-                             ("6" * 24, b'{"state": "released", "status": 200, "body": "d29y"')):
+                             ("6" * 24, b'{"state": "released", "status": 409, "content_type": "text/plain", "body": "d29y"}'),
+                             ("7" * 24, b'{"state": "released", "status": 409, "released_at": 1, "body": "d29y"}'),
+                             ("8" * 24, b'{"state": "released", "status": 409, "content_type": "text/plain", "released_at": 1, "body": "d29yZ"}')):
             with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
                 path = self.folder / f"{key}.json"
                 _ = path.write_bytes(content)
