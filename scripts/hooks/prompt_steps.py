@@ -1,15 +1,21 @@
-"""The record steps of a submitted prompt, shared by the Claude and the Codex prompt hook."""
+"""The record steps of a submitted prompt.
+
+The Claude and the Codex prompt hook share these steps. Only the Claude hook calls `record_courier_prompt`.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from scripts.hooks import conversation_pause
     from scripts.lib import prompt_ledger
     from scripts.production import staff
@@ -32,6 +38,8 @@ class SubmittedPrompt:
 
 
 TYPED_ACTIVITY = "UserTypedPrompt"
+# The later steps of the hook need the rest of its five seconds.
+COURIER_PROMPT_SECONDS = 2
 
 
 def activity_name(source: conversation_pause.PromptSource, prompt: str) -> str:
@@ -44,6 +52,25 @@ def activity_name(source: conversation_pause.PromptSource, prompt: str) -> str:
             conversation_pause.PromptSource.PEER: "PeerPrompt",
             conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
             conversation_pause.PromptSource.NOTICE: "HarnessNotice"}[source]
+
+
+def record_courier_prompt(prompt: SubmittedPrompt, at: datetime) -> None:
+    """Tell cargo-courier the UTC time of a typed prompt, and wait: the hook releases messages later.
+
+    An absent, damaged or refused cargo-courier changes nothing in the hook, so no result is read or printed.
+    """
+    if not prompt.typed:
+        return
+    try:
+        from scripts.lib import time_limit
+        from scripts.production import courier_index
+
+        program = courier_index.find_courier()
+        _ = time_limit.run(time.monotonic() + COURIER_PROMPT_SECONDS, 0, [
+            program, "prompt", "record", "--native", f"session:{prompt.session}",
+            "--at", at.isoformat().replace("+00:00", "Z")], output=time_limit.CommandOutput.DISCARD)
+    except Exception:
+        pass
 
 
 def record_typed_prompt() -> None:

@@ -22,8 +22,9 @@ Send the producer no message for this update.
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
-Send no worker work to a unit in this mode; treat the work of its subagents as normal phase work.
-Subagents write the code and do the reviews. The director runs the tests. In the Hana repository, the director does the work itself.
+Send no worker work to a unit in this mode; treat the work of its director as normal phase work.
+The director writes the code, the tests and the repairs. It runs at most one subagent at a time, only for a review or a test.
+In the Hana repository, it runs no subagents.
 Follow <NoWorkerMode/> in `commands/unit/direct.md` for the phase gates and the next-phase assign rule.
 Merge unit directors follow `commands/unit/merge.md`; they wait for workers when capacity is absent.
 
@@ -551,7 +552,6 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | the user asks for "change review" or the next change, proposal, efficiency proposal or question | `/next <thing>`: one item, then stop; a change's verdict through <CloseChangeReview/> |
 | a change for the user to check that no `Change-Review:` line carries | `/change_review` add |
 | a unit's finished proposal, or the user approves, declines or re-rates one | `/showrunner:proposal` |
-| the user asks for the nightly improvement list | `/showrunner:nightly` |
 | the user asks to put a showrunner under another, or asks for the tree | `/showrunner:attach` |
 | the user asks what the open questions are | run `update_registration.py open --production <showrunner name>` and show its list: every item now due in full, in the order of `/next`, each led by its production; a deferred item with its time; a list it could not read (<Throughout/> → Open questions) |
 | a child showrunner's item for the user | show it in the child's words; relay the answer to that child (<Throughout/> → Nested showrunners) |

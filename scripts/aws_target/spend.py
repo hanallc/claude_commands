@@ -24,6 +24,7 @@ class Spend:
     daily_limit: Decimal
     monthly_limit: Decimal
     outside_daily_limit_sources: frozenset[str] = frozenset()
+    finished_gate_sources: frozenset[str] = frozenset()
 
 
 NO_SPEND = Spend((), Decimal(0), Decimal(0))
@@ -103,6 +104,32 @@ def day_card(day: ledger.DailySpend, *, bill_so_far: bool) -> CardSpend:
     fixed = total - machine
     return CardSpend(machine - outside, fixed, min(day.parts.hana_storage, max(fixed, Decimal(0))), day.parts.booked,
                      outside + day.parts.booked_outside)
+
+
+@dataclass(frozen=True)
+class RunMachineCost:
+    usd: Decimal = Decimal(0)
+    runs: int = 0
+
+    def __add__(self, other: RunMachineCost) -> RunMachineCost:
+        return RunMachineCost(self.usd + other.usd, self.runs + other.runs)
+
+    def per_run(self) -> Decimal:
+        return self.usd / self.runs
+
+
+def day_run_cost(day: ledger.DailySpend, spend: Spend, *, past: bool) -> RunMachineCost:
+    """Use the machine cost for a past day and only finished gate runs for today."""
+    if past:
+        machine = day.bill_so_far.machine if day.bill_so_far is not None else day.parts.machine
+        return RunMachineCost(machine, max(day.runs, day.outside_daily_limit.runs))
+    midnight = int(datetime.combine(date.fromisoformat(day.day), time(), UTC).timestamp())
+    # Exclude starts at midnight because they can continue a run from yesterday.
+    finished = {charge.source for charge in day.intervals
+                if charge.kind == 'instance' and charge.start > midnight and charge.source in spend.finished_gate_sources}
+    cost = sum((charge.usd for charge in day.intervals
+                if charge.kind == 'instance' and charge.source in finished), Decimal(0))
+    return RunMachineCost(cost, len(finished))
 
 
 def shown_day(day: ledger.DailySpend, today: date) -> ShownDay:
@@ -202,7 +229,8 @@ def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsM
                        and (spend.bill_so_far is not None or spend.day >= month_start or spend.day > newest_bill_day))),
                   key=lambda spend: spend.day, reverse=True)
     return Spend(tuple(days), settings.daily_limit_usd, settings.monthly_limit_usd,
-                 ledger.outside_daily_limit_sources(inputs.state.gate_reservations))
+                 ledger.outside_daily_limit_sources(inputs.state.gate_reservations),
+                 ledger.finished_gate_sources(inputs.state.gate_reservations, instant))
 
 
 def read_spend(settings_path: Path, directory: Path, instant: int, last_day: str) -> Spend | aws_config.MeasurementUnavailable:

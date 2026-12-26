@@ -1240,7 +1240,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
             with (self.busy_review_repository(listing),
                   patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
-                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",), "bob")
                 self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
             self.verdict_tick()
             saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])
@@ -2411,6 +2411,19 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_studio_picture_delete_during_the_undo_write_of_the_same_delete_still_applies(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, later = self.press_during_undo_write(
+            str(original["hold"]), lambda: self.post_picture_delete_hold(second))
+        self.assertEqual(status, 202, later)
+        held = f"{send_hold.HOLD_PATH}/{later['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_result(held)
+        self.assertEqual(status, 200, result)
         self.assertTrue(image_store.is_removed(picture))
 
     def test_studio_held_picture_delete_skips_an_unreadable_source(self) -> None:
@@ -4350,7 +4363,17 @@ const until=async(test,message)=>{
             _ = self.request_detail(key)
             _ = self.request_detail(key, copy=True)
         lines = [line for line in errors.getvalue().splitlines() if "Studio detail" in line]
-        self.assertEqual([line.rpartition(", ")[2] for line in lines], ["disk", "kept copy"])
+        self.assertEqual(len(lines), 2, lines)
+        read, copied = lines
+        self.assertRegex(copied, r": \d+\.\d s, kept copy, load \d+$")
+        head, before, steps, others, after = re.split(r": before the read |, (?=access)|; ", read)
+        self.assertRegex(head, r": \d+\.\d s, disk, load \d+$")
+        self.assertRegex(before, r"^\d+\.\d\d$")
+        self.assertEqual(re.sub(r" \d+\.\d\d \(CPU \d+\.\d\d\)", "", steps),
+                         "access, item file, kept records, names, changes, reviews, question, settings, links, plan,"
+                         + " progress, sequence, change rows, text, page, release")
+        self.assertRegex(others, r"^CPU of the other threads \d+\.\d\d$")
+        self.assertRegex(after, r"^after the read \d+\.\d\d$")
 
     def test_a_go_from_an_old_detail_copy_on_a_withdrawn_ask_is_refused(self) -> None:
         morty, unit, item, _, _ = self.go_fixture()

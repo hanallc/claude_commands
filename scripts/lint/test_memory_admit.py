@@ -652,7 +652,7 @@ class WaitHolderRulesTests(unittest.TestCase):
     def inputs(self, *steps: admission_records.RunningStep) -> admission_records.QueueInputs:
         reservations: list[admission_records.Reservation] = []
         for step in steps:
-            if not gate.running_has_reservation(step):
+            if not admission_records.running_has_reservation(step):
                 continue
             assert isinstance(step.pid, int)
             row = fixture_reservation(step.pid, step.promise, step=step.step, folder=step.folder)
@@ -5356,7 +5356,7 @@ fi
             "BUILDLOG_OFF": "0", "BUILDLOG_UNIT": "", "BUILDLOG_OWNER_STAFF_ID": "",
             "CLAUDE_CODE_SESSION_ID": session, "CLAUDE_SESSION_NAME": "", "CLAUDE_SESSION_FOLDER": "spacetime",
             "CARGO_TARGET_DIR": str(self.root / "target"),
-            "LINT_SKIP_SWEEP": "1", "BUILDLOG_SYNC": "1",
+            "LINT_SKIP_SWEEP": "1",
         })
         fixture = caller_admission(self, self.root, self.environment)
         observed: dict[str, tuple[str, str, str]] = {}
@@ -5745,6 +5745,7 @@ class QueueLeaveTests(unittest.TestCase):
             (scripts / "lint" / name).symlink_to(INVOKE.with_name(name))
         for name in ("build_hold", "build_queue", "build_targets"):
             (scripts / name).symlink_to(Path(__file__).resolve().parents[1] / name, target_is_directory=True)
+        (scripts / "lib/build_folders.py").symlink_to(Path(__file__).resolve().parents[1] / "lib/build_folders.py")
         py = scripts / "lib/py"
         _ = py.write_text((Path(__file__).resolve().parents[1] / "lib/py").read_text())
         py.chmod(0o755)
@@ -5756,7 +5757,7 @@ class QueueLeaveTests(unittest.TestCase):
         self.environment = {**verify_test_environment(), **gate_isolation_environment(self.root),
                             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"), "HOME": str(self.root),
                             "BUILDLOG_DIR": str(self.root / "log"), "BUILDLOG_MEMINFO": str(self.meminfo),
-                            "BUILDLOG_SCOPE": "0", "BUILDLOG_SYNC": "1", "LINT_SKIP_SWEEP": "1",
+                            "BUILDLOG_SCOPE": "0", "LINT_SKIP_SWEEP": "1",
                             "LINT_CONFIG_READER": str(config),
                             # No jobserver pool unless a case makes one: test runs take no tokens.
                             "CARGO_MAKEFLAGS": f"--jobserver-auth=fifo:{self.root / 'no-pool'}"}

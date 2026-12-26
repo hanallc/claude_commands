@@ -10,7 +10,13 @@ from scripts.lib import codex_models_cache
 
 CLAUDE_MODEL = r"(?:claude-)?[a-zA-Z]+[ -]\d+(?:[.-]\d+)*"
 DISPLAY_EFFORT = r"low|medium|high|xhigh|max|ultra"
-_CLAUDE_FOOTER_FIELD = re.compile(rf"\s*({CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT})(?:\s*…)?)?(?:\s+·.*)?\s*")
+_CLAUDE_FOOTER_FIELD = re.compile(
+    rf"\s*({CLAUDE_MODEL})(?:\s+(?P<effort>{DISPLAY_EFFORT}))?"
+    + r"(?:\s+\d+(?:\.\d)?%(?:\s*…)?"  # Complete percentage.
+    + r"|\s+\d+(?:\.\d?)?…"             # Cut inside the percentage.
+    + r"|(?(effort)\s*…))?"             # A cut after the model alone can hide part of its version.
+    + r"(?:\s+·.*)?\s*"
+)
 _CODEX_MODEL = r"gpt-[a-z0-9][a-z0-9.-]*"
 _CODEX_MODEL_AND_EFFORT = re.compile(rf"(.+?) (none|minimal|{DISPLAY_EFFORT})(?: (?:fast|standard|flex))?")
 
@@ -30,7 +36,7 @@ def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
     for line in footer:
         for field in line.split("|"):
             if status := _CLAUDE_FOOTER_FIELD.fullmatch(field):
-                return ScreenModel(claude_model_key(status[1]), status[2] or "")
+                return ScreenModel(claude_model_key(status[1]), status["effort"] or "")
     return ScreenModel()
 
 

@@ -167,7 +167,7 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[6].partition(";")[0])[-2:],
                                      ["--", child.id])
                 else:
-                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}), worker_hold=worker.WorkerHold.END)
                 resume.assert_not_called()
 
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
@@ -688,8 +688,8 @@ class NamedModelCommandTests(StaffTestCase):
         registry = write_registry(self.root / "models.conf", {"roles": {"producer": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            for role, selector, flags in (("astra-designer", "fixture-i1716-design-5", []),
-                                          ("astra-reviewer", "fixture-i1716-review-5", ["--dry-run"])):
+            for role, selector, flags in (("designer", "fixture-i1716-design-5", []),
+                                          ("reviewer", "fixture-i1716-review-5", ["--dry-run"])):
                 with self.subTest(role=role, selector=selector), redirect_stderr(io.StringIO()) as errors:
                     status = shutdown.main(["set-model", role, "opus", "high", "--member", selector, *flags])
                     self.assertEqual(status, 2)

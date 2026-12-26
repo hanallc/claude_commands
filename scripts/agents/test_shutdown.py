@@ -14,7 +14,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -37,7 +39,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, demote_showrunner, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
+    change_review, courier_index, demote_showrunner, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
     the_list, unit_move, unit_queue, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -88,6 +90,56 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         journal.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+
+    def test_scan_starts_only_for_courier_work_that_waits(self) -> None:
+        command = [self.recovery_command()[0], "--retry"]
+        calls, now = self.root / "calls", time.time()
+        record = self.root / ".local/state/staff/staff.json"
+        due = record.with_name(courier_index.COURIER_DUE) / "staff-member"
+        index, fault = record.with_name(courier_index.COURIER_INDEX), record.with_name(courier_index.FAULT_STATE)
+        due.parent.mkdir(parents=True)
+        (due.parent / ".staff-member.temporary").touch()
+        for name, path, text, changed_at, is_work in (
+            ("new record", record, "{}", now, False),
+            ("equal index", index, "{}", now, False),
+            ("old index", index, "{}", now - 1, True),
+            ("failed build", fault, "{}", now, True),
+            ("new reason", due, f"{now} word", 0.0, False),
+            ("owed notice", due, f"{now - 601} word", 0.0, True),
+            ("recent start before the notice time", due, f"{now - 601} word", now - 5, True),
+            ("start after the notice time", due, f"{now - 700} word", now - 5, False),
+            ("sent notice", due, f"{now - 601} word", courier_index.NOTICE_SENT, False),
+            ("try in the last period", due, f"{now - 1300} word", now - 200, True),
+            ("damaged file", due, "other", now, True),
+        ):
+            with self.subTest(name):
+                _ = path.write_text(text)
+                os.utime(path, (changed_at, changed_at))
+                _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(calls.exists(), is_work)
+                calls.unlink(missing_ok=True)
+            if path != record:
+                path.unlink()
+
+    def test_a_courier_fault_and_a_group_fault_do_not_stop_each_other(self) -> None:
+        for courier, groups, code in ((None, 0, 0), (RuntimeError("no record"), 0, 1), (None, 1, 1)):
+            steps: list[str] = []
+
+            def courier_work(fault: RuntimeError | None = courier, steps: list[str] = steps) -> None:
+                steps.append("courier")
+                if fault is not None:
+                    raise fault
+
+            def group_scan(result: int = groups, steps: list[str] = steps) -> int:
+                steps.append("groups")
+                return result
+
+            with (self.subTest(courier=courier, groups=groups), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(staff, "check_courier_work", courier_work),
+                  patch.object(shutdown, "scan_director_group_recovery", group_scan)):
+                self.assertEqual(shutdown.main(["_retry-director-groups"]), code)
+                self.assertEqual(steps, ["courier", "groups"])
+                self.assertEqual(errors.getvalue(), f"cargo-courier scan: {courier}\n" if courier else "")
 
     def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
@@ -1327,6 +1379,52 @@ class ProductionResumeTests(StaffTestCase):
         remove.assert_called_once_with([str(director.id)])
         self.assertEqual(output.getvalue(), "selected: active\n")
         self.assertEqual(staff.by_id(director.id), director)
+
+    def test_a_transferred_member_gets_its_continuation_after_the_end_of_the_pause(self) -> None:
+        director = local_unit("selected", fixture_member("showrunner", name="production").id)
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
+        text = "Continue where you stopped. Resume your existing workers. Do not open new workers."
+        director = staff.set_mailbox_owner(director, staff.MailboxOwner.CARGO_COURIER)
+
+        def resume(deliver: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[int, str, str]:
+            with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+                  patch.object(quota_state, "no_worker_mode", return_value=False),
+                  patch.dict(os.environ, SHUTDOWN_SEND="send.py"),
+                  patch.object(subprocess, "run", side_effect=deliver) as run,
+                  patch.object(shutdown_record, "remove_started") as remove,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = shutdown.main(["resume", director.name])
+            run.assert_called_once()
+            self.assertEqual(remove.call_args_list, [] if code else [call([str(director.id)])])
+            return code, output.getvalue(), errors.getvalue()
+
+        def answer(outcome: str, code: int) -> Callable[..., subprocess.CompletedProcess[str]]:
+            def deliver(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+                # The pause ended before the send, and the text is no pause message with a key.
+                row = staff.by_id(director.id)
+                assert row is not None
+                self.assertIsInstance(row.paused, staff.Active)
+                self.assertEqual((input, "--key" in command), (text, False))
+                self.assertIn("--urgent", command)
+                return subprocess.CompletedProcess(command, code, f"{outcome}: a reason\n", "")
+
+            return deliver
+
+        def stop(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise KeyboardInterrupt
+
+        for outcome in ("SENT", "KEPT"):
+            with self.subTest(outcome=outcome):
+                _ = staff.set_hold(str(director.id), pause)
+                _ = staff.begin_resume(director.id, pause)
+                if outcome == "SENT":
+                    # A stop in the send and a send without a result leave the continuation for the next command.
+                    with self.assertRaises(KeyboardInterrupt):
+                        _ = resume(stop)
+                    code, _, errors = resume(answer("PENDING", 5))
+                    self.assertEqual((code, "anomaly: selected: continuation delivery" in errors), (1, True), errors)
+                self.assertEqual(resume(answer(outcome, 0)), (0, "selected: active\n", ""))
+                self.assertEqual(staff.by_id(director.id), director)
 
     def test_production_resume_reads_the_pause_mode_after_the_previous_resume(self) -> None:
         owner = fixture_member("showrunner", name="production")

@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable
 
 from scripts.lib import conf
-from scripts.review_links import new_item_dialog, page_frame, review_submissions
+from scripts.review_links import new_item_dialog, page_frame, review_submissions, save_fault
 
 PATH = "/console/pasted-image"
 PICTURE_PATH = "/console/save-picture"
@@ -59,9 +59,9 @@ const appendWords=(current,returned)=>{
 """
 
 _SCRIPT = r"""<script>(() => {
-if (window.pasteImageReady) return;
+__SAVE_FAULT__if (window.pasteImageReady) return;
 window.pasteImageReady = true;
-const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS__;
+const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, imageSide: SIDE, imagePixels: PIXELS, types: TYPES} = __SETTINGS__;
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const BOX = 'textarea[__ATTRIBUTE__]';
 const parts = new WeakMap();
@@ -297,19 +297,24 @@ function readImage(file) {
   reader.readAsDataURL(file);
  });
 }
-// Return the saved path. A refused picture stays in the box, and Send gives it to the outbox.
+// Return the saved path, or the text that says why there is none. The picture then stays in the box, and Send gives it to the outbox.
 async function uploadImage(file, signal, nextTry) {
  let body;
- try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); } catch { return ''; }
+ try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); }
+ catch { return {refusal: 'The picture is not saved, because this device cannot read it. Delete it and paste it again.'}; }
  while (!signal.aborted) {
+  let fault = 'no_answer';
   try {
    const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'}, body});
-   if (response.ok) return (await response.json()).path;
-   if (response.status < 500) return '';
+   if (response.ok) return {path: (await response.json()).path};
+   if (response.status < 500)
+    return {refusal: 'The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send.'};
+   fault = response.headers.get('__FAULT_HEADER__') || 'other';
   } catch {}
-  if (!signal.aborted) await nextTry();
+  if (fault === 'no_answer' && navigator.onLine === false) fault = 'no_network';
+  if (!signal.aborted) await nextTry(fault);
  }
- return '';
+ return {};
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
@@ -326,6 +331,7 @@ function imageRefusal(file) {
 // Upload in the paste order, so the saved lines keep that order.
 function addPreviews(box, files) {
  const waiting = unsavedParts.get(draftKey(box));
+ if (!waiting && !files.length) return;
  // One box has all the pictures of a draft that are not saved. The box where the user pastes takes them.
  if (waiting && box.isConnected) moveParts(waiting, box);
  const found = waiting ?? partsOf(box);
@@ -381,8 +387,8 @@ function addPreview(found, file, before) {
   showUploadStatus(found);
  }
  // Without a box on the page, the next try waits for the same box or a new box.
- async function nextTry() {
-  showFailure('The picture is not saved yet. The page tries again.');
+ async function nextTry(fault) {
+  showFailure(notSavedText('picture', fault, false));
   await new Promise(resolve => setTimeout(resolve, 5000));
   if (!found.box.isConnected) await new Promise(resolve => previews.addEventListener('box-on-page', resolve, {once: true}));
  }
@@ -390,11 +396,11 @@ function addPreview(found, file, before) {
   await before;
   const saved = await uploadImage(file, controller.signal, nextTry);
   if (!uploads.has(tile)) return;
-  if (!saved) {
-   showFailure('The picture is not saved. Send tries again.');
+  if (!saved.path) {
+   showFailure(saved.refusal);
    return;
   }
-  path = saved;
+  path = saved.path;
   // The draft can change while no box is on the page, so the old form reads it first.
   if (!found.box.isConnected) found.box.dispatchEvent(new Event('read-draft'));
   discard();
@@ -403,14 +409,19 @@ function addPreview(found, file, before) {
  uploads.set(tile, {discard, take});
  return refusal ? before : save();
 }
+function attach(box, files) {
+ addPreviews(box, files);
+ if (files.length) box.dispatchEvent(new Event('input', {bubbles: true}));
+}
+// The crop tool (page_frame.py) adds its picture as a pasted picture. An empty list moves the unsaved pictures to the box.
+document.pastedPictures = {add: attach, bytes: LIMIT, side: SIDE, pixels: PIXELS};
 document.addEventListener('paste', event => {
  const box = event.target.closest?.(BOX);
  if (!box || box.disabled || box.readOnly) return;
  const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
  if (!files.length) return;
  event.preventDefault();
- addPreviews(box, files);
- box.dispatchEvent(new Event('input', {bubbles: true}));
+ attach(box, files);
 });
 })();</script>"""
 
@@ -496,8 +507,10 @@ def assets(config: conf.ConfigRead | None = None) -> str:
     """Return the style and the shared paste script for a console page."""
     limits = new_item_dialog.read_new_item_limits(config)
     settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
+                "imageSide": review_submissions.PICTURE_SIDE_PIXELS, "imagePixels": review_submissions.PICTURE_AREA_PIXELS,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
-    script = _SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
+    script = (_SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
+              .replace("__FAULT_HEADER__", save_fault.HEADER).replace("__SAVE_FAULT__", save_fault.SCRIPT))
     return STYLE + script
 
 

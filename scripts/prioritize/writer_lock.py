@@ -9,42 +9,80 @@ import os
 import sys
 import time
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import cast
 
 
-LOCK_PATH = Path("/tmp/hanadocs-prioritize/writer.lock")
+# One release only: programs of the old version hold this lock. The next change removes it.
+OLD_LOCK_PATH = Path("/tmp/hanadocs-prioritize/writer.lock")
 
 
 class WriterLockError(RuntimeError):
     """The shared writer lock could not be acquired safely."""
 
 
+def default_lock_path() -> Path:
+    """Return the lock path in the state folder of the current environment."""
+
+    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    return Path(state) / "hanadocs-prioritize/writer.lock"
+
+
+def _wait_for_lock(descriptor: int, path: Path, deadline: float) -> None:
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise WriterLockError(
+                    f"timed out waiting for prioritization writer lock: {path}"
+                )
+            time.sleep(0.1)
+
+
+@contextmanager
+def _old_writer_lock(deadline: float) -> Generator[None]:
+    """Hold the old lock if its file exists. Create nothing."""
+
+    try:
+        stream = OLD_LOCK_PATH.open("rb")
+    except FileNotFoundError:
+        yield
+        return
+    with stream:
+        _wait_for_lock(stream.fileno(), OLD_LOCK_PATH, deadline)
+        yield
+
+
 @contextmanager
 def acquire_writer_lock(
-    path: Path = LOCK_PATH,
+    path: Path | None = None,
     *,
     timeout_seconds: float = 30.0,
 ) -> Generator[None]:
-    """Acquire an OS-released exclusive lock, waiting for a bounded interval."""
+    """Hold the lock at the path, or the default lock. Wait for a bounded interval.
 
+    The operating system releases the lock when the process ends.
+    """
+
+    deadline = time.monotonic() + timeout_seconds
+    with ExitStack() as locks:
+        if path is None:
+            locks.enter_context(_old_writer_lock(deadline))
+            path = default_lock_path()
+        locks.enter_context(_writer_lock(path, deadline))
+        yield
+
+
+@contextmanager
+def _writer_lock(path: Path, deadline: float) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    os.fchmod(descriptor, 0o600)
-    deadline = time.monotonic() + timeout_seconds
     try:
-        while True:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise WriterLockError(
-                        f"timed out waiting for prioritization writer lock: {path}"
-                    )
-                time.sleep(0.1)
-
+        os.fchmod(descriptor, 0o600)
+        _wait_for_lock(descriptor, path, deadline)
         owner = f"pid={os.getpid()} acquired={time.time_ns()}\n".encode("ascii")
         _ = os.ftruncate(descriptor, 0)
         _ = os.lseek(descriptor, 0, os.SEEK_SET)
@@ -58,18 +96,35 @@ def acquire_writer_lock(
             _ = os.close(descriptor)
 
 
-def lock_is_held(path: Path = LOCK_PATH) -> bool:
-    """Return whether another process currently owns the writer lock."""
+def _descriptor_is_locked(descriptor: int) -> bool:
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    return False
 
+
+def _old_lock_is_held() -> bool:
+    try:
+        stream = OLD_LOCK_PATH.open("rb")
+    except FileNotFoundError:
+        return False
+    with stream:
+        return _descriptor_is_locked(stream.fileno())
+
+
+def lock_is_held(path: Path | None = None) -> bool:
+    """Return whether another process holds the lock at the path, or the default lock."""
+
+    if path is None:
+        if _old_lock_is_held():
+            return True
+        path = default_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        _ = fcntl.flock(descriptor, fcntl.LOCK_UN)
-        return False
+        return _descriptor_is_locked(descriptor)
     finally:
         _ = os.close(descriptor)
 

@@ -386,16 +386,17 @@ if(orgSwitch && orgView){{
   const read=++orgRead;
   const query=new URLSearchParams({{'{CHART_QUERY}':'1'}});
   if(orgPerson) query.set('{PERSON_QUERY}',orgPerson);
-  let ok=true;
+  let ok=true,fault=navigator.onLine===false ? 'no_network' : 'no_answer';
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
+   fault='other';
    if(!response.ok) throw new Error('HTTP '+response.status);
    const markup=await readCompleteDetail(response);
    if(read===orgRead && !orgDrag && !orgSaves && !orgPausing && orgShown()) applyOrgChart(markup);
   }}catch(_){{
    ok=read!==orgRead;
    if(read===orgRead && !orgView.firstElementChild)
-    orgView.innerHTML='<p class="org-failure" role="status">The org chart could not be read. It tries again.</p>';
+    orgView.innerHTML='<p class="org-failure" role="status">The org chart is not here yet'+becauseOf(fault)+'. You do nothing.</p>';
   }}finally{{
    if(read===orgRead && orgShown()) orgTimer=setTimeout(()=>{{
     if(orgDrag || orgSaves) orgTimer=setTimeout(loadOrgChart,1000); else void loadOrgChart();

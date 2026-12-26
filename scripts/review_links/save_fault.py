@@ -1,0 +1,60 @@
+"""Name the cause of a failed save. The page turns the name into words."""
+from __future__ import annotations
+
+import errno
+import json
+from enum import StrEnum
+
+HEADER = "X-Save-Fault"
+
+
+class SaveFault(StrEnum):
+    DISK_FULL = "disk_full"
+    WRITE_FAILED = "write_failed"
+    OTHER = "other"
+
+
+_DISK_FULL = frozenset((errno.ENOSPC, errno.EDQUOT))
+_WRITE_FAILED = frozenset((errno.EACCES, errno.EPERM, errno.EROFS, errno.EIO, errno.ENOENT, errno.ENOTDIR))
+
+
+def of(error: BaseException | None) -> SaveFault:
+    """Name the cause of this error. An error that wraps an other error keeps it in `__cause__`."""
+    while error is not None:
+        if isinstance(error, OSError):
+            if error.errno in _DISK_FULL:
+                return SaveFault.DISK_FULL
+            if error.errno in _WRITE_FAILED:
+                return SaveFault.WRITE_FAILED
+        error = error.__cause__
+    return SaveFault.OTHER
+
+
+def read(name: str | None) -> SaveFault:
+    """Read the name in a reply. An older server gives none."""
+    return SaveFault(name) if name in SaveFault else SaveFault.OTHER
+
+
+_REASONS = {
+    # The browser gives the first three names. No reply came for this save, or for an older save that it waits for.
+    "no_network": "this device has no network",
+    "no_answer": "the Studio does not answer",
+    "older_save": "an earlier save is not finished yet",
+    SaveFault.DISK_FULL: "the disk of the Studio is full",
+    SaveFault.WRITE_FAILED: "the Studio cannot write to its disk",
+}
+
+SCRIPT = f"""const saveFaultReasons=new Map(Object.entries({json.dumps(_REASONS)}));
+""" + r"""/** Name the cause. An older or newer server can give a name that this page does not know. */
+function becauseOf(fault){
+ return ', because '+(saveFaultReasons.get(fault) ?? 'of a fault in the Studio');
+}
+/** Say why the words, the answer, the action or the picture is not saved. Without a fault, the save is on its way. */
+function notSavedText(kind,fault,stored){
+ const many=kind==='words',saved='until '+(many ? 'they are' : 'it is')+' saved.';
+ const stays=stored ? (many ? 'They stay' : 'It stays')+' here '+saved : 'Keep this page open '+saved;
+ if(!fault) return 'The Studio is saving '+(kind==='picture' ? 'the ' : 'your ')+kind+'. '+stays;
+ return (kind==='picture' ? 'The ' : 'Your ')+kind+(many ? ' are' : ' is')+' not saved yet'+becauseOf(fault)+'. '+stays+
+  (stored ? ' You do nothing.' : '');
+}
+"""

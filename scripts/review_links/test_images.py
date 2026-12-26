@@ -42,6 +42,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.notify import review
 from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -4135,7 +4136,7 @@ VIDEO_PROBE = """
 """.replace("HANG_GUARD_MS", str(TEST_HANG_GUARD_SECS * 1000))
 
 
-class ImagesServerTests(ImagesFixture):
+class ImagesServerFixture(ImagesFixture):
     port: int = 0
     holds: send_hold.Holds | None = None
     review_server: serve.ReviewLinksServer | None = None
@@ -4174,6 +4175,24 @@ class ImagesServerTests(ImagesFixture):
         finally:
             connection.close()
 
+    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
+        finished = {identity: threading.Event() for identity in identities}
+        deliver_saved = images.deliver_saved_answer
+
+        def deliver(saved: images.SavedImageAnswer) -> None:
+            try:
+                deliver_saved(saved)
+            finally:
+                finished.setdefault(saved.identity, threading.Event()).set()
+
+        def wait_for_delivery(identity: str) -> None:
+            self.assertTrue(finished.setdefault(identity, threading.Event()).wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
+
+        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
+        return wait_for_delivery
+
+
+class ImagesServerTests(ImagesServerFixture):
     def check_saved_hold(self, path: str) -> None:
         """Accept the saved result, or its confirmation. The page can confirm the result before this read."""
         status, _, reply = self.http("GET", path)
@@ -4194,22 +4213,6 @@ class ImagesServerTests(ImagesFixture):
         with (patch.object(images, "submit", side_effect=submit_legacy),
               patch.object(serve.ReviewLinksHandler, "store_direct", apply_at_once)):
             return self.http("POST", images.PAGE_PATH, body)
-
-    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
-        finished = {identity: threading.Event() for identity in identities}
-        deliver_saved = images.deliver_saved_answer
-
-        def deliver(saved: images.SavedImageAnswer) -> None:
-            try:
-                deliver_saved(saved)
-            finally:
-                finished.setdefault(saved.identity, threading.Event()).set()
-
-        def wait_for_delivery(identity: str) -> None:
-            self.assertTrue(finished.setdefault(identity, threading.Event()).wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
-
-        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
-        return wait_for_delivery
 
     def video_script(self, browser: Chrome, expression: str) -> object:
         result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -5087,7 +5090,8 @@ async function pasteImage(id, png, scenario) {
   if (errors().length !== 1 || !errors()[0].textContent.includes('second.png'))
    throw new Error('Delete image must remove only the selected picture.');
   errors()[0].querySelector('button').click();
-  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !== 'The picture is not saved. Send tries again.')
+  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !==
+      'The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send.')
    throw new Error('The card must show only the state of the picture that stays.');
  }
  await preview().decode();
@@ -5484,7 +5488,7 @@ async function pasteImage(id, png, scenario) {
               ReviewLinksTestServer(('127.0.0.1', 0), self.root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
-            self.port = server.server_port
+            self.port: int = server.server_port
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 code, _, content = self.http('GET', images.PAGE_PATH)
@@ -5819,7 +5823,8 @@ async function pasteImage(id, png, scenario) {
         with patch.object(change_page, "send_message", side_effect=RuntimeError("session gone")):
             status, _, answer = self.legacy_answer_post(body)
         self.assertEqual((status, cast(dict[str, str], json.loads(answer))),
-                         (503, {"reason": "shot-owner did not get the message (session gone). The server will send the saved feedback again.",
+                         (503, {"reason": "shot-owner did not get the message (session gone). "
+                                          + "Your answer is saved and waits. You do not need to do anything.",
                                 "saved": True}))
         status, _, answer = self.legacy_answer_post(body)
         self.assertEqual((status, json.loads(answer)),
@@ -6081,7 +6086,8 @@ async function pasteImage(id, png, scenario) {
         for code, header in (
                 (5, "PENDING: The sender has not attempted delivery."),
                 (6, "RETRY: The delivery is in progress."),
-                (0, "SKIPPED: The key is already held for shot-owner.")):
+                (0, "SKIPPED: The key is already held for shot-owner."),
+                (SAVED.exit_code, SAVED.text), (SUBMITTED.exit_code, SUBMITTED.text)):
             with self.subTest(header=header):
                 identity = self.register()["id"]
                 directory = images.images_root(self.root)

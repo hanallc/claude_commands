@@ -308,7 +308,7 @@ class AssignClaudeLauncherFixture(LauncherFixture):
                     "# whole: 1..", "runaway_rounds=10", "# range: 5e-324..", "repair_rounds_per_finding=2",
                     "# whole: 1..", "min_repair_budget=2", "# whole: 1..", "max_consecutive_same_kind_passes=6",
                     "# whole: 0..", "max_review_cancellations=1", "# whole: 1..", "routing_from_round=4",
-                    "# whole: 1..", "astra_after_failed_fixes=2", "",
+                    "# whole: 1..", "review_after_failed_fixes=2", "",
                 ), CLAUDE_REGISTRY,
             )
             _ = write_config_fixture(self.config_file, self.config_file.read_text(encoding="utf-8"))

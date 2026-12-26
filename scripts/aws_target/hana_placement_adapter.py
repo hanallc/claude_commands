@@ -710,7 +710,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
         'proc_start': holder.start_time, 'what': f'{label} {claim_kind}', 'worktree': str(repo),
         'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,
-        'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
+        'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
         'gpu_region': region_pin, 'gpu_region_pin': region_pin,
     }
 

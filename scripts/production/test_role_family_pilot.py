@@ -25,13 +25,15 @@ from scripts.direct import assign
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.agents.test_catch_up import claude_record, codex_item, codex_message
-from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, turn_end, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
-from scripts.production import staff
+from scripts.production import document_job, staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import accounts_page, console
@@ -56,6 +58,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        # Fixture files live in a temporary folder. On a loaded disk each sync can wait for seconds.
+        _ = self.enterContext(fsync_skipped())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = self.root / "config"
         config.mkdir()
@@ -305,23 +309,12 @@ status.accounts.age_limit_seconds=45
                 + "import json, os, sys\nfrom uuid import uuid4\n"
                 + "args = sys.argv[1:]\n"
                 + f"if args[-1:] == ['app-server']: os.execv({str(server)!r}, [{str(server)!r}, *args])\n"
-                + "if args[-3:] == ['mcp', 'list', '--json']:\n"
-                + "    settings = [value for flag, value in zip(args, args[1:]) if flag == '-c']\n"
-                + "    print(json.dumps([{'name': value.split('.')[1].split('=')[0], 'enabled': True}\n"
-                + "                      for value in settings if value.startswith('mcp_servers.') and '={' in value]))\n"
-                + "    sys.exit(0)\n"
                 + "native = args[args.index('--session-id') + 1] if '--session-id' in args else str(uuid4())\n"
                 + "print(json.dumps([native, args, dict(os.environ), os.getcwd()]))\n", encoding="utf-8")
             executable.chmod(0o700)
         herdr_fixture = self.root / "bin/herdr"
-        pane = dict(pane_id="w1:p1", terminal_id="fixture-terminal", workspace_id="w1")
-        panes = json.dumps({"result": {"panes": [pane]}})
-        closed = shlex.quote(str(self.root / "document-pane-closed"))
-        _ = herdr_fixture.write_text("#!/bin/sh\n" + 'case "$*" in\n'
-            + f"  '--session pilot pane list') if test -f {closed}; then printf '%s\\n' '{{\"result\":{{\"panes\":[]}}}}'; "
-            + f"else printf '%s\\n' {shlex.quote(panes)}; fi ;;\n"
-            + f"  '--session pilot pane close w1:p1') : > {closed} ;;\n"
-            + "  *) exit 1 ;;\nesac\n", encoding="utf-8")
+        # The test answers each Herdr request. No process can reach the real program.
+        _ = herdr_fixture.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         herdr_fixture.chmod(0o700)
         managed = self.root / "config/managed-settings.json"
         _ = managed.write_text("{}\n", encoding="utf-8")
@@ -356,12 +349,20 @@ status.accounts.age_limit_seconds=45
 
     def run_job_hook(self, command: str, payload: dict[str, object], launch: herdr.ForegroundLaunch, *,
                      stop: bool = False) -> subprocess.CompletedProcess[str]:
-        if stop:
-            # Use the Stop handler's synchronous entry point.
-            command += " --handle-hook"
-        result = subprocess.run(["sh", "-c", command], cwd=launch.cwd,
-            env={**os.environ, **launch.process.environment}, input=json.dumps(payload),
-            capture_output=True, text=True, timeout=15, check=False)
+        environment = {**os.environ, **launch.process.environment}
+        words = [word.replace("$HOME", environment["HOME"]) for word in shlex.split(command)]
+        hook = turn_end if stop else codex_hooks
+        if stop or "job-tool" in words:
+            # A new process for each of these hooks can be slow on a busy host. Check the command, then run its entry point here.
+            self.assertEqual([Path(word).resolve() for word in words[:2]],
+                             [SCRIPTS / "lib/py", Path(hook.__file__).resolve()])
+            # The Stop handler's synchronous entry point needs an option that the installed command does not have.
+            self.assertEqual(words[2:], [] if stop else ["job-tool", "claude"])
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                result = invoke_cli(hook, hook.main, ["--handle-hook"] if stop else words[2:], environment, Path(launch.cwd))
+        else:
+            result = subprocess.run(["sh", "-c", command], cwd=launch.cwd, env=environment, input=json.dumps(payload),
+                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
@@ -404,7 +405,10 @@ status.accounts.age_limit_seconds=45
 
         shell: dict[str, str] = {}
 
-        def pane_result(*options: str) -> dict[str, object]:
+        def pane_result(reader: pane_reader.HerdrReader, *options: str, **_limits: float) -> dict[str, object]:
+            if options == ("pane", "list"):
+                self.assertEqual(reader.session, "pilot")
+                return {"panes": [] if closed.exists() else [pane]}
             if options[:2] == ("pane", "split"):
                 self.assertEqual(options[options.index("--cwd") + 1], str(checkout))
                 for flag, value in zip(options, options[1:]):
@@ -417,12 +421,29 @@ status.accounts.age_limit_seconds=45
                 raise HerdrFailure("no agent", "agent_not_found")
             return {"agent": {"agent": family, "terminal_id": pane["terminal_id"], "agent_status": "idle"}}
 
+        def pane_run(reader: pane_reader.HerdrReader, *options: str, **_limits: float) -> str:
+            name = astra_work.read_document_job(folder).name
+            # The launcher names the pane and the client, and reads the screen for the exit marker. An empty screen has no marker.
+            self.assertEqual(reader.session, "pilot")
+            self.assertIn(options, (("pane", "rename", pane["pane_id"], name), ("agent", "rename", pane["pane_id"], name),
+                                    ("pane", "read", pane["pane_id"], "--source", "recent", "--lines", "100"),
+                                    ("pane", "close", pane["pane_id"])))
+            if options[1] == "close":
+                closed.touch()
+            return ""
+
+        def configured_servers(_checkout: Path, arguments: list[str], _environment: dict[str, str]) -> list[str]:
+            settings = [value for flag, value in zip(arguments, arguments[1:]) if flag == "-c"]
+            return [value.split(".")[1].split("=")[0] for value in settings
+                    if value.startswith("mcp_servers.") and "={" in value]
+
         def transcript(native: str) -> Path:
             return (home / "sessions" / f"rollout-{native}.jsonl" if family == "codex"
                     else home / "projects" / "documents" / f"{native}.jsonl")
 
         def run_native(command: list[str]) -> subprocess.CompletedProcess[str]:
-            started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True, timeout=15, check=False)
+            started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True,
+                                     timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(started.returncode, 0, started.stderr)
             identity, options, environment, cwd = cast(tuple[str, list[str], dict[str, str], str], json.loads(started.stdout))
             native = staff.native_id(identity)
@@ -562,8 +583,9 @@ status.accounts.age_limit_seconds=45
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="pilot"),
               patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(pane_reader.HerdrReader, "result", side_effect=pane_result),
-              patch.object(pane_reader.HerdrReader, "run", return_value=""),
+              patch.object(pane_reader.HerdrReader, "result", new=pane_result),
+              patch.object(document_job, "_enabled_servers", side_effect=configured_servers),
+              patch.object(pane_reader.HerdrReader, "run", new=pane_run),
               patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_pane),
               patch.object(herdr.Herdr, "command_terminal", return_value=pane["terminal_id"]),
               patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
@@ -575,7 +597,7 @@ status.accounts.age_limit_seconds=45
             result = invoke_cli(assign, assign.main, args, env, checkout)
             self.assertEqual(result.returncode, 0, result.stderr)
             job = astra_work.read_document_job(folder)
-            assert isinstance(job.launch, astra_work.JobLaunchProved), job
+            assert isinstance(job.launch, astra_work.JobLaunchProved), f"{type(job.launch).__name__}: {result.stderr}"
             native = staff.native_id(foreground[-1].process.current_identity)
             self.assertEqual((job.profile.family, job.profile.model, job.profile.effort, job.brief.profile_name),
                              (family, "opus" if family == "claude" else "gpt-6.2-astra",
@@ -591,10 +613,12 @@ status.accounts.age_limit_seconds=45
             launch = foreground[-1]
             # The first Stop handler records the completion. A Codex home also has the role hook of a director.
             stop_command, *_ = self.job_hooks(hook_settings(launch), "Stop")
+            self.assertFalse(closed.exists())
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
                 "transcript_path": str(transcript(native)),
             }, launch, stop=True)
+            self.assertTrue(closed.is_file())
             outcome = astra_work.read_document_job(folder).outcome
             assert isinstance(outcome, astra_work.DocumentJobOutcome), outcome
             self.assertEqual((outcome.status, outcome.reply.strip()), ("completed", reply))
@@ -692,7 +716,7 @@ status.accounts.age_limit_seconds=45
             self.assertEqual(record["session_id"], destination)
             with output.open("w", encoding="utf-8") as history:
                 command_result = subprocess.run(args, cwd=directory, env=shell_environment,
-                    stdout=history, stderr=subprocess.PIPE, text=True, timeout=15, check=False)
+                    stdout=history, stderr=subprocess.PIPE, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(command_result.returncode, 0, command_result.stderr)
             received = output.read_text(encoding="utf-8")
             self.assertIn(summary, received)
@@ -738,7 +762,7 @@ status.accounts.age_limit_seconds=45
                 self.assertEqual(command[:3], [str(SCRIPTS / "lib/nix_env.py"), "exec-claude", "--prepared"])
                 self.assertIn(command[command.index("--") + 1], ("claude", str(self.root / "bin/claude")))
                 result = subprocess.run(command, cwd=directory, env=shell_environment,
-                    capture_output=True, text=True, timeout=15, check=False)
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 options, environment = cast(tuple[list[str], dict[str, str]], json.loads(result.stdout))
                 observe_command("claude", options, environment)
@@ -829,7 +853,7 @@ status.accounts.age_limit_seconds=45
 
 def source_launch_script(path: str, directory: Path, environment: dict[str, str]) -> dict[str, str]:
     result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1"; env -0', "pilot", path],
-        cwd=directory, env=environment, capture_output=True, text=True, timeout=15, check=True)
+        cwd=directory, env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=True)
     fields = (item.partition("=") for item in result.stdout.split("\0"))
     return {key: value for key, separator, value in fields if separator}
 

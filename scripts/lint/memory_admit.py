@@ -176,6 +176,7 @@ from scripts.build_queue.admission_records import (
     WithinSlot,
     can_compile_hana_tests,
     format_percent,
+    running_has_reservation,
 )
 from scripts.build_queue.step_estimator import (
     Completed,
@@ -2753,11 +2754,6 @@ def released_resident_bytes(running: tuple[RunningStep, ...], ended: frozenset[i
     builds = builds_slice_cgroup()
     return sum(queue_resident_bytes(step.measured, builds)
                for index, step in enumerate(running) if index in ended)
-
-
-def running_has_reservation(step: RunningStep) -> bool:
-    """Identify running rows that consume one reservation in the same order."""
-    return not isinstance(step.measured, (CompilerServiceMemory, UnownedSliceMemory, records.RemoteMemoryUnavailable))
 
 
 def inputs_after_steps_end(inputs: QueueInputs, ended: frozenset[int], policy: AdmissionPolicy) -> QueueInputs:

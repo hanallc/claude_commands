@@ -391,15 +391,10 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         ])
 
     def test_no_new_file_holds_a_literal_machine_name(self) -> None:
-        # Main uses this exact text for current and saved AWS-first reasons.
-        aws_first_text = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
-        aws_first_reasons = {("scripts/build_targets/gate_targets.py", f'{name} = "{aws_first_text}"')
-                             for name in ("AWS_FIRST_REASON", "KEPT_AWS_FIRST_REASON")}
         no_handoff_reason = ("scripts/build_targets/gate_targets.py",
             'NO_HANDOFF_REASON = "a gate without a prepared handoff runs only on natedev or mac-linux"')
-        reason_text = aws_first_reasons | {no_handoff_reason}
         new = [place for place in repository_places()
-               if place.path not in OPEN_FILES and (place.path, place.text) not in reason_text]
+               if place.path not in OPEN_FILES and (place.path, place.text) != no_handoff_reason]
         self.assertEqual([], [f"{place.path}:{place.line}: {place.text}" for place in new],
                          "read the machine name with scripts.lib.machines")
 
@@ -481,7 +476,7 @@ class GateRegistryContractTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-home\nkind.fixture-home=local\nplatform.fixture-home=linux\nenabled.fixture-home=on\n")
-            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"), 1)
+            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"))
             assignment = placement.PlacementAssignment("episode", "attempt", destination,
                 execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
             result = gate.GateRun((), 0, 0, tests_reused=True)
@@ -495,7 +490,7 @@ class GateRegistryContractTests(unittest.TestCase):
             self.assertEqual(guest.call_args.kwargs["assignment"], assignment)
 
     def test_gate_refuses_an_ssh_assignment_outside_the_guest_scope(self) -> None:
-        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"), 1)
+        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"))
         assignment = placement.PlacementAssignment("episode", "attempt", destination,
             execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
         with self.assertRaisesRegex(gate.GateAssignmentRefused, "does not support the assigned provider ssh"):

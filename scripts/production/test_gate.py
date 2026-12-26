@@ -452,10 +452,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
             # List 2673: the scratch sweep lists idle hand folders in the memory root.
             ("scripts/lint/tmp_sweep.py", 'MEMORY_ROOT = "' + memory + '"'),
-            # List 6116: a page picture keeps its short-lived Firefox profile in the memory root.
-            ("scripts/review_links/capture_profile.py", 'MEMORY_ROOT = Path("' + memory + '")'),
-            # List 2906: a busy build disk stops the style fixtures, so they use the memory root.
-            ("scripts/style/fixture_storage_test_support.py", 'MEMORY_ROOT = Path("' + memory + '")'),
             # List 6148: a Mac run can return files to the memory root, but not to a device path.
             ("scripts/mac_test/named_paths.py",
              'return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("'
@@ -571,7 +567,7 @@ class GateFolderGuardTests(unittest.TestCase):
             (worktrees / "sample").mkdir(parents=True)
             output = build / "sample" / "worker" / "done"
             output.mkdir(parents=True)
-            (output / "artifact").touch()
+            (output / ".rustc_info.json").touch()
             environment = config_environment(root / "settings")
             key = removal_guard.PATH_TEMPLATES_KEY
             template = f"{build}/<repo>/<unit>/<short>"
@@ -758,8 +754,9 @@ class GateFolderGuardTests(unittest.TestCase):
             if dir_fd is not None and removes_files:
                 record_deletion()
 
-        def record_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            result = git(repo, *arguments, check=check)
+        def record_git(repo: Path, *arguments: str, check: bool = True,
+                       timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            result = git(repo, *arguments, check=check, timeout=timeout)
             if len(arguments) == 3 and arguments[:2] == ("worktree", "remove") and result.returncode == 0:
                 self.assertFalse(os.path.lexists(arguments[2]))
                 record_deletion()

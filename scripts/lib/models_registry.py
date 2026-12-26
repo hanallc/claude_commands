@@ -23,15 +23,12 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from enum import Enum, StrEnum
-from functools import partial
-from importlib import import_module
 from io import StringIO
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, final
 
-from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
+from scripts.lib import autocompact, conf, conf_reads, registry_rows
 from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
@@ -44,10 +41,8 @@ from scripts.lib.operation_environment import decode_model_configuration
 from scripts.lib.atomic_file import write_text_atomic
 
 if TYPE_CHECKING:
-    from scripts.accounts import role_map
     from scripts.lib import waiting_rows
     from scripts.production import staff
-    from scripts.whoami import agent_accounts
 
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
@@ -109,12 +104,6 @@ def role_setting(snapshot: ConfigurationSources, role: registry_rows.RoleKind,
 
 class UnreadableLaunchModelConfiguration(LaunchModelConfiguration):
     """An empty snapshot that keeps the supplied model and omits the role option."""
-
-    __slots__: ClassVar[tuple[()]] = ()
-
-
-class _MigrationLaunchConfiguration(LaunchModelConfiguration):
-    """Resolve models from the local cache and CLI settings from the captured pair."""
 
     __slots__: ClassVar[tuple[()]] = ()
 
@@ -208,17 +197,6 @@ class ConfigurationPair(NamedTuple):
     models: str
     cli: str
     cli_exists: bool = True
-
-    @property
-    def hashes(self) -> tuple[str, str]:
-        return (hashlib.sha256(self.models.encode()).hexdigest(),
-                hashlib.sha256(self.cli.encode()).hexdigest() if self.cli_exists else "absent")
-
-
-class MigrationSelection(NamedTuple):
-    profile: RoleProfile
-    tier: str
-    compact_window: str = ""
 
 
 def _configuration_at(checkout: Path, commit: str) -> ConfigurationPair:
@@ -1017,7 +995,7 @@ def resolve_profile_owner(role: str, selector: str,
             raise ValueError(f"worker {owner.id} has no known pass")
         actual_task = _WORKER_TASKS.get(owner.role.value, "")
         if not actual_task or (task and task != actual_task):
-            raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.value}")
+            raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.shown}")
         task = actual_task
     elif kind != "unit" and not unique_name:
         raise ValueError(f"{kind} name {owner.name!r} has multiple owners")
@@ -1705,11 +1683,11 @@ def worker_launch_settings(role: str, family: Literal["claude", "codex", "assign
 
 
 def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"],
-                         configuration: LaunchModelConfiguration, *, host_name: str | None = None) -> LaunchSettings:
-    selected = cli_family(key, configuration, host_name=host_name) if family == "assigned" else family
+                         configuration: LaunchModelConfiguration) -> LaunchSettings:
+    selected = cli_family(key, configuration) if family == "assigned" else family
     setting = f"{key}.{selected}.model"
-    pair = _cli_value(setting, configuration, host_name=host_name)
-    tier = _cli_tier(key, configuration, host_name=host_name) if selected == "codex" else ""
+    pair = _cli_value(setting, configuration)
+    tier = _cli_tier(key, configuration) if selected == "codex" else ""
     return _resolve_settings(configuration,
                              'local_cli_service_tier="$5"; _agents_resolve_pair "$2" "$3" "$4"',
                              [f"cli.{key}", selected, pair, tier], f"cli.{setting}")
@@ -1727,50 +1705,35 @@ def _cli_config(configuration: LaunchModelConfiguration | RegistryEditBase) -> c
     return replace(config, repository_allowed=False) if configuration.frozen_catalog else config
 
 
-def _cli_setting_key(config: conf.ConfigRead, key: str, host_name: str | None) -> str:
-    if host_name is None:
-        return config.effective_key(key)
-    if isinstance(config.settings, dict):
-        return conf.effective_key(config.settings, key, host_name=host_name)
-    return key
+def _cli_setting_text(config: conf.ConfigRead, key: str, configuration: ConfigurationSources) -> str:
+    return config.text(key, recover_invalid=not configuration.frozen_catalog)
 
 
-def _cli_setting_text(config: conf.ConfigRead, key: str, configuration: ConfigurationSources,
-                      host_name: str | None) -> str:
-    if host_name is None:
-        return config.text(key, recover_invalid=not configuration.frozen_catalog)
-    return config.value(_cli_setting_key(config, key, host_name), str, recover_invalid=False,
-                        host_override=conf.HostOverride.IGNORED)
-
-
-def _cli_tier(key: str, configuration: LaunchModelConfiguration | RegistryEditBase, *,
-              host_name: str | None = None) -> str:
+def _cli_tier(key: str, configuration: LaunchModelConfiguration | RegistryEditBase) -> str:
     config = _cli_config(configuration)
     tier_key = f"{key}.codex.service_tier"
-    if _cli_setting_key(config, tier_key, host_name) in config.keys():
-        return _cli_setting_text(config, tier_key, configuration, host_name)
+    if config.effective_key(tier_key) in config.keys():
+        return _cli_setting_text(config, tier_key, configuration)
     return ""
 
 
-def _cli_value(key: str, configuration: LaunchModelConfiguration, *, host_name: str | None = None,
-               require_saved_key: bool = False) -> str:
+def _cli_value(key: str, configuration: LaunchModelConfiguration, *, require_saved_key: bool = False) -> str:
     config = _cli_config(configuration)
-    if require_saved_key and configuration.frozen_catalog and _cli_setting_key(config, key, host_name) not in config.keys():
+    if require_saved_key and configuration.frozen_catalog and config.effective_key(key) not in config.keys():
         raise ValueError(f"{key}: missing from the saved CLI configuration")
     token = _cli_launch_catalog.set(configuration)
     try:
-        return _cli_setting_text(config, key, configuration, host_name)
+        return _cli_setting_text(config, key, configuration)
     finally:
         _cli_launch_catalog.reset(token)
 
 
-def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditBase, *,
-               host_name: str | None = None) -> Literal["claude", "codex"]:
+def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditBase) -> Literal["claude", "codex"]:
     """Select the tool's family from the captured CLI settings."""
     config = _cli_config(configuration)
     family_key = f"{key}.family"
-    family = (_cli_setting_text(config, family_key, configuration, host_name)
-              if _cli_setting_key(config, family_key, host_name) in config.keys() else "")
+    family = (_cli_setting_text(config, family_key, configuration)
+              if config.effective_key(family_key) in config.keys() else "")
     if family not in ("claude", "codex"):
         raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
     return family
@@ -2142,7 +2105,6 @@ def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
 
 def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase, *,
                         project_roles: bool = True) -> str:
-    frozen_catalog = configuration.frozen_catalog and not isinstance(configuration, _MigrationLaunchConfiguration)
     rows = list(configuration.rows)
     invalid_role_tasks: list[str] = []
     if project_roles:
@@ -2172,7 +2134,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
     return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
-            + f"_models_frozen_catalog={int(frozen_catalog)}\n"
+            + f"_models_frozen_catalog={int(configuration.frozen_catalog)}\n"
             + f"_models_message_review_task={shlex.quote(message_review_task)}\n"
             + "_models_launch_tasks=(" + " ".join(ROLE_LAUNCH_TASKS.values()) + ")\n"
             + "_models_role_keys=(" + " ".join(ROLE_LAUNCH_TASKS) + ")\n"
@@ -2278,126 +2240,6 @@ def _configuration_cli_tasks(cli: Mapping[str, conf.Setting]) -> tuple[str, ...]
     return tuple(sorted(tasks))
 
 
-def _migration_configuration(repo: Path, pair: ConfigurationPair) -> _MigrationLaunchConfiguration:
-    return _MigrationLaunchConfiguration(repo / REGISTRY_PATH, pair.models, registry_rows.configuration_rows(pair.models),
-                                        CliConfiguration(repo / CLI_PATH, pair.cli), True)
-
-
-def _migration_resolved_launch(
-    configuration: LaunchModelConfiguration, settings: LaunchSettings,
-    claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome],
-) -> LaunchSettings:
-    model = settings.model
-    if settings.kind == "claude" and any(row.section == "claude.families" and row.key == model
-                                         for row in configuration.rows):
-        from scripts.whoami import agent_accounts
-
-        selected = claude_home()
-        directory = selected.directory if isinstance(selected, agent_accounts.ClaudeConfigHome) else selected.dir
-        environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(directory)}
-        try:
-            return settings._replace(model=_resolve_claude_model(model, configuration, environment))
-        except subprocess.CalledProcessError as error:
-            detail = cast(str, error.stderr).strip()
-            raise ValueError(f"Claude model {model}: {detail or error}") from error
-    return settings
-
-
-def _migration_selection(
-    configuration: LaunchModelConfiguration, settings: LaunchSettings, stored_tier: str,
-    claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome], *,
-    profile_keys: tuple[str, ...] = (), role: registry_rows.RoleKind | None = None,
-) -> MigrationSelection:
-    settings = _migration_resolved_launch(configuration, settings, claude_home)
-    tier = stored_tier if settings.kind == "claude" else settings.service_tier
-    window = (_setting_at_profile_keys(configuration, profile_keys, "compact_window") if profile_keys else
-              role_setting(configuration, role, "", "compact_window") if role is not None else RoleSettingAbsent())
-    return MigrationSelection(role_profile(settings.kind, settings.model, settings.effort), tier,
-                              window.value if isinstance(window, RoleSettingValue) else "")
-
-
-def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str, *,
-                              host_name: str | None = None) -> dict[str, MigrationSelection]:
-    selections: dict[str, MigrationSelection] = {}
-    for task in _configuration_cli_tasks(conf.settings(cli)):
-        if task == "hand_made":
-            pair = _cli_value("hand_made.claude.model", configuration, host_name=host_name)
-            model, separator, effort = pair.partition(":")
-            if not (model and separator and effort):
-                raise ValueError("cli.hand_made.claude.model must be model:effort")
-            launch = LaunchSettings("claude", model, effort, "")
-            selections["cli.hand_made"] = _migration_selection(
-                configuration, launch, "", partial(_migration_hand_made_claude_home, configuration, host_name))
-            continue
-        launch = _cli_launch_settings(task, "assigned", configuration, host_name=host_name)
-        selections[f"cli.{task}"] = _migration_selection(
-            configuration, launch, _cli_tier(task, configuration, host_name=host_name), _migration_claude_cli_home)
-    return selections
-
-
-class MigrationClaudeLaunchAccount(Protocol):
-    @property
-    def dir(self) -> Path: ...
-
-
-class MigrationClaudeAccountReader(Protocol):
-    def account_identity(self, config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity: ...
-
-    def claude_workers_account(self, label: str) -> MigrationClaudeLaunchAccount: ...
-
-    def group_accounts(self) -> Mapping[str, object]: ...
-
-    def account_for_group_launch(self, role: Literal["unit", "showrunner"], *, resume: bool,
-                                 prepare: bool) -> MigrationClaudeLaunchAccount: ...
-
-
-def _migration_group_claude_home(accounts: MigrationClaudeAccountReader,
-                                 group: role_map.ClaudeGroup) -> MigrationClaudeLaunchAccount:
-    from scripts.accounts import role_map
-
-    if group == "producers":
-        groups = accounts.group_accounts()
-        group = role_map.effective_claude_group(groups, group)
-        if group == "producers":
-            label = groups.get(group)
-            if isinstance(label, str):
-                return accounts.claude_workers_account(label)
-            raise ValueError("accounts: the producers group has no numbered Claude account")
-    return accounts.account_for_group_launch("unit" if group == "units" else "showrunner",
-                                             resume=False, prepare=False)
-
-
-def _migration_hand_made_claude_home(configuration: LaunchModelConfiguration,
-                                   host_name: str | None) -> MigrationClaudeLaunchAccount:
-    from scripts.accounts import role_map
-
-    group = cast(role_map.ClaudeGroup, _cli_value("hand_made.claude.role", configuration, host_name=host_name))
-    accounts = cast(MigrationClaudeAccountReader, cast(object, import_module("scripts.accounts.accounts")))
-    with role_map.stored_role_map():
-        return _migration_group_claude_home(accounts, group)
-
-
-def _migration_claude_cli_home() -> MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome:
-    from scripts.accounts import role_map
-    from scripts.whoami import agent_accounts
-
-    accounts = cast(MigrationClaudeAccountReader, cast(object, import_module("scripts.accounts.accounts")))
-    with role_map.stored_role_map():
-        target = role_map.read_role_map().workers_claude
-        if isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
-            return accounts.claude_workers_account(target.label)
-        if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
-            home = agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
-            identity = accounts.account_identity(home)
-            if not isinstance(identity, agent_accounts.NumberedAccount):
-                raise ValueError("accounts: caller has no numbered Claude account")
-            return accounts.claude_workers_account(identity.label)
-        home = Path.home() / ".claude"
-        if agent_accounts.claude_on_disk(home).email is not None:
-            return agent_accounts.ClaudeConfigHome(home, agent_accounts.ClaudeConfigLayout.IMPLICIT)
-        return accounts.account_for_group_launch("showrunner", resume=False, prepare=False)
-
-
 def _role_window_comments(text: str) -> str:
     """Put a format comment before each role compact window."""
     lines: list[str] = []
@@ -2413,120 +2255,6 @@ def _role_window_comments(text: str) -> str:
             lines.append("# text: auto or a token count\n")
         lines.append(line)
     return "".join(lines)
-
-
-class MigrationJournalEntry(NamedTuple):
-    migration_id: str
-    branch: str
-    parent: str
-    before_hashes: tuple[str, str]
-    candidate_blobs: tuple[str, str]
-    target_commit: str
-    preview_parent: str
-    pending_hosts: tuple[str, ...] = ()
-
-    @classmethod
-    def read(cls, path: Path) -> MigrationJournalEntry | None:
-        try:
-            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            return None
-        if "target_commit" not in fields:
-            return None
-        before_models, before_cli = cast(list[str], fields["before_hashes"])
-        models_blob, cli_blob = cast(list[str], fields["candidate_blobs"])
-        parent = cast(str, fields["parent"])
-        return cls(cast(str, fields["migration_id"]), cast(str, fields["branch"]), parent,
-                   (before_models, before_cli), (models_blob, cli_blob), cast(str, fields["target_commit"]),
-                   cast(str, fields.get("preview_parent", parent)), tuple(cast(list[str], fields.get("pending_hosts", []))))
-
-    def write(self, path: Path) -> None:
-        write_text_atomic(path, json.dumps(self._asdict()) + "\n", new_file_mode=0o600)
-
-
-class MigrationHostReceipt(NamedTuple):
-    host: str
-    reader_revision: str
-    configuration_revision: str
-    models_hash: str
-    cli_hash: str
-    cli_selections: dict[str, MigrationSelection]
-
-
-class MigrationReceiptRecord(TypedDict):
-    host: str
-    reader_revision: str
-    configuration_revision: str
-    models_hash: str
-    cli_hash: str
-
-
-def deployed_reader_revision() -> str:
-    """Read the deployed configuration reader revision."""
-    return _git(Path(__file__).resolve().parents[2], "rev-parse", "HEAD")
-
-
-def _migration_path(repo: Path, key: str) -> Path:
-    name = hashlib.sha256(key.encode()).hexdigest()
-    directory = _git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
-    return Path(directory) / f"role-migration-{name}.json"
-
-
-def _migration_host_aliases() -> dict[str, str]:
-    return {name.casefold(): workstation.alias for workstation in machines.workstations()
-            for name in (workstation.alias, *workstation.host_names)}
-
-
-def _migration_move(repo: Path, target: str, pending: waiting_rows.LockedJournal) -> None:
-    from scripts.lib import waiting_rows
-
-    move = waiting_rows.move_target(repo, target, pending, fast_forward=True, allow_contained=True)
-    if move.head != move.tip:
-        rows = waiting_rows.check_move(repo, move, pending, configuration_pair=True)
-        waiting_rows.apply_move(repo, rows, pending)
-
-
-def _record_migration_receipt(repo: Path, text: str) -> None:
-    record = cast(MigrationReceiptRecord, json.loads(text))
-    host, revision = record["host"], record["configuration_revision"]
-    path = _migration_path(repo, f"host:{revision}:{host}")
-    write_text_atomic(path, text + "\n", new_file_mode=0o600)
-    for journal in path.parent.glob("role-migration-*.json"):
-        entry = MigrationJournalEntry.read(journal)
-        if entry is None or entry.target_commit != revision or not entry.pending_hosts:
-            continue
-        alias = _migration_host_aliases().get(host.casefold(), host.casefold())
-        if (alias not in entry.pending_hosts or not record["reader_revision"]
-                or (record["models_hash"], record["cli_hash"]) != _configuration_at(repo, revision).hashes):
-            continue
-        with _registry_publication_lock(journal.with_suffix(".lock")):
-            current = MigrationJournalEntry.read(journal)
-            if current is not None and current.target_commit == revision and alias in current.pending_hosts:
-                current._replace(pending_hosts=tuple(name for name in current.pending_hosts if name != alias)).write(journal)
-
-
-def reconcile_role_migration(repo: Path, commit: str, host: str) -> MigrationHostReceipt:
-    """Verify and record one host's installed configuration pair."""
-    from scripts.lib import waiting_rows
-
-    repo = repo.resolve()
-    try:
-        revision = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
-    except OSError:
-        _ = _fetch(repo, _git(repo, "symbolic-ref", "--short", "HEAD"))
-        revision = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
-    expected = _configuration_at(repo, revision)
-    models_path, cli_path = repo / REGISTRY_PATH, repo / CLI_PATH
-    with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
-        _migration_move(repo, revision, pending)
-        models, cli = _read_configuration_pair(models_path, cli_path, waiting_rows.move_marker(repo))
-        pair = ConfigurationPair(models, cli.text, cli_path.exists())
-        if pair != expected:
-            raise ValueError("the installed configuration pair differs from the migration commit")
-        selections = _migration_cli_selections(_migration_configuration(repo, pair), pair.cli)
-        receipt = MigrationHostReceipt(host, deployed_reader_revision(), revision, *pair.hashes, selections)
-    _record_migration_receipt(repo, json.dumps(receipt._asdict()))
-    return receipt
 
 
 def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowChange]) -> waiting_rows.RegistryReplay:
@@ -2999,15 +2727,10 @@ class Arguments(argparse.Namespace):
     unique_name: bool = False
     value: str = ""
     keys_only: bool = False
-    repo: Path
-    migration_proof: Path | None = None
-    migration_target: str = ""
-    host: str = ""
 
     def __init__(self) -> None:
         super().__init__()
         self.registry = registry_path()
-        self.repo = Path.cwd()
 
 
 def main() -> int:
@@ -3015,8 +2738,7 @@ def main() -> int:
     _ = parser.add_argument("command", choices=(
         "store", "catalog", "shell", "worker-window", "cli-tasks", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
         "cli-set-family",
-        "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins",
-        "migration-reconcile", "migration-reader-revision"))
+        "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins"))
     _ = parser.add_argument("--worker-window", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--resolve-task", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--launch", action="store_true")
@@ -3035,26 +2757,8 @@ def main() -> int:
     _ = parser.add_argument("--unique-name", action="store_true")
     _ = parser.add_argument("--value", default="")
     _ = parser.add_argument("--keys-only", action="store_true")
-    _ = parser.add_argument("--repo", type=Path, default=Path.cwd())
-    _ = parser.add_argument("--migration-proof", type=Path, help="reconciliation receipt to import")
-    _ = parser.add_argument("--migration-target", default="")
-    _ = parser.add_argument("--host", default="")
     arguments = parser.parse_args(namespace=Arguments())
     try:
-        if arguments.command == "migration-reader-revision":
-            print(deployed_reader_revision())
-            return 0
-        if arguments.command == "migration-reconcile":
-            if arguments.migration_proof is not None:
-                text = arguments.migration_proof.read_text(encoding="utf-8").rstrip("\n")
-                _record_migration_receipt(arguments.repo, text)
-                print(text)
-                return 0
-            if not arguments.migration_target or not arguments.host:
-                raise ValueError("migration reconciliation needs a target commit and host")
-            receipt = reconcile_role_migration(arguments.repo, arguments.migration_target, arguments.host)
-            print(json.dumps(receipt._asdict(), indent=2))
-            return 0
         if arguments.command == "cli-refresh":
             snapshot = decode_model_configuration(os.environ.get(OPERATION_ENVIRONMENT[0], ""))
             updated = RegistryEditBase(

@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import inspect
+import io
 import json
 import os
 import select
@@ -16,12 +17,12 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
 from pathlib import Path
-from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
+from typing import Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -33,18 +34,19 @@ from scripts.direct.assign_claude_test_support import AssignClaudeLauncherFixtur
 from scripts.direct.assign_launcher_test_support import ASSIGN, ROOT, HookAssignmentFixture, InProcessAssignment, assignment_helpers, invoke_assignment, read_object
 from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
-from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
+from scripts.herdr import herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
 from scripts.lib import conf, models_registry, session_folder, unit_runs
 from scripts.lint import style_review
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import hold_registry, staff, test_holds, test_worker as worker_fixture, worker, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
-from scripts.message import send, sessions
-from scripts.agents import stop_resume
+from scripts.message import sessions
+from scripts.agents import shutdown, stop_resume
 from scripts.usage import agents_log
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.whoami import quota_state
@@ -629,277 +631,6 @@ sys.setprofile(enter)
             first = ""
         return first
 
-    def launch_astra_review(self, name: str) -> subprocess.CompletedProcess[str]:
-        run = self.fixture.fixture.root / name
-        prompt = run.with_suffix(".md")
-        write_text_atomic(prompt, "Phase astra-review — Astra review\nReview the assigned change.\n")
-        arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", name,
-                     "--cwd", str(self.fixture.fixture.root), "--session-dir", str(run),
-                     "--prompt", str(prompt), "--reply-file", str(run / "review.md")]
-        world = self.fixture.fixture.world
-        with world.process_starts():
-            return invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
-
-    @contextmanager
-    def held_review_lock(self, path: Path, command: str) -> Generator[BinaryIO]:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+b", buffering=0) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            holder = {"pid": os.getpid(), "command": command}
-            _ = lock.write((json.dumps(holder) + "\n").encode())
-            yield lock
-
-    def release_at_contention(self, lock: BinaryIO, *, blocking_only: bool = False) -> Callable[[int | BinaryIO, int], None]:
-        flock = fcntl.flock
-        def acquire(candidate: int | BinaryIO, mode: int) -> None:
-            fd = candidate if isinstance(candidate, int) else candidate.fileno()
-            blocking = not mode & fcntl.LOCK_NB
-            if mode & fcntl.LOCK_EX and blocking == blocking_only and os.path.samestat(os.fstat(fd), os.fstat(lock.fileno())):
-                try:
-                    flock(candidate, mode | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    flock(lock, fcntl.LOCK_UN)
-                    if not blocking:
-                        raise
-                    flock(candidate, mode)
-            else:
-                flock(candidate, mode)
-        return acquire
-
-    def test_astra_start_waits_for_a_caller_row_held_by_a_move(self) -> None:
-        parent = self.fixture.fixture.parent
-        path = staff.record_path().parent / "rows" / f"{parent.id}.lock"
-        with self.held_review_lock(path, "unit move") as lock, patch.object(fcntl, "flock", side_effect=self.release_at_contention(lock)):
-            result = self.launch_astra_review("astra-reviewer")
-        self.assertEqual(result.returncode, worker.DispatchSubmission.SUBMITTED, result.stdout + result.stderr)
-        self.assertEqual(len(self.fixture.agent.submitted), 1)
-
-    def test_astra_start_times_out_and_names_the_unit_move(self) -> None:
-        parent = self.fixture.fixture.parent
-        path = staff.record_path().parent / "rows" / f"{parent.id}.lock"
-        lock_seconds = 0.1
-        _ = self.fixture.fixture.staff_config(lock_seconds=lock_seconds)
-        with self.held_review_lock(path, "unit move") as lock:
-            # Release the test lock if the launcher uses a blocking flock.
-            with patch.object(fcntl, "flock", side_effect=self.release_at_contention(lock, blocking_only=True)):
-                started = time.monotonic()
-                result = self.launch_astra_review("astra-reviewer")
-        self.assertGreaterEqual(time.monotonic() - started, lock_seconds)
-        self.assertEqual(result.returncode, worker.ExitCode.REFUSED, result.stdout + result.stderr)
-        self.assertIn(f"{parent.name}: caller row: timed out waiting for lock", result.stderr)
-        self.assertIn(f"pid {os.getpid()}: unit move", result.stderr)
-        self.assertEqual(self.fixture.agent.submitted, [])
-
-    def test_astra_launch_refusals_do_not_start_a_pane(self) -> None:
-        _ = self.fixture.fixture.staff_config(lock_seconds=0.1)
-        parent = self.fixture.fixture.parent
-        member = fixture_worker("TEST-reviewer", parent.id)
-        world = self.fixture.fixture.world
-        launches = world.launches.copy()
-        before = staff.snapshot().rows
-        for locked in (parent, member):
-            run = self.fixture.fixture.root / f"busy-astra-{locked.name}"
-            base = ["--role", "review", "--new-worker", member.name, "--session-dir", str(run)]
-            one_shot = ["--operation", "astra-review", "--cwd", str(self.fixture.fixture.root),
-                        "--prompt", str(self.fixture.prompt), "--reply-file", str(run / "astra-review.md")]
-            with patch.object(sys, "argv", ["holder", "first part\nlast part"]), staff.row_operation(locked.id):
-                env = staff.child_environment(os.environ)
-                for target, options in (("one-shot", one_shot),):
-                    with self.subTest(locked=locked.name, target=target):
-                        result = invoke_cli(assign, assign.main, [*base, *options], env, ROOT)
-                        self.assertEqual(result.returncode, worker.ExitCode.REFUSED, result.stdout + result.stderr)
-                        lines = result.stderr.splitlines()
-                        self.assertEqual(len(lines), 1, lines)
-                        reason = ("caller row: timed out waiting for lock" if locked == parent and target == "one-shot"
-                                  else "another operation holds this row")
-                        self.assertIn(f"{locked.name}: {reason}", lines[0])
-                        self.assertIn("first part last part", lines[0])
-        self.assertEqual(world.launches, launches)
-        self.assertEqual(staff.snapshot().rows, before)
-        self.assertEqual(self.fixture.agent.submitted, [])
-
-    def test_concurrent_astra_launches_submit_all_reviews_under_one_caller(self) -> None:
-        self.check_concurrent_astra_launches(startup_duration=0)
-
-    def test_concurrent_astra_launches_each_take_150_seconds(self) -> None:
-        self.check_concurrent_astra_launches(startup_duration=150)
-
-    def check_concurrent_astra_launches(self, *, startup_duration: int) -> None:
-        program = r"""
-import fcntl
-import os
-import sys
-import time
-from contextlib import ExitStack
-from pathlib import Path
-from unittest.mock import patch
-
-from scripts.direct.test_assign_launcher import PaneReviewLauncherTests
-from scripts.direct import progress_history
-from scripts.herdr import pane_reader, herdr, turn_end
-from scripts.lib import conf
-from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lint.memory_test_support import write_config_fixture
-
-staff_file, name, clock_path = sys.argv[1:]
-flock = fcntl.flock
-monotonic = time.monotonic
-contended = False
-
-def observe_lock(fd, mode):
-    global contended
-    try:
-        flock(fd, mode | fcntl.LOCK_NB)
-    except BlockingIOError:
-        descriptor = fd if isinstance(fd, int) else fd.fileno()
-        startup_wait = startup_path.is_file() and os.path.samestat(os.fstat(descriptor), startup_path.stat())
-        if mode & fcntl.LOCK_EX and not contended and (not clock_path or startup_wait):
-            contended = True
-            print("contended", file=sys.__stdout__, flush=True)
-        if mode & fcntl.LOCK_NB:
-            raise
-        flock(fd, mode)
-
-def open_pane(*args, **kwargs):
-    if clock_path:
-        print("opening", file=sys.__stdout__, flush=True)
-        assert sys.stdin.readline() == "opened\n"
-    return world.launch_through_herdr(*args, **kwargs)
-
-with ExitStack() as cleanup:
-    case = set_up_fixture(cleanup.callback, PaneReviewLauncherTests("runTest"))
-    world = case.fixture.fixture.world
-    startup_path = Path(staff_file).parent / "locks" / f"astra-review-start-{case.fixture.fixture.parent_id}.lock"
-    if clock_path:
-        case.fixture.fixture.staff_config(lock_seconds=30)
-        write_config_fixture(conf.path("direct"), "pane_agent_start_seconds=45\nworker_first_turn_seconds=120\n")
-        clock = Path(clock_path)
-        cleanup.enter_context(patch.object(time, "monotonic", lambda: monotonic() + int(clock.read_text())))
-    with (patch.dict(os.environ, {"STAFF_FILE": staff_file}),
-          patch.object(fcntl, "flock", side_effect=observe_lock),
-          patch.object(herdr, "launch_prepared_agent", side_effect=open_pane)):
-        case.fixture.agent.finish_after = 1
-        result = case.launch_astra_review(name)
-        assert result.returncode == 0, result.stdout + result.stderr
-        (pane, _), = case.fixture.agent.submitted
-        row = case.fixture.agent.row(pane)
-        assert row.name == name
-        run = case.fixture.fixture.root / name
-        assert isinstance(progress_history.active_dispatch(row.id, run), progress_history.ActiveDispatch)
-        assert world.locations[pane]["agent_status"] == "working"
-        assert not (run / "review.md").exists()
-        print("active", file=sys.__stdout__, flush=True)
-        assert sys.stdin.readline() == "finish\n"
-        case.fixture.agent.complete(pane)
-        assert case.fixture.finish(name) is turn_end.TurnOutcome.DONE
-        assert (run / "review.md").read_text().startswith(case.fixture.agent.final)
-"""
-        parent = self.fixture.fixture.parent
-        staff_file = staff.record_path()
-        caller_lock = staff_file.parent / "rows" / f"{parent.id}.lock"
-        names = ("review-a", "review-b", "review-c")
-        env = staff.child_environment(os.environ)
-        clock = self.fixture.fixture.root / "launch-clock"
-        if startup_duration:
-            write_text_atomic(clock, "0")
-        with ExitStack() as children:
-            def launch(name: str) -> subprocess.Popen[str]:
-                child = subprocess.Popen([sys.executable, "-c", program, str(staff_file), name,
-                                          str(clock) if startup_duration else ""],
-                    cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                _ = children.enter_context(child)
-                _ = children.callback(child.kill)
-                return child
-
-            def receive(child: subprocess.Popen[str], message: str) -> None:
-                assert child.stdout is not None
-                self.assertTrue(select.select([child.stdout], [], [], 12)[0], f"Expected {message}.")
-                line = cast(str, child.stdout.readline())
-                if not line:
-                    _, diagnostics = child.communicate(timeout=6)
-                    self.fail(diagnostics)
-                self.assertEqual(line, message + "\n")
-
-            if startup_duration:
-                first = launch(names[0])
-                receive(first, "opening")
-                waiting = [launch(name) for name in names[1:]]
-                for child in waiting:
-                    receive(child, "contended")
-                peers = [first]
-                for elapsed in (startup_duration, 2 * startup_duration, 3 * startup_duration):
-                    opened = peers[-1]
-                    write_text_atomic(clock, str(elapsed))
-                    streams = {child.stdout: child for child in waiting if child.stdout is not None}
-                    if streams:
-                        ready, _, _ = select.select(list(streams), [], [], 0.5)
-                        self.assertFalse(ready, "A queued reviewer must wait while the startup lock is held.")
-                    assert opened.stdin is not None
-                    _ = opened.stdin.write("opened\n")
-                    opened.stdin.flush()
-                    if streams:
-                        ready, _, _ = select.select(list(streams), [], [], 12)
-                        self.assertTrue(ready, "Expected the next reviewer to open.")
-                        next_child = streams[ready[0]]
-                        receive(next_child, "opening")
-                        waiting.remove(next_child)
-                        peers.append(next_child)
-            else:
-                with self.held_review_lock(caller_lock, "unit move"):
-                    peers = [launch(name) for name in names]
-                    for child in peers:
-                        receive(child, "contended")
-            for child in peers:
-                receive(child, "active")
-            self.assertEqual({row.name for row in staff.snapshot().find(kind="worker", parent=parent.id)}
-                             & set(names), set(names))
-            for child in peers:
-                output, diagnostics = child.communicate("finish\n", timeout=6)
-                self.assertEqual(child.returncode, worker.DispatchSubmission.SUBMITTED, output + diagnostics)
-
-    def test_completed_astra_review_rerun_keeps_its_notice_and_reply(self) -> None:
-        for changed_session in (False, True):
-            with self.subTest(changed_session=changed_session):
-                with ExitStack() as cleanup:
-                    case = set_up_fixture(cleanup.callback, PaneReviewLauncherTests("runTest"))
-                    write_text_atomic(case.fixture.prompt, "Phase astra-review — Astra review\nReview the assigned change.\n")
-                    case.fixture.run_dir = case.fixture.fixture.root / f"astra-run-{changed_session}"
-                    reply = case.fixture.run_dir / "astra-review.md"
-                    arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", "astra-reviewer",
-                                 "--cwd", str(case.fixture.fixture.root), "--session-dir", str(case.fixture.run_dir),
-                                 "--prompt", str(case.fixture.prompt), "--reply-file", str(reply)]
-                    with case.fixture.fixture.world.process_starts():
-                        result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        self.assertEqual(len(case.fixture.agent.submitted), 1)
-                        row = case.fixture.agent.row(case.fixture.agent.submitted[-1][0])
-                        if changed_session:
-                            backend = staff.backend(row)
-                            assert isinstance(backend, staff.CodexBackend)
-                            source = worker_admission.transcript_source(row, backend)
-                            identity = staff.native_id(fixture_runtime_id("astra-review-new-session"))
-                            fixture_session(identity, backend)
-                            row = staff.update_current_session(row.current_session, identity)
-                            target = worker_admission.transcript_source(row, backend)
-                            write_text_atomic(target, source.read_text())
-                            pid = case.fixture.fixture.world.foreground[case.fixture.agent.submitted[-1][0]][0]
-                            process = case.fixture.fixture.world.processes[pid]
-                            case.fixture.fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(identity))
-                            case.fixture.agent.complete(case.fixture.agent.submitted[-1][0])
-                        self.assertEqual(case.fixture.finish("astra-reviewer"), turn_end.TurnOutcome.DONE)
-                        self.assertIsNone(staff.by_id(row.id))
-                        notice, = case.fixture.agent.notices
-                        saved = reply.read_bytes(), reply.stat().st_mtime_ns
-                        submitted = case.fixture.agent.submitted.copy()
-                        launches = case.fixture.fixture.world.launches.copy()
-                        repeated = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
-                    self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-                    self.assertEqual(case.fixture.agent.notices, [notice])
-                    self.assertEqual(case.fixture.agent.notice_senders, [send.CodexSender(str(row.current_session))])
-                    self.assertEqual(case.fixture.agent.submitted, submitted)
-                    self.assertEqual(case.fixture.fixture.world.launches, launches)
-                    self.assertEqual((reply.read_bytes(), reply.stat().st_mtime_ns), saved)
-
     def test_review_stage_two_uses_its_own_done_line_and_reuses_both_receipts(self) -> None:
         summary = self.phase / "review_summary_1.txt"
         summary.parent.mkdir(parents=True)
@@ -1165,6 +896,13 @@ with ExitStack() as cleanup:
         self.assertEqual(damaged.returncode, 2, damaged.stdout + damaged.stderr)
         self.assertEqual(len(self.fixture.agent.submitted), 1)
         write_text_atomic(relocated_diff, "verified final diff\n")
+        prepared = state_path.read_bytes()
+        _ = staff.set_hold(key.staff_id, staff.Paused("now", "user", "Fixture pause."))
+        paused = self.launch_restored(resume)
+        self.assertEqual(paused.returncode, 2, paused.stdout + paused.stderr)
+        self.assertIn(f"The worker is paused. Run `agents resume {key.staff_id}`", paused.stderr)
+        self.assertEqual((state_path.read_bytes(), len(self.fixture.agent.submitted)), (prepared, 1))
+        _ = staff.set_hold(key.staff_id, staff.Active())
         read_diff: list[bytes] = []
         original_target_check = herdr.check_target
         stage_line = pass_record.dispatch_delivery(result.record).line
@@ -1644,6 +1382,55 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.turn_starts, 1)
 
+    def test_a_retry_of_an_open_pass_starts_a_paused_worker_only_after_agents_resume(self) -> None:
+        opened = self.native.opened("impl")
+        with patch.object(progress_history, "save_dispatch_delivery", side_effect=SystemExit(worker.ExitCode.UNCERTAIN)):
+            failed = self.launch("implement", "--to", "impl")
+        self.assertEqual(failed.returncode, worker.ExitCode.UNCERTAIN, failed.stdout + failed.stderr)
+        world, row = self.native.fixture.world, opened.row
+        _ = world.stop(row, world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        passed = worker_panes.worker_pass(row, self.session_dir)
+        self.assertEqual(passed["status"], "active")
+        path = pass_record.state_path(self.session_dir)
+        before = path.read_bytes(), len(world.launches)
+        refusal = f"impl: The worker is paused. Run `agents resume {row.id}`\n"
+        for repeat in (lambda: self.launch("implement", "--to", "impl"),
+                       lambda: retry_assignment(self.session_dir, "implement", str(passed["instance_id"]))):
+            result = repeat()
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertTrue(result.stderr.endswith(refusal), result.stderr)
+            self.assertEqual((path.read_bytes(), len(world.launches), self.turn_starts), (*before, 0))
+            self.assertEqual(staff.by_id(row.id), held)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        director = herdr.TabSession("director-pane", "unit", "workspace", str(self.native.fixture.parent.current_session))
+        with (patch.object(world, "tab_sessions", return_value=[director]),
+              patch.object(world, "prompt") as instruction):
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+                self.assertEqual(shutdown.main(["resume", str(row.id)]), 0, output.getvalue())
+            current = staff.by_id(row.id)
+            assert current is not None
+            self.assertFalse(staff.is_paused_or_exited(current))
+            message = cast(str, instruction.call_args.args[1])
+            # A restart after the resume finds no pause, and gives the same saved command.
+            _ = world.stop(current, world)
+            self.assertIs(worker.restore(self.native.fixture.parent.id, only=frozenset({row.id}),
+                                         mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+            self.assertEqual((instruction.call_count, instruction.call_args.args[1]), (2, message))
+        command = shlex.split(message.split("Run this saved command from your session shell: ", 1)[1])
+        self.assertEqual(command[command.index("--retry-pass") + 1], passed["instance_id"])
+        resumed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.turn_starts, 1)
+        self.assertEqual(worker_panes.worker_pass(current, self.session_dir)["instance_id"], passed["instance_id"])
+        self.assertIs(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
+        _ = world.stop(current, world)
+        _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        launches = len(world.launches)
+        completed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.turn_starts, len(world.launches)), (1, launches))
+
     def test_admitted_worker_refuses_the_original_new_worker_receipt(self) -> None:
         commands = record_worker_assignments(self)
         self.native.agent.finish_after = 100
@@ -1709,6 +1496,35 @@ class AssignLauncherTests(HookAssignmentFixture):
                 with patch.object(assign, "call", side_effect=call):
                     _ = retry_assignment(self.session_dir, "implement", str(slots["impl"]["instance_id"]))
                 self.assertEqual(["--model" in command for command in commands], [keeps_model])
+
+    def test_a_named_assignment_does_not_start_a_paused_or_exited_worker(self) -> None:
+        row = self.native.opened("impl").row
+        _ = self.native.fixture.world.stop(row, self.native.fixture.world)
+        state = self.session_dir / "progress_history_state.json"
+        initial, launches = state.read_bytes(), len(self.native.fixture.world.launches)
+        files = sorted(self.session_dir.rglob("*"))
+        for hold in (staff.Paused("now", "user", "Fixture pause."), staff.Exited("now", "user", "Fixture exit.")):
+            _ = staff.set_hold(row.id, staff.Active())
+            held = staff.set_hold(row.id, hold)
+            for option in ("--to", "--new-worker"):
+                with self.subTest(hold=hold, option=option):
+                    result = self.launch("implement", option, "impl", "--model", "gpt-other-sol")
+                    self.assertEqual((result.returncode, result.stderr),
+                                     (2, f"assign.sh: impl: The worker {'is paused' if isinstance(hold, staff.Paused) else 'exited'}. "
+                                      + f"Run `agents resume {row.id}`\n"), result.stdout)
+                    self.assertEqual((state.read_bytes(), sorted(self.session_dir.rglob("*"))), (initial, files))
+                    self.assertEqual((len(self.native.fixture.world.launches), self.turn_starts), (launches, 0))
+                    self.assertEqual(staff.by_id(row.id), held)
+
+    def test_an_unnamed_assignment_leaves_a_paused_worker_stopped(self) -> None:
+        row = self.native.opened("impl").row
+        _ = self.native.fixture.world.stop(row, self.native.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        result = invoke_assignment(["--role", "implement", "--cwd", str(self.project), "--phase", "7",
+            "--prompt", str(self.prompt), "--paths", str(self.paths), "--session-dir", str(self.session_dir)], os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.native.agent.row(self.native.agent.submitted[-1][0]).name, "impl2")
+        self.assertEqual(staff.by_id(row.id), held)
 
     def test_unnamed_assignment_finishes_the_selected_workers_pass_and_artifacts(self) -> None:
         commands = record_worker_assignments(self)
@@ -1861,16 +1677,18 @@ class AssignLauncherTests(HookAssignmentFixture):
         old = self.project.with_name("former")
         old_prompt = old / "prompt.md"
         paths = {old: self.project, old_prompt: self.prompt}
-        arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", "reviewer",
+        arguments = ["--role", "review", "--new-worker", "reviewer",
                      "--session-dir", str(self.session_dir), "--cwd", str(old), "--prompt", str(old_prompt)]
         with (patch.object(worktree_records, "resolve_saved_path", side_effect=paths.__getitem__),
               patch.object(assign, "require_live_director"),
-              patch.object(assign, "execute_astra_review",
+              patch.object(assign, "prepare_run", return_value=(self.session_dir, "7")) as prepare,
+              patch.object(assign, "execute_herdr",
                            return_value=worker.DispatchSubmission.SUBMITTED) as execute):
             result = invoke_cli(assign, assign.main, arguments, dict(os.environ), self.project)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         execute.assert_called_once()
-        self.assertEqual(execute.call_args.args[1:3], (self.project.resolve(), self.prompt.resolve()))
+        self.assertEqual(prepare.call_args.args[1:3], (self.project.resolve(), self.prompt.resolve()))
+        self.assertEqual(execute.call_args.args[3], self.prompt.resolve())
 
     def test_live_phase_start_keeps_metrics_without_resolving_the_owner_again(self) -> None:
         work_order = self.session_dir / "work-order.md"

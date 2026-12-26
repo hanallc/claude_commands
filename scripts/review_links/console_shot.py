@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import fcntl
@@ -100,9 +100,23 @@ class Reading:
     report: bytes
     read_at: float
     kill: bytes
+    charts: Mapping[str, bytes]
 
 
-def read_data(memory: bytes, report: bytes) -> Reading:
+def chart_files(*folders: Path) -> dict[str, bytes]:
+    """Read the program memory charts. A later folder replaces the files of an earlier one."""
+    from scripts.build_queue.memory_files import CHART_FOLDER
+
+    charts: dict[str, bytes] = {}
+    for folder in folders:
+        for path in (folder / CHART_FOLDER).glob("*.json"):
+            # The feed can remove the chart of an ended run during this read. A chart that is not readable stops no picture.
+            with suppress(OSError):
+                charts[f"/{CHART_FOLDER}/{path.name}"] = path.read_bytes()
+    return charts
+
+
+def read_data(memory: bytes, report: bytes, charts: Mapping[str, bytes]) -> Reading:
     data = cast(dict[str, object], json.loads(memory))
     stamp = data["read_at"]
     if not isinstance(stamp, (float, int)) or not math.isfinite(stamp):
@@ -119,7 +133,7 @@ def read_data(memory: bytes, report: bytes) -> Reading:
                 if key == "outside_queue":
                     outside.append(ref)
     kill = dict(token="preview", listed=list(offers), offers=offers, outside=outside, results=[], refresh_seconds=60)
-    return Reading(memory, report, stamp, json.dumps(kill).encode())
+    return Reading(memory, report, stamp, json.dumps(kill).encode(), charts)
 
 
 def live_reading(folder: Path, interval_seconds: float) -> Reading:
@@ -130,14 +144,19 @@ def live_reading(folder: Path, interval_seconds: float) -> Reading:
     deadline = time.monotonic() + 2 * interval_seconds
     while True:
         memory = path.read_bytes()
-        version = cast(dict[str, object], json.loads(memory)).get("report_version")
+        charts = chart_files(folder)
+        data = cast(dict[str, object], json.loads(memory))
+        version = data.get("report_version")
+        named = [row.get("program_memory") for row in cast(list[dict[str, object]], data.get("walk", []))]
+        # The feed can remove the chart of an ended run after this read of memory.json.
+        charts_complete = all(f"/{name}" in charts for name in named if isinstance(name, str))
         report = (folder / "report.json").read_bytes()
         same_version = version == cast(dict[str, object], json.loads(path.read_bytes())).get("report_version")
         # The feed writes the new report before it publishes the new version.
-        if same_version and (not version or version == published_report(report.decode(), "").version):
-            return read_data(memory, report)
+        if charts_complete and same_version and (not version or version == published_report(report.decode(), "").version):
+            return read_data(memory, report, charts)
         if time.monotonic() >= deadline:
-            raise ValueError("The live report did not match the queue reading for two feed cycles.")
+            raise ValueError("The live report or a chart did not match the queue reading for two feed cycles.")
         time.sleep(interval_seconds)
 
 
@@ -155,16 +174,16 @@ def readings(data: str) -> tuple[Reading, Reading]:
     if all((folder / side / "memory.json").is_file() for side in SIDES):
         print("Data from separate before and after readings.", flush=True)
         if report.is_file():
-            shared = report.read_bytes()
-            pair = [read_data((folder / side / "memory.json").read_bytes(), shared) for side in SIDES]
+            reports = [report.read_bytes()] * len(SIDES)
         else:
-            pair = [read_data((folder / side / "memory.json").read_bytes(), (folder / side / "report.json").read_bytes())
-                    for side in SIDES]
+            reports = [(folder / side / "report.json").read_bytes() for side in SIDES]
+        pair = [read_data((folder / side / "memory.json").read_bytes(), content, chart_files(folder, folder / side))
+                for side, content in zip(SIDES, reports, strict=True)]
         if pair[0].read_at != pair[1].read_at:
             raise ValueError("The before and after read_at times differ.")
         return pair[0], pair[1]
     print("Data from one shared folder.", flush=True)
-    shared_reading = read_data((folder / "memory.json").read_bytes(), report.read_bytes())
+    shared_reading = read_data((folder / "memory.json").read_bytes(), report.read_bytes(), chart_files(folder))
     return shared_reading, shared_reading
 
 
@@ -254,7 +273,7 @@ def render(repo: Path, work: Path, args: Options) -> int:
         print("The branch lacks changes to the Builds page code from origin/main.", flush=True)
     pair = readings(args.data)
     # Each context uses the same local URLs. Change the files only after Chrome closes the context.
-    files = {"/console/builds/queue-move": b'{"token":"preview","highlight_seconds":20}'}
+    files: dict[str, bytes] = {}
     logs: dict[str, bytes] = {}
     if args.data:
         source = Path(args.data) / "scheduled-logs.json"
@@ -268,8 +287,10 @@ def render(repo: Path, work: Path, args: Options) -> int:
             print("Chrome started", flush=True)
             for index, side in enumerate(SIDES):
                 reading = pair[index]
+                files.clear()
                 files.update({"/memory_live.html": pages[index], "/memory.json": reading.memory,
-                              "/report.json": reading.report, "/console/build-kill": reading.kill})
+                              "/report.json": reading.report, "/console/build-kill": reading.kill,
+                              "/console/builds/queue-move": b'{"token":"preview","highlight_seconds":20}', **reading.charts})
                 try:
                     png = browser.picture(url + "/memory_live.html", (args.width, args.height), reading.read_at,
                                           args.part, args.click, args.hover)

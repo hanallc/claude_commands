@@ -3,6 +3,7 @@
 `worktrees.py make <repo word> <unit> <short-name>` creates a checkout, a branch, and an assigned Cargo output folder.
 The checkout's `target` link points to that output folder.
 The worktree record stores the unit, short name, and output path.
+`merge_checkpoint.py` writes the record of its [gate checkout](merge-gate-and-test-speed.md). This record has no branch and no merge branch, because HEAD is detached and no merge ends the checkout.
 See [Build folders](build-folders.md) for the paths, name rules, and move commands.
 A make of a removed checkout with a saved record uses the recorded branch.
 If that local branch exists, the checkout starts at its current tip and keeps its work.
@@ -11,7 +12,7 @@ A make from a fixed commit refuses a branch that moved after the saved make.
 The caller session's staff row decides the unit. A worker's row counts as its parent unit's row.
 `worktrees.py make` and `make_worktree.sh` refuse a unit name that is not the row's current name.
 They refuse a working directory inside the worktree of another staff row.
-A session with no staff row makes the typed unit, as before the staff check. The folder guard still accepts only a unit name from staff.
+A session with no staff row makes the typed unit, as before the staff check. For `make_worktree.sh`, the folder guard accepts only a unit name from staff. [Finish](#finish) gives the names that `worktrees.py make` accepts.
 A staff file that cannot be read refuses the make.
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
@@ -83,17 +84,19 @@ The command removes the pending file after all required steps succeed.
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
-The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
+The unused-folder sweep ends each finished worktree with the same function. After a push to main, it does this at once for the worktrees of the merged branches. [Build folders](build-folders.md) gives the rule and the approval.
 The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
-- the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again;
+- the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again. An unchanged copy of the [settings template](#settings-template-copy) does not keep the checkout;
 - the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
-- each local, origin and push tip of the branch is on the origin `main` tip;
+- each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it. The sweep accepts equal changes only when HEAD has them;
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
-- the build output locks are free.
+- the build output locks are free;
+- no lint copy is in the checkout or in its build output, also with `--discard`;
+- the build output has only [names that a build tool makes](build-folders.md), also with `--discard`. Else the line names the other files. Move them out, then run the command again.
 
 If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
 If the name is unavailable, it says `a program`.
@@ -117,12 +120,58 @@ When both conditions apply, `finish` reports the first refusal that it finds.
 In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
 After the checks pass, `finish` takes the checkout publication names and the checkout lock, and releases the reservations.
-Then it takes the move lock and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
+Then it takes the move lock, checks the ignored files again and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
+When the checkout is gone, it deletes `<checkout>.lease.json` and `<checkout>.lock` before it removes the build output.
 If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
+`make` accepts a unit name that no staff unit has, for example the name of a showrunner. The removal guard approves only the names of staff units.
+So the command approves the unit name for one exact folder: the output that the record names, if that output belongs to the path of the ended worktree (`finished_worktrees.unit_name_approval`). All other checks of the guard stay.
+The record approves no reserved name (`main`, `ci`, `scratch`) and no machine name with a `per-repository` build folder.
+If a record has the unit name `scratch`, or a machine name that no staff unit has, and its build folder exists, `finish` removes the checkout. It exits with code 1 and keeps the build folder, the record and the branches.
+`worktrees.py make` asks the guard the same question before it writes anything (`finished_worktrees.checked_paths`). So it refuses each name that `finish` can never end, with the refusal text of the guard.
+`make_worktree.sh` uses the same check without the record approval. It accepts only the names of staff units.
+The sweep gives no such approval. A folder without a worktree record gets none.
+`RecordedUnitNameProofTests` proves these rules in bubblewrap.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
 If output removal fails, retry `worktrees.py finish <checkout-path>` after you correct the cause.
+
+### Equal changes on main
+
+A cherry-pick or a new merge can put the changes of a branch on main in other commits. Then no tip of the branch is on main, but its work is.
+"On main" means "in the history of main", as for a commit that main contains. A change that main took and reverted later is on main.
+`equal_changes.on_main` accepts such a tip when each commit of the tip outside main has one of these proofs:
+
+- A commit with one parent: a commit on main outside the history of the tip has the exact same change. The files, the modes, the removed and added lines, 10 context lines, the spaces and the binary content are equal.
+  Main has at least as many commits with a change as the branch has. So a branch that makes a change, reverts it and makes it again needs that change two times on main.
+  In both commits, the lines that each hunk replaces are at only one place in the old file. If not, the same lines can be a change at another place.
+- A merge commit with two parents: Git makes the merge again without folder renames, finds no conflict and gets the same tree. `git show --remerge-diff` makes it, and its new objects go to a temporary folder.
+  With folder renames, Git can move a new file or report a conflict about its folder. If the merge has the file in its first folder, the proof accepts the merge.
+
+The proof does not compare the messages of the commits. It does not see a difference that is more than 10 lines away from the change, for example another heading.
+
+All other cases keep the worktree: an empty commit, a commit without a parent, a merge of more than two parents, a shallow repository, a graft file, an `info/attributes` file that is not empty, a `diff` or `merge` setting in the repository config, a Git message or error, and the time limit.
+One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read the Git config of the machine or the user, and it ignores replace refs.
+It reads no `.gitattributes` file and no file of the checkout, so each checkout of the repository gives the same answer. A missing object gives no proof.
+The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal, and such a worktree has its own removal kind `finished-worktree-equal`. `finish` without `--discard` uses it for each branch tip.
+If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it.
+`end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
+
+### Settings template copy
+
+An ignored `.claude/settings.local.json` does not keep a finished worktree when all of these are true:
+
+- Git reports exactly that path as ignored;
+- the file is a regular file and `.claude` is a real folder. A link in either place keeps the worktree;
+- the Git blob id of its bytes is the id of a version of `templates/settings_local.json` in the HEAD history of the `~/.claude` checkout.
+
+`settings_template.template_copies` makes this check. It reads the template versions one time for each run.
+If the history is shallow or Git cannot read it, the file keeps the worktree.
+The rule applies to the sweep and to `worktrees.py finish` without `--discard`, because both end the same finished worktree with the same function.
+`finish` takes a branch other than the recorded one only if the checkout has no ignored file that keeps it. There a copy of the template counts as such a file, with and without `--discard`.
+Numbered copies, unused outputs and the refusal of a new worktree do not use it.
+
+### Partial ends and exit codes
 
 If the record is gone, run `worktrees.py finish <output-path>` to remove only the remaining build output.
 The command checks the output form, checkout absence, removal guard, locks and current use.
@@ -151,7 +200,7 @@ An uncovered target, an unread target, a rewritten target and an unknown Git obj
 Berth records the same line as `discarded.log` for its reason. Other release errors keep the checkout.
 
 A clean checkout can be on a branch other than its recorded branch.
-Without `--discard`, `finish` adopts that branch only when its tips are on main.
+Without `--discard`, `finish` adopts that branch only when its tips are on main or have [equal changes](#equal-changes-on-main) there.
 With `--discard`, `finish` adopts a branch named `<recorded branch>-<suffix>`.
 This checkout's HEAD reflog must show `checkout: moving from <recorded branch> to <branch>`.
 If the local tip does not hold the origin tip, the origin branch stays and the command says so.
@@ -194,7 +243,7 @@ If both branches are absent, the command requires a verified rescue ref for each
 
 ### Saved commits
 
-Each command that deletes a branch saves its commits in Git first, or proves that they are on main.
+Each command that deletes a branch saves its commits in Git first, or proves that they are on main. `worktrees.py finish` by hand and the sweep kind `finished-worktree-equal` also accept [equal changes](#equal-changes-on-main) on main.
 A saved tip is a hidden ref in the main repository on this machine: `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
 Before the first removal, the command fetches a missing commit by ID, writes the ref and reads the ref and all its objects back.
 If this fails, the command stops and keeps the branch and the checkout.
@@ -213,7 +262,7 @@ If the origin branch stays with other commits, the printed command is `git branc
 | `rename-branch` | The kept tip contains the old tips. |
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
-An idle worktree is on the local `origin/main` history, clean and free of processes.
+An idle worktree is on the local `origin/main` history, clean and free of processes. A settings file, also an unchanged copy of the template, makes it not idle.
 The refusal prints one finish command for each idle worktree.
 
 ## Remove
@@ -237,7 +286,7 @@ It keeps a checkout with uncommitted changes or with commits that are on no remo
 For a kept checkout it returns one line with the path, the reason and the `worktrees.py remove` command.
 For an error it returns `<path> not removed: <first line of the error>`.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
-Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
+Use `worktrees.py finish` for that removal: it proves that the branch, or each of its changes, is on main. With `--discard` and its approvals, it saves the commits first.
 `worktrees.py retire <unit>` reports each build folder for the unit.
 
 The removal helper releases the source pair after the checkout is absent.

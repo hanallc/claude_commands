@@ -110,7 +110,7 @@ verify_helper() {{
     return {REMOVE_REFUSED}
 }}
 note_event() {{ :; }}
-FIXTURE_DIR=$1 BUILD_FOLDERS_SCRIPT=build_folders.py TREE_WATCH_DIR=$1 TREE_WATCH_PID=""
+FIXTURE_DIR=$1 LINT_TEMP_PARENT=$1 BUILD_FOLDERS_SCRIPT=build_folders.py TREE_WATCH_DIR=$1 TREE_WATCH_PID=""
 MAC_RUNNER_PID="" MAC_RUNNER_LAUNCHING=0 MAC_RUNNER_PRIOR_JOB="" CMD=test RUN_STARTED=$SECONDS
 """
         script += body
@@ -206,7 +206,7 @@ note_event() {{ :; }}
 build_seconds() {{ printf '0'; }}
 lint_failure_is_the_tree() {{ [[ "$CMD" == lint ]]; }}
 cache_record() {{ printf '%s\\n' "$1" > "$CACHE_DIR/record"; }}
-CMD={command} CACHE_DIR=$1 RUN_LOG=$1/run.log RUN_STARTED=$SECONDS LAST_STEP_STATUS="" EXIT_STATUS=0
+CMD={command} CACHE_DIR=$1 LINT_TEMP_PARENT=$1 RUN_LOG=$1/run.log RUN_STARTED=$SECONDS LAST_STEP_STATUS="" EXIT_STATUS=0
 STEP_STATUS={TEST_FAILED}
 VERIFY_START_DIR={VERIFY.parent} PY={VERIFY.parent}/../lib/py
 # verify_exit sends its diagnostics through this copy of standard error.

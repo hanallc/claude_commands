@@ -82,6 +82,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, NamedTuple, TextIO, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
+from scripts.berth import alerts
 from scripts.berth.holders import default_order_notice, default_orders
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
@@ -286,11 +287,21 @@ def repository_paths(root: Path, directory: Path, paths: list[str]) -> list[str]
     return scopes
 
 
+def _answer_message(envelope: dict[str, object]) -> str:
+    """Read the message. For a worktree that cargo-berth could not read, add the reservations of that worktree."""
+    message, blocking = _string(envelope.get("message")), envelope.get("blocked_by")
+    if envelope.get("status") != alerts.HOLDER_UNREAD or not isinstance(blocking, list) or not blocking:
+        return message
+    names = ", ".join(map(str, cast(list[object], blocking)))
+    return f"{message} Open reservations of that worktree: {names}.".lstrip()
+
+
 def parse_answer(stdout: str) -> CheckAnswer:
     try:
         envelope = _object(cast(object, json.loads(stdout)))
     except ValueError:
         return CheckAnswer("malformed", f"cargo-berth printed no JSON envelope: {stdout.strip()[:200]}", None)
+    alerts.keep(envelope)
     data = _object(_object(envelope.get("payload")).get("data"))
     acquired = _object(data.get("acquisition"))
     fields = (_string(acquired.get(name)) for name in Acquisition._fields)
@@ -298,7 +309,7 @@ def parse_answer(stdout: str) -> CheckAnswer:
     answered = data.get("answered")
     return CheckAnswer(
         _string(envelope.get("status")) or "malformed",
-        _string(envelope.get("message")),
+        _answer_message(envelope),
         acquisition if all(acquisition) else None,
         _string(_object(acquired.get("session_mapping_publication")).get("status")),
         tuple(str(holder) for holder in cast(list[object], answered)) if isinstance(answered, list) else (),
@@ -3063,8 +3074,13 @@ def _reservation_claim_run(root: Path, reservation: str) -> str:
 
 
 def _reservation_claim_runs(root: Path, reservations: set[str]) -> dict[str, str]:
-    """Read the coordination runs for the named claims in one journal pass."""
-    runs: dict[str, str] = {}
+    return {key: _string(_object(claim.get("actor")).get("run"))
+            for key, claim in _reservation_claims(root, reservations).items()}
+
+
+def _reservation_claims(root: Path, reservations: set[str]) -> dict[str, dict[str, object]]:
+    """Read the named claims in one pass through the journal."""
+    claims: dict[str, dict[str, object]] = {}
     result = _git_common_directory(root)
     if result.returncode == 0 and result.stdout.strip():
         journal = Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE
@@ -3076,12 +3092,12 @@ def _reservation_claim_runs(root: Path, reservations: set[str]) -> dict[str, str
                         continue
                     reservation = _string(event.get("reservation_id"))
                     if reservation in reservations:
-                        runs[reservation] = _string(_object(event.get("actor")).get("run"))
-                        if len(runs) == len(reservations):
+                        claims[reservation] = event
+                        if len(claims) == len(reservations):
                             break
         except (OSError, ValueError):
             pass
-    return runs
+    return claims
 
 
 def _repair_target_scopes(root: Path, target: str) -> tuple[ReservedScope, ...]:
@@ -3954,7 +3970,8 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
         envelope = _object(cast(object, json.loads(result.stdout)))
     except ValueError:
         return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), {}
-    status, message = _string(envelope.get("status")), _string(envelope.get("message"))
+    alerts.keep(envelope)
+    status, message = _string(envelope.get("status")), _answer_message(envelope)
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
     if status == "blocked_by_overlap" and data.get("status") == "blocked":
@@ -4126,6 +4143,31 @@ def _require_adhoc_head(root: Path, checkpoint: str) -> None:
     head = commit_id(root, "HEAD")
     if head != checkpoint:
         raise StateRefused(f"{root}: checkpoint {checkpoint} is not HEAD. Use --commit with HEAD {head}.")
+
+
+def _report_active_reservations(root: Path) -> None:
+    """Name each reservation that this session still holds active in this checkout. Raise OSError when the board is not readable."""
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        if board.ledger_missing:
+            return
+        raise OSError(board.reason)
+    active = [entry for entry in _reservations_held_in(root, board) if entry.lifecycle == ACTIVE]
+    if not active:
+        return
+    claims = _reservation_claims(root, {entry.reservation_id for entry in active})
+    caller = staff.caller_identity()
+    for entry in active:
+        reservation = entry.reservation_id
+        claim = claims.get(reservation, {})
+        session = _string(_object(claim.get("resolved_session")).get("session_id"))
+        if session and session != caller:
+            continue
+        files = ", ".join(scope.removeprefix("tree:").rstrip("/") + "/" if scope.startswith("tree:")
+                          else scope.removeprefix("file:") for scope in entry.scopes)
+        note = "" if session else " (its session is not known)"
+        command = f"cd {shlex.quote(str(root))} && {shlex.join(['cargo-berth', 'release', reservation])}"
+        print(f"reservation {reservation} stays active: {files}{note}. If its work is complete, run `{command}`.")
 
 
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
@@ -4471,6 +4513,15 @@ def _recorded_checkpoint(directory: Path, *, include_finished: bool) -> str:
 
 
 def main(argv: list[str]) -> int:
+    """Run the command, then print each alert of cargo-berth, also after a refusal or a fault."""
+    try:
+        return _run_command(argv)
+    finally:
+        for text in alerts.take():
+            print(alerts.LINE_START + text, file=sys.stderr)
+
+
+def _run_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
     record = commands.add_parser("record-active", help="write Active for a first touch the hook did not see")
@@ -4556,7 +4607,13 @@ def main(argv: list[str]) -> int:
                 raise StateRefused(f"{repo}: Git cannot read the checkpoint checkout")
             reservation = release_adhoc_edit(Path(cast(str, args.session_dir)), root, cast(str, args.commit))
             if reservation:
-                print(f"ended the record of ad hoc reservation {reservation}")
+                print(f"ended the record of ad hoc reservation {reservation}", flush=True)
+            try:
+                _report_active_reservations(root)
+            except (OSError, ValueError, RecursionError) as fault:
+                # The release is complete, so a damaged board or journal changes no exit code.
+                reason = " ".join(str(fault).splitlines())
+                print(f"Cannot read which reservations stay active in {root}: {reason}", file=sys.stderr)
             return 0
         if command == "migrate-work-names":
             staff_file = cast(Path | None, args.staff_file)

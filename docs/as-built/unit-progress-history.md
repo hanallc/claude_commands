@@ -43,6 +43,9 @@ An older run keeps its state in `<run root>/<run-id>/`. The run root is `/sessio
 | The claim of an edit with no phase | `unit/edits/adhoc-edit-<hash>` |
 
 `progress_history.py work-folder` saves the name, makes the folder and prints it.
+It also writes the record of open work (`work.json`) when the folder has none, so the cleanup knows each work folder.
+Before the phase starts, the record of a plan phase or a style ticket has the kind `task`. The phase start writes the final kind.
+An open phase with no saved kind gets a `task` record with no List item, so its folder stays until the phase ends.
  Deleting `/tmp`
 does not remove the durable event stream.
 
@@ -313,9 +316,9 @@ The repair budget is the first round's gating count times
 limits are set in `~/.claude/config/direct.conf` and read by `findings.py` at startup.
 An absent or unusable required value exits 2.
 The budget and convergence limits control advisories.
-`routing_from_round=4` and `astra_after_failed_fixes=2` enforce repair evidence.
+`routing_from_round=4` and `review_after_failed_fixes=2` enforce repair evidence.
 From round four, each kept finding needs its category and evidence.
-A due Astra record applies to the finding's current fix-attempt count.
+A due review record applies to the finding's current fix-attempt count.
 Every dispatch records affected accepted checks or an explicit reason for none.
 The [repair overview](repair-rounds.md#repair-control-and-routed-work) defines these controls and the distinct round measures.
 
@@ -368,6 +371,7 @@ progress_history.py aggregate [--percent <N>]
 ```
 
 `review-trial` reports code and UX counts and review times for one phase instance.
+The counts include subagent reviews and UX reviews that are not in the findings ledger. A count is `unknown` when such a review has no readable count. The code count is also `unknown` when a subagent review is not closed, was interrupted, or ended with an error. The UX count is also `unknown` when two or more UX reviews name findings.
 [Review regime records](review-regime-trial.md) define its sources, output, and checkpoint parser.
 
 `finish-phase --status stopped`, `finish-run --status stopped`, and `drop-phase` release stopped phase claims with `--keep-work`.

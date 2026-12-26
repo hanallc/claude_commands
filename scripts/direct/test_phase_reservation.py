@@ -461,7 +461,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         active = "phase reservation: Active, reservation r1\n"
 
         def notice(holders: str) -> str:
-            return (f"phase reservation: Another unit also holds these files. first.txt: held by {holders}. The claim recorded that "
+            return (f"phase reservation: Other work also holds these files. first.txt: held by {holders}. The claim recorded that "
                     + "this work merges after these holders. Continue your work. Decide the order if this is wrong. "
                     + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.\n")
 
@@ -478,6 +478,37 @@ class WorktreeAttributionTests(unittest.TestCase):
                 code = phase_reservation.main(["claim", "--session-dir", str(self.session), "--phase", "1",
                                                "--repo", str(self.first), *order])
                 self.assertEqual((code, output.getvalue()), expected)
+
+    def test_claim_prints_an_alert_that_only_its_first_answer_has(self) -> None:
+        # List 6465: cargo-berth gives this alert one time in 24 hours, so a second claim does not have it.
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        awaiting = (directory / phase_reservation.STATE_FILE).read_text()
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        first = {"status": "answered", "payload": {
+            "kind": "claim", "data": {"status": "answered", "blockers": [holder]}, "alerts": [{"kind": "holder_unread", "data": {
+                "worktree": "/worktrees/hana/unit-b", "reservations": [holder], "failure": "Permission denied"}}]}}
+        claimed = {"status": "claimed", "payload": {"kind": "claim", "data": {
+            "reservation_id": "r1", "coordination_run_id": "c1", "session_mapping_publication": {"status": "published"}}}}
+        unread = {"status": "holder_unread", "message": "The worktree moved.", "blocked_by": [holder],
+                  "payload": {"kind": "no_facts"}}
+        text = ("cargo-berth alert: cargo-berth cannot read the worktree /worktrees/hana/unit-b: Permission denied. The files "
+                + "that this worktree changed but did not reserve have no protection. Send this alert to your showrunner.\n")
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        for retry, code, refusal in ((claimed, 0, ""), (unread, 1, (
+                "phase reservation: cargo-berth claim answered claim_refused: cargo-berth returned holder_unread. The worktree "
+                + f"moved. Open reservations of that worktree: {holder}. Overlapping holders are {holder}.\n"))):
+            answers = iter((first, retry))
+
+            def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if command[:2] != ["cargo-berth", "claim"]:
+                    return original(command, **options)
+                return subprocess.CompletedProcess(command, 0, json.dumps(next(answers)), "")
+
+            _ = (directory / phase_reservation.STATE_FILE).write_text(awaiting)
+            with self.subTest(code=code), mock.patch.object(subprocess, "run", side_effect=run):
+                self.assertEqual(self.claim("1", self.first), (code, refusal + text))
 
     def test_claim_with_many_holders_gives_a_short_notice(self) -> None:
         from scripts.berth import holders
@@ -505,7 +536,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                                                      "--repo", str(self.first)]), 0)
         notice = output.getvalue().splitlines()[0]
         self.assertEqual(notice, (
-            "phase reservation: Another unit also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
+            "phase reservation: Other work also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
             + "docs/hana/hana-organon-design.md (9 holders), crates/hana/src/tool/mod.rs (3 holders), docs/hana/one.md (1 holder). "
             + "The claim recorded that this work merges after these holders. Continue your work. Decide the order if this is "
             + "wrong. Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder. "

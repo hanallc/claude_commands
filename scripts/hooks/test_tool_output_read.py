@@ -55,7 +55,7 @@ class ToolOutputReadTests(unittest.TestCase):
         reason = decision["permissionDecisionReason"]
         self.assertIn(f"this {program} on saved tool output asks for permission", reason)
         self.assertIn("Leave saved output alone", reason)
-        self.assertIn("`cat <file> > /tmp/claude/<name>`", reason)
+        self.assertIn("`cat <file> > $TMPDIR/<name>`", reason)
 
     def assert_allowed(self, payload: str) -> None:
         result = run_hook(payload)

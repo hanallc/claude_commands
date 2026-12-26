@@ -3714,14 +3714,107 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_style_failure_wins_over_source_expiry(self) -> None:
         self.current_files_fixture()
         worker = self.pack_worker()
+        style_failed = threading.Event()
+        remaining_s = 60
 
-        def upload(_bucket: str, item: cloud_gate.Upload) -> None:
+        def upload(_bucket: str, item: cloud_gate.Upload, _remaining_s: float) -> None:
             if item.kind == 'cargo-style':
-                raise cloud_gate.StylePackFailed('style upload refused')
+                style_failed.set()
+                raise AwsUnavailable('style upload refused')
+
+        @contextmanager
+        def expire_in_lock_wait(_path: Path, _seconds: float) -> Generator[LockResult]:
+            nonlocal remaining_s
+            self.assertTrue(style_failed.wait(TEST_HANG_GUARD_SECS))
+            remaining_s = 0
+            yield LockResult.BUSY
 
         with (mock.patch.object(worker, 'upload', side_effect=upload),
-              self.assertRaisesRegex(cloud_gate.StylePackFailed, 'style upload refused')):
-            _ = worker.upload_current_files(self.folder, self.request, self.deployment, lambda: 0)
+              mock.patch.object(cloud_gate, 'exclusive_within', side_effect=expire_in_lock_wait),
+              self.assertRaisesRegex(AwsUnavailable, 'style upload refused')):
+            _ = worker.upload_current_files(self.folder, self.request, self.deployment, lambda: remaining_s)
+
+    def test_style_upload_does_not_start_without_launch_time(self) -> None:
+        self.current_files_fixture()
+        with self.assertRaisesRegex(AwsUnavailable, 'No launch time remains for the cargo-style upload'):
+            _ = self.pack_worker().upload_current_files(self.folder, self.request, self.deployment, lambda: 0)
+        self.assertFalse(any('source/attempt.style.tar.gz' in command for command in self.fake.commands))
+
+    def style_upload_outcomes(self, transport: Callable[..., subprocess.CompletedProcess[str]], *, estimate_s: int = 0
+                              ) -> dict[str, dict[str, object]]:
+        """Run one attempt for each launch form that uploads the cargo-style pack. The request ends after 1200 s."""
+        self.configure_gate('result_margin_s=60')
+        budget = gate_record.GateTimeLimit(2 * estimate_s, 2.0) if estimate_s else gate_record.NoGateTimeLimit('fixture')
+        outcomes: dict[str, dict[str, object]] = {}
+        for attempt, region in (('bundle', 'fixture-region'), ('assigned-bundle', 'fixture-region'), ('pack', 'us-east-2')):
+            if estimate_s and attempt == 'bundle':
+                # Without an assignment, the upload limit is the request expiry and does not use the estimate.
+                continue
+            if attempt == 'pack':
+                self.current_files_fixture()
+                folder, request = self.copy_source_upload_attempt(attempt)
+            else:
+                folder = self.root / attempt
+                folder.mkdir()
+                _ = (folder / 'source.bundle').write_bytes(b'private bundle')
+                request = {**self.request, 'attempt': attempt}
+                if attempt == 'assigned-bundle':
+                    request['placement_claim'] = attempt
+            request['expires'] = int(self.now) + 1200
+            cloud_gate.save(folder / 'request.json', request)
+            worker = cloud_gate.GateWorker(AwsCli('fixture', region, 30, execute=transport), self.book,
+                self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+            with (mock.patch.object(gate_record, 'read_time_limit', return_value=budget),
+                  mock.patch.object(cloud_gate, 'slow_module_seconds', return_value={})):
+                outcomes[attempt] = worker.execute(folder, request, self.deployment)
+        self.assertEqual(self.fake.launches, [])
+        return outcomes
+
+    def test_style_upload_gets_the_remaining_launch_time(self) -> None:
+        timeouts: dict[str, float] = {}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments:
+                timeouts[arguments[arguments.index('--key') + 1]] = cast(float, options['timeout'])
+                return subprocess.CompletedProcess(arguments, 1, '', 'The fixture stops after the upload')
+            return self.fake(arguments, **options)
+
+        for attempt in self.style_upload_outcomes(transport):
+            with self.subTest(attempt=attempt):
+                self.assertAlmostEqual(timeouts[f'source/{attempt}.style.tar.gz'], 1200, places=3)
+                self.assertEqual(timeouts[f'requests/{attempt}.json'], 30)
+                self.assertEqual(timeouts[f'requests/{attempt}.guest.py'], 30)
+
+    def test_failed_style_upload_allows_fallback(self) -> None:
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments and arguments[arguments.index('--key') + 1].endswith('.style.tar.gz'):
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (SlowDown) when calling the PutObject operation: fixture')
+            return self.fake(arguments, **options)
+
+        for attempt, outcome in self.style_upload_outcomes(transport).items():
+            with self.subTest(attempt=attempt):
+                self.assertEqual(outcome['status'], 'fallback')
+                reason = ledger.text(outcome, 'reason')
+                self.assertIn('cargo-style', reason)
+                self.assertEqual(cloud_gate.launch_error_code(reason), 'SlowDown')
+
+    def test_late_style_upload_allows_fallback(self) -> None:
+        upload_s = 20
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments and arguments[arguments.index('--key') + 1].endswith('.style.tar.gz'):
+                timeout = cast(float, options['timeout'])
+                self.advance(min(upload_s, timeout))
+                if timeout < upload_s:
+                    raise subprocess.TimeoutExpired('fixture upload', timeout)
+            return self.fake(arguments, **options)
+
+        # The estimate and the reserve of 90 s leave 10 s for the upload.
+        for attempt, outcome in self.style_upload_outcomes(transport, estimate_s=1100).items():
+            with self.subTest(attempt=attempt):
+                self.assertEqual(outcome['status'], 'fallback')
+                self.assertRegex(ledger.text(outcome, 'reason'), 'timed out after .* seconds .*cargo-style')
 
     def test_small_inputs_upload_in_parallel_while_the_source_pack_lock_is_held(self) -> None:
         self.current_files_fixture()
@@ -4128,7 +4221,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertFalse(self.fake.launches)
 
     def test_style_boot_failures_end_the_run(self) -> None:
-        for cause in ('download', 'sha256', 'import'):
+        for cause in ('download', 'sha256', 'unpack', 'setup', 'import'):
             with self.subTest(cause=cause):
                 folder = self.root / cause
                 folder.mkdir()
@@ -5098,7 +5191,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         _ = path.write_text(json.dumps(dict(claim_id=claim, episode='episode', attempt=claim,
                             submitting_session='', pid=os.getpid(), proc_start='other', what='Cargo test',
                             worktree=str(self.root), since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner',
-                            repo_key='cargo-liner', slot=1, remote_host='cargo-aws', instance_generation='source',
+                            repo_key='cargo-liner', remote_host='cargo-aws', instance_generation='source',
                             gpu_region='', gpu_region_pin='', cleanup_pending=True)))
                         with claim_state.locked(paths.lock):
                             self.assertEqual(gpu_trial_records.live_gpu_claims(paths), ())

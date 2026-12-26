@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import IO, cast, final
 from unittest.mock import Mock, call, patch
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import unittest
 
 from scripts.build_queue import first_step, placement
 from scripts.lib import code_pin, main_push_lock
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
 )
@@ -242,9 +244,11 @@ if not changed.exists():
         admitted: list[int] = []
         lock = threading.Lock()
 
+        shared: set[str] = set()
+
         def numbered() -> int:
             return sum(1 for path in gate_checkout.parent.glob(f"{gate_checkout.name}-search*")
-                       if path.is_dir() and path.name != f"{gate_checkout.name}-search0")
+                       if path.is_dir() and path.name not in shared)
 
         class AdmittedStep:
             adopted: bool = False
@@ -259,9 +263,12 @@ if not changed.exists():
 
         @contextmanager
         def hold(command: Sequence[str], source: Path, environment: Mapping[str, str]) -> Generator[AdmittedStep]:
-            self.assertTrue(source.is_relative_to(gate_checkout.with_name(f"{gate_checkout.name}-search0")), source)
+            # The fixture removes no checkout, so each search of the group has its own shared checkout.
+            name = source.relative_to(gate_checkout.parent).parts[0]
+            self.assertTrue(name.startswith(f"{gate_checkout.name}-search"), source)
             self.assertEqual(environment, {placement.MERGE_TEST_RUN_ENV: "1"})
             with lock:
+                shared.add(name)
                 held.append(tuple(command))
             yield AdmittedStep()
 
@@ -277,6 +284,74 @@ if not changed.exists():
         self.assertTrue(all(command[:2] == ("verify.sh", "test") for command in held), held)
         # The folders that existed at each admission came from earlier admissions only.
         self.assertTrue(all(count <= index for index, count in enumerate(sorted(admitted))), admitted)
+
+    def search_with_recorded_ends(self) -> list[tuple[bool, list[str]]]:
+        """Run a search with no removal. Record the wait and the checkouts that each end call gets."""
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        ends: list[tuple[bool, list[str]]] = []
+
+        def end(folders: merge_checkpoint._SearchFolders,  # pyright: ignore[reportPrivateUsage]
+                _rows: object, *, wait: bool) -> None:
+            ends.append((wait, [path.name.removeprefix(self.gate_checkout.name) for path in folders.made]))
+
+        with (self.gate(lambda call: self.red(GROUP_X) if "beta" in call.present else self.red()),
+              patch.object(merge_checkpoint._SearchFolders, "end", autospec=True,  # pyright: ignore[reportPrivateUsage]
+                           side_effect=end)):
+            _ = self.batch(alpha, beta)
+        return ends
+
+    def test_a_search_never_uses_a_folder_that_exists(self) -> None:
+        gate = self.gate_checkout
+        old, link = (gate.with_name(f"{gate.name}-search{slot}") for slot in (0, 2))
+        old.mkdir(parents=True)
+        _ = (old / "keep").write_text("old work")
+        link.symlink_to("no-such-folder")
+        ends = self.search_with_recorded_ends()
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assertTrue(all(wait for wait, _ in ends), ends)
+        self.assertEqual(ends[0][1][:2], ["-search1", "-search3"])
+        # The fixture removes no checkout, so each later run of the search makes others.
+        made = [name for _, names in ends for name in names]
+        self.assertEqual(len(made), len(set(made)), ends)
+        self.assertTrue({"-search0", "-search2"}.isdisjoint(made), ends)
+        self.assertEqual([path.name for path in old.iterdir()], ["keep"])
+        self.assertEqual(link.readlink(), Path("no-such-folder"))
+
+    def test_a_search_that_stops_with_a_fault_ends_its_checkouts(self) -> None:
+        stop = checkpoint_gate.Stop("batch", "failed", "The fixture stops the search.", "Repair the fixture.")
+        with patch.object(merge_checkpoint, "_record_search_result", side_effect=stop):
+            ends = self.search_with_recorded_ends()
+        # A stop or a fault does not wait for a worktree move.
+        self.assertEqual([(wait, names[0]) for wait, names in ends], [(False, "-search0")], self.last_batch_output)
+        self.assertIn("The fixture stops the search.", self.last_batch_output)
+
+    def test_a_stop_ends_each_live_run_before_the_search_ends_its_checkouts(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        failed = threading.Event()
+        order: list[str] = []
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if call.present == frozenset({"alpha"}):
+                # The search has a fault and waits for this run. The stop arrives during that wait.
+                self.assertTrue(failed.wait(TEST_HANG_GUARD_SECS) and callable(signal.getsignal(signal.SIGTERM)))
+                signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGTERM)
+                time.sleep(0.2)
+                order.append("run")
+            return self.red(GROUP_X) if "beta" in call.present else self.red()
+
+        def fail(*_: object) -> None:
+            failed.set()
+            raise ValueError("The fixture stops the search.")
+
+        def end(*_: object, **_options: object) -> None:
+            order.append("end")
+
+        with (self.gate(verdict), patch.object(merge_checkpoint, "_record_search_result", side_effect=fail),
+              patch.object(merge_checkpoint._SearchFolders, "end", end)):  # pyright: ignore[reportPrivateUsage]
+            _ = self.batch(alpha, beta)
+        self.assertEqual((order[0], order[-1], order.count("end")), ("run", "end", 1), self.last_batch_output)
 
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)

@@ -95,7 +95,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_step_start_and_memory_wait_exclude_the_hold_wait(self) -> None:
         self.hold_after_first_step()
         observation = self.observe_waits()
-        self.fixture.environment.update({"BUILDLOG_OFF": "0", "BUILDLOG_SYNC": "1"})
+        self.fixture.environment.update({"BUILDLOG_OFF": "0"})
         process = self.start("final")
         _ = self.wait_for_call(process)
         grant_call(self.cycle_file)

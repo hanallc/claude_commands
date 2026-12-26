@@ -8,7 +8,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
-    console_paths, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
+    console_paths, list_question_delivery, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
@@ -42,6 +42,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler
+from itertools import product
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -1320,6 +1321,266 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn(b" 200 ", response.splitlines()[0])
         self.assertEqual(list_records.load(keeper.id, item.id).tags, (list_records.Tag("red"),))
 
+    def answer_list_question(self, keeper: staff.StaffRow, identity: str, words: str, *, minutes_later: int = 0) -> None:
+        """Ask a question of nate on the item and save its answer."""
+        _ = list_question_delivery.ask_question(
+            keeper.id, identity, list_records.PageRequest(uuid4().hex, "question", "Is it ready?"), self.server.delivery_status)
+        question = list_records.load(keeper.id, identity).questions[-1]
+        with (patch.object(staff, "caller_identity", return_value=keeper.current_session),
+              patch.object(the_list, "now", return_value=the_list.now() + timedelta(minutes=minutes_later)), redirect_stdout(StringIO())):
+            self.assertEqual(the_list.main(["answer", identity, "--keeper", keeper.id, "--question", question.question_id,
+                                            "--text", words]), 0)
+
+    def shown_answer_read(self, keeper: staff.StaffRow, identity: str) -> str:
+        """Give the read of the answers that a page shows now, as an action sends it."""
+        shown = list_page.signed_tag_request(self.root, keeper.id, identity)
+        self.assertTrue(shown["change_read"])
+        return "&" + urlencode({"answer_read": urlencode({"keeper": keeper.id, "id": identity, **shown})})
+
+    def undelivered_words(self, action: str) -> tuple[staff.StaffRow, str, str, str]:
+        """Save the words of an action whose send fails. Give the path and the form of its Retry."""
+        keeper, _unit, item, _ask, go = self.go_fixture()
+        offline = OSError("The recipient is offline.")
+        if action == "Go":
+            body = go + "&" + urlencode({"words": "Merge the changes."})
+            code, reply, _ = self.post_go(body, send_error=offline)
+            self.assertEqual(code, 200, reply)
+            return keeper, item.id, go_ledger.GO_PATH, body + "&delivery-mode=retry"
+        fields = {"keeper": keeper.id, "id": item.id, **list_page.signed_tag_request(self.root, keeper.id, item.id),
+                  "words": "Check the menu.", "until": ""}
+        with (patch.object(change_page, "send_to_staff", side_effect=offline),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            code, reply = self.post(studio_page.PAGE_PATH, urlencode({**fields, "action": "tell"}))
+            # The server answers before it sends. The send must fail before the patches end.
+            self.assertTrue(self.list_posts.wait_until_none_run())
+        self.assertEqual(code, 200, reply)
+        return keeper, item.id, studio_page.PAGE_PATH, urlencode({**fields, "action": "retry-words"})
+
+    def test_a_retry_of_saved_words_reads_only_the_shown_answer(self) -> None:
+        for action, between in (*product(("Tell", "Go"), ("nothing", "owner status", "new answer", "failed read")), ("Go", "lost record")):
+            with self.subTest(action=action, between=between):
+                keeper, identity, path, retry = self.undelivered_words(action)
+                self.answer_list_question(keeper, identity, "The menu is ready.")
+                retry += self.shown_answer_read(keeper, identity)
+                first = list_records.unread_answer_ids(list_records.load(keeper.id, identity))
+                self.assertEqual(len(first), 1)
+                if between == "owner status":
+                    _ = the_list.update(keeper.id, identity, {"latest_status": "The tests pass."}, source="morty")
+                elif between == "new answer":
+                    self.answer_list_question(keeper, identity, "The page is ready.", minutes_later=1)
+                elif between == "lost record":
+                    for record in self.go_ledger_records():
+                        record.unlink()
+                failure = (patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked."))
+                           if between == "failed read" else nullcontext())
+                with capture_sender("send_to_staff"), failure, redirect_stderr(StringIO()) as errors:
+                    code, reply = self.post(path, retry)
+                    self.assertTrue(self.go_posts.wait_until_none_run())
+                    self.assertTrue(self.list_posts.wait_until_none_run())
+                self.assertEqual(code, 200, reply)
+                result = cast(dict[str, object], json.loads(reply))
+                saved = list_records.load(keeper.id, identity)
+                self.assertEqual([notice.words for notice in the_list.feedback_requests(saved).values()].count("Check the menu."),
+                                 int(action == "Tell"))
+                self.assertEqual(sum(isinstance(entry.what, list_records.GoGiven) for entry in saved.log), int(action == "Go"))
+                unread = list_records.unread_answer_ids(saved)
+                if between == "lost record":
+                    self.assertEqual(result, {"words_receipt": True, "words_delivery": "lost"})
+                    self.assertEqual(unread, first)
+                    self.assertEqual(list_page.recover_answer_read(self.root, path, retry.encode(), code, result), {})
+                    self.assertEqual(list_records.unread_answer_ids(list_records.load(keeper.id, identity)), first)
+                    continue
+                if between == "failed read":
+                    self.assertEqual(unread, first)
+                    self.assertIs(result["answer_unread"], True)
+                    self.assertNotIn(b"The item is locked.", reply)
+                    self.assertIn("The item is locked.", errors.getvalue())
+                    continue
+                self.assertIs(result["answer_read"], True)
+                self.assertEqual(len(unread), int(between == "new answer"))
+                self.assertFalse(unread & first)
+                state = list_page.saved_action_state(keeper.id, identity, status=self.server.delivery_status)
+                self.assertEqual(state["reply_chip"] == "answered", between == "new answer")
+
+    def recover_saved_action(self, path: str, form: str, attempt: str) -> None:
+        """Start the server again after the save of an action and before its read. The recovery completes the read."""
+        hold = send_hold.new_hold_id()
+        host = f"127.0.0.1:{self.port}"
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://{host}", "Host": host,
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        with self.server.send_holds.direct(path, headers, form.encode(), hold, token_checked=True) as stored:
+            self.assertIsInstance(stored, send_hold.DirectSave)
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                      send_hold.replay_to(self.server.bound_address, self.port))
+        self.server.send_holds = holds
+        holds.recover()
+        result = holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        self.assertIs(cast(dict[str, object], json.loads(result.body))["answer_read"], True)
+
+    def test_a_no_reads_the_shown_answer_after_an_owner_update(self) -> None:
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                keeper, _unit, item, ask, form = self.go_fixture()
+                self.answer_list_question(keeper, item.id, "The menu is ready.")
+                shown = the_list.unread_update(list_records.load(keeper.id, item.id))
+                assert isinstance(shown, list_records.UnreadUpdate)
+                form += "&" + urlencode({"seen_update": shown.fingerprint})
+                read = self.shown_answer_read(keeper, item.id)
+                _ = the_list.update(keeper.id, item.id, {"latest_status": "The tests pass."}, source="morty")
+                sent = ThreadingMock(return_value="")
+                with patch.object(list_page, "deliver_go_no", sent):
+                    if stopped:
+                        # The server stops after the save of the No and before its message.
+                        _ = list_page.save_go_no(self.root, form)
+                        self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                        self.recover_saved_action(go_ledger.GO_NO_PATH, form + read, uuid4().hex)
+                    else:
+                        code, reply = self.post(go_ledger.GO_NO_PATH, form + read)
+                        self.assertEqual(code, 200, reply)
+                        self.assertIs(cast(dict[str, object], json.loads(reply))["answer_read"], True)
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    sent.assert_called_once()
+                saved = list_records.load(keeper.id, item.id)
+                self.assertFalse(next(row for row in saved.asks if row.ask_id == ask.ask_id).is_open)
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                self.assertIsInstance(saved.unread_since, datetime, "The owner update stays unread.")
+                self.assertNotEqual(list_page.saved_action_state(keeper.id, item.id)["reply_chip"], "answered")
+
+    def saved_record(self, keeper: staff.StaffRow, identity: str) -> dict[str, object]:
+        """Give the whole record file of an item: its header, its text and each log line.
+
+        The fields below hold an identity, a request id or a time, which differ between two items.
+        Each identity becomes its order of appearance and each time becomes <time>. An empty value stays."""
+        identities = {"id", "number", "question_id", "request", "go_id", "first", "reply_to", "local_question", "source_slot",
+                      "intent", "source_key", "exchange_id", "read_update"}
+        times = {"opened", "updated", "closed", "unread_since", "time", "through", "asked_at", "answered_at"}
+        labels: dict[object, str] = {}
+
+        def compared(value: object, name: str = "") -> object:
+            if isinstance(value, dict):
+                return {key: compared(part, key) for key, part in cast(dict[str, object], value).items()}
+            if isinstance(value, list):
+                return [compared(part, name) for part in cast(list[object], value)]
+            if name in identities and value:
+                return labels.setdefault(value, f"<identity {len(labels) + 1}>")
+            if not isinstance(value, str):
+                return value
+            if name in times and value[:1].isdigit():
+                return "<time>"
+            # A sentence can name the item.
+            return re.sub(rf"\b{identity}\b", "<item>", value)
+
+        fields, body = list_records.item_store(keeper.id).read(identity)
+        text, _, log = body.partition(record_store.section("Log"))
+        return {"header": {key: compared(cast(object, json.loads(value)) if value[:1] in ("[", "{") else value, key)
+                           for key, value in fields.items()},
+                "text": compared(text),
+                "log": [compared(cast(object, json.loads(line.removeprefix("- ")))) for line in log.splitlines()]}
+
+    def test_a_go_or_no_with_the_read_saves_the_record_of_the_press_and_mark_read(self) -> None:
+        self.maxDiff: int | None = None
+        presses = ((go_ledger.GO_NO_PATH, "deliver_go_no", ""), (go_ledger.GO_PATH, "deliver_go", change_page.DeliveryConfirmed()))
+        # The Go box also sends the update that it showed. The signed read alone shows which of the two makes a difference.
+        for (path, sender, delivered), shows_update in product(presses, (False, True)):
+            records: list[dict[str, object]] = []
+            for reads_with_press in (True, False):
+                keeper, _unit, item, _ask, form = self.go_fixture()
+                self.answer_list_question(keeper, item.id, "The menu is ready.")
+                shown = the_list.unread_update(list_records.load(keeper.id, item.id))
+                assert isinstance(shown, list_records.UnreadUpdate)
+                if reads_with_press:
+                    form += self.shown_answer_read(keeper, item.id)
+                    if shows_update:
+                        form += "&" + urlencode({"seen_update": shown.fingerprint})
+                sent = ThreadingMock(return_value=delivered)
+                with patch.object(list_page, sender, sent), capture_sender("send_to_staff"):
+                    code, reply = self.post(path, form)
+                    self.assertEqual(code, 200, reply)
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    if not reads_with_press:
+                        self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                        code, reply = self.post(studio_page.PAGE_PATH, urlencode({
+                            "keeper": keeper.id, "id": item.id, "words": "", "until": "", "action": "read",
+                            **list_page.signed_tag_request(self.root, keeper.id, item.id)}))
+                        self.assertEqual(code, 200, reply)
+                self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                records.append(self.saved_record(keeper, item.id))
+            with self.subTest(press=path, shows_update=shows_update):
+                pressed, marked = records
+                header = cast(dict[str, object], marked["header"])
+                conversation = cast(dict[str, object], header["conversation"])
+                *before, receipt, marks, read = cast(list[dict[str, object]], marked["log"])
+                self.assertEqual((conversation["turn"], header["unread_since"]), ("closed", ""))
+                # Only Mark read is a page action of its own, so only it saves a receipt.
+                self.assertEqual(receipt, {"time": "<time>", "source": list_records.PAGE_SOURCE, "receipt": {
+                    "request": "<identity 10>", "action": "read", "words": "", "form_words": ""}})
+                # Only Mark read ends the turn of nate. A read with another action never moves it.
+                expected = {**header, "conversation": {**conversation, "turn": "nate"}}
+                if shows_update:
+                    # The save of the press reads the whole update as nate, before the notice, so it needs no shown time.
+                    at = len(before) - (2 if path == go_ledger.GO_NO_PATH else 1)
+                    whole_read = {key: value for key, value in read.items() if key != "through"}
+                    log = [*before[:at], {**marks, "source": "nate"}, before[at], whole_read, *before[at + 1:]]
+                else:
+                    # The page did not show the change that the press saves, so the item keeps an unread time.
+                    expected["unread_since"] = "<time>"
+                    log = [*before, marks, read]
+                self.assertEqual(pressed, {**marked, "header": expected, "log": log})
+
+    def test_a_server_stop_before_the_read_completes_it_without_a_second_save(self) -> None:
+        for action in ("card", "tell", "retry-words"):
+            with self.subTest(action=action), capture_sender("send_to_staff") as sent:
+                path, attempt = studio_page.PAGE_PATH, uuid4().hex
+                if action == "card":
+                    case, key, row = self.filed_studio_team_question()
+                    member = staff.snapshot().by_id(row.keeper)
+                    assert member is not None
+                    keeper, identity, path = member, row.item.id, list_page.STUDIO_CARD_PATH
+                    data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+                    shown = re.search(rb'name="revision" value="([^"]+)"', data)
+                    assert shown is not None
+                    form = case.body(key, "question", "Check the menu.") + "&" + urlencode({"revision": shown[1].decode()})
+                    with patch.object(change_page, "send_question", return_value=question_outcome()):
+                        code, reply = self.post(path, form, headers={send_hold.REPLAY_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt})
+                    self.assertEqual(code, 200, reply)
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form += self.shown_answer_read(keeper, identity)
+                elif action == "tell":
+                    keeper, _unit, item, _ask, _go = self.go_fixture()
+                    identity = item.id
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form = urlencode({"keeper": keeper.id, "id": identity, "words": "Check the menu.", "until": "", "action": action,
+                                      **list_page.signed_tag_request(self.root, keeper.id, identity)})
+                    # The server stops after the save of the Tell and its send.
+                    with patch.object(the_list, "mark_read_after_action", side_effect=OSError("The server stops.")):
+                        list_page.deliver(list_page.submit(self.root, form, self.server.delivery_status))
+                else:
+                    keeper, identity, path, form = self.undelivered_words("Tell")
+                    code, reply = self.post(path, form)
+                    self.assertTrue(self.list_posts.wait_until_none_run())
+                    self.assertEqual(code, 200, reply)
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form += self.shown_answer_read(keeper, identity)
+                self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, identity)))
+                sends = sent.call_count
+                self.recover_saved_action(path, form, attempt)
+                self.assertTrue(self.list_posts.wait_until_none_run())
+                saved = list_records.load(keeper.id, identity)
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                words = ([question.words for question in saved.questions] if action == "card" else
+                         [notice.words for notice in the_list.feedback_requests(saved).values()])
+                self.assertEqual(words.count("Check the menu."), 1)
+                self.assertEqual(sent.call_count, sends)
+
+    def test_an_item_open_does_not_read_the_waiting_presses(self) -> None:
+        keeper, _unit, item, _ask, _go = self.go_fixture()
+        with patch("scripts.review_links.waiting_presses.read") as read:
+            _ = self.studio_detail(keeper.id, item)
+        read.assert_not_called()
+
     def test_direct_go_retries_with_the_same_words(self) -> None:
         keeper, unit, item, ask, body = self.go_fixture()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
@@ -1392,8 +1653,11 @@ titleWait(()=>recordDetails(titleRow())?.querySelector('[data-feedback-form]'))
                             changes={"state": list_records.ItemState.WORKING})
         evaluate = self.open_save_form(item)
         _ = evaluate("""
-window.refused=false;
-window.changes=new MutationObserver(()=>{if(document.body.innerText.match(/Not saved|not sent/i)) refused=true;});
+window.failures=new Set();
+window.changes=new MutationObserver(()=>{
+ for(const line of document.body.innerText.split('\\n')) if(/not saved|not sent/i.test(line)) failures.add(line.trim());
+});
+window.waitingText=()=>recordDetails(titleRow())?.querySelector('[data-saved-text]')?.textContent;
 changes.observe(document.body,{childList:true,subtree:true,characterData:true});
 """)
         with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0.1):
@@ -1402,12 +1666,17 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
                 self.assertTrue(evaluate("""
 recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
 """))
+                waiting = ("Your words are not saved yet, because of a fault in the Studio. "
+                           + "They stay here until they are saved. You do nothing.")
+                self.assertTrue(evaluate(f"titleWait(()=>waitingText()==={json.dumps(waiting)})"))
+            # The page shows no refusal, and the waiting text goes away after the save.
             self.assertEqual(evaluate("""
-titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')).then(()=>{
+titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.') &&
+ !/not saved|not sent/i.test(document.body.innerText)).then(()=>{
  changes.disconnect();
- return refused;
+ return [...failures];
 })
-"""), False)
+"""), [waiting])
             sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             sent.assert_called_once()
         saved = list_records.load(keeper.id, item.id)
@@ -1660,12 +1929,15 @@ window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([me
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
 const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
 let saving=0;
+const readAnswer=()=>({repeat(){},undo(){},end(){}});
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
 const reading=Promise.withResolvers();
 tagRequests.set(key,{request:'request',token:'token'});
+let signings=0;
 window.fetch=(url,options)=>{
  if(options.method==='POST') return replies[options.body.get('words')].promise;
+ if(String(url).includes('?tag-fields=')){signings++;return Promise.resolve(Response.json({request:'request',token:'token'}));}
  reading.resolve();
  return replies.read.promise;
 };
@@ -1690,11 +1962,11 @@ window.fetch=(url,options)=>{
  await quick;
  replies.red.resolve(Response.json({tags:['blue','red']}));
  await slow;
- await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size,signings])});
 })().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
         self.assertEqual(firefox_probe_results(probe.encode()),
-                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0, 2]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):
@@ -2513,12 +2785,15 @@ window.fetch=(url,options)=>{
     def test_only_a_browser_read_of_the_builds_data_marks_an_open_page(self) -> None:
         folder = self.root / "builds"
         self.publish_kill_rows()
-        for path in (folder / "notes.txt", self.root / memory_files.DATA_NAME):
+        chart = folder / memory_files.CHART_FOLDER / "run.json"
+        chart.parent.mkdir()
+        for path in (folder / "notes.txt", chart, self.root / memory_files.DATA_NAME):
             _ = path.write_text("{}")
         viewed = folder / memory_files.VIEWED_NAME
         # No feed runs, so the first read waits for the whole age limit.
         with patch.object(memory_files, "page_age_limit", return_value=0.1):
             for method, path, marked in (("HEAD", "/builds/memory.json", False), ("GET", "/builds/notes.txt", False),
+                                         ("GET", "/builds/program_memory/run.json", False),
                                          ("GET", "/memory.json", False), ("GET", "/builds/memory.json", True)):
                 with self.subTest(method=method, path=path):
                     connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)

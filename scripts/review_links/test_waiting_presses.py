@@ -10,23 +10,49 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import change_page, for_you, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
+from scripts.review_links import change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
 
 LIST_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+# The texts for the causes that the server and the browser name. A name that the page does not know has the last text.
+REASONS = {
+    "no_network": "because this device has no network", "no_answer": "because the Studio does not answer",
+    "older_save": "because an earlier save is not finished yet", "disk_full": "because the disk of the Studio is full",
+    "write_failed": "because the Studio cannot write to its disk", "other": "because of a fault in the Studio",
+    "a_later_name": "because of a fault in the Studio",
+}
 
-# The page loses each answer while "block" is set. The server refuses it with "refuse".
+
+def not_saved(reason: str, kind: str = "answer") -> str:
+    return f"Your {kind} is not saved yet, {REASONS[reason]}. It stays here until it is saved. You do nothing."
+
+
+def words_not_saved(reason: str) -> str:
+    return f"Your words are not saved yet, {REASONS[reason]}. They stay here until they are saved. You do nothing."
+
+
+ON_ITS_WAY = "The Studio is saving your answer. It stays here until it is saved."
+NOT_SAVED = not_saved("other")
+NO_ANSWER = not_saved("no_answer")
+
+# The page loses each answer while "block" is set. It gets no reply with "silent". The server refuses it with "refuse".
+# The server has it but cannot save it with "fail". With "wait", the server has it and has no result yet.
 LOSE_ANSWERS = r"""
 const networkFetch=window.fetch;
 window.fetch=(path,options={})=>{
  const mode=localStorage.getItem('test-answers');
  const url=new URL(String(path),location.href).pathname;
  if(mode && options.method==='POST' && ANSWER_PATHS.includes(url)){
+  if(mode==='fail' || mode==='wait') return Promise.resolve(Response.json({hold:new Headers(options.headers).get('X-Undo-Request'),seconds:0},
+   {status:202,headers:{'X-Send-Hold':'held'}}));
+  if(mode==='silent') return new Promise(()=>{});
   if(mode==='refuse') return Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
   return Promise.reject(new TypeError('The reply was lost.'));
  }
+ if((mode==='fail' || mode==='wait') && url.startsWith('/send-hold/') && options.method!=='POST')
+  return Promise.resolve(Response.json({pending:true,save_failed:mode==='fail'},{status:202,headers:{'X-Send-Hold':'pending'}}));
  return networkFetch(path,options);
 };
 """.replace("ANSWER_PATHS", json.dumps([go_ledger.GO_PATH, go_ledger.GO_NO_PATH, *sorted(LIST_PATHS)]))
@@ -133,7 +159,7 @@ class SavedAnswerTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_wait("document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]').length===2")
             self.assertEqual(self.shown(), {
-                "heading": "Your saved answers · 2 · not yet applied", "saved": [self.waiting_text("Go"), self.waiting_text("Approved")],
+                "heading": "Your answers · 2 · not yet applied", "saved": [self.waiting_text("Go"), self.waiting_text("Approved")],
                 "buttons": [], "below": True, "open": 1, "chip": "1", "count": "1 thing needs you"})
             self.assertEqual(self.console_count(), [3, 2])
 
@@ -150,7 +176,7 @@ class SavedAnswerTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
             shown = self.shown()
-            self.assertEqual((shown["heading"], shown["open"], shown["chip"]), ("Your saved answers · 1 · not yet applied", 0, "0"))
+            self.assertEqual((shown["heading"], shown["open"], shown["chip"]), ("Your answers · 1 · not yet applied", 0, "0"))
             self.assertIs(self.studio_evaluate("""[...document.querySelectorAll('[data-empty-result],[data-empty],[data-waits-heading]')]
                 .some(node=>node.getClientRects().length)"""), False)
 
@@ -198,11 +224,15 @@ class SavedAnswerTests(ListPageFixture):
  await until(()=>detail.querySelector('[data-saved-text]'));
  (await openRow(row({source.number}))).querySelector('[data-list-linked-card]').click();
  check(recordDetails(row({report.number})).querySelectorAll('[data-saved-text]').length===1,'The closed row keeps its line.');
- await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
- // The copied row has its own line in a cell that the dialog does not show.
- const lines=[...dialog.querySelectorAll('[data-saved-text]')].filter(line=>line.getClientRects().length).map(line=>line.textContent);
- check(JSON.stringify(lines)===JSON.stringify([{json.dumps(self.waiting_text("Approved"))}]),'Show one line: '+lines);
 """)
+            # The copied row has its own line in a cell that the dialog does not show.
+            self.studio_wait("JSON.stringify([...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]"
+                             + ".filter(line=>line.getClientRects().length).map(line=>line.textContent))==="
+                             + f"JSON.stringify([{json.dumps(NO_ANSWER)}])")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait');dispatchEvent(new Event('online'))")
+            self.studio_wait("[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]"
+                             + ".filter(line=>line.getClientRects().length).map(line=>line.textContent).join()==="
+                             + json.dumps(self.waiting_text("Approved")))
 
             _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
             self.studio_wait(f"{button}?.getClientRects().length")
@@ -228,11 +258,190 @@ class SavedAnswerTests(ListPageFixture):
                 if not list_records.load(MORTY.id, item.id).closed:
                     _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
 
+    def test_an_answer_does_not_say_saved_before_the_server_has_it(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            # The page draws the row one time. Its text then follows the server without a reload.
+            for mode, text in (("block", NO_ANSWER),
+                               ("wait", self.waiting_text("Go")),
+                               ("fail", NOT_SAVED),
+                               ("wait", self.waiting_text("Go"))):
+                with self.subTest(mode=mode):
+                    _ = self.studio_evaluate(f"localStorage.setItem('test-answers','{mode}');dispatchEvent(new Event('online'))")
+                    self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                     + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+            _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+            self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+            self.assertEqual([ask.is_open for ask in list_records.load(MORTY.id, item.id).asks], [False])
+
+    def test_a_failed_answer_shows_its_reason_on_the_page_of_the_press(self) -> None:
+        for kind, place in ((list_records.AskKind.GO, '[data-stops-now] [data-go-box-form="go"] button'),
+                            (list_records.AskKind.GO, '[data-stops-now] [data-go-box-form="no"] button'),
+                            (list_records.AskKind.APPROVAL, "[data-wait-cell] .stop-row:not([data-saved-answer]) .stop-controls button")):
+            with self.subTest(kind=kind, place=place):
+                item, _ = self.ask("Publish the change", kind)
+                button = f"document.querySelector({json.dumps(place)})"
+                with self.lost_answers(item) as origin:
+                    self.open_studio_review_fixture(origin, "#show=needs-me")
+                    _ = self.studio_evaluate("localStorage.setItem('test-answers','fail')")
+                    self.studio_wait(f"{button}?.getClientRects().length")
+                    self.studio_click(button)
+                    self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
+                    shown = self.shown()
+                    self.assertEqual((shown["saved"], shown["buttons"], shown["open"], shown["chip"]), ([NOT_SAVED], [], 0, "0"))
+                    _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+                    self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.assertFalse(any(ask.is_open for ask in list_records.load(MORTY.id, item.id).asks))
+
+    def test_a_waiting_press_names_what_is_not_saved(self) -> None:
+        """A press names its words, its answer or its action. The end of the save removes the failure text."""
+        item = self.add("Read the plan")
+        place = {"keeper": str(MORTY.id), "id": item.id}
+        go = {"path": go_ledger.GO_PATH, "body": urlencode({**place, "ask": "A1", "words": "Merge it."}), "button": "Go"}
+        works, tell, question = ({"path": studio_page.PAGE_PATH, "body": urlencode({**place, "action": action, "words": words}),
+                                  "button": button}
+                                 for action, words, button in (("works", "", "Works"), ("tell", "Check it.", "Tell"),
+                                                               ("question", "Is it ready?", "Ask")))
+        later = {"path": new_item_dialog.STUDIO_CARD_PATH, "button": "Later",
+                 "body": urlencode({"studio_item": f"{MORTY.id}/{item.id}", "row": "Q1", "outcome": "later"})}
+        actions = {action: {"path": studio_page.PAGE_PATH, "body": urlencode({**place, "action": action}), "button": action}
+                   for action in ("read", "remove", "park", "schedule", "unpark", "unschedule", "start-now")}
+        close_with_words = {"path": studio_page.PAGE_PATH, "button": "Close",
+                            "body": urlencode({**place, "action": "remove", "words": "It is done."})}
+        clear = {"path": for_you_page.CLEAR_PATH, "body": urlencode({"card": "one"}), "button": "Clear"}
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            # A new page object reads each save, as a page does after a reload.
+            shown = self.studio_evaluate("""(()=>{
+ const [go,works,tell,question,later]=""" + json.dumps([go, works, tell, question, later]) + """,actions=""" + json.dumps(actions) + """,key=""" + json.dumps(f"{MORTY.id}/{item.id}") + """;
+ function opened(save){
+  let entries=[],check;
+  const changes=[],window={saveOutbox:{unanswered:()=>entries,active:new Map()},
+   addEventListener:(_name,listener)=>{check=listener;}};
+  window.top=window;
+  const addEventListener=()=>{};
+  """ + waiting_presses.script(LIST_PATHS) + """
+  const presses=createWaitingPresses({resolve:key=>key,changed:ended=>changes.push(ended)});
+  return {
+   scan(state){
+    entries=state ? [{key:'one',id:'one',stored:true,...save,...state}] : [];
+    changes.length=0;
+    check();
+    return [...changes];
+   },
+   text:(answer,item=key)=>savedAnswerText(presses.unsaved(item) ?? presses.find(item,answer)),
+  };
+ }
+ const result={};
+ for(const [name,save,answer] of [['go',go,'A1'],['works',works,''],['tell',tell,'']]){
+  const page=opened(save),lines=result[name]=[];
+  for(const state of [{},{hold:'one',unsavedReason:'save_failed',fault:'disk_full'},undefined]){
+   const changes=page.scan(state);
+   lines.push([page.text(answer),changes]);
+  }
+ }
+ const faults=""" + json.dumps(list(REASONS)) + """;
+ const texts=(save,answer)=>{const page=opened(save);return faults.map(fault=>{page.scan({unsavedReason:'server_error',fault});return page.text(answer);});};
+ result.question=texts(question,'');
+ // The outbox of an older page gives no cause.
+ const older=opened(works);
+ older.scan({unsavedReason:'no_answer'});
+ result.olderPage=older.text('');
+ result.later=texts(later,'Q1')[0];
+ result.actions=Object.fromEntries(Object.entries(actions).map(([name,save])=>[name,texts(save,'')[0]]));
+ result.closeWithWords=texts(""" + json.dumps(close_with_words) + """,'')[0];
+ const cleared=opened(""" + json.dumps(clear) + """);
+ cleared.scan({unsavedReason:'server_error',fault:'disk_full'});
+ result.clear=cleared.text('one','');
+ const sending=opened({...works,stored:false});
+ sending.scan({});
+ result.onItsWayNotStored=sending.text('');
+ result.notStored=[[go,'A1'],[works,''],[tell,''],[question,'']].map(([save,answer])=>texts({...save,stored:false},answer));
+ return result;
+})()""")
+        # The save of a press that is on its way did not fail.
+        words = "The Studio is saving your words. They stay here until they are saved."
+        not_stored_words = [f"Your words are not saved yet, {reason}. Keep this page open until they are saved."
+                            for reason in REASONS.values()]
+        self.assertEqual(shown, {
+            **{name: [[text, [False]], [failed, [False]], [self.waiting_text(button), [True]]]
+               for name, button, text, failed in (
+                   ("go", "Go", words, words_not_saved("disk_full")), ("works", "Works", ON_ITS_WAY, not_saved("disk_full")),
+                   ("tell", "Tell", words, words_not_saved("disk_full")))},
+            "olderPage": NO_ANSWER,
+            "later": not_saved("no_network"),
+            "actions": dict.fromkeys(actions, not_saved("no_network", "action")),
+            "closeWithWords": words_not_saved("no_network"),
+            "clear": not_saved("disk_full", "action"),
+            "onItsWayNotStored": "The Studio is saving your answer. Keep this page open until it is saved.",
+            "question": [words_not_saved(reason) for reason in REASONS],
+            "notStored": [not_stored_words, [f"Your answer is not saved yet, {reason}. Keep this page open until it is saved."
+                           for reason in REASONS.values()], not_stored_words, not_stored_words]})
+
+    def test_no_window_keeps_the_failure_text_after_the_save_succeeds(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+
+        def wait_for_text(session: str, text: str) -> None:
+            _ = browser.command("Page.bringToFront", {}, session)
+            with patch.object(browser, "session", session):
+                self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                 + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+
+        with self.lost_answers(item) as origin:
+            browser, first = self.chrome(), self.chrome().session
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            wait_for_text(first, self.waiting_text("Go"))
+            # The first window reads its next result only after both windows show the failure.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ window.fetch=async(path,options)=>{
+  while(String(path).startsWith('/send-hold/') && localStorage.getItem('test-first-waits')) await new Promise(done=>setTimeout(done,20));
+  return read(path,options);
+ };
+ localStorage.setItem('test-first-waits','1');
+})()""")
+
+            browser.open_fixture_tab()
+            _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_ANSWERS}, browser.session)
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            wait_for_text(browser.session, self.waiting_text("Go"))
+            # The second window reads the failure one time. Its next read gets no reply.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ let reads=0;
+ window.fetch=(path,options)=>!String(path).startsWith('/send-hold/') ? read(path,options)
+  : reads++ ? new Promise(()=>{})
+  : Promise.resolve(Response.json({pending:true,save_failed:true},{status:202,headers:{'X-Send-Hold':'pending'}}));
+})()""")
+            for text in (NOT_SAVED, self.waiting_text("Go")):
+                for session in (first, browser.session):
+                    wait_for_text(session, text)
+                _ = self.studio_evaluate("localStorage.removeItem('test-first-waits')")
+            # End the press before the cleanup closes the item.
+            _ = browser.command("Page.bringToFront", {}, first)
+            with patch.object(browser, "session", first):
+                _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+                self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+
     def check_result(self, kind: list_records.AskKind, place: str, *, refused: bool) -> None:
         item, _ = self.ask("Publish the change", kind)
         with self.lost_answers(item) as origin:
             self.open_studio_review_fixture(origin, "#show=needs-me")
-            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','silent')")
             button = json.dumps(place + " .stop-row:not([data-saved-answer]) .stop-controls button")
             self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
             self.studio_click(f"document.querySelector({button})")
@@ -241,6 +450,7 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_wait(f"!document.querySelector({button})?.getClientRects().length")
             self.assertEqual(self.shown()["saved"], [])
 
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
             self.reload_studio()
             self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
             shown = self.shown()

@@ -38,6 +38,7 @@ from scripts.lib import conf, copy_record
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.run_number import NO_RUN_NUMBER, NoRunNumber, RunNumber
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.agents.staff_record import StaffId
 from scripts.production import hold_words
@@ -1645,6 +1646,7 @@ class RunningStep:
     assignment_target: str = field(default="", kw_only=True)
     # Older snapshots have no episode and attempt key.
     assignment_key: str = field(default="", kw_only=True)
+    trace_id: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
@@ -1671,6 +1673,26 @@ def execution_host(step: RunningStep, local_host: str) -> str:
         identity = evidence.identity
         return identity.host if isinstance(identity, execution_identity.ProcessExecution) else identity.target
     return step.assignment_host or local_host
+
+
+def running_has_reservation(step: RunningStep) -> bool:
+    """Identify running rows that consume one reservation in the same order."""
+    return not isinstance(step.measured, (CompilerServiceMemory, UnownedSliceMemory, RemoteMemoryUnavailable))
+
+
+def can_take(step: WaitingStep, machine: str) -> bool:
+    """Use the queue's candidates for the step, else its route. A machine that is only full or busy can take the step."""
+    if step.placement_candidates:
+        return machine in placement.candidate_runs_on(tuple(
+            candidate for candidate in step.placement_candidates if not placement.closed_by_settings(candidate.eligibility)))
+    if isinstance(step.route, target_config.PinnedTarget):
+        return step.route.target == machine
+    return not isinstance(step.route, target_config.MacOnly)
+
+
+def step_run(step: RunningStep | WaitingStep) -> str:
+    """Name the run of a step. A step without a recorded run is its own run."""
+    return run_owner(step.run.pid, step.run.start_time) if isinstance(step.run, LiveBuildRun) else f"pid {step.pid}"
 
 
 def execution_group(step: RunningStep, fallback: str) -> str:
@@ -1893,6 +1915,7 @@ class QueueInputs:
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
 # A pre-merge test is a test run: its mark changes the label, not the place.
 TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
+GATE_CHART_JOBS = (TEST_JOB_FAMILY - {"verify-test"}) | {"test-nightly", "integrate"}
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
@@ -1938,6 +1961,8 @@ class HeldPlace:
     # The caller of the failed run: the same lookups that find a waiting step find its kept place.
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
+    # withdraw names the place by the number of the failed run.
+    number: RunNumber | NoRunNumber = field(default=NO_RUN_NUMBER, kw_only=True)
 
 
 def kept_id(place: HeldPlace) -> str:

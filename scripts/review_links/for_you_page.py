@@ -617,10 +617,16 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
-// The server answers after the save and before the send. Report only a send that fails.
-async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+// A request for the result of a send reads no answers.
+function goStatusBody(data){
  const body=new URLSearchParams(data);
  body.set('delivery-mode','status');
+ body.delete('answer_read');
+ return body;
+}
+// The server answers after the save and before the send. Report only a send that fails.
+async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+ const body=goStatusBody(data);
  body.set('delivery',check);
  try{
   let result;
@@ -657,7 +663,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
+function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,enabled=true}){
  if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){},placeSaved(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
@@ -683,15 +689,18 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  }});
  /** Find the press that answers this row and waits. */
  function savedPress(card){
-  if(!waitingPresses.any() || !card.dataset.listKey || held(card)) return;
-  const action=card.dataset.action;
-  return waitingPresses.find(itemKey(card.dataset.listKey),
-   action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action);
+  if(!waitingPresses.any()) return;
+  const {action,listKey,clearId}=card.dataset;
+  const press=listKey && waitingPresses.find(itemKey(listKey),
+   action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action) ||
+   clearId && waitingPresses.find('',clearId) || undefined;
+  // A press that is not saved brings its row back.
+  return press?.failed || !held(card) ? press : undefined;
  }
  const savedSection=document.createElement('section'),savedCopies=new Map();
  savedSection.className='saved-answers';
  savedSection.dataset.savedAnswers='';
- savedSection.innerHTML='<h2 class="stops-group">Your saved answers · <span data-saved-count></span> · not yet applied</h2>';
+ savedSection.innerHTML='<h2 class="stops-group">Your answers · <span data-saved-count></span> · not yet applied</h2>';
  // A saved row shows the item and the text. It has no button that can send again.
  function savedCopy(card,press){
   const copy=card.cloneNode(true);
@@ -706,7 +715,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  function drawSaved(rows){
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
-   const key=card.dataset.action,version=card.dataset.cardRevision+' '+press.action;
+   const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
     saved?.copy.remove();
@@ -964,6 +973,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    target.textContent=message+' ('+data.get('id')+')';
    target.hidden=false;
   };
+  const endRead=card.dataset.listKey ? readShown(data,card.dataset.listKey) : undefined;
   const result=await sendGoAnswer(form.action,data,()=>{
    card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
@@ -976,11 +986,9 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
   },(message,failed)=>{
-   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   report(notice,failed ? message+' Your answer is saved and waits. You do not need to do anything.' : message);
    // An answer that did not apply has no delivery.
-   const body=new URLSearchParams(data);
-   body.set('delivery-mode','status');
-   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body};
+   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body:goStatusBody(data)};
    drawCards();
   },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
@@ -988,6 +996,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    cleared.add(key);
    if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
   }
+  endRead?.(result,Boolean(result) && result.applied!==false);
   drawCards();
   if(result) void refresh();
  }
@@ -1044,7 +1053,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    let visible=0;
    const saved=[];
    for(const card of cards.querySelectorAll('[data-action]')){
-    const press=savedPress(card),match=!held(card) && matches(card.dataset.listKey,!press);
+    const press=savedPress(card),match=(press || !held(card)) && matches(card.dataset.listKey,!press);
     card.hidden=!match || Boolean(press);
     if(!card.hidden) visible++;
     if(match && press) saved.push([card,press]);

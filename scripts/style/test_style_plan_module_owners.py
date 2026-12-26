@@ -12,7 +12,7 @@ from typing import cast, final
 
 
 from scripts.lib.fixture_test_support import clean_up_fixture, set_up_fixture
-from scripts.style import refill_findings, style_ledger, style_plan
+from scripts.style import style_ledger, style_plan
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -26,7 +26,8 @@ class StylePlanTests(StylePlanFixture):
         held = ledger.named_held([finding])[0]
         footprints: list[tuple[str, ...]] = []
         initial_scans = 0
-        with mock.patch.object(style_plan, "module_declaration_text", wraps=style_plan.module_declaration_text) as scans:
+        scan = style_plan.reader_module_declaration_text
+        with mock.patch.object(style_plan, "reader_module_declaration_text", wraps=scan) as scans:
             for index, edits in enumerate((style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()),
                                            style_plan.SplitEditedFiles(self.repo, ledger, style_plan.NoUnitBranch(),
                                                                        style_ledger.GitReadCache(self.repo)))):
@@ -44,15 +45,12 @@ class StylePlanTests(StylePlanFixture):
                                      (first, *counts))
         self.assertEqual(footprints[0], footprints[1])
         # A footprint calculated inside a selection commits its queued writes when it ends.
-        with ledger.finding_reads():
-            _ = style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()).of(replace(held, finding_id="third-finding"))
+        with ledger._refill_publication():  # pyright: ignore[reportPrivateUsage]
+            third = replace(held, finding_id="third-finding")
+            self.assertEqual(style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()).of(third), footprints[0])
             self.assertEqual(ledger._refill_write_batches[-1].operations, [])  # pyright: ignore[reportPrivateUsage]
-            # A later reader in the same selection does not check the objects that the selection checked again.
-            with (mock.patch.object(style_ledger, "_git_bytes", wraps=style_ledger._git_bytes) as git,  # pyright: ignore[reportPrivateUsage]
-                  mock.patch.object(refill_findings.FindingResults, "prepare_footprints") as prepare):
-                _ = style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()).of(replace(held, finding_id="third-finding"))
-            self.assertNotIn("cat-file", [word for call in git.call_args_list for word in cast(tuple[object, ...], call.args)])
-            prepare.assert_not_called()
+            # A later reader in the same selection gives the same footprint.
+            self.assertEqual(style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()).of(third), footprints[0])
         output = self.refill_with_busy("crates/alpha/src/terminal.rs")
         self.assertIn(f"waiting {issue}: {self.ledger().named_held([finding])[0].path} edits crates/alpha/src/terminal.rs, busy (1 finding)\n", output)
         self.assertIsInstance(self.ledger().proposal_findings(issue)[0].build_ticket, style_ledger.NoBuildTicket)

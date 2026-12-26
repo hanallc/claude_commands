@@ -5,20 +5,27 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timezone
 from functools import cached_property
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
-from typing import cast, final, override
+from typing import TextIO, cast, final, override
 from unittest.mock import Mock, patch
 
 from scripts.hooks import conversation_pause, goal_card, prompt_steps
-from scripts.lib import script_prompts
-from scripts.production import goal, staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.lib import script_prompts, time_limit
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import courier_index, goal, staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, isolated_staff_file
 
 
 HOOK = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
@@ -312,3 +319,154 @@ class ProducerActivityTests(StaffTestCase):
         quoted = f"Why does this say: {LOOP_PROMPTS[0]}"
         self.assertIs(conversation_pause.prompt_source(quoted, frozenset, tuple, lambda _text: False),
                       conversation_pause.PromptSource.TYPED)
+
+
+@final
+class CourierPromptTests(StaffTestCase):
+    """The Claude hook gives cargo-courier the time of a typed prompt. A small program below the test root takes the call."""
+
+    session: str = ""
+    program: Path = Path()
+    calls: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.program, self.calls = self.root / "bin/cargo-courier", self.root / "courier.calls"
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+            "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "ESCALATE_STATE_DIR": str(self.root / "escalate"),
+            "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
+            "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
+            "HERDR_PANE_ID": "courier-fixture-pane",
+            "AUTO_SILENCE_COMMAND": "true",
+        })))
+        # A slow start of the program on a loaded machine does not reach the limit.
+        _ = self.enterContext(patch.object(prompt_steps, "COURIER_PROMPT_SECONDS", TEST_HANG_GUARD_SECS))
+        self.session = fixture_member("producer", name="courier-producer").current_session
+
+    def install(self, ending: str = "") -> None:
+        """Install a program that saves its arguments, one on each line, and then runs the shell text."""
+        _ = self.program.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{self.calls}'\n{ending}\n")
+        self.program.chmod(0o755)
+
+    def assert_later_steps_run(self, prompt: str = WORDS, **fields: str) -> None:
+        """Check a step in the middle of the hook, the output at its end, and that no error is printed."""
+        output, errors = StringIO(), StringIO()
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.session}),
+              patch.object(prompt_steps, "record_typed_prompt"), patch.object(prompt_steps, "record_activity") as activity,
+              patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt, **fields}))),
+              redirect_stdout(output), redirect_stderr(errors)):
+            cast(Callable[[], None], getattr(HOOK, "main"))()
+        activity.assert_called_once()
+        self.assertIn("No main goal set.", output.getvalue())
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_a_typed_prompt_gives_its_time_one_time(self) -> None:
+        self.install()
+        before = datetime.now(UTC)
+        self.assert_later_steps_run()
+        *words, at = self.calls.read_text().splitlines()
+        self.assertEqual(words, ["prompt", "record", "--native", f"session:{self.session}", "--at"])
+        self.assertRegex(at, re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$"))
+        self.assertTrue(before <= datetime.fromisoformat(at) <= datetime.now(UTC), at)
+
+    def test_the_call_comes_before_the_first_later_step(self) -> None:
+        self.install()
+        called: list[bool] = []
+
+        def arrival(_prompt: prompt_steps.SubmittedPrompt) -> None:
+            called.append(self.calls.exists())
+
+        with patch.object(prompt_steps, "record_arrival", arrival):
+            self.assert_later_steps_run()
+        self.assertEqual(called, [True])
+
+    def test_other_prompts_give_no_time(self) -> None:
+        self.install()
+        script_prompts.record("courier-fixture-pane", "A pane command")
+        for prompt, fields in (
+            ('<cross-session-message from="uds:/x" from-name="bob">go</cross-session-message>', {}),
+            ("A pane command", {}),
+            ("<task-notification>done</task-notification>", {}),
+            (WORDS, {"agent_id": "helper"}),
+        ):
+            with (self.subTest(prompt=prompt[:30]), patch.object(prompt_steps, "record_activity"),
+                  patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt, **fields}))),
+                  redirect_stdout(StringIO())):
+                cast(Callable[[], None], getattr(HOOK, "main"))()
+                self.assertFalse(self.calls.exists())
+
+    def test_an_absent_program_and_a_refusal_change_nothing(self) -> None:
+        self.assert_later_steps_run()
+        self.install("exit 3")
+        self.assert_later_steps_run()
+        self.assertTrue(self.calls.exists())
+        self.calls.unlink()
+        with patch.object(courier_index, "find_courier", side_effect=RuntimeError("no home")):
+            self.assert_later_steps_run()
+        self.assertFalse(self.calls.exists())
+
+    def test_the_search_for_the_program_takes_no_time_from_the_call(self) -> None:
+        found: list[float] = []
+        limits: list[float] = []
+
+        def search() -> str:
+            found.append(time.monotonic())
+            return str(self.program)
+
+        def run(deadline: float, *_arguments: object, **_options: object) -> None:
+            limits.append(deadline)
+
+        with patch.object(courier_index, "find_courier", search), patch.object(time_limit, "run", run):
+            self.assert_later_steps_run()
+        self.assertGreaterEqual(limits[0], found[0] + TEST_HANG_GUARD_SECS)
+
+    def test_the_output_of_the_program_does_not_reach_the_model(self) -> None:
+        self.install("printf 'DAMAGED \\377{'; printf 'DAMAGED' >&2")
+        # Only a real process shows the output of a child of the hook.
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("user-prompt-submit-conversation-pause.py"))],
+                              input=json.dumps({"session_id": self.session, "prompt": WORDS}).encode(),
+                              env={**os.environ, "CLAUDE_CODE_SESSION_ID": self.session,
+                                   "CONVERSATION_PAUSE_HOOK_BUDGET": str(TEST_HANG_GUARD_SECS)}, capture_output=True,
+                              timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertTrue(self.calls.exists())
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertIn("No main goal set.", str(cast(object, json.loads(done.stdout))))
+        self.assertNotIn(b"DAMAGED", done.stdout)
+
+    def test_a_program_that_hangs_is_stopped_with_its_children(self) -> None:
+        fifo = self.root / "alive"
+        os.mkfifo(fifo)
+        self.install(f"exec 3>'{fifo}'\nsleep 600 &\necho started >&3\nwait")
+        start = subprocess.Popen
+        alive: list[TextIO] = []
+
+        def launch(command: list[str], **options: object) -> subprocess.Popen[bytes]:
+            child = cast("Callable[..., subprocess.Popen[bytes]]", start)(command, **options)
+            # The open waits for the program, so the limit ends only after the program and its child run.
+            alive.append(self.enterContext(fifo.open(encoding="utf-8")))
+            self.assertEqual(alive[0].readline(), "started\n")
+            return child
+
+        with patch.object(prompt_steps, "COURIER_PROMPT_SECONDS", 0.1), patch.object(subprocess, "Popen", launch):
+            self.assert_later_steps_run()
+        # The end of the file comes when no process of the program holds it.
+        self.assertEqual([stream.read() for stream in alive], [""])
+
+    def test_a_fixture_does_not_find_a_program_of_this_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as machine, tempfile.TemporaryDirectory() as fixture:
+            for name in ("cargo-courier", "cargo-other"):
+                Path(machine, name).touch(0o755)
+            # The empty entry is the current folder.
+            environment = {"PATH": f"{os.pathsep}{machine}"}
+            with (chdir(machine), patch.dict(os.environ, environment),
+                  isolated_staff_file(Path(fixture) / "staff.json", environment)):
+                for search in (os.environ["PATH"], environment["PATH"]):
+                    self.assertIsNone(shutil.which("cargo-courier", path=search))
+                    self.assertIsNotNone(shutil.which("cargo-other", path=search))
+                self.assertRaises(courier_index.CourierAbsent, courier_index.find_courier)
+                environment["PATH"] += f"{os.pathsep}/added"
+            self.assertEqual(environment["PATH"], f"{os.pathsep}{machine}{os.pathsep}/added")
