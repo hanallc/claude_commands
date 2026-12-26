@@ -257,6 +257,16 @@ class YesTests(YesCase):
             tab = self.tab()
             _ = tab.show(mark)
             self.check_refused(tab, "yes", tab.typed("yes"), shown(SCRATCH), shown(BUILD), reason="does not show (scratch ")
+        with self.subTest("a command without promptSource waits in the queue"):
+            tab = self.tab()
+            _ = tab.show(mark)
+            command = self.wait_in_queue(tab, with_words=False)
+            typed = self.wait_in_queue(tab, with_words=False)
+            _ = tab.typed("<command-name>/next</command-name>\n<command-args></command-args>", source=None)
+            del tab.rows[-1]["promptSource"]
+            tab.rows[-1]["sentAtMs"] = round(command.timestamp() * 1000)
+            _ = self.deliver(tab, typed)
+            self.check_refused(tab, "yes", typed, reason=absent)
 
     def test_one_yes_approves_each_kind_in_the_text(self) -> None:
         tab = self.tab()
@@ -329,8 +339,9 @@ class YesTests(YesCase):
         tab.clock = tab.clock.replace(microsecond=123000)
         return tab.add({"type": "queue-operation", "operation": "enqueue", **({"content": "yes"} if with_words else {})})
 
-    def deliver(self, tab: ProducerTab, sent: datetime | int | str | float | None = None) -> datetime:
-        moment = tab.typed("yes")
+    def deliver(self, tab: ProducerTab, sent: datetime | int | str | float | None = None, *,
+                words: str = "yes") -> datetime:
+        moment = tab.typed(words)
         tab.rows[-1]["promptSource"] = "queued"
         if sent is not None:
             tab.rows[-1]["sentAtMs"] = round(sent.timestamp() * 1000) if isinstance(sent, datetime) else sent
@@ -347,6 +358,14 @@ class YesTests(YesCase):
                 delivered = self.deliver(tab, None if with_words else typed)
                 self.check_refused(tab, "yes", typed, reason="last text before the yes does not show (build-output ")
                 self.check_refused(tab, "yes", delivered)
+
+        with self.subTest("another prompt has an invalid time and arrives when the user types yes"):
+            tab = self.tab()
+            tab.clock = tab.clock.replace(microsecond=123000)
+            typed = self.deliver(tab, -1, words="continue")
+            _ = tab.show(shown(BUILD).mark)
+            _ = self.deliver(tab, typed)
+            self.check_refused(tab, "yes", typed, reason="last text before the yes does not show (build-output ")
 
     def test_a_queued_yes_typed_after_the_list_counts(self) -> None:
         for delay in (None, timedelta(milliseconds=15), timedelta(seconds=194), timedelta(0)):
@@ -394,6 +413,20 @@ class YesTests(YesCase):
                 typed = self.wait_in_queue(tab)
                 value = typed + timedelta(minutes=1, milliseconds=1) if sent == "late" else sent
                 self.check_refused(tab, "yes", self.deliver(tab, value), reason="nate must type the yes again")
+
+        for first in ("continue", "yes"):
+            for invalid in (True, False):
+                with self.subTest(first=first, invalid=invalid):
+                    tab = self.tab()
+                    before = self.wait_in_queue(tab, with_words=False)
+                    _ = tab.show(shown(BUILD).mark)
+                    after = self.wait_in_queue(tab, with_words=False)
+                    times: dict[str, datetime | int] = {"yes": -1 if invalid else before, "continue": after}
+                    second = "yes" if first == "continue" else "continue"
+                    _ = self.deliver(tab, times[first], words=first)
+                    tab.clock -= timedelta(minutes=1)
+                    delivered = self.deliver(tab, times[second], words=second)
+                    self.check_refused(tab, "yes", delivered, reason="nate must type the yes again")
 
     def test_a_queued_yes_typed_before_a_stop_does_not_count(self) -> None:
         tab = self.tab()
