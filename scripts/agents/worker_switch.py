@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import cache
 from pathlib import Path
 
 from scripts.agents import detached_runs
@@ -88,11 +89,21 @@ def with_open_task(rows: list[staff.StaffRow], record: staff.StaffSnapshot) -> l
     """Select the workers that have an open task. One scan of the runs serves all of them."""
     if not rows:
         return []
-    runs = worker_panes.PassRuns(record, scanned=worker_panes.parent_run_index(record))
+    scanned = worker_panes.parent_run_index(record)
+    try:
+        runs = worker_panes.PassRuns(record, scanned=scanned)
+    except (OSError, ValueError, staff.StaffRefused):
+        read = cache(worker_panes.run_state)
+
+        def run_for(row: staff.StaffRow) -> Path:
+            return worker_panes.worker_run(row, record=record, read=read, scanned=scanned)
+    else:
+        def run_for(row: staff.StaffRow) -> Path:
+            return runs.of(row)[0]
 
     def has_task(row: staff.StaffRow) -> bool:
         try:
-            return not isinstance(open_task(row, runs.of(row)[0], record), NoOpenWorkerTask)
+            return not isinstance(open_task(row, run_for(row), record), NoOpenWorkerTask)
         except (OSError, ValueError, staff.StaffRefused):
             return False
 

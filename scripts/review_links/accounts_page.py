@@ -5345,14 +5345,12 @@ async function startMove(request,when){
 function applyMove({scope,target,when,request_id},preview_id){
  return moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
 }
-// The window is closed. Its row shows a preview that fails, and a later save of the row replaces this one.
+// After the window closes, the row shows any preview failure.
 async function applyAfterPreview(move,reply,retry){
- const key=moveScopeKey(move.scope), replaced=()=>pressedMoves.get(key)!==move;
+ const key=moveScopeKey(move.scope);
  pendingMoves.add(move);
  try{
-  let preview;
-  try{preview=await reply;}catch(error){if(replaced()) return;throw error;}
-  if(replaced()) return;
+  const preview=await reply;
   if(unchangedRoleAccount(preview,retry)){pressedMoves.delete(key);return;}
   const refused=preview.members.find(member=>!member.eligible);
   if(refused || !preview.members.length) throw new PageSaveRefusal(refused?.reason || 'No member can move.');

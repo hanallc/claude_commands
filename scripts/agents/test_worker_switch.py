@@ -754,6 +754,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertNotEqual(source.parent, other.parent)
         return source, other
 
+    def test_an_unreadable_run_keeps_the_other_workers_open_task(self) -> None:
+        other, source = self.same_name_workers()
+        record = staff.authority_snapshot()
+        _ = (self.fixture.root / "other-run" / unit_runs.STATE_FILE).write_text("{")
+        self.assertEqual(worker_switch.with_open_task([source, other], record), [other])
+
     def test_a_refusal_names_a_resume_of_only_its_worker_when_two_workers_have_the_same_name(self) -> None:
         source, other = self.same_name_workers()
         with self.connected(source):
