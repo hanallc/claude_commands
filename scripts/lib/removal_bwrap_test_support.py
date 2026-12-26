@@ -20,7 +20,7 @@ import sys
 from typing import override
 from unittest import mock
 
-from scripts.lib import build_folders, conf, conf_fixture, prompt_ledger, removal_approval, removal_proof
+from scripts.lib import build_folders, conf, conf_fixture, conf_reads, prompt_ledger, removal_approval, removal_proof
 from scripts.worktree.worktree_links import project_folder
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -63,6 +63,13 @@ def proved_build_output() -> AbstractContextManager[object]:
     build, copy = (ProvedRule(rule.rule, rule.record, rule.reasons)
                    for rule in (sweep.BUILD_OUTPUT_RULE, sweep.IDLE_COPY_RULE))
     return mock.patch.multiple(sweep, BUILD_OUTPUT_RULE=build, IDLE_COPY_RULE=copy)
+
+
+def config_read_mounts() -> list[str]:
+    """Keep the folder of each config read log visible and writable in a sandbox with a new /dev or /dev/shm."""
+    logs = map(os.environ.get, (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG))
+    folders = {str(Path(log).parent) for log in logs if log}
+    return [word for folder in sorted(folders) for word in ("--bind", folder, folder)]
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:

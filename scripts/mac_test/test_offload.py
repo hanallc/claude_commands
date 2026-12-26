@@ -1280,7 +1280,9 @@ print("build_folder_cleared", flush=True)
         def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, stderr: int | IO[bytes],
                          text: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(arguments[0], "ssh")
-            self.assertEqual(shlex.split(arguments[-1])[3:6], ["hold-offload-folder", "mac", "hana"])
+            words = shlex.split(arguments[-1])
+            self.assertEqual(words[1], f"{offload_folder_record.TEMP_REQUEST}=1")
+            self.assertEqual(words[4:7], ["hold-offload-folder", "mac", "hana"])
             self.assertFalse(text)
             return START_SUBPROCESS([sys.executable, "-I", "-S", "-c", holder, str(checkout)],
                                     cwd=self.root, stdin=stdin, stdout=stdout, stderr=stderr)
@@ -1914,7 +1916,7 @@ sys.exit(int(os.environ['RESULT']))
 
     @unittest.skipUnless(sys.platform == "linux", "Bubblewrap needs Linux")
     def test_temp_removal_preserves_the_link_target(self) -> None:
-        from scripts.lib.removal_bwrap_test_support import inventory
+        from scripts.lib.removal_bwrap_test_support import config_read_mounts, inventory
 
         self.checkout.mkdir(parents=True)
         _ = (self.checkout / "data").write_text("keep")
@@ -1930,8 +1932,8 @@ sys.exit(int(os.environ['RESULT']))
                    "from scripts.mac_test.offload_folder_record import remove_run_temp; "
                    "remove_run_temp(Path(sys.argv[1]), Path(sys.argv[2]))")
         command = ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev",
-                   "--proc", "/proc", "--bind", str(self.root), str(self.root), sys.executable, "-I", "-B",
-                   "-c", program, str(self.checkout), str(self.record)]
+                   "--proc", "/proc", *config_read_mounts(), "--bind", str(self.root), str(self.root),
+                   sys.executable, "-I", "-B", "-c", program, str(self.checkout), str(self.record)]
         result = subprocess.run(command, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(inventory(self.root), before, result.stderr)
