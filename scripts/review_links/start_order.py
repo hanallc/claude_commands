@@ -2,7 +2,8 @@
 
 A start job and an item read share one Python process, so a read beside a job is slow. After a code restart the server
 has the Studio page of the server before it, and nothing waits for the jobs. They then run one at a time.
-Without this page, the Review build and the Studio render start at once, and the other jobs run after them.
+Without this page, a page load waits for the first Studio render, so this render starts at once. The other jobs run after
+it, because a Review build beside it doubles its time (List 6415).
 """
 from __future__ import annotations
 
@@ -94,6 +95,8 @@ class StartOrder:
         """Return the start time of this job if nothing changes before it."""
         if job in self._needed:
             return -math.inf
-        if self._reads or any(earlier not in self._finished for earlier in StartJob if earlier < job):
+        # The user waits for a needed job, and a job beside it makes that wait longer.
+        if (self._reads or self._needed - self._finished
+                or any(earlier not in self._finished for earlier in StartJob if earlier < job)):
             return self._end
         return min(self._end, self._quiet_since + QUIET_SECONDS)

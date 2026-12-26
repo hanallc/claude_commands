@@ -46,7 +46,7 @@ from scripts.review_links import answer_sources, efficiency_reviews, image_store
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.start_order import StartJob
-from scripts.review_links.start_steps import StartSteps, end_build_step, review_build_steps
+from scripts.review_links.start_steps import StartSteps, end_build_step as record_build_step, review_build_steps
 from scripts.review_links.studio_cache import PageReaders, SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
@@ -1421,6 +1421,16 @@ def numbered_review(item: ReviewItem) -> bool:
     return item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES)
 
 
+class ListViewChanged(Exception):
+    """The stable read must start again with the current List view."""
+
+
+def end_build_step(name: str) -> None:
+    record_build_step(name)
+    if record_store.list_view() != record_store.current_list_view():
+        raise ListViewChanged()
+
+
 def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                             sources: ReviewSourceStamps, *, questions: list[ReviewItem],
                             efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]) -> SnapshotReviewRecords:
@@ -2124,6 +2134,8 @@ class ReviewSnapshotCache:
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
     on_review_publication: Callable[[], None] = field(default=lambda: None, kw_only=True)
+    # Only the Review worker calls this before it reads a new List view.
+    before_new_view: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
@@ -2145,6 +2157,7 @@ class ReviewSnapshotCache:
     _thread: threading.Thread = field(init=False)
 
     def __post_init__(self) -> None:
+        self._thread = threading.Thread(target=self._update,name='review-snapshot',daemon=True)
         self.readers.review.wake_watch = self._notify_watch
         if self.initialize_on_start:
             try:
@@ -2165,7 +2178,6 @@ class ReviewSnapshotCache:
                     self._snapshot = self._build_from_stores()
             except Exception as error:
                 logging.getLogger(__name__).warning('Review snapshot: %s', error)
-        self._thread = threading.Thread(target=self._update,name='review-snapshot',daemon=True)
         if self.start_worker:
             self.start()
 
@@ -2733,7 +2745,7 @@ class ReviewSnapshotCache:
         token = review_build_steps.set(steps)
         try:
             fresh = build()
-            end_build_step("clean-up")
+            record_build_step("clean-up")
         finally:
             review_build_steps.reset(token)
         self._builds += 1
@@ -2747,6 +2759,13 @@ class ReviewSnapshotCache:
         return record_store.stable_list_read(self._read_stores)
 
     def _read_stores(self) -> ReviewSnapshot:
+        if threading.current_thread() is self._thread:
+            with self._condition:
+                snapshot = self._snapshot
+            # Studio reads the published snapshot. Release the lock before the render.
+            if isinstance(snapshot, ReviewSnapshot) and snapshot.list_view != record_store.list_view():
+                self.before_new_view()
+                end_build_step("Studio")
         prepared = record_store.read_again_after_change(
             lambda: prepare_review_questions(self.root, question_queue=self.question_queue))
         return build_snapshot(self.root, prepared=prepared)

@@ -2760,9 +2760,18 @@ A page load does not wait for a render that only brings news from the files.
   - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
   - A stop of the server ends each wait, and the job does not run.
   - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
-    The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
+    The first Studio render then starts at once, and the other jobs wait for its end, with the same limits.
+    A Review build beside the render makes both slow, because they do the same reads in one process (List 6415).
   - The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
+- A List stop and its release each change the List view, so no kept page is valid (List 6415).
+  If the view changes during a Review build, the worker stops that build at the end of the current step.
+  Before each new attempt, the worker checks the List view of the last Review snapshot.
+  If the view changed and Studio has a start page, the worker renders that page before it builds the new snapshot.
+  This order also applies when a reader waits for the Review snapshot.
+  A page load shares the render or gets the page that Studio kept.
+  If the view changes during the render, the worker checks the view again before it reads the Review stores.
+  With no reader, the worker sees the new view at the next visit.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.

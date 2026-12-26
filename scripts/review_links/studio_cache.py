@@ -1489,5 +1489,21 @@ class StudioPageCache:
         # This renders only if the inputs or the sources of the kept page changed.
         _ = self._page(START_QUERY, start, cause)
 
+    def read_new_view(self) -> None:
+        """Render the start page after a List stop changed the view. A page load at this time shares the render.
+
+        The Review worker calls this before its own build, because a build beside a render doubles the time of both.
+        """
+        with self._lock:
+            start = self._slots.get(START_QUERY)
+        if start is None or start.page is None:
+            return
+        try:
+            _ = self._page(START_QUERY, start, "new List view", started=-math.inf)
+        except StudioClosed:
+            return
+        except Exception as error:  # The next page load renders again and shows its own fault.
+            logging.getLogger(__name__).warning("Studio page of the new List view: %s", " ".join(str(error).splitlines()))
+
     def clock_deadline(self, page: StudioPage, clock: float) -> float:
         return page.rendered_at + clock - page.render_seconds - self.interval

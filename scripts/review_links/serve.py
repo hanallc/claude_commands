@@ -2035,7 +2035,7 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
     """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait.
-    Without this page, a page load waits for the first render, so only the later jobs wait."""
+    Without this page, a page load waits for the first render, so only the other jobs wait."""
     descriptor = os.environ.pop(STUDIO_PAGE_FD, None)
     if descriptor is not None:
         try:
@@ -2045,7 +2045,7 @@ def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
         except (OSError, ValueError, KeyError) as error:
             print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
     if cache.warm_start:
-        cache.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
+        cache.readers.start_order.need(StartJob.STUDIO)
         cache.readers.start_order.hold()
 
 
@@ -8923,6 +8923,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_cache.readers.studio = self.studio_cache.readers.studio
         self.studio_cache.readers = self.review_cache.readers
         self.review_cache.on_review_publication = self.studio_cache.wake_worker
+        self.review_cache.before_new_view = self.studio_cache.read_new_view
         self.new_item_token: str = page_token(self.store_folder) if mode is ServerMode.LIVE else secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
         self.last_zone_delivery: Future[None] | None = None

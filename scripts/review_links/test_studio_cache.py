@@ -729,6 +729,39 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertEqual(page.inputs.revision, repr(view))
         self.assertEqual(case.renderer.renders, 2)
 
+    def test_the_start_page_of_a_new_list_view_is_ready_for_the_next_load(self) -> None:
+        case = self.fixture()
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        cache = studio_cache.StudioPageCache(
+            case.renderer.build, lambda: replace(case.inputs.read(), revision=repr(record_store.list_view())))
+        # No page and no reader: the server renders nothing.
+        cache.read_new_view()
+        self.assertEqual(case.renderer.renders, 0)
+        _ = cache.load("")
+        view = record_store.ListView(released=case.record.parent)
+        record_store.stable_list_read(cache.read_new_view)
+        record_store.stable_list_read(cache.read_new_view)
+        self.assertEqual(case.renderer.renders, 2)
+        lines: list[str] = []
+        cache.report = lines.append
+        page = cache.load("")
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertEqual(page.inputs.revision, repr(view))
+        self.assertEqual(case.renderer.renders, 2)
+        self.assertIn("(kept page)", lines[0])
+
+    def test_a_failed_render_of_a_new_list_view_does_not_stop_the_review_worker(self) -> None:
+        case = self.fixture()
+        revision = "first"
+        cache = studio_cache.StudioPageCache(
+            case.renderer.build, lambda: replace(case.inputs.read(), revision=revision))
+        _ = cache.load("")
+        revision, case.renderer.failure = "second", OSError("The render fails.")
+        with self.assertLogs(studio_cache.__name__, level="WARNING") as logs:
+            cache.read_new_view()
+        self.assertIn("The render fails.", logs.output[0])
+
     def pending_read(self, case: Fixture, query: str = "") -> str:
         case.renderer.go.clear()
         self.addCleanup(case.renderer.go.set)

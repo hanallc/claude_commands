@@ -134,6 +134,15 @@ class StartOrderTests(unittest.TestCase):
                 self.assertEqual({turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
             self.assertGreaterEqual(time.monotonic(), opened + 0.1)
 
+    def test_a_needed_studio_render_runs_before_each_other_job(self) -> None:
+        with limits(0.0, NEVER):
+            order = StartOrder()
+            order.need(StartJob.STUDIO)
+            order.hold()
+            turns = self.start_jobs(order)
+            self.assertEqual([turns.next() for _ in StartJob], [(job, True) for job in (
+                StartJob.STUDIO, StartJob.REVIEW, StartJob.INDEX, StartJob.SWEEP, StartJob.REPLY_PROOFS)])
+
     def test_no_job_waits_after_the_hard_end(self) -> None:
         with limits(NEVER, 0.0):
             order = StartOrder()
@@ -280,31 +289,31 @@ class RestartedServerTests(ReviewLinksServerFixture):
             sweep.assert_not_called()
 
     def test_only_the_first_page_does_not_wait_without_a_passed_page(self) -> None:
-        release, build = threading.Event(), review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+        release, build = threading.Event(), serve.ReviewLinksServer.studio_build
 
-        def held(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+        def held(server: serve.ReviewLinksServer, query: str) -> bytes:
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-            return build(cache)
+            return build(server, query)
 
-        with (patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", held),
-              self.restarted(passed_page=False) as server):
+        _ = self.server.studio_cache.read("")
+        with patch.object(serve.ReviewLinksServer, "studio_build", held), self.restarted(passed_page=False) as server:
             try:
-                self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
+                self.assertEqual(self.turns.next(), (StartJob.STUDIO, True))
                 for waiting in self.turns.waiting.values():
                     self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
                 order = server.studio_cache.readers.start_order
                 start_order.QUIET_SECONDS = 0.0
                 with order.item_read():
                     pass
-                # No job after the Review build can start before its end, also with no item read.
+                # No job can start before the end of the Studio render, also with no item read.
                 self.assertGreater(order._end, -math.inf)  # pyright: ignore[reportPrivateUsage]
-                self.assertEqual(order._start(StartJob.INDEX), order._end)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(order._start(StartJob.REVIEW), order._end)  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(self.turns.ended.empty())
             finally:
                 release.set()
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
-            self.assertEqual([self.turns.next() for _ in range(3)],
-                             [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
+            self.assertEqual([self.turns.next() for _ in range(4)], [(job, True) for job in (
+                StartJob.REVIEW, StartJob.INDEX, StartJob.SWEEP, StartJob.REPLY_PROOFS)])
 
     def test_a_server_stop_ends_each_wait(self) -> None:
         with self.restarted():
