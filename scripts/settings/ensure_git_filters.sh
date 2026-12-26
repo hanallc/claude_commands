@@ -137,10 +137,15 @@ PLIST
         return 0
     fi
 
-    # Unload first: a stop after this line leaves no loaded job, so the next run loads the new one.
-    launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 || true
-    rm -f "$dst"
-    printf '%s\n' "$desired" > "$dst" || return 0
+    # The new job file takes its place only after the old job is unloaded.
+    # A failure or a stop before that keeps the difference that makes the next run try again.
+    printf '%s\n' "$desired" > "$dst.new" || return 0
+    if ! launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 &&
+        launchctl print "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1; then
+        rm -f "$dst.new"
+        return 0
+    fi
+    mv -f "$dst.new" "$dst" || return 0
     launchctl bootstrap "gui/$(id -u)" "$dst" >/dev/null 2>&1 || true
     echo "ensure_git_filters: (re)loaded the $GIT_FILTERS_LABEL watcher"
 }

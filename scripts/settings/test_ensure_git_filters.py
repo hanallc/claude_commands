@@ -95,12 +95,12 @@ settings_local_keys_notices() { :; }
             agents.mkdir(parents=True)
             job = agents / "fixture.watcher.plist"
             _ = job.write_text("old job")
-            loaded, unloaded = home / "loaded", home / "unloaded"
+            loaded, unloaded, stuck = home / "loaded", home / "unloaded", home / "stuck"
             _ = loaded.write_text("")
             # The old job is loaded. launchctl saves the job file that it sees at the unload.
             launchctl = f'''case "$1 $2" in
 "print "*/fixture.watcher) test -e "{loaded}";;
-bootout*) cp "{job}" "{unloaded}"; rm "{loaded}";;
+bootout*) test -e "{loaded}" && test ! -e "{stuck}" && cp "{job}" "{unloaded}" && rm "{loaded}";;
 bootstrap*) touch "{loaded}";;
 *) exit 1;;
 esac'''
@@ -110,13 +110,37 @@ esac'''
                 program.chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(home)}
             log = home / "Library/Logs/nate-jobs/claude-git-filters.log"
-            for run in ("replaces the old job", "keeps the job and makes the log folder again"):
-                with self.subTest(run=run):
-                    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertTrue(loaded.exists())
-                    self.assertEqual(unloaded.read_text(), "old job")
-                    log.parent.rmdir()
+
+            def run_script() -> None:
+                result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(loaded.exists())
+
+            with self.subTest("a failed write keeps the old job"):
+                agents.chmod(0o500)
+                run_script()
+                agents.chmod(0o700)
+                self.assertFalse(unloaded.exists())
+            with self.subTest("a failed unload keeps the old job file"):
+                _ = stuck.write_text("")
+                run_script()
+                stuck.unlink()
+                self.assertEqual([(path.name, path.read_text()) for path in agents.iterdir()], [(job.name, "old job")])
+            with self.subTest("the old job stops before its file changes"):
+                run_script()
+                self.assertEqual(unloaded.read_text(), "old job")
+                unloaded.unlink()
+            with self.subTest("a current job stays loaded and gets its log folder again"):
+                log.parent.rmdir()
+                run_script()
+                self.assertTrue(log.parent.is_dir())
+                self.assertFalse(unloaded.exists())
+            with self.subTest("a first installation"):
+                job.unlink()
+                loaded.unlink()
+                log.parent.rmdir()
+                run_script()
+                self.assertTrue(log.parent.is_dir())
             with job.open("rb") as source:
                 plist = cast(dict[str, object], plistlib.load(source))
             self.assertEqual(plist["StandardErrorPath"], str(log))
