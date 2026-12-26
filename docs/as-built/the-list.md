@@ -1633,6 +1633,8 @@ Only `done` and `refused` store `result` and `result_at`.
 A picture answer closes a matching Go request with team details.
 Approval saves `closed_in_tab`. Other answers save `closed_no`.
 Older asks and approval asks keep the picture answer's reference.
+If the item stays Delivered or Closed, the answer keeps the existing next step.
+Otherwise, the next step tells the producer to act on the answer, including when a No returns the item to Working.
 
 The List calls `go_notice.changed` after each saved Go state change.
 The key is `<item>/<ask>`, such as `L12/A1`.

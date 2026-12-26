@@ -979,6 +979,73 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_damaged_hold_recovers_the_saved_change_after_restart(self) -> None:
+        self.check_damaged_moved_save(Family.CHANGES)
+
+    def test_damaged_hold_recovers_the_saved_question_after_restart(self) -> None:
+        self.check_damaged_moved_save(Family.QUESTIONS)
+
+    def test_damaged_moved_change_waits_for_the_original_words(self) -> None:
+        self.check_damaged_moved_save(Family.CHANGES, other_words="Keep the title.")
+
+    def check_damaged_moved_save(self, family: Family, *, other_words: str = "") -> None:
+        words = "Keep the filters."
+        if family is Family.QUESTIONS:
+            case, key, row = self.filed_studio_team_question()
+            form = case.body(key, "answer", words)
+            button = "Answer"
+        else:
+            case, _, row = self.filed_studio_team_question(changes=1)
+            key = "page-owner/C1"
+            form = case.card_body(self.server.review_cache.get(), key, "feedback", words)
+            button = "Feedback"
+        hold, attempt = send_hold.new_hold_id(), "1" * 32
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: attempt,
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        with self.list_stop():
+            status, _, reply = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+            self.assertEqual((status, reply.get("hold")), (202, hold))
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        if family is Family.QUESTIONS:
+            _ = the_list.close(row.keeper, row.item.id, "Finished the work.", source=case.fixture.unit.name,
+                               assigned_to=the_list.ListCloseCaller(case.fixture.unit, True))
+            list_settings.write_routes(list_records.folder(row.keeper), {family: Route.MOVED})
+        else:
+            self.move_change(case, row)
+        self.assertEqual(self.server.review_attempts.start_save(attempt), hold)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            url = moved_saves.save_message(case.status, key, hold, button, words, deliver=self.server.deliver_list_notice)
+            saved = list_records.load(row.keeper, row.item.id)
+            notice, = [event.what for event in saved.log if isinstance(event.what, list_records.PageFeedback)]
+            self.assertEqual((notice.request, notice.state), (hold, "sent"))
+            self.assertIn(words, notice.words)
+            folder = self.server.store_folder / send_hold.HOLD_FOLDER
+            _ = (folder / f"{hold}.json").write_text("{")
+            attempts = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+            restarted = serve.StudioSendHolds(folder, send_hold.replay_to("127.0.0.1", self.port), attempts=attempts)
+            self.addCleanup(restarted.stop_if_idle)
+            with patch.object(self.server, "review_attempts", attempts), patch.object(self.server, "send_holds", restarted):
+                restarted.recover()
+                path = f"{send_hold.HOLD_PATH}/{hold}"
+                self.assertEqual(self.held_http("GET", path)[0], 404)
+                if other_words:
+                    receipt = attempts.folder / hold[:2] / f"{hold}.json"
+                    before = receipt.read_bytes()
+                    changed = urlencode([(name, other_words if name == "feedback" else value)
+                                         for name, value in parse_qsl(form, keep_blank_values=True)])
+                    self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, changed.encode(), headers=headers),
+                                     (202, "held", {"hold": hold, "seconds": 0}))
+                    self.assertEqual(receipt.read_bytes(), before)
+                    self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
+                    send.assert_called_once()
+                status, _, result = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+                self.assertEqual((status, result.get("outcome"), result.get("studio_url")), (200, "saved", url), result)
+                self.assertEqual(notice.action, "moved-form")
+                self.assertEqual(attempts.outcome(attempt, case.status), serve.SavedReviewAttempt(True, hold, studio_url=url))
+            send.assert_called_once()
+        self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
+
     def test_interrupted_change_saves_keep_each_request(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
         path = case.fixture.review_list
@@ -2117,6 +2184,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIs(closed.state, list_records.ItemState.CLOSED)
         assert closed.conversation is not None
         self.assertEqual(closed.conversation.cancelled, {first})
+        with self.assertRaisesRegex(the_list.ActionChanged, "no open reply"):
+            _ = the_list.save_message(keeper, identity, sender=keeper, action=ConversationAction.REPLY,
+                                      words="The first answer.", request="late", reply_to=first)
         with self.assertRaisesRegex(Exception, "not waiting for a reply"):
             _ = change_page.resend_submission_reply(saved.key)
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
