@@ -217,7 +217,7 @@ class WorktreeKeepReason(Enum):
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
     COMMIT_UNTOLD = "no message names its commit"
-    OWN_COMMITS = "the reflog of the copy names commits that no branch or other ref holds"
+    OWN_COMMITS = "the copy has commits that are not on main and that no branch or other ref holds"
     REFLOG_UNAVAILABLE = "Git could not check the reflog of the copy"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
@@ -319,7 +319,7 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
                   command: list[str], timeout: float, outside_heads: set[str], check: ReflogCheck) -> OwnCommits:
     """Return unshared commits without a discard or proof on main, and unknown discard hashes.
 
-    Check each reflog commit, a named HEAD outside main, and all their ancestors.
+    Check each reflog commit, HEAD outside main, and all their ancestors.
     """
     logged = set(_head_reflog_commits(checkout.registration))
     if logged:
@@ -336,7 +336,7 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
     own: list[OwnCommit] = []
     unknown = set(check.not_needed) - outside_heads
     if logged or outside_heads:
-        # For a named HEAD, exclude only refs under refs/. The copy loses HEAD at removal.
+        # Exclude only shared refs when removal would discard HEAD outside main.
         refs = "--glob=refs/*" if outside_heads else "--all"
         listed = subprocess.run(
             [*command, "rev-list", "--single-worktree", "--topo-order", "--no-commit-header", "--encoding=UTF-8",
@@ -418,7 +418,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                           capture_output=True, timeout=timeout, check=False)
                 outside = ancestor.returncode == 1 and not ancestor.stderr
                 outside_heads: set[str] = set()
-                if outside and not retired and reflog is not None and head in reflog.not_needed:
+                if outside and not retired and reflog is not None:
                     outside_heads.add(head)
                 elif outside and not retired:
                     if not accept_equal_changes:
