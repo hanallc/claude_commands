@@ -915,6 +915,7 @@ Other browsers then show the item with its buttons. The browser that holds the p
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+After a reload, the List shows each refusal reason above the rows unless the open item shows it.
 The browser keeps a refusal only if it can write the refusal to its store.
 One reader in a window claims the requests and replies that share a hold.
 The browser marks pending requests when it clears that refusal.
