@@ -10172,7 +10172,7 @@ async function readStudioBatches(){
  const height=studioTable(list).querySelector('.list-row')?.getBoundingClientRect().height || desktopRowHeight;
  const size=Math.max(1,Math.ceil(innerHeight/height));
  while(list===content && pendingStudioRows.size){
-  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key];
+  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key,activeDialogCard?.waitsFor];
   const batch=new Set(priority.map(key=>pendingStudioRows.get(key)).filter(Boolean));
   for(const item of studioQueue){
    if(!item.hidden && pendingStudioRows.has(item.dataset.key)) batch.add(item);
@@ -15980,6 +15980,15 @@ function focusAfterAsk(key){
  if(row && !row.hidden) visibleRowControl(row)?.focus({preventScroll:true});
  else focusAfterQuestion(row);
 }
+/** Wait until the batches load this row, or until all rows are loaded. */
+async function loadedListRow(key,wanted){
+ while(wanted()){
+  const row=rowIn(content,key);
+  if(row || !pendingStudioRows.size) return row;
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ return null;
+}
 async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
@@ -16010,13 +16019,16 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
  showListReviewDialog();
  if(ask) startAskBox(ask);
  reviewClose.focus({preventScroll:true});
- if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
+ const readItem=readMissing || closedKeys.has(resolveListKey(content,key));
+ if(!source && (readItem || pendingStudioRows.size)){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';
   listOverlay.append(status);
   const current=()=>activeDialogCard===card && status.isConnected;
-  source=await readUntilLoaded(()=>readListRow(key),current);
+  // The next batch reads the row of this item first.
+  card.waitsFor=resolveListKey(content,key);
+  source=await (readItem ? readUntilLoaded(()=>readListRow(key),current) : loadedListRow(key,current));
   if(!current()) return;
   status.remove();
  }
