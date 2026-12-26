@@ -14,7 +14,8 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import cargo_box, gate_box, gate_source, ledger
-from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
+from scripts.lib.conf_reads import CONF_READ_LOG
+from scripts.lib.removal_bwrap_test_support import config_read_mounts
 
 MEMORY_ROOT = '/dev/shm'
 
@@ -221,12 +222,6 @@ if source.parent.name in ('orphan', 'timeout', 'prepare-memory-output', 'prepare
     print((source / 'child').read_text())
 print(json.dumps(report))
 """
-
-
-def config_read_mounts() -> list[str]:
-    """Keep the folder of each config read log visible in a sandbox that hides the shared memory folder."""
-    folders = {str(Path(log).parent) for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG) if (log := os.environ.get(name))}
-    return [word for folder in sorted(folders) for word in ('--bind', folder, folder)]
 
 
 def run_fixture(source: Path, task: dict[str, object]) -> dict[str, object]:
