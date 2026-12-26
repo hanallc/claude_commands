@@ -587,8 +587,8 @@ It keeps the other live words.
 
 ## Workflow scan
 
-The daily scan stays off until the cutover.
-Only the cutover runs `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
+The daily scan is on since the cutover of Dec 26.
+The cutover ran `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
 The old model leaves the scan due and sends no start notice.
 With the new model, the first start creates one Scheduled item.
 It runs first at the start time and repeats daily in nate's time zone.

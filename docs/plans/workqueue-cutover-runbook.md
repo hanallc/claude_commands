@@ -64,7 +64,7 @@ R1 is the commit of main at the start of this row.
 8. Use a unit worktree whose HEAD is R1, and use its path as `W`.
    The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
 9. Use your run folder as `RUN`.
-10. Keep the report folder outside the List stores. The `mktemp` command creates it there.
+10. Keep the report folder outside the List stores. The `mktemp` command creates it in your run folder.
 
 Set the values. Stop if the two commits are different:
 
@@ -76,7 +76,7 @@ APPROVED_TIME_WORK='2026-12-25T19:52:13+07:00'
 APPROVED_TIME_FLOW='2026-12-25T20:36:41+07:00'
 RUN='<path of your run folder>'
 git -C "$W" rev-parse HEAD
-REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
+REPORT=$(mktemp -d "$RUN/list-cutover.XXXXXXXX")
 printf '%s\n' "$R1" "$REPORT"
 cd "$W"
 ```
