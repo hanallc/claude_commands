@@ -427,7 +427,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const stored=read(entry.key);
   if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
   const headers=reply.headers.filter(([name])=>name.toLowerCase()==='content-type');
-  const reason=LONG_REFUSAL+(new URLSearchParams(entry.body).has('words') ? KEPT_WORDS : '');
+  // The box does not show the line of a picture, so a picture without words gets no text about words.
+  const typed=/^(?!Image:).*\S/m.test(new URLSearchParams(entry.body).get('words') ?? '');
+  const reason=LONG_REFUSAL+(typed ? KEPT_WORDS : '');
   // In a full browser store, the refusal takes the space of its press. The words with the short reason are smaller than the press.
   for(const kept of [reply,{...reply,headers},{status:reply.status,headers,body:JSON.stringify({reason})}])
    try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:kept}));return;}
@@ -586,7 +588,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
    if(hold && !hasUndoHere(older)){
     let release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
-    // The save already runs or ended, or its file is damaged. The server repeats no save that it knows, and the complete save replaces a damaged file.
+    // The server did not end the Undo time: the save already runs or ended, waits for a new read of its file, or its file is damaged.
+    // The server repeats no save that it knows, and the complete save replaces a damaged file.
     if(release.status===409) release=await post();
     if(release.status>=500) return {accepted:false,fault:faultOf(release)};
    }
