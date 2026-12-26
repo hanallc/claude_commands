@@ -173,4 +173,10 @@ PART = Part("flow", (EAST, WEST), (
     start("buttons.turn_into_bug.start", "flow.proposal_question", PRODUCER),
     deliver("buttons.turn_into_bug.deliver", "flow.proposal_question", REPORT),
     turn_into("buttons.turn_into_bug", "flow.proposal_question", ItemType.BUG),
+
+    update("workflow.description", "flow.task", "--description", "Check the color of the saved page."),
+    # The producer owns the Plan and receives Tell.
+    Operation("buttons.tell", ("flow.new_study",), Press(
+        'button[name="action"][value="tell"]',
+        before=(Type('[data-feedback-form] textarea[name="words"]', "Use blue for the check."),), sends=True)),
 ))

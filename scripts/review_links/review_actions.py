@@ -212,6 +212,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             members = staff.snapshot()
             routed = assignment.owner
             if kind is list_records.ReportKind.VALIDATION:
+                title = f'Check the change "{title}"'
                 owner, = routed.showrunner_recipients
             elif isinstance(routed, change_routing.StaffRoutedChange):
                 owner = routed.unit_id

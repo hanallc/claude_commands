@@ -35,10 +35,14 @@ from scripts.notify.push_texts import RenderedPush, catalog, render, render_entr
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import ClaudeAccountsInUse, Quota
 from scripts.whoami import usage_store
-from scripts.accounts import accounts, moves, next_moves, refusals, role_map
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusals, role_map, worker_names
+from scripts.accounts.move_test_support import write_claude_move_credentials
+from scripts.whoami.account_test_support import create_claude_account, store_usage
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 
 from scripts.whoami.quota_alert_test_support import REGISTRY
+
+real_swap = accounts.swap
 
 def setUpModule() -> None:
     support.setUpModule()
@@ -436,6 +440,230 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=1), self.now)
         self.assertEqual(next_moves.read_next_moves(), (entry,))
 
+    def worker_usage(self, label: str, left: float, at: datetime) -> None:
+        window = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=(at + timedelta(days=1)).isoformat())
+        store_usage("Claude", f"{label}@example.invalid", usage_store.StoredUsage(weekly=window))
+
+    def queue_from_claude(self, target: str = "claude2", *, left: float = 0,
+                          family: str = "claude") -> next_moves.NextMove:
+        _ = (self.root / ".claude.json").write_text("{}")
+        for label in ("claude1", "claude2"):
+            create_claude_account(label, f"{label}@example.invalid")
+            write_claude_move_credentials(accounts.account_dir(label))
+        self.worker_usage("claude1", left, self.now)
+        self.worker_usage("claude2", 80, self.now)
+        if family == "claude":
+            _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, update=True)
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.claude_workers_route("claude1"), "Fixture worker route.", self.now.isoformat()))
+        return next_moves.add_next_move("workers", 0, target)
+
+    def test_claude_workers_move_at_zero_with_codex_room(self) -> None:
+        entry = self.queue_from_claude()
+        _ = self.alert(left=60)
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual([(row["from"], row["to"], row.get("request_id")) for row in moves.read_moves()
+                          if row["kind"] == "requested"], [("claude1", "claude2", entry.id)])
+
+    def test_claude_workers_wait_with_codex_at_zero(self) -> None:
+        entry = self.queue_from_claude(left=10)
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_claude_workers_wait_for_fresh_usage(self) -> None:
+        entry = self.queue_from_claude()
+        self.worker_usage("claude1", 0, self.now - timedelta(days=1))
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_claude_workers_blocked_target_notifies_once_per_reason(self) -> None:
+        entry = self.queue_from_claude()
+        _ = self.enterContext(mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]))
+        faults = self.enterContext(mock.patch.object(move_faults, "send", return_value=True))
+        _ = self.enterContext(mock.patch.object(move_faults, "receiver", return_value="duty"))
+        for count, reason in enumerate(("0% left", "no sign-in", "unresolved refusal"), 1):
+            with self.subTest(reason=reason):
+                self.worker_usage("claude2", 0 if count == 1 else 80, self.now)
+                expiry = self.now + timedelta(days=-1 if count == 2 else 1)
+                write_claude_move_credentials(accounts.account_dir("claude2"), expires_at=expiry)
+                if count == 3:
+                    refusals.write_refusal(refusals.AccountRefusal("claude", "claude2@example.invalid",
+                        refusals.UnknownWindow(), refusals.NoResetKnown(), self.now))
+                for minute in (0, 1):
+                    now = self.now + timedelta(minutes=minute)
+                    _ = quota_alert.run_workers_next_moves(self.readings(now, left=60), now)
+                self.assertEqual(next_moves.read_next_moves(), (entry,))
+                self.assertEqual(moves.read_moves(), [])
+                self.assertEqual(self.relay.call_count, count)
+                self.assertIn(reason, self.relayed_texts()[-1])
+
+                self.assertEqual(faults.call_count, count)
+                fault = cast(move_faults.MoveFault, faults.call_args.args[0])
+                self.assertEqual(fault.accounts_to_leave, ("claude1",))
+                self.assertIn(reason, fault.cause)
+
+    def test_refusal_move_leaves_due_codex_entry_and_default(self) -> None:
+        entry = self.queue_from_claude("codex2", family="codex")
+        with next_moves.next_moves_lock():
+            self.assertTrue(quota_alert.request_refused_workers_move(
+                "claude1", "claude2", "Fixture refusal.", "weekly", self.now))
+            self.assertFalse(quota_alert.request_refused_workers_move(
+                "claude1", "claude3", "Later refusal.", "weekly", self.now))
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=0, spare_left=80), self.now)
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.swap.assert_not_called()
+
+    def test_restart_failure_alerts_for_claude_workers_once(self) -> None:
+        entry = self.queue_from_claude("codex2")
+        with (mock.patch.object(accounts, "resume_worker_moves", side_effect=accounts.WorkerMovesStartFailed("busy")),
+              mock.patch.object(move_faults, "send", return_value=True) as faults,
+              mock.patch.object(move_faults, "receiver", return_value="duty")):
+            for _ in range(2):
+                _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        faults.assert_called_once()
+        self.assertEqual(cast(move_faults.MoveFault, faults.call_args.args[0]).accounts_to_leave, ("claude1",))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+
+    def test_interrupted_workers_return_to_codex_resumes_once(self) -> None:
+        entry = self.queue_from_claude("codex1")
+        readings = self.readings(self.now, left=60, spare_left=80)
+        with mock.patch.object(quota_alert, "_set_worker_family", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.swap.side_effect = real_swap
+        with mock.patch.object(accounts, "_codex_live", return_value=readings.checked_homes[0].report):
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.swap.assert_called_once()
+        self.assertEqual(role_map.read_role_map().workers, "codex1")
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+        with quota_alert.state_file() as state:
+            state["waiting_move_faults"] = {entry.id: "blocked", "other": "keep"}
+        with mock.patch.object(accounts, "_workers_move_rows", return_value=()):
+            _ = accounts.move_workers("codex1", follow_role=True, cause="auto")
+        _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual([row.get("request_id") for row in moves.read_moves() if row["kind"] == "requested"], [entry.id])
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "confirmed"])
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("waiting_move_faults"), {"other": "keep"})
+
+    def test_interrupted_workers_return_to_codex_ends_the_claude_route(self) -> None:
+        _ = self.queue_from_claude("codex1")
+        readings = self.readings(self.now, left=60, spare_left=80)
+        with mock.patch.object(quota_alert, "_swap_quota_workers", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount)
+        with mock.patch.object(accounts, "resume_worker_moves") as resumed:
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        resumed.assert_called_once()
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+
+    def test_interrupted_workers_swap_to_other_codex_resumes_once(self) -> None:
+        entry = self.queue_from_claude("codex2")
+        readings = self.readings(self.now, left=60, spare_left=80)
+        with mock.patch.object(accounts, "swap", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.swap.side_effect = real_swap
+        with mock.patch.object(accounts, "_codex_live", return_value=readings.checked_homes[1].report):
+            for _ in range(2):
+                _ = quota_alert.run_workers_next_moves(readings, self.now)
+        self.swap.assert_called_once()
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual([row.get("request_id") for row in moves.read_moves() if row["kind"] == "requested"], [entry.id])
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+
+    def test_workers_select_first_codex_account(self) -> None:
+        _ = self.queue_from_claude("codex2")
+        with worker_names.roles_lock() as state:
+            values = worker_names.read_accounts_document()
+            del values["workers"]
+            _ = state.file.write_text(json.dumps(values))
+        self.assertEqual(role_map.read_role_map().workers, "")
+        missing = agent_accounts.NoWorkersHome("Unset.")
+        readings = self.readings(self.now, spare_left=80)
+        self.swap.side_effect = real_swap
+        with mock.patch.object(accounts, "_codex_live", return_value=readings.checked_homes[1].report):
+            _ = quota_alert.run_workers_next_moves(replace(readings, workers=missing, selected_account=missing), self.now)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.swap.assert_called_once()
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+
+    def test_workers_return_to_mapped_codex_below_threshold(self) -> None:
+        _ = self.queue_from_claude("codex1")
+        with next_moves.next_moves_lock():
+            next_moves.write_next_moves(tuple(replace(entry, at_percent=10) for entry in next_moves.read_next_moves()))
+        readings = self.readings(self.now, left=5)
+        self.swap.side_effect = real_swap
+        with mock.patch.object(accounts, "_codex_live", return_value=readings.checked_homes[0].report) as live:
+            _ = quota_alert.run_workers_next_moves(readings, self.now)
+        live.assert_called_once()
+        self.swap.assert_called_once()
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+
+    def test_unreadable_refusals_stop_default_claude_move(self) -> None:
+        entry = next_moves.add_next_move("workers", 1, "claude")
+        with mock.patch.object(refusals, "load", side_effect=refusals.RefusalsError("unreadable")), self.assertRaises(refusals.RefusalsError):
+            _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_invalid_worker_profile_keeps_entry(self) -> None:
+        entry = next_moves.add_next_move("workers", 1, "claude")
+        _ = write_registry(conf.path("models"), {"roles": {"worker": "invalid"}}, update=True)
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=1), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_claude_workers_move_to_codex_at_zero(self) -> None:
+        _ = self.queue_from_claude("codex2")
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=60, spare_left=80), self.now)
+        self.swap.assert_called_once()
+        self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+
+    def test_claude_workers_remove_current_target_without_a_move(self) -> None:
+        entry = self.queue_from_claude("claude1", left=10)
+        with quota_alert.state_file() as state:
+            state["waiting_move_faults"] = {entry.id: "blocked", "other": "keep"}
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=60), self.now)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(moves.read_moves(), [])
+        with quota_alert.state_file() as state:
+            self.assertEqual(state.get("waiting_move_faults"), {"other": "keep"})
+        self.relay.assert_not_called()
+
+    def test_codex_workers_ignore_named_claude_source(self) -> None:
+        entry = self.queue_from_claude(family="codex")
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=60), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.worker_usage("claude1", 80, self.now)
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_expired_claude_route_uses_codex_quota(self) -> None:
+        entry = self.queue_from_claude()
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude1", self.now), "Fixture route end.", self.now.isoformat()))
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now, left=60), self.now)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual([row["from"] for row in moves.read_moves() if row["kind"] == "requested"], ["codex1"])
+
+    def test_claude_workers_move_without_codex_home(self) -> None:
+        _ = self.queue_from_claude()
+        missing = agent_accounts.NoWorkersHome("Fixture unavailable.")
+        _ = quota_alert.run_workers_next_moves(quota_alert.CodexAlertPassReadings(missing, missing, ()), self.now)
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+        self.assertEqual(next_moves.read_next_moves(), ())
+
     def test_queued_claude_account_routes_workers_and_overrides_only_worker_launches(self) -> None:
         _ = (self.root / ".claude.json").write_text("{}")
         _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
@@ -449,7 +677,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
         request, = (row for row in moves.read_moves() if row["kind"] == "requested" and row["tool"] == "claude")
         self.assertEqual((request.get("cause"), request["to"]), ("by hand", "claude4"))
-        self.assertEqual(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount("claude4", role_map.OPERATOR_CLAUDE_ROUTE_END))
         # A caller with an invalid account must not replace the workers route.
         selected = accounts.account_for_unscoped_launch({"CLAUDE_CONFIG_DIR": str(self.root / ".claude99")}, workers=True)
         self.assertEqual(selected, accounts.NamedAccount("claude4", directory))
@@ -474,7 +702,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         move.assert_called_once_with(label, why="nate", follow_role=True, cause="by hand", user_command=True)
         self.assertEqual(quota_alert.registry_assignments(), {**before, "worker": "claude"})
         self.assertEqual(role_map.read_role_map().workers_claude,
-                         role_map.NamedWorkersClaudeAccount(label, quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+                         role_map.NamedWorkersClaudeAccount(label, role_map.OPERATOR_CLAUDE_ROUTE_END))
         request, = (row for row in moves.read_moves() if row["kind"] == "requested")
         self.assertEqual((request["tool"], request.get("cause"), request["why"], request["to"]),
                          ("claude", "by hand", "nate", label))
@@ -505,6 +733,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         second = next_moves.add_next_move("workers", 1, "codex2")
         readings = self.readings(self.now, left=1, spare_left=80)
 
+        store_usage("Claude", accounts.claude_login(accounts.account_dir("claude4")), usage_store.StoredUsage(
+            weekly=usage_store.StoredWindow(left=1, at=self.now.isoformat(), resets=(self.now + timedelta(days=1)).isoformat())))
         error = subprocess.SubprocessError("fixture pane move failed")
         with mock.patch.object(accounts, "move_workers", side_effect=error) as move:
             _ = quota_alert.run_workers_next_moves(readings, self.now)
@@ -609,6 +839,9 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
 
         second = next_moves.add_next_move("workers", 1, "claude2")
+        write_claude_move_credentials(accounts.account_dir("claude2"))
+        self.worker_usage("claude4", 1, self.now)
+        self.worker_usage("claude2", 80, self.now)
         _ = self.alert(self.now + timedelta(minutes=1), left=1)
         self.assertEqual(next_moves.read_next_moves(), ())
         self.assertEqual(accounts.account_for_unscoped_launch(caller, workers=True),

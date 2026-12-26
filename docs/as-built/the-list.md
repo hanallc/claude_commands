@@ -362,6 +362,7 @@ The producer of the item is the recipient of a waiting change question. The conv
 Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
 **Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
 If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
+The new item has the title **Check the change "<title of the change>"**. An open item keeps its title.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
@@ -399,7 +400,7 @@ Publication can then reuse a link added after the join.
 The link can point to an open or Closed item.
 The item in the `Item` cell records the user's **Does not work** words in its log.
 An item with a report for another source keeps that report.
-A report for the same row stays on its original item.
+A report for the same row stays on its original item. With the changes on the List, a check request is the exception: it goes only to an open item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
 It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
 The Studio shows such an event in plain words from `history_links.py`, without the key and the source.
@@ -1077,6 +1078,10 @@ Its description holds the original words. Its status names the item and question
 A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
 The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
 After a stop, the next item change or server start finishes the saved answer with the same number.
+A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
+If an answer stops during an ordinary save that conflicts with it, the save finishes that answer and occurs one more time.
+`the_list.py owner-move` and a save in an open lock scope do not do this. They give a refusal, and the next try works.
+If the filing of an answered staff question meets this conflict in an open lock scope, it logs the conflict and does not try again.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into
