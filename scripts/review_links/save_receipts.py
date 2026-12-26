@@ -533,8 +533,8 @@ def _question(root: Path, keeper: staff.StaffId, item: list_records.ListItem, re
         and entry.what.request.request == request), "")
     if not identity:
         return NotDone()
-    for question in item.questions:
-        if question.question_id == identity and question.answer is None and item.state != list_records.ItemState.CLOSED:
+    for question in the_list.active_questions(item):
+        if question.question_id == identity and question.answer is None:
             target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
             if not _accepted(root, target.saved(question)):
                 return Partly("owner-message")
