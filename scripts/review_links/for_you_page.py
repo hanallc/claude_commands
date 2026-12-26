@@ -714,7 +714,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   // A press that is not saved brings its row back.
   return press?.failed || !held(card) ? press : undefined;
  }
- const savedSection=document.createElement('section'),savedCopies=new Map();
+ const savedSection=document.createElement('section'),savedCopies=new Map(),shownPresses=new Set();
  savedSection.className='saved-answers';
  savedSection.dataset.savedAnswers='';
  savedSection.innerHTML='<h2 class="stops-group">Your answers · <span data-saved-count></span> · not yet applied</h2>';
@@ -730,8 +730,10 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   return copy;
  }
  function drawSaved(rows){
+  shownPresses.clear();
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
+   shownPresses.add(press.id);
    const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
@@ -1068,6 +1070,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   section,
   /** The rows that stop work now and that nate has not answered yet. */
   count:()=>count,
+  showsPress:id=>shownPresses.has(id),
   show(shown,matches){
    let visible=0;
    const saved=[];

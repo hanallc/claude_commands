@@ -1824,6 +1824,12 @@ class ListPageTests(ListPageFixture):
  check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
  check(start.offsetWidth && chips.offsetWidth,'restore choices');
  check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
+ readback=()=>({item_state:'Working'});
+ submit('top');
+ finishPost({reason:'The priority changed.'});
+ await flush();await finishRowMotion();
+ const status=form.querySelector('[data-send-status]').textContent;
+ check(status.includes('The top priority save failed.') && status.includes('The priority changed.'),'reason after start');
 """, add_item=False, open_number=item.number)
 
     def test_late_chip_counts_and_filters_working_items(self) -> None:

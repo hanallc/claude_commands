@@ -419,7 +419,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     else:
                         kept.set()
 
-                with (patch.object(mac.forward, "send", side_effect=[held, serve.AnswerLost() if lost else pending]),
+                # send_now starts the first send. The timer starts one retry with the same result.
+                replies = [held, serve.AnswerLost() if lost else pending] * 2
+                with (patch.object(mac.forward, "send", side_effect=replies),
                       redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_once)):
                     self.assertTrue(holds.send_now(key))

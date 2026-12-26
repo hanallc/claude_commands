@@ -9868,8 +9868,11 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
 }
 /** Say above the rows why a press is not saved, while its item is not open. */
 function* unsavedReasons(){
- for(const key of waitingRows.unsavedItems())
-  yield {key,message:'Item '+key.split('/L').at(-1)+': '+savedAnswerText(waitingRows.unsaved(key))};
+ for(const key of waitingRows.unsavedItems()){
+  const press=waitingRows.unsaved(key);
+  if(!press.ids.every(id=>stops.showsPress?.(id)))
+   yield {key,message:'Item '+key.split('/L').at(-1)+': '+savedAnswerText(press)};
+ }
  for(const [key,draft] of drafts) if(draft.error)
   yield {key,message:'Item '+key.split('/L').at(-1)+': '+draft.error};
  for(const edits of [failedTitles,failedDescriptions]) for(const [key,edit] of edits)
@@ -10589,25 +10592,31 @@ const refusedPressPaths=[...waitingPressPaths.list,...waitingPressPaths.go,
 function returnRefusals(){
  for(const path of refusedPressPaths) for(const refusal of saveOutbox.refusals(path)){
   const press=waitingPress(refusal);
-  if(!press || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  if(!press || saveOutbox.handlesRefusal(refusal.hold) || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
   saveOutbox.readHere(refusal.id,window)(refusal.response);
-  showRefusal(press,refusal,refusal.reason);
+  showRefusal(press,refusal,refusal.reason || reviewUnreadableSave);
  }
 }
 function showRefusal(press,{path,body},reason){
  const key=resolveListKey(content,press.item),words=press.words.trim(),isGo=waitingPressPaths.go.includes(path);
- if(waitingPressPaths.edits.includes(press.value)){
+ if(press.edits){
   const edits=press.value==='edit-title' ? failedTitles : failedDescriptions;
-  edits.set(key,{draft:press.words,message:reason});
+  edits.set(key,{id:press.id,draft:press.words,message:reason});
   for(const item of studioCopies(key)) restoreEditors(item);
   loadDraftRows();
   tableView.apply(false);
   return;
  }
  // The browser keeps the words of a Go until they arrive, so their notice shows this reason.
- const kept=isGo && unresolvedActionWords.get(key)?.get(goWordsId(new URLSearchParams(body)));
+ const fields=new URLSearchParams(body);
+ const kept=isGo && fields.get('delivery-mode')!=='retry' && unresolvedActionWords.get(key)?.get(goWordsId(fields));
  if(kept){kept.refused=reason;return;}
- if(words && press.composer && !isGo){giveBackWords([key,{words:press.words},'words'],reason);return;}
+ if(words && press.composer && !isGo){
+  const draft=drafts.get(key);
+  const returned=draft?.words===press.words ? '' : press.words;
+  giveBackWords([key,{words:returned},'words'],reason);
+  return;
+ }
  const number=key.split('/L').at(-1),label=key ? 'Item '+number : 'Close item';
  const message=reason+(words ? ' You wrote: “'+words+'”' : '');
  const item=rowIn(content,key) ?? {dataset:{key,number},querySelector:()=>null};
@@ -10615,6 +10624,11 @@ function showRefusal(press,{path,body},reason){
  tableView.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
 }
 function restoreStudioDrafts(){
+ let owner=window;
+ try{if(window.top.saveOutbox===saveOutbox) owner=window.top;}catch{}
+ owner.addEventListener('console-refusal-ready',returnRefusals);
+ addEventListener('pagehide',()=>owner.removeEventListener('console-refusal-ready',returnRefusals));
+ repairRequests.followStored();
  queueMicrotask(returnRefusals);
  followSentWords(sentWords,(entry,message)=>{
   if(message!==null) giveBackWords(entry,message);
@@ -10735,10 +10749,10 @@ const repairRequests=(()=>{
     return deliveryResult(key,id,result);
    }
    const refused=response.headers?.get('X-Send-Hold')==='refused' ||
-    response.status>=400 && response.status<500 && result?.reason && !listHoldMissing(response,result);
+    response.status>=400 && response.status<500 && !listHoldMissing(response,result);
    if(!accepted && (state==='refused' || refused)){
     complete(key,id,false);
-    return {refusal:result.reason};
+    return {refusal:result?.reason || reviewUnreadableSave};
    }
    return {error:result?.reason || 'The Not fixed result is unavailable.'};
   }
@@ -10783,7 +10797,25 @@ const repairRequests=(()=>{
   const sent=records.get(key)?.payload;
   return Boolean(sent) && !draft.schedule?.words?.trim() && draft.words===sent.words;
  }
- return {get:key=>records.get(key),sending:key=>active.has(key),holds,begin,rememberDraft,send};
+ // The repair already restored its draft. Claim the reply before the List reads other refusals.
+ function followStored(){
+  for(const [key,{hold,payload,finished}] of records){
+   if(finished || !saveOutbox.has(hold) || saveOutbox.handlesRefusal(hold)) continue;
+   const receive=saveOutbox.readHere(hold,window);
+   void (async()=>{
+    const response=receive(await saveOutbox.resumeHold(hold));
+    if(response.ok || response.headers.get('X-Send-Hold-Outcome')==='missing') return;
+    if(records.get(key)?.hold!==hold) return;
+    const result=await response.json().catch(()=>null);
+    complete(key,payload.request,false);
+    const reason=response.headers.get('X-Send-Hold-Outcome')==='undone' ? new SendUndone().message :
+     result?.reason || reviewUnreadableSave;
+    giveBackWords([key,{words:''},'words'],reason);
+    syncOpenForm();
+   })();
+  }
+ }
+ return {get:key=>records.get(key),sending:key=>active.has(key),holds,begin,rememberDraft,send,followStored};
 })();
 const unparkMessages={
  cleared:'Unparked',
@@ -13896,7 +13928,7 @@ function bindFeedbackForm(form,view=tableView){
      if(current?.item_state==='Working'){
       priority.started=true;
       applySavedState(current,{metadataOnly:true});
-      error.message='The item is ''' + working_label + r'''. The top priority save failed.';
+      error.message='The item is ''' + working_label + r'''. The top priority save failed. '+error.message;
      }
     }
 '''), r'''    const wasHidden=item.hidden;
@@ -14555,7 +14587,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    answer?.finish(result,false);
    answer=undefined;
    neverSaved=go && unknown && response.status>=400 && response.status<500;
-   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+   if(!response.ok) throw new Error(result.reason || reviewUnreadableSave);
    // The send still runs. Read its result with the delivery key.
    if(result.words_delivery!=='pending') break;
    if(latestActionWordsChecks.get(latestKey)!==latest) return;
@@ -14625,6 +14657,12 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   return;
  }
  if(go){
+  // The delivery status can change. A refusal of Retry belongs to the press itself.
+  if(retry && error){
+   const label='Item '+item.dataset.number;
+   view.showActionResult(active,submission,label,{kind:'failure',message:error,hiddenMessage:label+': '+error});
+   return;
+  }
   if(message.trim()){
    const preview=result.words_retry_preview;
    // A failed Retry shows the same text as before the press.
@@ -16156,7 +16194,7 @@ function unmountTitleControls(item){
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
- if(focus) failedTitles.delete(recordFromDetail(form).dataset.key);
+ if(focus) discardEdit(failedTitles,recordFromDetail(form).dataset.key);
  form.removeAttribute('data-send-pending');
  form.hidden=true;
  const line=form.previousElementSibling;
@@ -16195,7 +16233,7 @@ function showTitleEditor(button){
  if(failed){
   form.nextElementSibling.textContent=failed.message;
   form.nextElementSibling.hidden=false;
-  input.oninput=()=>{failed.draft=input.value;};
+  input.oninput=()=>updateEdit(failed,input.value);
  }
  line.hidden=true;
  form.hidden=false;
@@ -16259,7 +16297,7 @@ async function submitTitleEditor(form){
  if(!title){error.textContent='Enter a title.';error.hidden=false;input.focus();return;}
  if(before===title){resetTitleEditor(form,true);refreshAfterListSave(false);return;}
  error.hidden=true;
- failedTitles.delete(key);
+ discardEdit(failedTitles,key);
  const draft=input.value;
  const sort=JSON.parse(item.dataset.sortValues)[4];
  form.setAttribute('data-send-pending','');
@@ -16288,7 +16326,7 @@ async function submitTitleEditor(form){
  }catch(reason){
   const current=activeListCard()?.item?.dataset.key===key ? activeListCard().item : rowIn(content,key);
   if(current?.querySelector('[data-label="Item"] strong')?.textContent===title) showListTitle(key,before,sort);
-  failedTitles.set(key,{draft,message:reason.message});
+  failedTitles.set(key,{id:reason.refusalId,draft,message:reason.message});
   form.removeAttribute('data-send-pending');
   const pencil=current?.querySelector('[data-edit-title]');
   if(pencil && recordIsOpen(current)) showTitleEditor(pencil);
@@ -16397,8 +16435,23 @@ function showDescriptionAvailability(item){
  notice.hidden=false;
  notice.closest('[data-description]').querySelector('[data-edit-description]').disabled=true;
 }
+function updateEdit(edit,words){
+ edit.draft=words;
+ if(edit.id) saveOutbox.updateEdit(edit.id,words);
+}
+function discardEdit(edits,key){
+ saveOutbox.discardEdit(edits.get(key)?.id);
+ edits.delete(key);
+}
 function restoreEditors(item){
  const key=item.dataset.key,detail=recordDetails(item);
+ if(item.dataset.state==='Closed' || closedKeys.has(key)){
+  const messages=[failedTitles.get(key),failedDescriptions.get(key)].filter(Boolean)
+   .map(edit=>edit.message+' You wrote: “'+edit.draft+'”');
+  const status=actionNoticeStatus(item);
+  if(status && messages.length) showActionFailure(status,messages.join(' '));
+  return;
+ }
  const title=item.querySelector('[data-edit-title]'),description=detail?.querySelector('[data-edit-description]');
  if(failedTitles.has(key) && title && item.querySelector('[data-title-editor]')?.hidden) showTitleEditor(title);
  if(failedDescriptions.has(key) && description && !description.hidden) showDescriptionEditor(description);
@@ -16412,7 +16465,7 @@ function showDescriptionEditor(button){
   const error=section.querySelector('[data-description-error]');
   error.textContent=failed.message;
   error.hidden=false;
-  form.elements.description.oninput=()=>{failed.draft=form.elements.description.value;};
+  form.elements.description.oninput=()=>updateEdit(failed,form.elements.description.value);
  }
  syncEditorSave(form.elements.description);
  section.querySelector('[data-description-text]').hidden=true;
@@ -16422,7 +16475,7 @@ function showDescriptionEditor(button){
 function resetDescriptionEditor(form,focus=false){
  if(!form || form.hidden) return;
  const section=form.closest('[data-description]'),button=section.querySelector('[data-edit-description]');
- if(focus) failedDescriptions.delete(recordFromDetail(form).dataset.key);
+ if(focus) discardEdit(failedDescriptions,recordFromDetail(form).dataset.key);
  form.hidden=true;button.hidden=false;
  section.querySelector('[data-description-text]').hidden=false;
  section.querySelector('[data-description-error]').hidden=true;
@@ -16463,6 +16516,9 @@ async function submitDescriptionEditor(form){
   text.innerHTML=result.description_html;
   if(listSearchQuery) markListItem(item);
  }catch(reason){
+  const failed={id:reason.refusalId,draft:input.value,message:reason.message};
+  failedDescriptions.set(key,failed);
+  input.oninput=()=>updateEdit(failed,input.value);
   text.replaceChildren(...previous);
   text.hidden=true;
   section.querySelector('[data-edit-description]').hidden=true;
@@ -16499,14 +16555,15 @@ document.addEventListener('keydown',event=>{
 async function postListAction(body,options){
  const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
   itemName:listItemName(body.get('keeper')+'/'+body.get('id')),requestTimeoutSeconds:listRequestSeconds(),...options});
- return {response,result:await response.json()};
+ return {response,result:await response.json().catch(()=>{throw new Error(reviewUnreadableSave);})};
 }
 async function postListEdit(body,failure,{refused,hasWords=false}={}){
- const {response,result}=await postListAction(body,{buttonName:'Save',hasWords});
+ let refusalId;
+ const {response,result}=await postListAction(body,{buttonName:'Save',hasWords,onRequestId:id=>{refusalId=id;}});
  if(!response.ok){
   const reason=result.reason || failure;
   await refused?.(reason);
-  throw new Error(reason);
+  throw Object.assign(new Error(reason),{refusalId});
  }
  return result;
 }

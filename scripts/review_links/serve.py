@@ -8511,7 +8511,7 @@ class MacSendHolds(StudioSendHolds):
             return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
             return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
-                              None if hold else result.fault)
+                              send_hold.HoldState.PENDING if hold else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
@@ -8552,12 +8552,13 @@ class MacSendHolds(StudioSendHolds):
             atomic_file.sync_folder(self._refusals.parent)
             atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
-    def _keep(self, hold_id: str, reason: str, fault: save_fault.SaveFault | None) -> bool:
+    def _keep(self, hold_id: str, reason: str,
+              fault: save_fault.SaveFault | Literal[send_hold.HoldState.PENDING]) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
         if hold_id not in self._reported:
             self._reported.add(hold_id)
             print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
-        self._retry_later(hold_id, fault)
+        self._retry_later(hold_id, None if fault is send_hold.HoldState.PENDING else fault)
         return False
 
 

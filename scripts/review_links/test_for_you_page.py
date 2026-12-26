@@ -593,10 +593,12 @@ return [first.top === second.top, first.right <= second.left, row.scrollWidth <=
             self.studio_review_check("""
  const read=window.fetch;
  window.fetch=(url,options)=>url===document.querySelector('[data-stops-now]').dataset.clearPath ?
-  new Promise(()=>{}) : read(url,options);
+  Promise.resolve(Response.json({reason:'Try again.'},{status:500})) : read(url,options);
  document.querySelector('[data-for-you-close]').click();
 """)
             self.studio_wait("saveOutbox.lastPress()")
+            self.studio_wait("document.querySelector('[data-saved-answers] [data-saved-text]')?.getClientRects().length")
+            self.assertEqual(str(self.studio_evaluate("document.body.innerText")).count("Your action is not saved yet"), 1)
             browser = self.chrome()
             added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
 const readCloseRequest=window.fetch;

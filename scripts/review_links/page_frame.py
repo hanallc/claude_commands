@@ -2077,7 +2077,7 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
-UNREADABLE_SAVE = "The server response is unreadable."
+UNREADABLE_SAVE = save_outbox.UNREADABLE_SAVE
 UNCONFIRMED_SAVE = "The server did not confirm the save."
 
 # A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.

@@ -156,7 +156,7 @@ function waitingPress(entry){
   if(!Array.isArray(pair) || pair.length!==2 || !pair.every(text=>typeof text==='string')) return null;
   words=pair[1];
  }
- return {...press,answer,words,
+ return {...press,answer,words,edits,
   kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits,message:action==='tell' || action==='question',
   waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
   // The button that sends this press again.
@@ -274,7 +274,7 @@ function savedAnswerText({action,kind,unsavedReason,fault,stored,words}){
  if(!unsavedReason) return 'You pressed '+action+'. Your '+(kind==='action' ? 'action' : 'answer')+' is saved and waits. You do not need to do anything.';
  // The save of a press with the reason 'not_confirmed' did not fail. It is on its way.
  // The outbox of an older page gives no cause.
- const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? (unsavedReason==='no_answer' ? 'no_answer' : 'other');
+ const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? unsavedReason;
  return notSavedText(words?.trim() ? 'words' : kind,cause,stored);
 }
 /** Show in one box that its answer waits, or that the server has not saved it. */

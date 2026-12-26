@@ -27,6 +27,11 @@ save.then(async response=>{
 },error=>{if(error instanceof SendUndone) document.title='undone';});
 """
 
+FAST_REFUSAL = r"""
+const setPageTimer=window.setTimeout;
+window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args);
+"""
+
 OUTAGE = r"""
 const now=Date.now;
 let elapsed=0;
@@ -373,7 +378,7 @@ return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStor
 
     def test_an_open_page_gets_its_refusal_one_time(self) -> None:
         self.faults = 1
-        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:").replace(
+        self.open_sender(FAST_REFUSAL, send=SEND.replace("itemName:", "keepRefusal:true,itemName:").replace(
             "if((await response.json()).saved) field.value='';", """
  const records=Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'));
  document.body.dataset.stored=JSON.stringify(records.map(key=>JSON.parse(JSON.parse(localStorage[key]).reply.body).reason));
@@ -393,7 +398,7 @@ return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStor
         self.block_first = True
         self.faults = 1
         self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
-        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+        self.pages["/resume"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
 const id=saveOutbox.lastPress().id;
 function show(reason){
  const line=document.createElement('p');
@@ -407,6 +412,24 @@ heldFetch.resume(id).then(response=>response.json()).then(reply=>show(reply.reas
 </script>"""
         self.navigate("/resume")
         self.assertTrue(self.confirmed.wait(20))
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
+
+        # A joined request can leave only its refusal and the ID of the hold on the next page.
+        self.pages["/joined"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
+const hold='b'.repeat(24);
+localStorage.setItem('console-refused:'+'a'.repeat(24),JSON.stringify({hold,path:'/answer?item=7',body:'words=Keep',
+ reply:{status:400,body:JSON.stringify({reason:'Choose a value.'})}}));
+function show(reply){
+ const line=document.createElement('p');
+ line.textContent=reply.reason;
+ document.body.append(line);
+}
+heldFetch.resume(hold).then(response=>response.json()).then(show);
+for(const row of saveOutbox.takeRefusals('/answer?item=7')) row.response.json().then(show);
+</script>"""
+        self.navigate("/joined")
         self.until("document.querySelector('p') && !localStorage.length")
         self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
                          ["Choose a value."])
@@ -953,7 +976,7 @@ dialog.querySelector('[type=submit]').click();
             self.assertEqual(json.loads(self.posts[0][2])["words"], "Keep the whole question.")
 
     def test_resume_uses_the_press_and_skips_expired_holds(self) -> None:
-        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+        self.pages["/resume"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
 const original=Date.now()-120000;
 const fields={path:'/answer?item=7',body:'words=Keep',stored:true,timeout:3000};
 async function resume(id,pressedAt){

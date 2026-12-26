@@ -831,10 +831,14 @@ A move in the queue of the Org view shows the text only in the List view.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
 The browser stores each refusal before it gives the reason to the page.
-The page shows the reason once, even for a press without words.
-If the page closes first, the next List page shows the reason.
+One reader in a window claims both the request ID and its hold ID.
+If the sender closes before it gets the reply, the open List reads the refusal.
+The browser removes the refusal five seconds after the page gets the reply.
+If the page or frame closes sooner, the next List can show the reason again.
 Two open windows can each show the same refusal.
-A refused title and a refused description each keep their draft and reason in their own editor.
+A refused title or description keeps its own draft and reason through each reload.
+Each change in the editor updates that draft until nate saves again or cancels the edit.
+A closed item shows the reason and the draft on its status line.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
