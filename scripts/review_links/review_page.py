@@ -5084,7 +5084,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5130,6 +5130,7 @@ async function saveReviewAction(data,{
   try{
    response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   }finally{
+   postFinished?.();
    if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
    itemDraft?.returned();
   }

@@ -47,7 +47,7 @@ from scripts.review_links import change_browser, change_page, console, console_t
 from scripts.review_links import former_owner, history_links, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
-from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
+from scripts.review_links import review_save_bug, save_outbox, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls, sequence_view, waiting_presses
 from scripts.review_links.sequence_view import SequenceGroup
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
@@ -9552,7 +9552,7 @@ def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
+''' + save_outbox.TYPED_WORDS + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(new_answer_html(definition)) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
@@ -11705,9 +11705,9 @@ function bindStudioQuestion(item,card,form,view){
   let endWait;
   const feedback=data.get('feedback'),choice=card.querySelector('input[name=choice]:checked');
   const typed=action==='answer' && !button?.hasAttribute('data-refusal-answer') &&
-   feedback!==choice?.value && saveOutbox.hasTypedWords(feedback);
+   feedback!==choice?.value && hasTypedWords(feedback);
   await saveReviewAction(data,{
-   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
+   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',postFinished:()=>endWait?.(),
    sending:stored=>{
     setCardSubmitting(form,true);
     if(!stored){
@@ -11745,7 +11745,6 @@ function bindStudioQuestion(item,card,form,view){
     await refuse(reason);
    },
    finished:(_conflict,result)=>{
-    endWait?.();
     // The normal end of a save starts from the state after the press.
     if(saved) endUnsaved?.();
     answer.finish(result,saved && (result?.applied!==false || result?.words_saved===true));
@@ -13621,7 +13620,7 @@ function bindFeedbackForm(form,view=tableView){
     const requestTimeoutSeconds=listRequestSeconds();
     let endWait;
     const onStored=stored=>{
-     if(!stored && tellOrAsk && saveOutbox.hasTypedWords(data.get('words'))) endWait=startWordsWait(key,form);
+     if(!stored && tellOrAsk && hasTypedWords(data.get('words'))) endWait=startWordsWait(key,form);
      previewSave(stored);
     };
     const hasWords=Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim());
@@ -15799,6 +15798,7 @@ function finishDialogCard(card){
   reviewTitle.textContent=previous.title;
   reviewClose.disabled=false;
   listOverlay.hidden=false;
+  markSavedAnswers([previous.card.item]);
   listOverlay.scrollTop=previous.scroll;
   placeListNotices();
   return;
@@ -15839,6 +15839,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  activeDialogCard=card;
  listOverlay.hidden=false;
  listOverlay.replaceChildren(...nodes);
+ markSavedAnswers([card.item]);
  listOverlay.scrollTop=scrollTop;
  reviewTitle.textContent=title;
  reviewClose.disabled=false;

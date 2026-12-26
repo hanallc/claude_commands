@@ -41,7 +41,7 @@ from scripts.production import (
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
 from scripts.review_links import answer_sources, change_browser, change_page, decision_items, question_answers, question_record
-from scripts.review_links import review_actions, review_events, review_items, review_page, save_outbox, send_hold, serve
+from scripts.review_links import review_actions, review_events, review_items, review_page, save_outbox, send_hold, serve, studio_page
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, DELIVERED_SEEN_FETCH_STUB, without_scripts,
@@ -4466,11 +4466,59 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.reload_studio()
         self.studio_review_check(f"await openRow(row({number}));")
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_list_frame_sends_words_with_an_older_console_outbox(self) -> None:
+        question = self.studio_team_question()
+        answered = self.answered_item("Check the page layout")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all#show=all")
+            self.studio_review_check("""
+ delete saveOutbox.hasTypedWords;
+ const frame=document.createElement('iframe');
+ frame.src=location.href;
+ document.body.append(frame);
+ await new Promise(resolve=>frame.onload=resolve);
+ window.listFrame=frame.contentWindow;
+""")
+            for item, action, selector, path in (
+                (question, "answer", "[data-studio-question-card] [data-review-form]", list_page.STUDIO_CARD_PATH),
+                (answered, "tell", "[data-feedback-form]", studio_page.PAGE_PATH),
+            ):
+                with self.subTest(action=action):
+                    _ = self.studio_evaluate(f"""
+ window.targetRow=listFrame.document.querySelector('[data-list-item][data-number="{item.number}"]');
+ targetRow.querySelector('.list-toggle').click();
+ window.targetForm=()=>listFrame.recordDetails(targetRow)?.querySelector('{selector}');
+ void 0
+""")
+                    self.studio_wait("Boolean(targetForm())")
+                    self.studio_review_check("""
+ const form=targetForm(),field=form.querySelector('textarea'),words='Make the heading wider.';
+ const action=ACTION,send=listFrame.fetch;
+ if(action==='tell') Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ const sent=[];
+ listFrame.fetch=async(url,options)=>{
+  if(options?.method!=='POST' || new URL(url,location.href).pathname!==PATH) return send(url,options);
+  const data=new URLSearchParams(options.body),id=action==='tell' ? 'id' : 'row';
+  if(data.get(id)!==form.elements[id].value || data.get(action==='tell' ? 'action' : 'outcome')!==action)
+   return send(url,options);
+  listFrame.fetch=send;
+  sent.push(data.get(action==='tell' ? 'words' : 'feedback'));
+  return Response.json({reason:'Press refused.'},{status:400});
+ };
+ field.value=words;
+ field.dispatchEvent(new listFrame.Event('input',{bubbles:true}));
+ form.querySelector('[value="'+action+'"]').click();
+ await paint();
+ listFrame.fetch=send;
+ check(sent.length===1 && sent[0]===words,'The frame sends the typed '+action+' once.');
+""".replace("ACTION", json.dumps(action)).replace("PATH", json.dumps(path)))
+
     def hold_item_press(self, number: int, action: str, *, full: bool = True) -> None:
         """Hold the selected press until the test supplies a reply."""
         self.studio_review_check(r"""
  const item=row(NUMBER),detail=await openRow(item),scenario=ACTION;
- const action=({choice:'answer',picture:'tell',undo:'tell'})[scenario] ?? scenario;
+ const action=({choice:'answer',dialog:'answer',picture:'tell',undo:'tell'})[scenario] ?? scenario;
  const selector=action==='answer' ? '[data-studio-question-card] [data-review-form]' : '[data-feedback-form]';
  const copy=async()=>{
   const link=document.createElement('a');
@@ -4482,7 +4530,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   return dialog.querySelector(selector);
  };
  await until(()=>detail.querySelector(selector));
- const form=action==='question' ? await copy() : detail.querySelector(selector),box=form.querySelector('textarea');
+ const inDialog=scenario==='dialog';
+ const form=action==='question' || inDialog ? await copy() : detail.querySelector(selector),box=form.querySelector('textarea');
  const button=action==='go' ? detail.querySelector('[data-go-form] button') : form.querySelector('[value="'+action+'"]');
  if(FULL) Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
  const send=window.fetch,reply=Promise.withResolvers(),sent=Promise.withResolvers();
@@ -4502,7 +4551,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   };
  };
  holdPress(reply);
- if(action==='answer') detail.querySelector('input[name=choice]').click();
+ if(action==='answer' && !inDialog) detail.querySelector('input[name=choice]').click();
  const words=action==='read' ? '' : scenario==='picture' ? 'Image: /pictures/0123456789abcdef0123.png' : 'Use the wide layout.';
  if(scenario!=='choice'){
   box.value=words;
@@ -4533,9 +4582,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   check([...buttons].every(node=>node.disabled),'Block a second send.');
  }
  window.waitLine=line;
- window.copyLine=(await copy()).querySelector('[data-save-wait]');
+ window.copyLine=(inDialog ? form : await copy()).querySelector('[data-save-wait]');
  check(copyLine.getClientRects().length && copyLine.innerText===line.innerText,'The item window shows the same wait message.');
- if(scenario!=='tell') close();
+ if(scenario!=='tell' && !inDialog) close();
 """.replace("NUMBER", str(number)).replace("ACTION", json.dumps(action)).replace("FULL", json.dumps(full))
             .replace("CARD_PATH", json.dumps(list_page.STUDIO_CARD_PATH)).replace("GO_PATH", json.dumps(go_ledger.GO_PATH)))
 
@@ -4599,6 +4648,25 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  await until(()=>card.innerText.includes('Answer refused.'));
  check(waitLine.hidden && !waitLine.textContent,'The refusal clears the wait message.');
  check(card.querySelector('textarea').value==='Use the wide layout.','The refusal keeps the words.');
+""")
+
+            self.hold_item_press(item.number, "dialog")
+            self.studio_review_check("""
+ const card=copyLine.closest('[data-studio-question-card]'),item=card.closest('[data-list-item]');
+ const send=window.fetch,refresh=Promise.withResolvers(),release=Promise.withResolvers();
+ window.fetch=(url,options)=>{
+  const target=new URL(url,location.href),query=target.searchParams;
+  if(target.pathname!==location.pathname || query.get('keeper')+'/'+query.get('item-state')!==item.dataset.key) return send(url,options);
+  window.fetch=send;
+  refresh.resolve();
+  return release.promise.then(()=>send(url,options));
+ };
+ reply.resolve(Response.json({reason:'Dialog answer refused.'},{status:400}));
+ await refresh.promise;
+ check(card.innerText.includes('Dialog answer refused.'),'The dialog shows the refusal before the refresh.');
+ check(!copyLine.getClientRects().length && waitLine.hidden,'The refusal removes both wait messages before the refresh.');
+ release.resolve();
+ await until(()=>!card.isConnected || !card.querySelector('form').dataset.sending);
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

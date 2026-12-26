@@ -17,11 +17,15 @@ function imageLine(line) {
 }
 """
 
+# The List frame can use an older outbox from the console window.
+TYPED_WORDS = IMAGE_LINES + r"""
+function hasTypedWords(value){
+ return (value ?? '').split('\n').some(line=>line.trim() && line.trim()!==pictureOnly && !imageLine(line));
+}
+"""
+
 SCRIPT = r'''window.saveOutbox || (() => {
-''' + IMAGE_LINES + r''' function hasTypedWords(value){
-  return (value ?? '').split('\n').some(line=>line.trim() && line.trim()!==pictureOnly && !imageLine(line));
- }
- const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
+''' + TYPED_WORDS + r''' const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
@@ -661,7 +665,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,hasTypedWords,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
