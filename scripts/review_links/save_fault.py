@@ -11,6 +11,8 @@ HEADER = "X-Save-Fault"
 class SaveFault(StrEnum):
     DISK_FULL = "disk_full"
     WRITE_FAILED = "write_failed"
+    # The Mac gives this name when natedev does not answer. The browser gives it when no reply comes.
+    NO_ANSWER = "no_answer"
     OTHER = "other"
 
 
@@ -36,9 +38,9 @@ def read(name: str | None) -> SaveFault:
 
 
 _REASONS = {
-    # The browser gives the first three names. No reply came for this save, or for an older save that it waits for.
+    # The browser gives these names. No reply came for this save, or for an older save that it waits for.
     "no_network": "this device has no network",
-    "no_answer": "the Studio does not answer",
+    SaveFault.NO_ANSWER: "the Studio does not answer",
     "older_save": "an earlier save is not finished yet",
     SaveFault.DISK_FULL: "the disk of the Studio is full",
     SaveFault.WRITE_FAILED: "the Studio cannot write to its disk",

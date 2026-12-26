@@ -352,6 +352,7 @@ class ForYouStudioTests(ListPageFixture):
         for kind, row, fields, texts in (
             ("manual", action, "", 3),
             ("word", replace(action, tab="Release", decision=decision), "", 5),
+            ("decision fences", replace(action, decision=WordDecision("First ```", words, "Last ```")), "", 3),
             ("rebuild", replace(action, key="rebuild/mac", kind="rebuild", requests=(request,)), "", 4),
             ("legacy", question, "", 3),
             ("refusal", replace(question, refusal=replace(refusal, context=words, answers=(effect,))), "", 4),
@@ -365,6 +366,11 @@ class ForYouStudioTests(ListPageFixture):
                 if kind in ("manual", "word", "rebuild"):
                     self.assertIn("echo #3184 #gpuhana</code>", card)
         _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        second = self.add("The other report", number=3185)
+        pair = replace(question, refusal=replace(refusal, context=f"**#{item.number}/#{second.number}**"))
+        snapshot = for_you.ForYouSnapshot((pair,), (), members=names.members)
+        shown = for_you_page.render(snapshot=snapshot).decode()
+        self.assertRegex(shown, r"<strong><a [^>]+>#3184</a>/<a [^>]+>#3185</a></strong>")
         plain = (action.title, action.waits)
         for (title, waits), reasons, reads, numbers, tags in (
             (plain, (words,) * 4, 1, 4, 4),
@@ -580,6 +586,36 @@ return [first.top === second.top, first.right <= second.left, row.scrollWidth <=
         if filed:
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_close_item_shows_a_refusal_after_reload(self) -> None:
+        _ = self.refusal_card_fixture(filed=True)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelector('[data-for-you-close]')")
+            self.studio_review_check("""
+ const read=window.fetch;
+ window.fetch=(url,options)=>url===document.querySelector('[data-stops-now]').dataset.clearPath ?
+  Promise.resolve(Response.json({reason:'Try again.'},{status:500})) : read(url,options);
+ document.querySelector('[data-for-you-close]').click();
+""")
+            self.studio_wait("saveOutbox.lastPress()")
+            self.studio_wait("document.querySelector('[data-saved-answers] [data-saved-text]')?.getClientRects().length")
+            self.assertEqual(str(self.studio_evaluate("document.body.innerText")).count("Your action is not saved yet"), 1)
+            browser = self.chrome()
+            added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+const readCloseRequest=window.fetch;
+window.fetch=(url,options)=>url===CLEAR_PATH ?
+ Promise.resolve(Response.json({reason:'The question changed.'},{status:400})) : readCloseRequest(url,options);
+""".replace("CLEAR_PATH", json.dumps(for_you_page.CLEAR_PATH))}, browser.session)
+            try:
+                self.reload_studio()
+                self.studio_wait("document.body.innerText.split('The question changed.').length===2")
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
 
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
