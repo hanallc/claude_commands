@@ -863,16 +863,17 @@ A zero count hides the entry even if the count is stale.
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
 Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+For a press that gives no answer, such as Close, the text says "Your action is saved and waits".
 If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
 For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
-Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+Go, No, Works, Not fixed, Tell, Ask, the answer to a question and **Later** give an answer. Each other press gives no answer. Without words, its text starts with "Your action is not saved yet".
 If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
 `save_fault.py` has one text for each reason:
 
 | Cause | Reason in the text |
 | --- | --- |
 | The browser has no network. | "because this device has no network" |
-| The server does not reply. | "because the Studio does not answer" |
+| The server does not reply, or natedev does not reply to the Mac. | "because the Studio does not answer" |
 | An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
 | The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
 | The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
@@ -880,7 +881,7 @@ If the browser cannot store the press, a reload loses it. The last sentences are
 
 After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
-Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+Tabs that share browser storage can read the press before the server has it.
 When the save ends, each tab removes the text at once.
 While a press of the page is not saved, the page refreshes all other items (List 6338).
 The item of the press keeps its row, its words and its text, and shows its other changes after the save.
@@ -892,20 +893,53 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 - The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
 - The browser lists the answers in its own save outbox.
 
-The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
-If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+The page that sends the press shows its usual result until a save fails.
+After a reload, the item shows whether the browser still sends the answer or the server holds it.
+If the save fails, the item shows the cause in each window that knows the press.
 This applies to these presses, under each filter:
 
-- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Go, No, Works, Not fixed, Retry, Mark read, Close, Park and Unpark
 - Tell, Ask, the answer to a question and **Later**
 - **Start now**, **Schedule**, the end of a schedule and **Clear**
+- **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a plan approval, a sequence change and **Send words**
+- A mockup choice, the removal of a picture, and a change of the title, the description or a tag
+- Works, Does not work, Mark read and the feedback on a linked change
 
-A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
+`waitingPress` in `waiting_presses.py` is the one place that reads a stored save as a press. A new List action shows the text without more code.
+An item with no message box shows the text at its status line.
+A move in the queue of the Org view shows the text only in the List view.
 A damaged press file is an exception after a restart of the server. The server cannot read the press, so its list does not have the answer.
 Other browsers then show the item with its buttons. The browser that holds the press still shows the saved answer.
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+The browser stores each refusal before it gives the reason to the page.
+One reader in a window claims the requests and replies that share a hold.
+The browser marks pending requests when it clears that refusal.
+If two windows send the same press, the second window can lose its reply.
+A late reply can then show the reason once more after a reload.
+A Studio frame that shows only an item reads the refusal when that item opens.
+If a picture row is absent, the List shows the reason for the refused deletion.
+If the sender closes before it gets the reply, the open List reads the refusal.
+When the page returns words to a draft, it removes the refusal.
+If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
+Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+A refused tag stays in its field only until the next reload.
+After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
+If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
+A failed Undo of a title shows the reason without creating a draft.
+For other presses without an editor draft, the browser removes the refusal five seconds after the page gets the reply.
+If the page or frame closes sooner, the next List can show the reason again.
+Two open windows can each show the same refusal.
+A refused title or description keeps its own draft and reason through each reload.
+When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
+A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
+The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
+Each change in the editor updates that draft until nate saves again or cancels the edit.
+A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
+If a different window changed the refused text, it stays.
+If the page closes the item, or if the status line did not show the text, the text stays.
+If you open a closed item through Builds, the item can hide the words that the page returned.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
@@ -2082,13 +2116,13 @@ If two members have the same display name, the page shows their full staff paths
 Document jobs keep their saved profiles.
 
 1. Select **Move** beside a member.
-2. Select a model and effort within the current family.
-3. Select an account with capacity or **Keep current account**.
+2. Select a model and effort of Claude or Codex.
+3. Select an account with capacity. In the current program, you can also select **Keep current account**.
 4. Select **Save** to move the live member immediately.
 
-A live Codex worker can move to the workers account or keep its current account for a profile change.
-The window shows each choice only if that account has capacity for the selected model.
-The page shows **Move** if any Codex model has at least one choice.
+With a Codex model, a live worker can use only the workers account.
+A worker that runs on Codex can also keep its current account.
+The window shows each of these choices only if that account has capacity for the selected model.
 **Remove** stays available for a worker with its own profile.
 With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
 The server answers `200` and does the move on its own thread (`profile_move_runs.py`).
@@ -2101,8 +2135,23 @@ If the move fails, the row shows **Not moved:** and the reason.
 For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
-The row shows **Pending** while the controller has no final result.
-During this time the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
+After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
+**Pending:** has the warning color. **Not moved:** and **Not removed:** have the error color.
+The row shows the short reason of the result if the result has one. If not, it shows the full reason without the prefix `accounts:` or `next:`.
+The reason in the row starts with a capital and ends with a period. An account name or a command keeps its small letters.
+For a session on the other machine, the reply has the short reason in a separate field.
+The row shows a maximum of three lines. A longer text ends with "…".
+If two or more sessions of a move have a reason, the row shows their number, for example **Pending: 2 sessions wait.**
+Point to the reason to see the full text. The command line output always has the full text.
+Click the reason to repeat the same move. A timed move that is pending shows only **Pending**.
+For one session, the reason goes away in each of these cases:
+
+- The saved receipt has a final result.
+- The session has a newer receipt.
+- The row shows a profile or an account that is not the target.
+  It is also not the value at the first page read after the move became pending. For **Remove**, only the account counts.
+
+While the browser repeats the press, the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
@@ -3564,16 +3613,41 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
-The What, Why and Then of an ask, the sentence for nate, a report and its evidence link them too.
-The answer and the waiting reason of a linked review and the Question and Answer of an old closed import link them too.
-These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
-Review change text links them too.
-The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
-A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
-A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
-The forms of an item number are `item N`, `items N, N and N`, `List N`, and `#N` and `LN` with two digits or more.
-These numbers name no item: a run number (`run #812`), a line range (`lines L10-L20`), `list 5 reasons`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+Studio links existing items and tags in these texts.
+
+- The status, next step, done text, closing words, Description, questions, answers and log rows
+- The What, Why and Then of an ask, the sentence for nate, a report and its evidence
+- The answer and waiting reason of a linked review and the Question and Answer of an old closed import
+- Review change text
+
+The State note, blocker condition and old proposal or change text of a closed import stay plain.
+The next step shows links in the row, the open item and the top band.
+A number in the top band goes to the item without a dialog.
+A code fence can cross paragraphs, lists, headings and tables in one text.
+Each log field, delivery line, decision sentence and choice has its own text.
+A fence in one log row cannot hide links in another row.
+Studio, Review and For you find the targets in the same formatted texts that they link.
+Code, commands, URLs, paths, file names and anchors such as `page.html#2275` and `owner/repo#2275` stay plain.
+
+A `#tag` word links to a tag that an item has. The word starts with a letter and can include digits, underscores and hyphens.
+A tag with a space or a digit at the start gets no tag link.
+For `#gpuhana-`, the exact tag wins if it exists. Otherwise, the link to `gpuhana` excludes the final hyphen.
+Both tags in `#gpuhana/#hanadocs` can link. The prefix in `see:#gpuhana` stays plain.
+A press on a tag link filters the List for that tag and removes the other filters.
+It opens no row. An open row stays open if its item has the tag.
+
+The matcher links each written item number in these forms.
+
+- `item N`, `List N` and `item 2262/2263`
+- `#N` and `LN` with at least two digits, including `#2275/#2281` and `see:#2275`
+- Sequences with commas or `and`, such as `items 1079, 1112 and 2262` and `Lists 2268 and 2517`. A number with one or two digits in a sequence stays plain
+- A single number with at least three digits after `items`
+- Both ends of `items 2281 to 2292`, `items 2281-2292` and `items 2281–2292`
+
+A range and a pair such as `item 2262/2263` link only if both numbers have at least three digits. Thus, `item 3/7` and `items 1 to 3` stay plain.
+
+Lowercase `lists` is no label, because it is also a verb. Lowercase `list` with one or two digits stays plain.
+The matcher skips `run #812`, `lines L10-L20`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
 An item has no link to itself.
 An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
@@ -3596,8 +3670,7 @@ Closing the dialog returns focus to the Studio link that opened it.
 
 The matcher skips markup, existing links, code, and complete addresses with their queries and fragments.
 It also skips `item N of M`, `item N of the M`, `Item N:` at the start of a line, and `list N times`.
-It skips `#N` after `color`, `PR`, or `attempt`, and `LN` after a filename or before `cache`.
-After `items`, commas and `and` join a sequence. The matcher links each existing item in the sequence.
+It skips `#N` after `color`, `PR`, or `attempt`, also each number of a pair such as `PR #812/#813`. It skips `LN` after a filename or before `cache`.
 Other numbers stay as text.
 
 List and Mockups questions share one delivery record for each question and recipient.
@@ -4131,6 +4204,7 @@ Words that the action does not send also keep the row. A row that stays keeps it
   A later action on the item does not remove the text above the rows. The row also stays while a press is not saved.
   When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
   A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
+  A new press with these words ends the old reason, in the item and above the rows. A new refusal shows its own reason.
   A save that only waits for a delivery shows none of these texts, and its row stays away.
   A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.

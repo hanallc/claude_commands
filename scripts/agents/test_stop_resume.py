@@ -5895,7 +5895,7 @@ class StopResumeTests(unittest.TestCase):
         ready = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
         find = cast(Callable[[staff.StaffRow, None], object], getattr(stop_resume, "_open_profile_move"))
         saved = models_registry.LaunchSettings("claude", "opus", "high", "")
-        with (world.connected(), redirect_stdout(io.StringIO()), patch.object(set_model, "_refuse_codex_production"),
+        with (world.connected(), redirect_stdout(io.StringIO()),
               patch.object(member_launch, "saved_launch_settings", return_value=saved),
               patch.object(accounts, "profile_account_capacity",
                            return_value=accounts.ProfileAccountCapacity("codex1", (ready,)))):
@@ -6068,6 +6068,8 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(result, stop_resume.ProfileSwitchPending(
                             f"{world.member.name}: the session runs, but the unread messages {messages} of " +
                             f"{world.member.current_session} are not saved: fixture staff is unreadable"))
+                        assert isinstance(result, stop_resume.ProfileSwitchPending), result
+                        self.assertEqual(result.short_reason, "The session runs, but its unread messages are not saved.")
                         self.assertEqual((kept, len(world.running)), ([], 1))
                         self.assertIsInstance(world.claim, moves.MemberMoveClaim)
                         result = world.switch("claude", case)
@@ -6174,7 +6176,6 @@ class StopResumeTests(unittest.TestCase):
                     client = herdr.Herdr(herdr.shared_session())
                     sent = herdr.PromptSubmitted(datetime.now(timezone.utc))
                     with (world.connected(), redirect_stdout(io.StringIO()) as output,
-                          patch.object(set_model, "_refuse_codex_production"),
                           patch.object(restart, "resume_profile_work", RESUME_PROFILE_WORK),
                           patch.object(restart.ProfileSwitchPane, "verify"),
                           patch.object(restart, "_codex_profile_prompt", return_value=sent) as codex,
@@ -6256,7 +6257,6 @@ class StopResumeTests(unittest.TestCase):
                 self.write_live_profiles(**{kind: "claude:opus:high"})
                 world.unconfirmed.add("codex")
                 with (world.connected(), redirect_stdout(io.StringIO()) as output,
-                      patch.object(set_model, "_refuse_codex_production"),
                       patch.object(accounts, "profile_account_capacity",
                                    return_value=accounts.ProfileAccountCapacity("codex1", (ready,)))):
                     _ = set_model.run(kind + "s", "gpt-test", "high", member=world.member.id, account="codex1")
@@ -6292,6 +6292,7 @@ class StopResumeTests(unittest.TestCase):
                     refused = world.switch("codex", "refused")
                     assert isinstance(refused, stop_resume.ProfileSwitchPending), refused
                     self.assertIn("the move to codex1 is still open", refused.reason)
+                    self.assertEqual(refused.short_reason, "An earlier move to codex1 is not complete.")
                     self.assertEqual(world.row, before)
                 self.assertEqual((world.stopped, world.launches), ([], []))
 

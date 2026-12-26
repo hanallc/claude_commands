@@ -564,27 +564,29 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (16, "copy", 0), (16, "same", 0), (16, "published change", 0), (16, "item number", 0), (16, "tag", 0), (16, "title", 1),
-            (15, "copy", 0), (15, "same", 0), (15, "feedback", 0), (15, "published change", 0), (15, "item number", 0), (15, "tag", 1),
+            (18, "copy", 0), (18, "same", 0), (18, "published change", 0), (18, "item number", 0), (18, "tag", 0), (18, "title", 1),
+            (17, "range", 1), (16, "range", 1),
+            (16, "copy", 1), (16, "same", 1), (16, "published change", 1), (16, "item number", 1), (16, "tag", 1), (16, "title", 1),
+            (15, "copy", 1), (15, "same", 1), (15, "feedback", 1), (15, "published change", 1), (15, "item number", 1), (15, "tag", 1),
             (15, "title", 1),
-            (14, "copy", 0), (14, "same", 0), (14, "feedback", 0), (14, "published change", 0), (14, "item number", 1), (14, "tag", 1),
+            (14, "copy", 1), (14, "same", 1), (14, "feedback", 1), (14, "published change", 1), (14, "item number", 1), (14, "tag", 1),
             (14, "title", 1),
-            (13, "copy", 0), (13, "same", 0), (13, "feedback", 0), (13, "item number", 1), (13, "tag", 1), (13, "title", 1),
+            (13, "copy", 1), (13, "same", 1), (13, "feedback", 1), (13, "item number", 1), (13, "tag", 1), (13, "title", 1),
             (13, "published change", 1),
-            (12, "copy", 0), (12, "same", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "item number", 1), (12, "title", 1),
+            (12, "copy", 1), (12, "same", 1), (12, "feedback", 1), (12, "keyless", 1), (12, "item number", 1), (12, "title", 1),
             (12, "published change", 1),
-            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
+            (11, "copy", 1), (11, "same", 1), (11, "step", 1), (11, "keyless", 1), (11, "feedback", 1), (11, "parked", 1),
             (11, "item number", 1), (11, "published change", 1), (11, "title", 1),
-            (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
+            (10, "copy", 1), (10, "same", 1), (10, "step", 1), (10, "part_of", 1), (10, "not_before", 1), (10, "keyless", 1),
             (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
-            (9, "copy", 0), (9, "same", 0), (9, "step", 0), (9, "part_of", 0), (9, "not_before", 0), (9, "keyless", 0),
+            (9, "copy", 1), (9, "same", 1), (9, "step", 1), (9, "part_of", 1), (9, "not_before", 1), (9, "keyless", 1),
             (9, "feedback", 1), (9, "legacy", 1), (9, "parked", 1), (9, "old alert", 1), (9, "title", 1),
-            (8, "copy", 0), (8, "same", 0), (8, "step", 0), (8, "part_of", 0),
+            (8, "copy", 1), (8, "same", 1), (8, "step", 1), (8, "part_of", 1),
             (8, "design", 1), (8, "not_before", 1), (8, "keyless", 1),
             (8, "feedback", 1), (8, "legacy", 1), (8, "parked", 1), (8, "old alert", 1), (8, "title", 1),
-            (7, "copy", 0), (7, "same", 0), (7, "feedback", 1), (7, "legacy", 1), (7, "parked", 1), (7, "old alert", 1),
+            (7, "copy", 1), (7, "same", 1), (7, "feedback", 1), (7, "legacy", 1), (7, "parked", 1), (7, "old alert", 1),
             (7, "title", 1), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
-            (6, "copy", 0), (6, "same", 0), (6, "design", 1), (6, "later_reports", 1),
+            (6, "copy", 1), (6, "same", 1), (6, "design", 1), (6, "later_reports", 1),
         ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -642,13 +644,15 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[old.request].typed_words)
                 if change == "tag":
                     _ = the_list.update(MORTY.id, item.id, {"latest_status": "See #gpuhana."}, source="morty")
+                if change == "range":
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "See items 2281-2292."}, source="morty")
                 if change == "item number":
                     _ = the_list.update(MORTY.id, item.id, {"latest_status": f"List {plan.number} is done."}, source="morty")
                 if change in ("feedback", "legacy"):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 16:
+                if version < 18:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if version < 14:
@@ -704,7 +708,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 16)
+                self.assertEqual(repaired["version"], 18)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -854,15 +858,13 @@ class TheListTests(unittest.TestCase):
         old = zlib.compress(json.dumps({**saved, "version": version}).encode())
         _ = entry.write_bytes(old)
         the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
-        # The record can name a target that the old row does not have.
-        with patch.object(the_list, "_compatible_older_row", return_value=False):
-            # The first read takes the row from the disk, and the second read takes the kept row.
-            for _ in range(2):
-                scan = the_list.list_projections()
-                self.assertFalse(scan.unindexed)
-                self.assertIn(103, {row.number for row in scan.rows})
-            self.assertEqual(entry.read_bytes(), old)
-            self.assertFalse(the_list.refresh_list_projections().unindexed)
+        # The first read takes the row from the disk, and the second read takes the kept row.
+        for _ in range(2):
+            scan = the_list.list_projections()
+            self.assertFalse(scan.unindexed)
+            self.assertIn(103, {row.number for row in scan.rows})
+        self.assertEqual(entry.read_bytes(), old)
+        self.assertFalse(the_list.refresh_list_projections().unindexed)
         repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
         self.assertEqual(repaired["version"], version + 1)
         self.assertEqual(self.saved_example_rows(), rows)
@@ -1438,7 +1440,7 @@ class TheListTests(unittest.TestCase):
                 list_records.load(MORTY.id, first.id), filed_exchanges=exchanges,
                 report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C13", "Check this."),
                 later_reports=(list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Check that."),),
-                record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
+                reviews=("proposal/2",), record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
             the_list.save_item(store, replace(list_records.load(MORTY.id, second.id),
                                               part_of=third.number, state=list_records.ItemState.WORKING))
         return first, second, third
@@ -1450,6 +1452,7 @@ class TheListTests(unittest.TestCase):
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW), (third.number, list_records.ItemState.WORKING),
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW)])
         self.assertEqual([cast(object, getattr(row, "changes")) for row in full], [("runner/C13",), (), ()])
+        self.assertEqual([cast(object, getattr(row, "reviews")) for row in full], [("proposal/2",), (), ()])
         self.assertEqual(len(the_list.folder_links(MORTY.id)[1]), 1)
         with patch.object(the_list, "_read_list_projection", return_value=(the_list.UnindexedListRevision.MISSING, True)):
             with patch.object(the_list, "_projection_path", return_value=self.root / "missing"):
@@ -1487,8 +1490,10 @@ class TheListTests(unittest.TestCase):
                                     json.dumps([damaged[0], [float("inf"), *values[1:]]]))
         damaged[1] = [*values[:-2], True, values[-1]]
         boolean = json.dumps(row)
-        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        damaged[1] = [*values[:-4], [True], *values[-3:]]
         changes = json.dumps(row)
+        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        reviews = json.dumps(row)
         damaged[1] = [*values[:-1], "No such state"]
         unknown = json.dumps(row)
         damaged[1] = ["bad"]
@@ -1497,6 +1502,7 @@ class TheListTests(unittest.TestCase):
                                        ("one bad row", json.dumps(row), {second.id}),
                                        ("a bool as the Plan", boolean, {second.id}),
                                        ("a bool as a change key", changes, {second.id}),
+                                       ("a bool as a review key", reviews, {second.id}),
                                        ("unknown state", unknown, {second.id}),
                                        ("infinite number", infinite, {second.id})):
             with self.subTest(damage=damage):

@@ -42,7 +42,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, go_ledger, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, question_record, reply_proofs, review_events, review_items,
     review_link, review_page, review_submissions, staff_names,
 )
@@ -1827,7 +1827,9 @@ class ListPageTests(ListPageFixture):
         item = the_list.add(MORTY.id, "Review the layout", owner=OWNER.id, source="nate",
                             changes={"item_type": list_records.ItemType.ENHANCEMENT, "state": list_records.ItemState.NEW},
                             mockup=list_design.MockupChoice.FIRST)
-        self.browser_action_sequence("""
+        for reason in ("The priority changed.", "L1 started. The top priority save failed. The priority changed."):
+            with self.subTest(reason=reason):
+                self.browser_action_sequence("""
  const start=form.querySelector('[value="work-on-now"]'),chips=form.querySelector('.mockup-setting');
  submit('top');
  check(row.dataset.state==='Working' && row.querySelector('.list-top-mark'),'preview start and flag');
@@ -1837,7 +1839,14 @@ class ListPageTests(ListPageFixture):
  check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
  check(start.offsetWidth && chips.offsetWidth,'restore choices');
  check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
-""", add_item=False, open_number=item.number)
+ readback=()=>({item_state:'Working'});
+ submit('top');
+ finishPost({reason:REASON});
+ await flush();await finishRowMotion();
+ const status=form.querySelector('[data-send-status]').textContent;
+ check(status.includes('The top priority save failed.') && status.includes('The priority changed.'),'reason after start');
+ check(status.split('The top priority save failed.').length===2,'one priority failure');
+""".replace("REASON", json.dumps(reason)), add_item=False, open_number=item.number)
 
     def test_late_chip_counts_and_filters_working_items(self) -> None:
         first = self.add("First")
@@ -5857,6 +5866,45 @@ addEventListener('load',async()=>{
             self.studio_click(links + "[0]")
             self.studio_wait(f"{card}.hidden && !document.querySelector('[data-list-item][data-number=\"2518\"]').hidden")
 
+    def test_log_fences_leave_other_rows_visible_to_links_and_row_facts(self) -> None:
+        target = self.add("The target", number=62)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        item = self.add("Separate log texts", number=71)
+        for status in ("First ```", "See item 62 and #gpuhana.", "Last ```", "Done."):
+            item = the_list.update(MORTY.id, item.id, {"latest_status": status}, source="morty")
+        entry = list_page.ListRecord(MORTY.id, item)
+        self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([62], ["gpuhana"]))
+        self.assertRegex(self.render_sequence_detail(item), r"See item <a [^>]+>62</a> and <a [^>]+>#gpuhana</a>")
+
+    def test_delivery_lines_and_log_fields_match_the_saved_references(self) -> None:
+        before = self.add("The earlier task", number=5)
+        item = self.add("Show separate fields", number=71)
+        target = self.add("The target", number=2275)
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        first, words, last = "First ```", "See #2275 and #gpuhana", "then ```"
+        status = f"Done.\nHow: {first}\nWhere: {words}\nProof: {last}"
+        closed = replace(item, state=list_records.ItemState.CLOSED, latest_status=status, closed=NOW, closed_by="nate")
+        added = list_records.FieldChange("Added", {"next_step": first, "latest_status": f"{words} {last}"})
+        logged = replace(item, description="Check the log.", log=(list_records.ItemChange(NOW, added, "nate"),))
+        for place, shown in (("data-list-done", closed), ('class="list-log-panel"', logged)):
+            with self.subTest(place=place):
+                entry = list_page.ListRecord(MORTY.id, shown)
+                facts = list_page.prose_references(entry, list_page.facts_log(entry))
+                self.assertEqual(facts, ([2275], ["gpuhana"]))
+                card = self.render_sequence_detail(shown).split(place, 1)[1].split("</section>", 1)[0]
+                labels = re.findall(r'<a class="list-number-reference"[^>]*>#([^<]+)</a>', card)
+                self.assertEqual(labels, [str(facts[0][0]), facts[1][0]])
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for dependency in (before, target):
+            with self.subTest(after=dependency.number):
+                after = list_records.ItemDependency(dependency.number, the_list.AFTER_CONDITION)
+                change = list_records.FieldChange("Updated", {"blocked_by": (after,)})
+                task = replace(item, log=(list_records.ItemChange(NOW, change, "nate"),))
+                entry = list_page.ListRecord(MORTY.id, task)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([dependency.number], []))
+                self.assertRegex(self.render_sequence_detail(task), rf"After</dt><dd>item <a [^>]+>{dependency.number}</a>")
+
     def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
         """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
         named = self.add("The named item", number=62)
@@ -6028,6 +6076,18 @@ addEventListener('load',async()=>{
             self.assertTrue(list(list_page.field_markups(entry, list_page.facts_log(entry))))
             with self.assertRaisesRegex(ValueError, "The record is damaged."):
                 _ = self.render_sequence_detail(imported)
+
+        key = investigation.investigation_record_key(study)
+        report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, key, "See item 62.")
+        history = dict(investigation.history_fields(replace(study, title="Read item 71"), report))
+        absent = {name: value for name, value in history.items() if name != "review_log"}
+        no_words = [{"time": NOW.isoformat(), "who": MORTY.id, "words": None}]
+        for damage, fields, numbers in (("none", history, [62, 71]), ("no log", absent, [62]),
+                                        ("no words", {**history, "review_log": no_words}, [62])):
+            with self.subTest(damage=damage):
+                moved = replace(imported, reviews=(), report=report, record_details={key: fields})
+                entry = list_page.ListRecord(MORTY.id, moved)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), (numbers, []))
 
     def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
         target = self.add("The named item", number=62)
@@ -6480,6 +6540,10 @@ addEventListener('load',async()=>{
  return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
 }})()
 """), [item.title, revised, "Could not restore the title."])
+                        self.assertEqual(self.title_eval(browser, """
+[recordDetails(titleRow(1)).innerText.includes('Title refused.'),
+ Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'))]
+"""), [True, []])
                     self.assertEqual(self.title_eval(browser, f"""
 (() => {{
  const original=window.fetch;
@@ -6742,14 +6806,14 @@ addEventListener('load',async()=>{
 """.replace('KEEPER', MORTY.id)
         script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
         script = script.replace(' void loadStudioRows(savedStudioTop)', ' test.done=loadStudioRows(savedStudioTop)', 1)
-        script = script.replace('restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
+        script = script.replace('if(!studioCardHost) restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
  const refreshPage=pageRefresh.refresh;
  pageRefresh.refresh=(...args)=>{
   const request=refreshPage(...args);
   test.requests.push(request);
   return request;
  };
- restorePictureDeletes();
+ if(!studioCardHost) restorePictureDeletes();
 function refreshAfterNewItem""", 1)
         adjust = r"""
  check(recordIsOpen(row(4)),'Studio opens the saved card.');
@@ -7135,12 +7199,19 @@ function refreshAfterNewItem""", 1)
  };
  const opener=document.querySelector('#opener');
  opener.focus();
- studioCard.open(__KEY__,opener);
+ const [keeper,id]=__KEY__.split('/');
+ localStorage.setItem('console-refused:read',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'read'})),
+  reply:{status:400,body:JSON.stringify({reason:'The question changed.'})}}));
+ studioCard.prepare();
  const frame=document.querySelector('iframe[data-studio-card-host]');
+ await wait(()=>frame.contentWindow?.studioCardOnly,'The prepared frame did not load.');
+ check(!frame.contentWindow.saveOutbox.handlesRefusal('read'),'The hidden frame leaves the refusal for the item.');
+ studioCard.open(__KEY__,opener);
  const studio=()=>frame.contentDocument;
  const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
  await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
   'The item does not open in the Studio overlay.');
+ await wait(()=>overlay().innerText.includes('The question changed.'),'The opened item did not show its refusal.');
  check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
  check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
  check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
@@ -7158,8 +7229,47 @@ function refreshAfterNewItem""", 1)
  check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
  studioCard.release();
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+ for(const [draft,tell,expected] of [
+  ['ship','','ship'],
+  ['Check shipping dates.','','Check shipping dates.\n\nship'],
+  ['ship','Check the dates.','ship\n\nCheck the dates.'],
+ ]){
+  const sent=[[__KEY__,{requestId:'go',words:'ship'},'words']];
+  if(tell) sent.push([__KEY__,{requestId:'tell',words:tell},'words']);
+  sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words:draft,stamp:1}]],sent}));
+  for(const [,request] of sent){
+   const go=request.requestId==='go',fields=go ? {ask:'A1'} : {action:'tell'};
+   localStorage.setItem('console-refused:'+request.requestId,JSON.stringify({path:go ? __GO__ : __PATH__,
+    body:String(new URLSearchParams({keeper,id,...fields,words:request.words})),
+    reply:{status:400,body:JSON.stringify({reason:go ? 'The Go failed.' : 'The Tell failed.'})}}));
+  }
+  studioCard.open(__KEY__,opener);
+  const card=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument?.querySelector('[data-list-linked-overlay]');
+  await wait(()=>card()?.innerText.includes('The Go failed.'),'The item did not show the Go refusal.');
+  const actual=card().querySelector('[data-feedback-form]').elements.words.value;
+  check(actual===expected,'Expected '+expected+' but got '+actual);
+  studioCard.release();
+  check(!JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__)).sent.length,'Studio must not follow the refused messages again.');
+ }
+ const words='Check the dates.';
+ sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words,requestId:'tell'}]]}));
+ localStorage.setItem('console-refused:tell',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'tell',words})),
+  reply:{status:400,body:JSON.stringify({reason:'The message changed.'})}}));
+ studioCard.open(__KEY__,opener);
+ const feedback=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument
+  ?.querySelector('[data-list-linked-overlay] [data-feedback-form]')?.elements.words.value;
+ await wait(()=>feedback()===words,'The item did not show the refused feedback.');
+ studioCard.release();
+ const saved=JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__));
+ check(!saved.sent.length,'Studio must not follow the returned feedback again.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
-                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+                .replace("__GO__", json.dumps(go_ledger.GO_PATH))
+                .replace("__PATH__", json.dumps(studio_page.PAGE_PATH)).replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const form=(await openRow(row(2626))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Check the dates.','Studio must show the feedback once. Got '+form.elements.words.value);
+""")
             # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
             self.chrome().navigate(origin + "/console/?page=builds")
             page = "document.querySelector('iframe[data-console-page=\"%s\"]')"

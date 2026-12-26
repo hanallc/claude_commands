@@ -591,39 +591,41 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_presence_refusals_persist_reopen_and_cannot_be_marked_built(self) -> None:
         from scripts.style.test_approved_renames import PRESENCE_REFUSALS
-        for label, source, line, expected in PRESENCE_REFUSALS:
+        # One ticket has one file and one finding for each row, so the rows share the slow Git steps.
+        # A failure in these shared steps stops all rows.
+        rows = {f"crates/alpha/src/presence_{number}.rs": row for number, row in enumerate(PRESENCE_REFUSALS)}
+        ledger, issue, base = self.bindings_ticket(
+            {path: (source, ((line, "g", "checkout_info"),)) for path, (_, source, line, _) in rows.items()})
+        filed = ledger.proposal_findings(issue)
+        self.assertEqual(sorted(finding.path for finding in filed), sorted(rows))
+        ledger.set_tip(base, "main")
+        ledger.ticket_checkpoint("1", base)
+        _ = ledger.ticket_merge("1")
+        findings = ledger.proposal_findings(issue)
+        self.assertEqual(sorted((finding.path, finding.finding_id) for finding in findings),
+                         sorted((finding.path, finding.finding_id) for finding in filed))
+        merged = {finding.path: finding for finding in findings}
+        ledger = self.ledger()
+        for path, (label, _, _, expected) in rows.items():
             with self.subTest(form=label):
-                # Each row uses a separate test fixture, with the existing ticket setup.
-                case = StyleLedgerFindingsTests()
-                case.setUp()
-                try:
-                    ledger, issue, base = case.binding_ticket(source, ((line, "g", "checkout_info"),))
-                    finding, = ledger.proposal_findings(issue)
-                    ledger.set_tip(base, "main")
-                    ledger.ticket_checkpoint("1", base)
-                    _ = ledger.ticket_merge("1")
-                    current, = ledger.proposal_findings(issue)
-                    self.assertIsInstance(current.rename_disposition, expected)
-                    self.assertEqual(current.state, style_ledger.Filed(issue))
-                    self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
-                    assert isinstance(current.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
-                    reason = current.rename_disposition.reason
-                    ledger = case.ledger()
-                    self.assertEqual(ledger.named_held((finding.finding_id,))[0].rename_disposition,
-                                     current.rename_disposition)
-                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                        _ = connection.execute("UPDATE held_findings SET build_ticket='1' WHERE finding_id=?",
-                                               (finding.finding_id,))
-                    for _ in range(2):
-                        before = ledger.database.read_bytes()
-                        with self.assertRaisesRegex(style_ledger.LedgerError, re.escape(reason)):
-                            ledger.mark_built(finding.finding_id)
-                        self.assertEqual(ledger.database.read_bytes(), before)
+                current = merged[path]
+                self.assertIsInstance(current.rename_disposition, expected)
+                self.assertEqual(current.state, style_ledger.Filed(issue))
+                self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
+                assert isinstance(current.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                reason = current.rename_disposition.reason
+                self.assertEqual(ledger.named_held((current.finding_id,))[0].rename_disposition,
+                                 current.rename_disposition)
+                with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                    _ = connection.execute("UPDATE held_findings SET build_ticket='1' WHERE finding_id=?",
+                                           (current.finding_id,))
+                for _ in range(2):
+                    before = ledger.database.read_bytes()
                     with self.assertRaisesRegex(style_ledger.LedgerError, re.escape(reason)):
-                        _ = ledger.mark_built_at_merge((finding.finding_id,), base, style_ledger.ReadByPerson("reader"))
-                finally:
-                    case.tearDown()
-                    case.doCleanups()
+                        ledger.mark_built(current.finding_id)
+                    self.assertEqual(ledger.database.read_bytes(), before)
+                with self.assertRaisesRegex(style_ledger.LedgerError, re.escape(reason)):
+                    _ = ledger.mark_built_at_merge((current.finding_id,), base, style_ledger.ReadByPerson("reader"))
 
     def test_comparison_before_an_unread_binding_cannot_be_marked_built(self) -> None:
         self.assert_outer_scope_refuses_built(

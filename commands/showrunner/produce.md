@@ -458,7 +458,8 @@ after a failed step; it resumes at the first unfinished step.
 <LaunchUnits>
 Each unit owns its read-only reviewer panes.
 The assignment launcher uses the run's existing transport pin.
-Pane assignments reuse an idle or resumable reviewer in role-number order.
+Pane assignments reuse an idle or resumable reviewer: first a reviewer of this phase, then a reviewer whose last phase is not open, then the others.
+Each group is in role-number order.
 Retire, wrap, and promote stop workers and retain their rows and conversations for restore.
 Only worker end or permanent unit removal deletes their rows.
 

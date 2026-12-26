@@ -7,6 +7,7 @@ from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
 from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import make_fixture_repository, pack_fixture_repository
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
 from scripts.style.ledger_test_support import merged_not_built, remove_ledger_guards, ticket_owner_id
 
@@ -548,15 +549,11 @@ class StyleProposalsTests(unittest.TestCase):
         super().setUpClass()
         _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
-        cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
-            _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
-            _ = fixture.git("config", "user.name", "Proposal tests")
-            _ = fixture.git("config", "user.email", "proposals@example.invalid")
-            _ = fixture.git("config", "core.fsync", "none")
+            make_fixture_repository(cls.template_repo, "Proposal tests", "proposals@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["alpha", "beta"]\n')
             for crate in ("alpha", "beta"):
                 fixture.write(f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
@@ -609,8 +606,6 @@ class StyleProposalsTests(unittest.TestCase):
         self.use_fixture()
         _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
         self.catalog.mkdir(parents=True)
-        # The staff fixture writes its private document to Git's exclude list.
-        (self.repo / ".git/info").mkdir(exist_ok=True)
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
         _ = self.template.write_text(TEMPLATE)
         _ = self.git("branch", "style/main")
@@ -633,8 +628,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = self.git_at(root, "update-ref", "refs/remotes/origin/main", self.git_at(root, "rev-parse", "HEAD"))
             # All refs are local; no test contacts the fake origin.
             _ = self.git_at(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-            # Pack the seed objects once to reduce the number of files in each copy.
-            _ = self.git_at(root, "repack", "-adq")
+            pack_fixture_repository(root)
         for name in ("parent", "sample-style"):
             owner = fixture_member("showrunner", name=name)
             if name == "sample-style":

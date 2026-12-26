@@ -97,22 +97,17 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 16 entry with the current record stamp.
-For versions 6 through 15 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
-The first scan reads each older record once.
-Version 16 names the tags in each text of the card. The reader reuses an older entry only if the record has no `#word` and names no investigation.
-Version 15 names the items in each text of the card. An entry of version 14 or older also requires a record that names no other item.
-Version 14 names the published changes. An entry of version 13 or older also requires a record without `record_details`.
-An entry of version 12 or older also requires a row without replies and an open item without feedback.
-An entry of version 11 or older also requires a record without `question_registration`.
-For version 10 or older, the reader rebuilds rows with asks, feedback or possible escaped fields.
-It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
-Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
-Version 6 also requires a header without `later_reports`.
+The reader skips the record for a version 18 entry with the current record stamp.
+For a version 18 entry with a different stamp, the reader compares the record's SHA-256 with the saved revision.
+If they match, it reuses the entry with the new stamp.
+Each new version makes the background worker build every older entry again from its record.
+Until then, a page shows an entry of version 14 or later if its stamp or its saved revision matches the record.
+The saved unread mark must also agree with the Studio unread time. The open card draws its detail again after the repair.
+For an entry before version 14, the reader builds the row from the record.
 The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
-The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+The worker updates each entry under a separate lock. It reuses the data of a version 18 entry with a matching revision.
 
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
@@ -380,6 +375,9 @@ An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
 It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+The Studio shows such an event in plain words from `history_links.py`, without the key and the source.
+It names the title of the change, the different item that holds the record, or the kind of the record.
+A history line keeps the old title of a linked item until the next load of the page.
 Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
 Destination rows keep their numbers in a join, so an old destination key never names another change.
