@@ -260,8 +260,8 @@ def read_linked_change_target(address: str, change: review_items.ReviewItem) -> 
     except (FileNotFoundError, list_records.ListError) as error:
         raise OSError('The List item is unavailable.') from error
     target = linked_change_target(keeper, item, change)
-    if target is None or item.state is list_records.ItemState.CLOSED:
-        raise ReviewActionChanged('The change is no longer on this open List item.')
+    if target is None:
+        raise ReviewActionChanged('The change is no longer on this List item.')
     return target
 
 

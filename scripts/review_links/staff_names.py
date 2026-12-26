@@ -106,13 +106,15 @@ class StaffNames:
                     candidates.setdefault(alias, []).append(member)
         self.rows: dict[str, staff.StaffRow] = {alias: rows[0] for alias, rows in candidates.items() if len(rows) == 1}
 
-    def style(self, reference: str) -> str:
+    def style(self, reference: str, *, prop: Literal["color", "--staff-color"] = "color") -> str:
         """Return a color attribute only for an unambiguous staff reference."""
         member = self.rows.get(reference)
         if member is None:
             return ""
         color = self._member_color(member)
-        return f' style="color:{color.css}"' if isinstance(color, account_colors.StaffRoleColor) else ""
+        if not isinstance(color, account_colors.StaffRoleColor):
+            return ""
+        return f' style="{prop}:{color.css}"'
 
     def html(self, reference: str, text: str = "") -> str:
         """Render one staff name, or escape a name that has no staff record."""
