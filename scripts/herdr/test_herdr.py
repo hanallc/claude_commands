@@ -16,8 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import os
-import pty
-import termios
 import select
 import signal
 import subprocess
@@ -5580,7 +5578,8 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             def activity_read(_shell: herdr.PaneShell, _kind: str,
                               _tracked: set[herdr.AgentProcessIdentity]) -> herdr.PaneAtShell | herdr.PaneRunning:
                 return client.pane_activity("w1:p1")
-            with (patch.object(herdr, "_startup_processes", side_effect=activity_read),
+            with (patch("socket.gethostname", return_value="natedev.example"),
+                  patch.object(herdr, "_startup_processes", side_effect=activity_read),
                   patch.object(client, "result", return_value=self.listing()),
                   patch.object(client, "pane_activity", return_value=herdr.PaneAtShell())):
                 yield client, path, entry
@@ -5591,8 +5590,11 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 for pane, terminal in (("w1:p1", "term-one"), ("w1:p2", "term-two"))]
 
 
-    def listing(self) -> dict[str, object]:
-        return {"panes": [{**row, "tab_id": "w1:t1"} for row in self.rows()],
+    def listing(self, cwd: str = "") -> dict[str, object]:
+        rows = self.rows()
+        if cwd:
+            rows[0]["foreground_cwd"] = cwd
+        return {"panes": [{**row, "tab_id": "w1:t1"} for row in rows],
                 "process_info": {"shell_pid": 998042, "foreground_process_group_id": 998042,
                                  "foreground_processes": [{"pid": 998042, "name": "zsh", "argv": ["zsh"]}]}}
 
@@ -5667,30 +5669,25 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
 
-    def test_shell_terminal_width_reads_the_pane_device(self) -> None:
-        master, slave = pty.openpty()
-        try:
-            termios.tcsetwinsize(slave, (52, 143))
-            with patch.object(pane_reader, "shell_terminal", return_value=Path(os.ttyname(slave))):
-                self.assertEqual(herdr.Herdr("fixture").shell_terminal_width("w1:p1"), 143)
-        finally:
-            os.close(slave)
-            os.close(master)
-
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
         mark = " " * 96 + "%" + " " * 80
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
                              ("wrapped", "natedev worktree% echo " + "x" * 190 + "%"),
                              ("mark and draft", mark + "natedev worktree% echo 50%"),
-                             ("short mark", mark[:-1] + "natedev worktree%"),
+                             ("draft ends in the prompt", "natedev worktree% echo natedev worktree%"),
+                             ("mark and draft ends in the prompt", mark + "natedev worktree% echo natedev worktree%"),
+                             ("mark and command", mark + "echo 50%"),
+                             ("leading mark", "%" + " " * 176 + "echo 50%"),
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
-                             ("unknown width", mark + "natedev worktree%"),
+                             ("wrong folder", mark + "natedev other%"),
+                             ("wrong machine", mark + "mac worktree%"),
+                             ("missing folder", mark + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
             with self.subTest(case=case), self.retained() as (client, path, entry):
-                listing = self.listing()
+                listing = self.listing("" if case == "missing folder" else "/home/natepiano/worktrees/claude/move-proof/worktree")
                 if case in ("agent", "program"):
                     listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
                         "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
@@ -5700,7 +5697,6 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 terminal = "old" if case == "replacement" else "term-one"
                 errors = io.StringIO()
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "shell_terminal_width", return_value=0 if case == "unknown width" else 177),
                       patch.object(client, "read", return_value=screen) as read,
                       patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
                     if case == "unreadable":
@@ -5716,22 +5712,25 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
 
     def test_empty_prompt_closes_an_idle_shell(self) -> None:
         mark = " " * 96 + "%" + " " * 80
-        for prompt in ("%", "natedev .claude%", "mac .claude%",
-                       mark + "natedev i1716-cx-producer%", mark + "natedev worktree%"):
+        shorter = " " * 60 + "%" + " " * 82
+        for prompt, cwd in (
+            ("%", ""), ("natedev .claude%", ""), ("mac .claude%", ""),
+            (mark + "natedev i1716-cx-producer%", "/home/natepiano/rust/hanadocs/i1716-cx-producer"),
+            (shorter + "natedev worktree%", "/home/natepiano/worktrees/claude/move-proof/worktree"),
+            (mark + "natedev ~%", str(Path.home())),
+            (mark + "natedev " + "long-folder-" * 18 + "%", "/build/" + "long-folder-" * 18),
+        ):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
-                listing = self.listing()
+                listing = self.listing(cwd)
                 def close(*arguments: str) -> str:
                     self.assertEqual(arguments, ("pane", "close", "w1:p1"))
                     listing["panes"] = []
                     return ""
 
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "shell_terminal_width", return_value=177) as width,
                       patch.object(client, "read", return_value=prompt),
                       patch.object(client, "run", side_effect=close)):
                     self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
-                if not prompt.startswith(mark):
-                    width.assert_not_called()
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:
