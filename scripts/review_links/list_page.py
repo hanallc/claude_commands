@@ -1129,6 +1129,10 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                                    else VisibleLogField("owner", "unit", unit))
                 elif key not in ("schedule", "closer_name") and not repeats_question(value, asked):
                     visible.append(VisibleLogField(key, key, value))
+            # The page has no word for the design, so its change alone would show an empty line.
+            if (isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                    and content.fields.keys() == {"design"}):
+                continue
             if (use_new_model and fields.get("unit") == "" and not visible
                     and isinstance(content, list_records.FieldChange) and content.action == "Updated"
                     and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):

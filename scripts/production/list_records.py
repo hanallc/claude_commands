@@ -3759,11 +3759,11 @@ WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
 
 
 def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
-    """Find a state or mark change saved with Tell feedback or the start message of Start now."""
+    """Find a state, mark or design change that accompanies Tell or a start message."""
     event = log[index].what
     if index + 1 == len(log) or not (
-            event == WORKING_CHANGE or isinstance(event, FieldChange) and "marks" in event.fields
-            and event.fields.keys() <= {"marks", "needs_me_sentence"}):
+            event == WORKING_CHANGE or isinstance(event, FieldChange) and ("marks" in event.fields or "design" in event.fields)
+            and event.fields.keys() <= {"marks", "needs_me_sentence", "design"}):
         return False
     feedback = log[index + 1]
     return (is_page_source(feedback.source) and feedback.time == log[index].time
@@ -3837,7 +3837,7 @@ def _late_answers(item: ListItem) -> frozenset[int]:
 
 
 def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
-    """Give unread changes in reverse order. Exclude page feedback and the state or mark change saved with it.
+    """Give unread changes in reverse order. Exclude page feedback and its state, mark or design change.
 
     A read or a close ends the walk. A reopen is the last change that the walk gives.
     """
