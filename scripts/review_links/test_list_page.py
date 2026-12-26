@@ -9153,7 +9153,7 @@ window.fetch=()=>new Promise(resolve=>{
                 "--see", "The owner stays selected.", "--image", str(proof))),
             ("C19 add", command(lambda: linked("C6", "Keep the owner filter"), "C6\n",
                 "add", *publish, "--change", "Keep the owner filter", "--check", "Reload Studio.",
-                "--see", "The owner filter stays.", "--image", image)),
+                "--see", "The owner filter stays.", "--image", registered_fixture_image(status.root))),
             ("C20 list-ready", command(lambda: linked("C7", "Keep filters after reload"), "Keep filters after reload",
                 "list-ready", *ready)),
             ("C21 live", command(lambda: linked("C8", "Release the filters"), "Release the filters",
