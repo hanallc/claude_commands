@@ -204,7 +204,6 @@ A unit or showrunner then stays paused. Run `agents resume NAME` again to end th
 The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
-Until the Codex pilot ends, this form refuses a Codex model for units and showrunners.
 Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.

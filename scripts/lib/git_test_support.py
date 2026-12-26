@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -36,6 +37,30 @@ def fixture_git_environment(directory: Path) -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     return {**environment, "GIT_CONFIG_GLOBAL": str(write_fixture_git_config(directory)),
             "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def make_fixture_repository(repository: Path, name: str, email: str, *, env: Mapping[str, str] | None = None) -> None:
+    """Make an empty repository on main. One program and one write give it all its settings."""
+    _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", "--template=", str(repository)], check=True,
+                       capture_output=True, timeout=TEST_HANG_GUARD_SECS, env=env)
+    (repository / ".git/info").mkdir(exist_ok=True)
+    with (repository / ".git/config").open("a", encoding="utf-8") as config:
+        _ = config.write("[maintenance]\n\tauto = false\n[core]\n\tfsync = none\n[commit]\n\tgpgsign = false\n"
+                         + f"[user]\n\tname = {name}\n\temail = {email}\n")
+
+
+def pack_fixture_repository(repository: Path, *, env: Mapping[str, str] | None = None) -> None:
+    """Put all objects of a template in one pack. Each copy then has no folder for each object."""
+    _ = subprocess.run(["git", "-C", str(repository), "repack", "-adq"], check=True, capture_output=True,
+                       timeout=TEST_HANG_GUARD_SECS, env=env)
+
+
+def copy_fixture_file(source: str, destination: str) -> str:
+    """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
+    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
+        os.link(source, destination)
+        return destination
+    return shutil.copy2(source, destination)
 
 
 def commit_repository(repository: Path, message: str, *paths: str, allow_empty: bool = False,

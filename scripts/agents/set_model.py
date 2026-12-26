@@ -344,6 +344,12 @@ class SessionResult:
     state: SessionState
     reason: str = ""
     account: str = ""
+    short_reason: str = ""
+
+
+def _short_reason_key(identity: staff.StaffId) -> str:
+    """Name the separate field of the short reason. A caller that does not know this field ignores it."""
+    return f"{identity}:short_reason"
 
 
 def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
@@ -476,7 +482,8 @@ def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple
     for row in rows:
         match payload.get(row.id):
             case [str() as state, str() as reason, str() as account] if command[0] in ("prove-profile", "move-account") and state in allowed:
-                results[row.id] = SessionResult(SessionState(state), reason, account)
+                short = payload.get(_short_reason_key(row.id))
+                results[row.id] = SessionResult(SessionState(state), reason, account, short if isinstance(short, str) else "")
             case [str() as state, str() as reason] if state in allowed:
                 results[row.id] = SessionResult(SessionState(state), reason)
             case _:
@@ -530,7 +537,10 @@ def on_remote(arguments: list[str]) -> int:
         if target is not None:
             result = results.pop(row.id)
             fields = [result.state, result.reason, result.account] if prove else [result.state, result.reason]
-            print(json.dumps({row.id: fields}), flush=True)
+            reply: dict[str, object] = {row.id: fields}
+            if result.short_reason:
+                reply[_short_reason_key(row.id)] = result.short_reason
+            print(json.dumps(reply), flush=True)
     if results:
         print(json.dumps({identity: [result.state, result.reason] for identity, result in results.items()}), flush=True)
     return 0
@@ -600,18 +610,10 @@ def _report_default_save(saved: models_registry.SavedRegistry) -> bool:
     return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
-def _refuse_codex_production(kind: str, family: str) -> None:
-    """Units and showrunners go on Codex only after its hooks run."""
-    if kind in ("unit", "showrunner") and family == "codex":
-        raise ValueError("units and showrunners start only on Claude until the pilot ends")
-
-
 def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings,
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    if role.kind == "unit":
-        _refuse_codex_production(role.kind, target.kind)
     if role.kind == "worker":
         passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -997,8 +999,6 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     if enrolled is not None and not is_test_kind(enrolled.kind):
         if scheduled:
             raise ValueError("Only test members can schedule a move.")
-        if native_family != target.kind:
-            _refuse_codex_production(enrolled.kind, target.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
     pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
            and not is_test_kind(enrolled.kind) and native_family == target.kind else "")
@@ -1138,7 +1138,6 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     role, _ = _profile_role(scope.role)
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     settings = models_registry.requested_model(target.model, target.effort, configuration)
-    _refuse_codex_production(role.kind, settings.kind)
     owners, _ = _default_edit(role, target.model, settings, configuration)
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
@@ -1426,12 +1425,12 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
 def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult], results: Mapping[str, ProfileMemberResult],
                         operation: str, row: staff.StaffRow) -> ProfileMemberResult:
     """Change the program of one worker, unless its task ended before the change started."""
-    from scripts.agents import stop_resume, worker_switch
+    from scripts.accounts import pane_moves
+    from scripts.agents import stop_resume
 
     result = results[row.id]
     try:
-        if (isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-                and worker_switch.saves_setting_only(row, staff.authority_snapshot())
+        if (pane_moves.program_changes_at_next_task(row, staff.authority_snapshot())
                 and not stop_resume.profile_switch_is_terminal(row, operation)):
             result["status"], result["reason"] = "scheduled", ""
             return result
@@ -1535,6 +1534,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
     else:
         result["status"] = "pending"
         result["reason"] = accounts.move_result_line(outcome).removeprefix(f"{outcome.session_id}: ")
+        result["short_reason"] = accounts.move_result_short_reason(outcome)
     return True
 
 
@@ -1771,7 +1771,8 @@ def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: 
         _ = _pilot_profile_account(destination, settings, models_registry.preview_snapshot())
     outcome = accounts.move_profile_account(row, record, destination, operation, source)
     if not isinstance(outcome, stop_results.ClaudeUp):
-        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome))
+        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome),
+                             short_reason=accounts.move_result_short_reason(outcome))
     current = staff.initial_snapshot().by_id(row.id) or row
     return _prove_profile_pane(current, _observe([current])[current.id], settings)
 
@@ -1827,7 +1828,10 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         proof = _peer_results([row], command, tuple(SessionState),
                                               limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
-                            raise ValueError(proof.reason or "the destination native account is unproved")
+                            result["reason"] = proof.reason or "the destination native account is unproved"
+                            if proof.short_reason:
+                                result["short_reason"] = proof.short_reason
+                            continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""
                         progress[row.id] = result
@@ -1865,6 +1869,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         result["status"], result["reason"] = "scheduled", ""
                     else:
                         result["reason"] = accounts.move_result_line(outcome)
+                        result["short_reason"] = accounts.move_result_short_reason(outcome)
                 if applied:
                     if not pane:
                         raise ValueError("the destination native owner is unproved")
@@ -2136,6 +2141,8 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
 
     if isinstance(switched, stop_resume.ProfileSwitchPending):
         result["status"], result["reason"] = "pending", switched.reason
+        if switched.short_reason:
+            result["short_reason"] = switched.short_reason
     elif isinstance(switched, stop_resume.ProfileSwitchRolledBack):
         result["status"], result["reason"] = "rolled back", switched.reason
         result["observed_profile"] = result["actual_profile"]
@@ -2175,7 +2182,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                           save_idle_account_move: Callable[[staff.StaffId], None]
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.accounts import pane_moves
-    from scripts.agents import stop_results, stop_resume, worker_switch
+    from scripts.agents import stop_results, stop_resume
 
     result = expected.copy()
     result["operation_id"] = operation.id
@@ -2194,8 +2201,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                            and target.account == expected.get("actual_account"))
     program_changes = before.kind != settings.kind
     saves_only = isinstance(row.paused, staff.Paused) or (
-        program_changes and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-        and worker_switch.saves_setting_only(row, prepared.record))
+        program_changes and pane_moves.program_changes_at_next_task(row, prepared.record))
     if saves_only and program_changes:
         try:
             saves_only = not stop_resume.profile_switch_is_terminal(row, operation.id)
@@ -2205,11 +2211,14 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if program_changes and not legacy_group:
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
-                result["status"] = "pending"
-                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {staff.command_reference(row)}`."
-                                    if claim.request.operation in (operation.id, operation.previous)
-                                    else stop_resume.open_move_refusal(row, claim.request))
-                return result
+                if claim.request.operation in (operation.id, operation.previous):
+                    pending = stop_resume.ProfileSwitchPending(
+                        f"the member paused during the switch. To finish the move, run `agents resume {staff.command_reference(row)}`.",
+                        "The session paused during the move.")
+                else:
+                    refusal = stop_resume.OpenMoveRefused(row, claim.request)
+                    pending = stop_resume.ProfileSwitchPending(str(refusal), refusal.short_reason)
+                return _profile_switch_outcome(result, pending)
         if target.account and not program_changes and not keep_worker_account:
             reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
             if reason:
@@ -2276,6 +2285,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):
                     result["status"], result["reason"] = "pending", accounts.move_result_line(moved)
+                    result["short_reason"] = accounts.move_result_short_reason(moved)
                     return result
                 else:
                     proof = _profile_account_proof(row, before)
