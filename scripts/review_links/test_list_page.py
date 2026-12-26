@@ -314,7 +314,7 @@ class ListPageTests(ListPageFixture):
                 move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
                 detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
                 log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
-                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                rows: list[str] = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
                 self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
                                  ["Updated — Owner move State Queued"])
                 for word in ("plan conversion", "owner-move-plan-", "design-ready"):
@@ -8687,10 +8687,10 @@ window.fetch=()=>new Promise(resolve=>{
 
         root = self.root / "reviews"
         pictures = root / image_store.CHANGE_FOLDER
-        detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
-            registered_fixture_image(root) for _ in range(9))
-        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {unused}")
-        for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
+        detail, closed, text, pending, linked, reviewed, outside, main, unused, recent = (
+            registered_fixture_image(root) for _ in range(10))
+        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {main}")
+        for identity in (detail, closed, text, pending, linked, reviewed, outside, main, unused):
             os.utime(pictures / identity, (1, 1))
         os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
         (pictures / "aaaaaaaaaaaa").symlink_to(pictures / unused)
@@ -8720,7 +8720,7 @@ window.fetch=()=>new Promise(resolve=>{
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
+            "1 of 10 picture folders have no name and are older than 14 days", str(pictures / unused)])
         for selection in ((unused,), (text, unused), (pending, outside, unused)):
             with self.subTest(selection=selection):
                 found = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=selection)
@@ -8729,7 +8729,7 @@ window.fetch=()=>new Promise(resolve=>{
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "0 of 9 picture folders have no name and are older than 14 days"])
+            "0 of 10 picture folders have no name and are older than 14 days"])
 
         first, second, planned = (registered_fixture_image(root) for _ in range(3))
         for identity in (first, second, planned):
@@ -8750,7 +8750,22 @@ window.fetch=()=>new Promise(resolve=>{
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "0 of 12 picture folders have no name and are older than 14 days"])
+            "0 of 13 picture folders have no name and are older than 14 days"])
+
+        # Write the commit directly because git commit repairs invalid UTF-8.
+        legacy = registered_fixture_image(root)
+        os.utime(pictures / legacy, (1, 1))
+        git = ["git", "-C", str(repo)]
+        head = subprocess.run([*git, "cat-file", "commit", "HEAD"], check=True, capture_output=True,
+                              timeout=TEST_HANG_GUARD_SECS)
+        raw = head.stdout.partition(b"\n\n")[0] + b"\n\nOld picture \xff" + legacy.encode("ascii")
+        commit = subprocess.run([*git, "hash-object", "-t", "commit", "-w", "--stdin"], input=raw,
+                                check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        for arguments in (("update-ref", "refs/heads/legacy", commit.stdout.decode("ascii").strip()),
+                          ("config", "i18n.logOutputEncoding", "UTF-16LE"), ("replace", "legacy", "HEAD")):
+            _ = subprocess.run([*git, *arguments], check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(legacy, main))
+        self.assertEqual(selected.folders, ())
 
     def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
         from scripts.review_links import images
@@ -8762,7 +8777,8 @@ window.fetch=()=>new Promise(resolve=>{
         pictures = self.root / "reviews" / image_store.CHANGE_FOLDER
         pictures.mkdir()
         repo = self.picture_repository("Start")
-        main = repo / ".git/refs/remotes/origin/main"
+        config = repo / ".git/config"
+        shallow = repo / ".git/shallow"
         plan = pictures.parent / ".change-publication/pending.json"
         plan.parent.mkdir()
         _ = plan.write_text("{}")
@@ -8773,7 +8789,8 @@ window.fetch=()=>new Promise(resolve=>{
             row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
         state = self.root / "state"
         for fault, path, replacement in (
-                ("unreadable repository", main, "none"), ("missing production document", doc, "none"),
+                ("shallow repository", shallow, "head"),
+                ("unreadable repository", config, "broken"), ("missing production document", doc, "none"),
                 ("unreadable saved plan", plan, "broken"),
                 ("missing List root", state, "none"), ("empty List", state, "folder"),
                 ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
@@ -8781,9 +8798,13 @@ window.fetch=()=>new Promise(resolve=>{
                 ("missing staff record", self.root / "staff.json", "none"),
                 ("missing picture folder", pictures, "none"), ("picture symlink", pictures, "link")):
             with self.subTest(fault=fault):
-                saved = path.rename(self.root / "saved")
+                saved = self.root / "saved"
+                if path != shallow:
+                    _ = path.rename(saved)
                 if replacement == "folder":
                     path.mkdir()
+                elif replacement == "head":
+                    _ = path.write_bytes((repo / ".git/refs/heads/main").read_bytes())
                 elif replacement == "broken":
                     _ = path.write_bytes(b"\xff")
                 elif replacement == "link":
@@ -8796,12 +8817,13 @@ window.fetch=()=>new Promise(resolve=>{
                     path.rmdir()
                 elif replacement != "none":
                     path.unlink()
-                _ = saved.rename(path)
+                if path != shallow:
+                    _ = saved.rename(path)
                 self.assertEqual(code, 1)
                 self.assertEqual(output.getvalue(), "")
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                if path in (main, doc, plan):
-                    self.assertIn(str(repo if path == main else path), errors.getvalue())
+                if path in (config, shallow, doc, plan):
+                    self.assertIn(str(repo if path in (config, shallow) else path), errors.getvalue())
 
     def test_stop_interrupts_the_list_scan(self) -> None:
         _ = self.add("Read the first item")

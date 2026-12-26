@@ -1101,7 +1101,7 @@ The sweep lists a folder only after `change_image_unclaimed_days` days and only 
 
 - Saved List items
 - Pending and reviewed rows in review lists
-- Commits that are not on `origin/main`
+- Full commit messages from `git log --all` in each configured repository, including `origin/main` and local branches
 - Publication plans
 - Review lists that local production documents name
 

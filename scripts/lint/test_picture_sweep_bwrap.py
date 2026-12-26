@@ -24,6 +24,7 @@ ITEM = "cccccccccccc"
 ROW = "dddddddddddd"
 RECENT = "eeeeeeeeeeee"
 MOUNT = "ffffffffffff"
+MAIN = "0123456789ab"
 
 MAKE_ITEM = """
 from pathlib import Path
@@ -34,7 +35,7 @@ from scripts.lib.git_test_support import commit_repository
 from scripts.production import list_records, staff, the_list
 
 repo = Path.home() / "rust/proof"
-head = commit_repository(repo, "Start the picture fixture", allow_empty=True)
+head = commit_repository(repo, "Keep picture " + sys.argv[4], allow_empty=True)
 subprocess.run(["git", "-C", repo, "update-ref", "refs/remotes/origin/main", head], check=True)
 keeper = staff.StaffId(sys.argv[2])
 item = the_list.add(keeper, "Check picture " + sys.argv[3], owner=keeper, source="nate", changes={"producer": keeper})
@@ -78,7 +79,7 @@ class PictureCase(unittest.TestCase):
         runner = next(row for row in record["rows"] if row["kind"] == "showrunner")
         runner["doc"] = {"machine": "natedev", "path": str(doc), "state": "live"}
         _ = staff.write_text(json.dumps(record))
-        result = sandbox.python("-c", MAKE_ITEM, str(LINUX_CHECKOUT), PRODUCER, ITEM)
+        result = sandbox.python("-c", MAKE_ITEM, str(LINUX_CHECKOUT), PRODUCER, ITEM, MAIN)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.item = sandbox.host_path(Path(result.stdout.strip()))
         for name in FREE:
@@ -112,7 +113,7 @@ class PictureCase(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class PictureProofTests(PictureCase):
     def test_only_approved_old_unused_pictures_go(self) -> None:
-        for name in (ITEM, ROW, RECENT, "other"):
+        for name in (ITEM, ROW, MAIN, RECENT, "other"):
             _ = self.picture(name)
         _ = (self.root / "index.html").write_text("Keep this page.")
         (self.root / ".change-image-references.lock").touch()

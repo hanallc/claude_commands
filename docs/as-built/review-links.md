@@ -7017,7 +7017,7 @@ It prints the counts even for zero matches. Then it prints each full path in nam
 
 The command checks these sources in order, even when no picture qualifies.
 
-1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+1. It checks the full message of each commit that `git log --all` finds. This includes `origin/main` and branches in linked worktrees.
 2. It reads the text of each file in `.change-publication/` under the review root.
 3. It reads the saved text of each open or closed List item, including its changes.
 4. It reads pending and reviewed rows with or without an Item.
@@ -7032,7 +7032,7 @@ It returns 1 with one line on stderr and nothing on stdout for these errors.
 
 - The picture folder is missing, is a symlink or cannot be read.
 - The command cannot read a candidate folder. It skips a folder that disappears during the read.
-- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- A checkout is missing. A repository is shallow. Git fails or exceeds its time limit.
 - The command cannot read the plan folder or a saved plan.
 - The List root is missing, the scan finds no item or the command cannot read an item.
 - The review folder is missing or contains no review list.

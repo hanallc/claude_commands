@@ -12,6 +12,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -29,7 +30,7 @@ from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
 from scripts.agents.remote import local_machine
-from scripts.production import change_review, item_refs, list_records
+from scripts.production import change_review, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -2808,7 +2809,7 @@ class UnclaimedChangeImages:
     folders: tuple[Path, ...]
 
 
-def _unmerged_images() -> Iterable[str]:
+def _commit_images(names: re.Pattern[str]) -> Iterable[str]:
     from scripts.worktree import worktree_records
 
     words = (*worktree_records.built_repository_words(), *worktree_records.main_checkout_words())
@@ -2819,16 +2820,21 @@ def _unmerged_images() -> Iterable[str]:
             if repo in seen:
                 continue
             seen.add(repo)
-            log = change_review.git_step("-C", str(repo), "log", "--all", "--not", "refs/remotes/origin/main",
-                                         "--grep=^Change-Review:", "-z", "--format=%B")
+            shallow = change_review.git_step("-C", str(repo), "rev-parse", "--is-shallow-repository")
+            if shallow.returncode:
+                raise ValueError(f"{repo}: {shallow.stderr.strip() or 'git rev-parse failed'}")
+            if shallow.stdout.strip() != "false":
+                raise ValueError(f"{repo}: repository is shallow")
+            # Old messages can contain invalid UTF-8. Picture names use only ASCII.
+            log = subprocess.run(["git", "-C", str(repo), "--no-replace-objects", "log",
+                                  "--all", "--encoding=UTF-8", "--format=%B"],
+                                 capture_output=True, encoding="utf-8", errors="replace", check=False,
+                                 timeout=change_review.git_step_timeout())
             if log.returncode:
                 raise ValueError(f"{repo}: {log.stderr.strip() or 'git log failed'}")
-        except (OSError, ValueError, worktree_records.Refused, change_review.ChangeReviewError) as error:
+        except (OSError, ValueError, worktree_records.Refused, subprocess.TimeoutExpired, change_review.ChangeReviewError) as error:
             raise ValueError(f"{word}: {error}") from error
-        for message in log.stdout.split("\0"):
-            for entry in item_refs.entries(message):
-                if isinstance(entry, item_refs.Visible) and entry.image:
-                    yield entry.image
+        yield from names.findall(log.stdout)
 
 
 def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, ...] = ()) -> UnclaimedChangeImages:
@@ -2855,10 +2861,10 @@ def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, 
         except FileNotFoundError:
             continue
 
-    # A row can move from a commit or plan to an item during the scan, never back.
-    candidates.difference_update(_unmerged_images())
     # Picture names can overlap in a longer string of hexadecimal digits.
     names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
+    # A row can move from a commit or plan to an item during the scan, never back.
+    candidates.difference_update(_commit_images(names))
     try:
         plans = list((root / ".change-publication").iterdir())
     except FileNotFoundError:
