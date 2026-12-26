@@ -2951,9 +2951,127 @@ return [new URL(location.href).searchParams.get('page'),
             finally:
                 connection.close()
 
-    def test_live_startup_worker_prepares_questions_before_it_builds_the_snapshot(self) -> None:
-        case = self.review_fixture()
+    @contextmanager
+    def held_first_review(self, case: ReviewPageFixture) -> Generator[threading.Event]:
+        started, release = threading.Event(), threading.Event()
+
+        class HeldReview(review_page.ReviewSnapshotCache):
+            @override
+            def _build_from_stores(self) -> review_page.ReviewSnapshot:
+                started.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    raise AssertionError("The test did not release the first build.")
+                return super()._build_from_stores()
+
+        cache = HeldReview(case.root, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        with patch.object(self.server, "review_cache", cache):
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                yield release
+            finally:
+                release.set()
+
+    def test_pasted_cards_keep_the_moved_question_report_reason_and_change_revision(self) -> None:
+        case = self.review_fixture(changes=1)
         key = case.question()
+        record = update_registration.read_question_record(case.question_path(key))
+        record = replace(record, item={**record.item, "review_id": "Q1"})
+        update_registration.write_question_record(record)
+        members = staff.snapshot()
+        answer_sources.file_saved_question(record, members, required=True)
+        keeper = staff.list_keeper_id()
+        question, = the_list.records(keeper)
+        destination = list_destination.ListDestination(keeper, question.number)
+        moved = answer_sources.moved_question(record, question, destination, members, was_open=True)
+        the_list.save_moved_history(keeper, question.id, moved)
+        list_settings.write_routes(list_records.folder(keeper), {
+            list_settings.Family.QUESTIONS: list_settings.Route.MOVED,
+            list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
+        report = case.investigation(False)
+        report_key = review_items.investigation_record_key(report)
+        _ = list_question_delivery.ask_work(keeper, report.id, report_key, case.fixture.unit.id, "Which test?", case.status)
+        copy = review_page.list_review_copy_at(report_key, list_records.item_store(keeper).path(report.id))
+        change = "page-owner/C1"
+        linked = the_list.add(keeper, "Check the change", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
+        _ = the_list.link(keeper, linked.id, (change,), source="nate")
+        review_later.save(change, datetime.now(timezone.utc) + timedelta(days=1))
+        paths = [list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": name, **fields}) for name, fields in (
+            (key, {"list-item": f"{keeper}/{question.id}"}),
+            (report_key, {"list-item": f"{keeper}/{report.id}"}),
+            (report_key, {"list-copy": copy}),
+            (change, {"list-item": f"{keeper}/{linked.id}"}))]
+        with self.held_first_review(case) as release:
+            early = [self.request(path) for path in paths]
+            release.set()
+            snapshot = self.server.review_cache.get()
+            self.assertIs(snapshot.records[key].state, review_items.ReviewState.OPEN)
+            self.assertEqual(snapshot.records[report_key].waiting_why, "Which test?")
+            for path, response in zip(paths, early, strict=True):
+                with self.subTest(path=path):
+                    self.assertEqual(response.status, 200)
+                    self.assertNotIn(review_page.CARD_ERROR, response.body)
+                    self.assertEqual(response.body, self.request(path).body)
+
+    def test_uncertain_card_links_use_the_first_publication(self) -> None:
+        case = self.review_fixture()
+        keeper = case.prepare_list_handoff()
+        item, = the_list.records(keeper)
+        old = f"investigation/{case.fixture.unit.id}/L{item.number + 1}"
+        _ = the_list.link(keeper, item.id, (old,), source="test")
+        report = studio_page.PAGE_PATH + "?" + urlencode({"report": old})
+        key = case.question()
+        source = case.question_path(key)
+        archive = source.parent / "archive" / source.name
+        archive.parent.mkdir(exist_ok=True)
+        _ = archive.write_text(re.sub(r"(?m)^registration: .*$", "registration: {bad", source.read_text()))
+        damaged = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
+        valid = case.question("Which folder?")
+        broken = list_records.folder(staff.StaffId("unavailable"))
+        broken.parent.mkdir(exist_ok=True)
+        broken.symlink_to(broken.parent / "absent", target_is_directory=True)
+        pasted = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": valid, "list-item": "unavailable/L1"})
+        with self.held_first_review(case) as release:
+            for path in (pasted, damaged):
+                with self.subTest(path=path):
+                    response = self.request(path)
+                    self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))
+            broken.unlink()
+            waiting = threading.Event()
+            retained = self.server.review_cache.retained
+
+            def observed_read() -> review_page.ReviewSnapshot:
+                waiting.set()
+                return retained()
+
+            with (patch.object(self.server.review_cache, "retained", side_effect=observed_read),
+                  ThreadPoolExecutor() as requests):
+                pending = requests.submit(self.request, report, headers={"Sec-Fetch-Dest": "iframe"})
+                try:
+                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                    self.assertFalse(pending.done())
+                finally:
+                    release.set()
+                redirect = pending.result()
+            self.assertEqual((redirect.status, redirect.headers.get("location")),
+                             (303, studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper, item.number)))
+            reply = self.request(damaged)
+            self.assertEqual(reply.status, 200)
+            self.assertIn(b"Which layout should the page use?", reply.body)
+            self.assertNotIn(review_page.CARD_ERROR, reply.body)
+
+    def test_live_startup_worker_prepares_questions_before_it_builds_the_snapshot(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = case.prepare_list_handoff()
+        target, = list_records.scan_list_records()
+        _ = the_list.add_tag(keeper, target.item.id, list_records.Tag("layout"), source="test")
+        key = case.fixture.file_user_question(question=f"Compare List {target.item.number} with #layout.")
+        native = case.legacy_investigation()
+        report_key = review_items.investigation_record_key(native)
+        question, = review_items.records_by_key(case.root, key, staff.snapshot())
+        shown = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": question.id, "item-kind": "id"})
+        early: dict[str, bytes] = {}
         started = threading.Event()
         release = threading.Event()
         prepare = review_page.prepare_review_questions
@@ -2980,15 +3098,47 @@ return [new URL(location.href).searchParams.get('page'),
                 card = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
                 attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "000000000001"})
                 report = studio_page.PAGE_PATH + "?" + urlencode({"report": key})
-                for path in (attachment, report + "&view=linked-card", card):
+                change = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": "page-owner/C1"})
+                investigation_page = studio_page.PAGE_PATH + "?" + urlencode({"report": report_key})
+                for path in (card, change, report + "&view=linked-card", investigation_page,
+                             investigation_page + "&view=linked-card"):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, (path, response.body[-500:]))
+                    self.assertNotIn(review_page.CARD_ERROR, response.body)
+                    early[path] = response.body
+                self.assertIn(f">{target.item.number}</a>".encode(), early[card])
+                self.assertIn(b">#layout</a>", early[card])
+                missing = card + "&" + urlencode({"list-item": f"{keeper}/{target.item.id}"})
+                self.assertEqual(self.request(missing).status, 404)
+                for path in (attachment, shown):
                     response = self.request(path)
                     self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))
                 for query in ("index=1", "version=1", urlencode({"body": key}), urlencode({"filed": key})):
                     result = self.request(review_page.PAGE_PATH + "?" + query)
                     self.assertEqual((result.status, json.loads(result.body)), (503, {"code": "starting"}))
+                waiting = threading.Event()
+                retained = server.review_cache.retained
+
+                def observed_read() -> review_page.ReviewSnapshot:
+                    waiting.set()
+                    return retained()
+
+                with (patch.object(server.review_cache, "retained", side_effect=observed_read),
+                      ThreadPoolExecutor() as requests):
+                    pending = requests.submit(self.request, shown, headers={"Sec-Fetch-Dest": "iframe"})
+                    try:
+                        self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                        self.assertFalse(pending.done())
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result().body, early[card])
             finally:
                 release.set()
             server.review_cache.synchronize()
+            # Only the response header can gain a snapshot version. The card bytes stay the same.
+            for path, body in early.items():
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path).body, body)
             reply = self.request(review_page.PAGE_PATH + '?index=1')
         self.assertEqual(reply.status, 200)
         rows = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
