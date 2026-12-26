@@ -13,7 +13,7 @@ from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
 from scripts.alerts import switch
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, showrunner_state
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
 from scripts.production import duty_alert, record_store, staff, unrouted_alert
@@ -224,6 +224,42 @@ class SaveFaultTests(unittest.TestCase):
         self.assertEqual(command[command.index("--key") + 1], "review-save-fault:Review:g:0")
         self.assertIn("--once-per-key", command)
         self.assertNotIn("--key", cast(list[str], run.call_args_list[1].args[0]))
+
+    def report_to_real_sender(self, state: dict[str, str]) -> tuple[Mock, faults.SaveNotice | None, str]:
+        """Report a load fault, a save fault and one message outside a test run with a fake transport."""
+        run = Mock(return_value=subprocess.CompletedProcess(["send"], 0, "SENT: delivered\n", ""))
+        environment = {name: value for name, value in os.environ.items() if name != showrunner_state.STATE_ROOT_ENV}
+        with (patch.dict(os.environ, {**environment, **state}, clear=True),
+              patch.object(showrunner_state, "active_test_run_folder", return_value=None),
+              patch.object(unrouted_alert, "send_message", REAL_SEND),
+              patch.object(session_send, "subprocess", Mock(run=run, CompletedProcess=subprocess.CompletedProcess))):
+            faults.file_source_failure("/tmp/first.md", "Bad frontmatter.", now=NOW)
+            notice = self.report_failure("The save failed.", "first")
+            faults.recover_pending_alerts(now=NOW + timedelta(days=1))
+            _, error = unrouted_alert.message_outcome("session:fixture", "nate", "A message to an agent.", "--key", "k")
+        return run, notice, error
+
+    def test_the_live_console_sends_each_alert_and_message(self) -> None:
+        run, notice, _ = self.report_to_real_sender({})
+        words = [cast(str, call.kwargs["input"]) for call in run.call_args_list]
+        self.assertEqual(len(words), 3)
+        self.assertTrue(words[0].startswith(faults.LOAD_TITLE))
+        self.assertTrue(words[1].startswith("Review save failed"))
+        self.assertEqual(words[2], "A message to an agent.")
+        assert notice is not None
+        self.assertFalse(notice["alert_pending"])
+
+    def test_a_server_on_a_list_copy_keeps_the_fault_and_sends_nothing(self) -> None:
+        session_send.report_record_copy.cache_clear()
+        with tempfile.TemporaryDirectory() as copy, self.assertLogs(level="WARNING") as log:
+            run, notice, error = self.report_to_real_sender({showrunner_state.STATE_ROOT_ENV: copy})
+        run.assert_not_called()
+        self.assertEqual(log.output, [f"WARNING:{session_send.__name__}:{session_send.RECORD_COPY_REFUSAL}"])
+        self.assertEqual(error, f"REFUSED: {session_send.RECORD_COPY_REFUSAL}")
+        self.assertEqual(faults.failed_sources(), {"/tmp/first.md"})
+        assert notice is not None
+        self.assertIn(faults.DISABLED, notice["save_fault"])
+        self.assertFalse(notice["alert_pending"])
 
     def test_success_cancels_the_pending_return_of_a_fault(self) -> None:
         _ = self.report_failure("offline", "a")

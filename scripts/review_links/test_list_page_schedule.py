@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.NO_LINKS,
+                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.ListLinks.empty(MORTY.id),
                                                definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
@@ -832,7 +832,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertNotIn('<label for="words-', form)
         self.assertIn('placeholder="Your words for morty about this item"', words)
         self.assertIn('aria-label="Your words for morty about this item"', words)
-        self.assertIn('</textarea><div class="list-composer-bar"><div class="list-actions">', words)
+        self.assertIn('</textarea>' + page_frame.SAVE_WAIT + '<div class="list-composer-bar"><div class="list-actions">', words)
         self.assertIn('<div class="list-tell"><span role="status" data-send-status hidden></span>'
                       + '<button data-send-receiver="morty" aria-label="Ask question, morty"'
                       + ' name="action" value="question" disabled>Ask question</button>'

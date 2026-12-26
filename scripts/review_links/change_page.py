@@ -44,7 +44,7 @@ from scripts.agents import remote
 from scripts.lib import build_folders, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.message import send_result
+from scripts.message import send_result, session_send
 from scripts.message.address import STAFF_PREFIX
 from scripts.production import change_review as change_review
 from scripts.production import investigation, list_exchange, proposal_issue, session_staff, unit_lookup, record_store
@@ -1931,6 +1931,8 @@ class DeliveryStatus:
 
     def send_pending_alerts(self, path: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
         """Keep each alert until the sender confirms its result."""
+        if session_send.refuses_on_record_copy():
+            return
         with self.deferred_delivery_lock:
             if path in self.sending_alerts:
                 self.deferred_alerts.add(path)

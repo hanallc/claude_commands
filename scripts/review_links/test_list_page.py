@@ -299,6 +299,23 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(record.unit, "last-team")
         self.assertEqual(record.log, saved.log)
 
+    def test_item_log_shows_the_owner_move_and_omits_hidden_updates(self) -> None:
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, item_type=list_records.ItemType.PLAN)
+        source = "plan conversion 65, request owner-move-plan-4b508888"
+        ready = list_records.ItemChange(NOW, list_records.FieldChange("Updated", {"working_count": 0}), "design-ready")
+        queued = list_records.ItemState.QUEUED
+        cases: tuple[list_records.LogFields, ...] = ({"state": queued}, {"state": queued, "working_count": 0})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
+                detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
+                log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
+                                 ["Updated — Owner move State Queued"])
+                for word in ("plan conversion", "owner-move-plan-", "design-ready"):
+                    self.assertNotIn(word, detail)
+
     def test_item_log_omits_design_only_updates(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         keys = MORTY.id, the_list.add(MORTY.id, "Improve the page", owner=OWNER.id, source="nate",
@@ -971,6 +988,45 @@ class ListPageTests(ListPageFixture):
   await until(()=>!detail.querySelector('[data-work-item-toggle]').disabled);
  }
 """)
+
+    def test_local_ids_stay_in_agent_messages_and_leave_the_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the chart")
+        subject = list_records.FoundWork("Fix the chart", "Check Q1.", "All jobs show.", list_records.ItemType.BUG,
+                                         list_records.FoundWorkAnswer.QUEUE, "The chart must include each job.")
+        question = the_list.found_work(MORTY.id, item.id, OWNER, subject, request="chart")
+        saved = the_list.answer_question(MORTY.id, item.id, question.question_id,
+                                         list_records.FoundWorkAnswer.QUEUE, "", "answer")
+        notice = the_list.feedback_requests(saved)["answer"]
+        self.assertIn(f"{item.id} W1: Check Q1.", notice.words)
+        preview = list_page.list_words_preview(MORTY.id, notice, staff.snapshot(), saved)
+        self.assertTrue(preview["words"].startswith(f"{item.id}: Check Q1.\n"))
+        self.assertNotIn(f"{item.id} W1:", self.render_sequence_detail(saved))
+        status = saved.agent_questions[0].status
+        assert isinstance(status, list_records.AgentQuestionAnswer)
+        child = list_records.load(MORTY.id, f"L{status.number}")
+        receipt = list_records.ItemChange(NOW, "Marked read: Q12", "nate", extra_keys=(("change", "sdlc/C1"),))
+        detail = self.render_sequence_detail(replace(child, log=(*child.log, receipt)))
+        self.assertIn("<div>Marked read <small>", detail)
+        self.assertNotIn("Marked read: Q12", detail)
+        self.assertNotIn(f"Found work on {item.id} W1", detail)
+        self.assertIn(f"Found work on {item.id}.", detail)
+        no = list_records.PageFeedback("no", "nate pressed No on the Go request A2 of L42 (Chart): Check W1.",
+                                       action="go-no")
+        picture = list_records.PageFeedback("image", "L5/Q2\nPicture failed.", action="action-words")
+        personal = list_records.PageFeedback("tell", "L42 W1: I checked Q1.", action="tell")
+        for value, shown in (
+            (no, "nate pressed No on the Go request of L42 (Chart): Check W1."),
+            (picture, "L5\nPicture failed."),
+            (personal, personal.words),
+            ("Found work on L42 W1", "Found work on L42"),
+            ("Found work on L42 W1 in Q1.", "Found work on L42 W1 in Q1."),
+            ("Marked read: Q1", "Marked read"),
+            ("Marked read: great", "Marked read: great"),
+            ("Marked read: Q1 is correct", "Marked read: Q1 is correct"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(list_page.shown_list_text(value), shown)
 
     def test_question_back_keeps_the_question_and_wait_until_the_answer(self) -> None:
         root = self.root / "reviews"
@@ -8364,9 +8420,11 @@ window.fetch=()=>new Promise(resolve=>{
  check(pills().join()==='layout','Enter during the save adds no other tag.');
  refuseLayout();
  await until(settled);
+ check(!menu().matches(':popover-open'),'The menu stays closed after a refused match.');
+ press('ArrowDown');
  const retry=document.getElementById(input().getAttribute('aria-activedescendant'));
  check(input().value==='lyu' && menu().matches(':popover-open') && retry?.dataset.valueOption==='layout',
-  'A refusal restores the query and highlights the fuzzy match.');
+  'ArrowDown highlights the fuzzy match for the restored query.');
  press('Enter');
  await until(settled);
  check(pills().join()==='layout' && attempts.join()==='layout,layout' && !input().value,
@@ -8411,7 +8469,8 @@ window.fetch=()=>new Promise(resolve=>{
   fullInput().value=words;
   fullInput().dispatchEvent(new Event('input',{bubbles:true}));
  };
- const tryFull=()=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ const pressFull=key=>fullInput().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const fullMenuOpen=()=>fullEditor().querySelector('[data-value-choices]').matches(':popover-open');
  const refused=()=>!fullEditor().querySelector('[data-tag-error]').hidden &&
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
@@ -8420,20 +8479,28 @@ window.fetch=()=>new Promise(resolve=>{
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
- tryFull();
+ pressFull('Enter');
  check(!fullInput().value,'The query clears while the save is pending.');
  releaseAdd();
  await until(refused);
  check(fullEditor().querySelector('[data-tag-error]').textContent.includes('at most 3 tags') &&
   fullEditor().querySelectorAll('[data-value-pill]').length===3 && fullInput().value==='fourth tag',
   'The tag limit restores the saved pills and preserves the draft.');
+ check(document.activeElement===fullInput() && !fullMenuOpen(),
+  'The field keeps focus and the menu stays closed so the reason is visible.');
 
  window.fetch=fetchPage;
  typeFull('another tag');
- tryFull();
+ check(fullMenuOpen(),'Typing opens the tag menu.');
+ pressFull('Escape');
+ check(!fullMenuOpen(),'Escape closes the tag menu.');
+ fullInput().click();
+ check(fullMenuOpen(),'A click opens the tag menu again.');
+ pressFull('Enter');
  typeFull('new draft');
  await until(refused);
  check(fullInput().value==='new draft','A refused add preserves newer text.');
+ check(fullMenuOpen(),'A refusal keeps the menu open for newer text.');
  fullEditor().querySelector('[data-value-pill] span').click();
  check(recordIsOpen(row(1)),'A click on a pill label keeps the item open.');
 """)

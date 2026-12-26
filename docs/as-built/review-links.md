@@ -313,6 +313,8 @@ A repeated Send of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
 The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
+For a Plan conversion during an owner move, the log shows **Owner move** and omits the request ID.
+The log omits an **Updated** entry if the page supports none of its saved fields.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -913,7 +915,7 @@ Other browsers then show the item with its buttons. The browser that holds the p
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-The browser stores each refusal before it gives the reason to the page.
+The browser keeps a refusal only if it can write the refusal to its store.
 One reader in a window claims the requests and replies that share a hold.
 The browser marks pending requests when it clears that refusal.
 If two windows send the same press, the second window can lose its reply.
@@ -923,7 +925,7 @@ If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
 When the page returns words to a draft, it removes the refusal.
 If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
-Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+Words that return to the item message box after a reload keep their reason through each later reload. An edit or a new press ends it.
 A refused tag stays in its field only until the next reload.
 After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
 If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
@@ -934,6 +936,7 @@ Two open windows can each show the same refusal.
 A refused title or description keeps its own draft and reason through each reload.
 When its draft is saved, the reason goes away. A good save of a tag, a sequence change or a title also ends the older reason for that same press.
 A refused tag goes back to the tag field with its reason, also after a reload. A newer text in the field stays.
+The menu of the field stays closed then, so it does not cover the reason. It opens again when nate types or clicks in the field, or presses the down arrow.
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
@@ -1179,6 +1182,7 @@ Saved positions and exchange IDs identify copies in the display.
 Review keeps the legacy history when it cannot identify a copy.
 Review, the question count and `/next` interpret legacy local times in the user's zone.
 Mark read removes the mark.
+Review and Studio show “Marked read” for a change. The saved receipt keeps the question ID.
 Mark read also works when the Question owner is unavailable.
 An active Later value continues to apply after Mark read.
 A decision that still requires an action stays in Open after Mark read if Later does not hide it.
@@ -1461,7 +1465,8 @@ The capture key belongs to the browser draft, even when The List saves a differe
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
 Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
-Firefox waits for its profile writes, so a very busy disk can delay a picture past the 15 s limit. Then the picture fails.
+Firefox waits for its profile writes. A busy disk can delay the picture past the 15-second limit.
+If the capture fails after Send, the item shows the saved reason under **Attachments**.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
 The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.
@@ -3267,7 +3272,13 @@ Automatic refreshes keep the Plan open in the current filter until nate closes i
 The Plan row version includes the file stamps of the document and the latest press, and the revision and Parked state of each item that the panel lists.
 The server reads the press on each detail load, including a reload after a restart.
 
-The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.
+The Items table follows Description. It lists the members of the Plan.
+If the latest press is complete, the table also includes its items.
+The server reads the Plan document once for each detail view.
+The table and the active approval buttons use the same revision.
+The table shows these items in Plan document order. Items that the document omits follow in number order.
+If the document is absent or the page cannot read it as UTF-8, the table shows all items in number order.
+When the press completes, the Result column names the button and the local completion time with its zone.
 Each item shows its saved result, including its queue rank and unfinished predecessors at completion when applicable.
 If the queue rank is unknown, the page shows the configured word for the present state of the item.
 An item that cannot start shows the reason. An item that already has the requested state shows **No change**.
@@ -3562,6 +3573,7 @@ The row, the top-priority band, and the Org chart show `No ETA yet` for Working 
 A Paused item shows a dash in each of these places.
 
 [List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In the new model, the Plan card uses the same calculated state as the row for its badge, color and completed step.
 In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
 The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
@@ -3595,6 +3607,7 @@ A change saves through `start-delay`.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
+A change in the calculated state of a Plan changes the Sequence version even when only a member outside the Sequence changes.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -4715,6 +4728,7 @@ If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
 The Bash command saves nate's words in the item log.
+In the new model, `the_list.py top-priority` shows the same calculated Plan state as the row.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.
@@ -6477,6 +6491,9 @@ If the List fails during this check, the server repeats the save.
 Review files an answer on the List after it releases the save lock. The next try files an answer that the List missed.
 The filing reads only the List rows that name the question, its linked row and its reserved row.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
+A server on a copy of the List keeps the fault and sends no message, because the copy can hold real addresses.
+Its save fault alerts are off, and it keeps each delivery alert, so it does not try them again. The journal gets one line for each program.
+`session_send.send_words` refuses each send when `SHOWRUNNER_STATE_DIR` names a folder other than the normal one. A test run has its own guard.
 The server tries the first alert immediately.
 It includes the page, time, a safe card ID and its action when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
@@ -6589,8 +6606,11 @@ A **Top** press while the form sends another save is not in the group. Tags, lin
 A newer save looks for older saves of its group that have no final reply.
 These can be saves of another tab, saves of the page before a reload, or failed saves of the same window.
 Before the newer save leaves, the outbox sends each older save that has no hold.
-For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
+For an older save that has a hold, the outbox first posts `/send-hold/<id>/send`.
 This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
+A 409 answer means that the server did not end the Undo time. The older save already runs or ended, or its hold file is damaged. After a failed read of the hold file, the older save can also wait without a timer. The outbox then sends the complete older save.
+The server repeats no save that it knows. In place of a damaged file, it writes the complete save and applies it before the newer save.
+This repair does not reach a damaged file on the Mac after a restart of the Mac server. natedev then answers the post, and the newer save can apply first.
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
@@ -6660,20 +6680,35 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. The Accounts page, Tell and Ask use it.
+The Accounts page and each List item press use `keepRefusal`.
+After a successful write, the outbox keeps the refusal or unconfirmed reply under `console-refused:<id>` until a page takes it.
+In a full browser store, the outbox removes the press before it tries again.
+If the reason is too long, the outbox tries to store the words and the short reason `LONG_REFUSAL`.
+For a Tell or an Ask with typed words, `KEPT_WORDS` adds that the words are still in the box.
+The picture marker `Image:` and picture paths do not count as words. Ordinary text such as “Image: use the wide layout.” counts as words.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
-The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
-All the fields of the New item dialog are also off during that wait.
-Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
-The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+The agent question box on the List, the Review and Mockups answer boxes and the Kill dialog disable their buttons and make the words read-only.
+The AWS page does the same for the wanted vCPU amounts.
+The New item dialog disables all fields.
+These boxes, except the vCPU fields, show "Sending your words. Keep this page open."
+The List item composer shows this line only for a Tell or an Ask with typed words.
+An Ask closes the item at the press. If you open it again before the reply, the composer shows the line.
+A question card in a List item shows the line only for a typed answer that differs from the selected choice.
+A picture alone shows no line. A separate Studio question page shows no line.
+Go, Approve, choices in `[data-go-form]` and the rows at the top of Needs me leave at the press without a line.
+When the page reports a failure, the reason replaces the line. The first lost connection gives no report.
+The final reply or Undo removes the line from each copy. A refusal restores the words and buttons and shows its reason.
+A save that the browser stores shows no line.
 In Review and Mockups, the text goes away when you press Undo, before the reply.
 A Mockups card leaves when the server accepts the send, so it shows the text only until then.
-`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`.
+Review and Mockups use `[data-save-wait]`. The Kill dialog uses `#kill-closed`. The New item dialog uses its saved line.
+The List tracks each unstored request and updates `[data-save-wait]` in each copy, including copies that open during the wait.
 The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
 `[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
