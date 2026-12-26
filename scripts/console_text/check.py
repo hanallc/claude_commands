@@ -466,6 +466,15 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
         raise refusal("\n".join(filter(None, (caller_findings, findings))))
 
 
+def check_corrected_list_field(text: str) -> review.QuestionOutcome:
+    """After one List add or update refusal, keep all fixed checks except the sentence limit."""
+    failures = tuple(failure for failure in fast_check(text, "list field")
+                     if failure.rule != "point-at-most-three-sentences")
+    if failures:
+        return review.QuestionReviewFailed(text, (), failures, model_refusal=False)
+    return review.QuestionAccepted(text)
+
+
 def fast_refusal(text: str, kind: Kind) -> str:
     """Return the fixed-rule refusal of the text, or an empty string. Use no model and no approval cache."""
     failures = fast_check(text, kind)
