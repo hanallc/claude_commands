@@ -1669,8 +1669,6 @@ It also accepts the base commands. The peer uses `member-move-claim` to read, re
 An older authority can refuse a command with `accounts: invalid member pin request` or `accounts: invalid member move claim request`.
 For a live member, the peer then uses the base pin command without an authority claim.
 A test pin write cannot use the base command.
-If an older host refuses the bulk clear, the command warns once and continues the move.
-The new route applies to workers without pins. Other workers keep their pins until a move replaces them.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.

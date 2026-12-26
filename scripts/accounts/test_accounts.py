@@ -233,7 +233,7 @@ class AccountsConfigurationTests(unittest.TestCase):
         routes = role_map.RoleMap({"units": "claude2", "showrunners": "claude1"}, "codex2")
         self.assertEqual(accounts.role_accounts(routes)["workers"], {"claude": "claude1", "codex": "codex2"})
         self.assertEqual(accounts.role_accounts(routes)["units"], {"claude": "claude2", "codex": "codex2"})
-        named = replace(routes, workers_claude=quota_alert.claude_workers_route("claude3"))
+        named = replace(routes, workers_claude=role_map.claude_workers_route("claude3"))
         self.assertEqual(accounts.role_accounts(named)["workers"], {"claude": "claude3", "codex": "codex2"})
 
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:

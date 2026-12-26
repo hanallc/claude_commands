@@ -2594,16 +2594,13 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             return output.getvalue()
 
         with (patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=old_authority), record_move_files() as trace,
-              redirect_stderr(io.StringIO()) as warnings):
+              patch.object(role_map, "ssh_role_map", side_effect=old_authority), record_move_files() as trace):
             result = fixture.move("claude2")
         # Check the group requests separately from the individual worker protocol.
         route, clear, *requests = requests
         self.assertEqual(route[0], "role-map-write")
         self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
-        self.assertEqual(clear, ("member-pin-write", "test-role", "clear-claude-workers"))
-        warning = "The role map host has an older version. Workers with their own saved account keep it."
-        self.assertEqual(warnings.getvalue().splitlines().count(warning), 1)
+        self.assertEqual(clear, ("member-pin-write", "clear-claude-workers"))
         if development:
             self.assertIn("missing claude test account", result.stderr)
             self.assertEqual(set(requests), {("role-map-read",)})
@@ -2768,7 +2765,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             if command.startswith("member-"):
                 checks.append(arguments)
                 with accounts.hold_workers_move_for_stop() as run:
-                    if arguments == ("member-pin-write", "test-role", "clear-claude-workers"):
+                    if arguments == ("member-pin-write", "clear-claude-workers"):
                         self.assertIs(run, file_lock.LockResult.BUSY)
                     else:
                         self.assertIs(run, file_lock.LockResult.ACQUIRED)

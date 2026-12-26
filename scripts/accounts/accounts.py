@@ -5157,12 +5157,7 @@ def _write_claude_workers_account(account: str, why: str, *, clear_pins: bool) -
     role_map.write_role_map(role_map.WorkersClaudeRouteChange(
         role_map.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
     if clear_pins:
-        try:
-            moves.clear_claude_worker_pins()
-        except role_map.RemoteCommandRefused as error:
-            if not moves.development_pin_command_unsupported(error):
-                raise
-            print("The role map host has an older version. Workers with their own saved account keep it.", file=sys.stderr)
+        moves.clear_claude_worker_pins()
 
 
 def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
@@ -12320,7 +12315,7 @@ def _member_pin_command(arguments: list[str]) -> int:
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
-        case ["member-pin-write", "test-role", "clear-claude-workers"]:
+        case ["member-pin-write", "clear-claude-workers"]:
             moves.clear_claude_worker_pins()
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
             row = moves.move_member(identity) if mode else None

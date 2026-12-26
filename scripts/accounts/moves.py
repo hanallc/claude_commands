@@ -128,7 +128,7 @@ def test_pin_members() -> frozenset[staff.StaffId]:
 def clear_claude_worker_pins() -> None:
     """Let workers on both machines use the Claude route at their next launch."""
     if not role_map.is_role_map_host():
-        _ = role_map.ssh_role_map(("member-pin-write", "test-role", "clear-claude-workers"))
+        _ = role_map.ssh_role_map(("member-pin-write", "clear-claude-workers"))
         return
     with _member_selection_lock() as path:
         document = _member_pin_document(path)

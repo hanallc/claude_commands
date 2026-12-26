@@ -93,7 +93,6 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
-OPERATOR_CLAUDE_ROUTE_END = role_map.OPERATOR_CLAUDE_ROUTE_END
 
 
 def quota_test_role() -> str:
@@ -1794,16 +1793,13 @@ def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept
     return None
 
 
-claude_workers_route = role_map.claude_workers_route
-
-
 def _prepare_claude_workers_move(pending: PendingClaudeWorkersMove) -> WorkerFamilyKept | None:
     from scripts.accounts import accounts
 
     if (kept := _worker_default_kept("claude")) is not None:
         return kept
     request = pending["request"]
-    route = claude_workers_route(str(request["to"]))
+    route = role_map.claude_workers_route(str(request["to"]))
     previous: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     if "previous_route" in pending:
         saved = pending["previous_route"]

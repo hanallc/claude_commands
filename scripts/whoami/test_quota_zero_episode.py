@@ -453,13 +453,13 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         if family == "claude":
             _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, update=True)
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-            quota_alert.claude_workers_route("claude1"), "Fixture worker route.", self.now.isoformat()))
+            role_map.claude_workers_route("claude1"), "Fixture worker route.", self.now.isoformat()))
         return next_moves.add_next_move("workers", 0, target)
 
     def test_claude_workers_move_at_zero_with_codex_room(self) -> None:
         entry = self.queue_from_claude()
         _ = self.alert(left=60)
-        self.assertEqual(role_map.read_role_map().workers_claude, quota_alert.claude_workers_route("claude2"))
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
         self.assertEqual(next_moves.read_next_moves(), ())
         self.assertEqual([(row["from"], row["to"], row.get("request_id")) for row in moves.read_moves()
                           if row["kind"] == "requested"], [("claude1", "claude2", entry.id)])
@@ -532,7 +532,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = self.queue_from_claude()
         missing = agent_accounts.NoWorkersHome("Fixture unavailable.")
         _ = quota_alert.run_workers_next_moves(quota_alert.CodexAlertPassReadings(missing, missing, ()), self.now)
-        self.assertEqual(role_map.read_role_map().workers_claude, quota_alert.claude_workers_route("claude2"))
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_queued_claude_account_routes_workers_and_overrides_only_worker_launches(self) -> None:
@@ -548,7 +548,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
         request, = (row for row in moves.read_moves() if row["kind"] == "requested" and row["tool"] == "claude")
         self.assertEqual((request.get("cause"), request["to"]), ("by hand", "claude4"))
-        self.assertEqual(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount("claude4", role_map.OPERATOR_CLAUDE_ROUTE_END))
         # A caller with an invalid account must not replace the workers route.
         selected = accounts.account_for_unscoped_launch({"CLAUDE_CONFIG_DIR": str(self.root / ".claude99")}, workers=True)
         self.assertEqual(selected, accounts.NamedAccount("claude4", directory))
@@ -573,7 +573,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         move.assert_called_once_with(label, why="nate", follow_role=True, cause="by hand", user_command=True)
         self.assertEqual(quota_alert.registry_assignments(), {**before, "worker": "claude"})
         self.assertEqual(role_map.read_role_map().workers_claude,
-                         role_map.NamedWorkersClaudeAccount(label, quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+                         role_map.NamedWorkersClaudeAccount(label, role_map.OPERATOR_CLAUDE_ROUTE_END))
         request, = (row for row in moves.read_moves() if row["kind"] == "requested")
         self.assertEqual((request["tool"], request.get("cause"), request["why"], request["to"]),
                          ("claude", "by hand", "nate", label))
