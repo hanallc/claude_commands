@@ -24,7 +24,7 @@ from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import TYPE_CHECKING, Literal, cast, overload
@@ -37,8 +37,8 @@ from scripts.style.style_reader import json_integer, json_list, json_object, jso
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
-from scripts.style.live_proposals import (DecisionQuery, ProposalFiles, ProposalReader, decision_files, live_proposals,
-                                          proposal_store_issues, read_proposal, require_generated_body)
+from scripts.style.live_proposals import (DecisionQuery, ProposalFiles, ProposalReader, SavedApprovals, decision_files,
+                                          live_proposals, proposal_store_issues, read_proposal, require_generated_body)
 from scripts.style.approved_renames import BindingRename, BindingScope, NoAppliedCheck, RenameNotApplied, binding_rename, BindingScopeReader
 from scripts.style.declarations import Declaration, declaration_line
 from scripts.production.issues import Issue, frontmatter, plain
@@ -2139,20 +2139,41 @@ def _follow_message_field(field: FollowMessageField) -> str | int:
 
 def approved_decision(issue: Path) -> bool:
     """Whether issue is a decision file that the user approved."""
-    return _is_approved(issue, ProposalReader((issue,)))
+    return is_approved(issue, ProposalReader((issue,)))
 
 
-def _is_approved(issue: Path, proposals: ProposalReader) -> bool:
+def is_approved(issue: Path, proposals: ProposalReader) -> bool:
     return proposals.exists(issue) and isinstance(decision_answer(proposals.read(issue)), ApprovedDecision)
 
 
-def approval_check(issues: Iterable[Path]) -> Callable[[Path], bool]:
-    """Tell which of these decisions the user approved. The Mac asks one time, before the ledger lock."""
-    return approved_decision if staff.is_owner() else partial(_is_approved, proposals=ProposalReader(issues))
+def approval_check(issues: Callable[[], Iterable[Path]]) -> Callable[[Path], bool]:
+    """natedev reads each decision live. The Mac gets the current ledger paths before each request."""
+    if staff.is_owner():
+        return approved_decision
+
+    def ask() -> Callable[[Path], bool]:
+        paths = frozenset(issues())
+        proposals = ProposalReader(paths)
+
+        def approved(issue: Path) -> bool:
+            if issue not in paths:
+                raise style_ledger.ChangedBeforeLock(f"no approval answer for {issue}; rerun")
+            return is_approved(issue, proposals)
+
+        return approved
+
+    return SavedApprovals(ask)
 
 
 def filed_decisions(findings: Iterable[style_ledger.HeldFinding]) -> Iterator[Path]:
     return (finding.state.proposal for finding in findings if isinstance(finding.state, style_ledger.Filed))
+
+
+def follow_decisions(ledger: style_ledger.Ledger, ids: tuple[str, ...]) -> Iterator[Path]:
+    """Include built renames even when no filed finding shares their decision."""
+    if ids:
+        yield from filed_decisions(ledger.named_held(ids))
+        yield from ledger.built_rename_decisions()
 
 
 def open_decision(issue: Path, proposals: ProposalReader) -> bool:
@@ -2207,28 +2228,10 @@ def _follow_plan(reading: style_ledger.DeclarationReading) -> _FollowPlan:
         raise style_ledger.LedgerError(f"invalid follow plan: {error}") from error
 
 
-def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFinding], *, dry_run: bool) -> FollowRun:
-    """Move each finding whose declaration moved to one other file there, build each renamed finding of an approved
-    decision, and withdraw each whose declaration is gone. Then close each open decision that has no finding left
-    and refresh each other one that holds such a finding.
-
-    Print one line per followed, built, withdrawn, left and kept finding and per closed decision; the caller prints
-    the totals. Before the first write, a decision with no generated body or no Parent line prints a skip line, and
-    the step writes none of its findings; the others go on. A renamed finding whose decision is not approved stays
-    filed with no line. A refresh keeps the parent that the decision names. A dry run prints the same lines and
-    writes nothing. The step refuses when the synced tip moves after its reading.
-    """
-    ledger = writer.ledger
-    findings = tuple(findings)
-    ids = tuple(finding.finding_id for finding in findings)
-    filed = frozenset(filed_decisions(findings))
-    del findings
-    with ledger.follow_outcomes():
-        planned = ledger.declaration_reading(ids, approval_check(filed))
+def _follow_refusals(planned: style_ledger.DeclarationReading, inspect: tuple[Path, ...],
+                     proposals: ProposalReader) -> tuple[list[Path], set[str]]:
     skipped: list[Path] = []
-    actions = _follow_plan(planned)
-    proposals = ProposalReader(actions.inspect)
-    for issue in actions.inspect:
+    for issue in inspect:
         if not open_decision(issue, proposals):
             continue
         try:
@@ -2248,15 +2251,53 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
             print_finding_waits(issue, waiting)
     refused = {outcome.finding.finding_id for outcome in planned.outcomes
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
-    # Built means approved and in the code, so the ledger builds a rename only when its decision is approved, reading
-    # the answer again under its write lock. The first step after the approval builds it.
+    return skipped, refused
+
+
+def selection_follow_ids(ledger: style_ledger.Ledger, ids: tuple[str, ...], approved: Callable[[Path], bool],
+                         proposals: ProposalReader) -> tuple[str, ...]:
+    """Check the findings without planning proposal writes. The Mac uses the answers from before the lock."""
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved)
+    _, refused = _follow_refusals(planned, _follow_plan(planned).inspect, proposals)
+    return tuple(item.finding.finding_id for item in planned.outcomes if item.finding.finding_id not in refused)
+
+
+def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFinding], *, dry_run: bool) -> FollowRun:
+    """Move each finding whose declaration moved to one other file there, build each renamed finding of an approved
+    decision, and withdraw each whose declaration is gone. Then close each open decision that has no finding left
+    and refresh each other one that holds such a finding.
+
+    Print one line per followed, built, withdrawn, left and kept finding and per closed decision; the caller prints
+    the totals. Before the first write, a decision with no generated body or no Parent line prints a skip line, and
+    the step writes none of its findings; the others go on. A renamed finding whose decision is not approved stays
+    filed with no line. A refresh keeps the parent that the decision names. A dry run prints the same lines and
+    writes nothing. The step refuses when the synced tip moves after its reading.
+    """
+    ledger = writer.ledger
+    ids = tuple(finding.finding_id for finding in findings)
+    approved = approval_check(lambda: follow_decisions(ledger, ids))
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved)
+    actions = _follow_plan(planned)
+    skipped, refused = _follow_refusals(planned, actions.inspect, ProposalReader(actions.inspect))
+    permitted = set(actions.inspect).difference(skipped)
+
+    def validate(current: style_ledger.DeclarationReading) -> None:
+        # Use only local data under the lock. Approved renames need no refresh check.
+        for outcome in current.outcomes:
+            state = outcome.finding.state
+            if (isinstance(state, style_ledger.Filed) and state.proposal not in permitted
+                    and _follow_change(outcome) in ("moved", "removed", "unchanged_site")):
+                raise style_ledger.LedgerError("the decision of a followed finding changed; rerun the command")
+
     reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
                                                                  if outcome.finding.finding_id not in refused))
                if refused else planned)
     if not dry_run and actions.writes - refused:
         with ledger.follow_outcomes():
             reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                                 reading.tip, approval_check(filed), reading=reading)
+                                                 reading.tip, approved, reading=reading, validate=validate)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):

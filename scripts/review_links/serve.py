@@ -8543,9 +8543,9 @@ class MacSendHolds(StudioSendHolds):
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
                   + "The Mac kept its words.", file=sys.stderr)
-        # The picture receipt reads the ID that natedev uses.
+        # The picture receipt reads the ID that natedev uses. Keep the state "applying": Undo must not succeed now.
         with self._turn(hold_id), self._lock:
-            self._active[hold_id] = {**saved, "request_id": held or hold_id}
+            self._active[hold_id] = {**self._active[hold_id], "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 
