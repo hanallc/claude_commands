@@ -698,10 +698,19 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         _ = self.review(marks={"Repeat delivery": AddOnKeep(same_as=queue_key),
                                "Repeat phase": AddOnKeep(same_as="L1")})
         with (self.plans / "mail.md").open("a") as stream:
-            _ = stream.write("\n### Phase 2 — Archive  · status: todo\n")
+            _ = stream.write("\n### Phase 2 — Archive\n**Goal:** Store the receipt.\n")
         report = self.move()
         self.end("release")
         rows = {row.entry.words: row for row in report.entries}
+        document = plan_sequence.read((self.plans / "mail-list.md").read_text())
+        with self.subTest(source="items"):
+            self.assertEqual([self.item(number).title for number in document.numbers], ["Send mail", "Archive"])
+        with self.subTest(source="plan"):
+            self.assertIn("Store the receipt.", document.lines[-1].body)
+        with self.subTest(source="move report"):
+            text = owner_transfer.report_path(self.unit.id).read_text()
+            section = text.partition("## Phases with no status")[2].split("## ")[0]
+            self.assertIn(f"- L{document.numbers[-1]} Archive", section)
         question = rows["Save a copy"]
         plain = rows["Check delivery"]
         before = {item.id: item.state for item in the_list.records(self.keeper, include_closed=True)}
