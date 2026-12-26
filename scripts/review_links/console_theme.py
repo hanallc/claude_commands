@@ -36,14 +36,13 @@ _CONTRAST_RULES = f"""{_HC} a{{color:var(--accent);text-decoration:underline}}
 {_HC} :is(input:not([type=hidden]),textarea,select){{border-color:var(--ink-3)}}
 {_HC} button{{color:var(--ink)}}
 {_HC} :is(button,summary):is(:hover,:active){{box-shadow:none}}
-{_HC} :is(button,summary):is(:hover,:active):not([aria-pressed=true]){{text-decoration:underline}}
+{_HC} :is(button,summary):is(:hover,:active):not([aria-pressed=true],:disabled,[aria-disabled=true]){{text-decoration:underline}}
 {_HC} button:disabled{{color:var(--ink-3);opacity:1}}
 {_HC} [data-schedule-picker] [aria-selected=true]{{background:var(--accent);color:var(--bg)}}
 {_HC} :is(.list-tell [value="tell"]:enabled,[data-feedback-form] button[data-suggested],
 .schedule-dialog :is(.primary,[aria-pressed=true]),
 [data-later-menu] .primary,[data-later-menu] [aria-selected=true],[data-later-menu] [role=option]:hover,
 [data-later-menu] [role=menuitem]:focus){{color:var(--bg)}}
-{_HC} .list-tell [value="tell"]:disabled{{background:var(--card);border-color:var(--ink-3)}}
 {_HC} [data-filter-row] button{{border-color:var(--ink-3)}}
 {_HC} [data-filter-row] button[data-filter-count="0"][aria-pressed=false]{{color:var(--ink-3);opacity:1}}
 {_HC} [data-filter-row] button[aria-pressed=true]{{color:var(--bg);border-color:var(--accent)}}
@@ -59,7 +58,10 @@ _CONTRAST_RULES = f"""{_HC} a{{color:var(--accent);text-decoration:underline}}
 {_HC} .list-state.scheduled{{color:var(--ink-2);background:var(--hover)}}
 {_HC} .list-log>li.question{{--type-color:var(--line)}}
 {_HC} .list-ask button:enabled{{color:var(--bg)}}
-{_HC} .list-ask button:disabled{{background:var(--card);border:1px solid var(--ink-3)}}
+{_HC} :is([data-feedback-form],[data-review-form],.list-ask) button:disabled:not([role=menu] *,.schedule-dialog *,[data-copy-code]){{
+ color:var(--ink-3);opacity:1;background:var(--card);border-color:var(--ink-3)
+}}
+{_HC} .list-ask button:disabled{{border-width:1px;border-style:solid}}
 {_HC} :is(:focus-visible,textarea:focus){{outline:2px solid var(--accent);outline-offset:3px}}
 {_HC} .list-row[data-record-highlight]{{background:var(--hover)}}
 @media (prefers-reduced-motion:reduce){{{_HC} *,{_HC} *::before,{_HC} *::after{{animation-duration:0s !important;transition-duration:0s !important}}}}

@@ -128,6 +128,9 @@ class HoldsTests(unittest.TestCase):
 
     def test_a_picture_result_and_its_alert_keep_each_other(self) -> None:
         def receipt(count: str, saved: send_hold.PendingFile, _response: HeldResponse) -> send_hold.PictureBatch:
+            if count == "1":
+                return send_hold.PictureBatch(count=1, target=send_hold.FiledSubmission(kind="submission", submission="item"),
+                                              results={}, page_copy_key="copy")
             target = send_hold.UnknownDestination(kind="unknown", path=saved["path"])
             return send_hold.PictureBatch(count=int(count), target=target, results={})
 
@@ -159,6 +162,16 @@ class HoldsTests(unittest.TestCase):
         saved = holds.pictures(key)
         self.assertEqual(saved["results"], {"1": {"result": "stored"}, "2": {"result": "stored"}})
         self.assertEqual(saved.get("alert"), {**alert, "sent": "alert"})
+
+        expired = apply("1")
+        holds.confirm(expired)
+        self.assertEqual(holds.record_page_copy("copy"), ("item",))
+        _ = holds.update_picture_alert(expired, {**alert, "sent": "alert"})
+        with patch.object(send_hold, "result_keep_seconds", return_value=-1):
+            holds.expire()
+        with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+            self.assertEqual(holds.record_page_copy("copy"), ())
+            read.assert_not_called()
 
     def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
         holds = Holds(self.folder, Replays())
@@ -1342,6 +1355,55 @@ holds.result("f"*24, wait=10)
                 # A kept save is not applied, but its words are saved.
                 self.assertEqual(last, second if status == 200 or kept else "")
                 self.assertEqual(holds.last_other_send("/images", body + b"feedback", frozenset()), last)
+
+    def test_the_last_send_uses_the_release_before_the_log_records_it(self) -> None:
+        body = b"image=abc123def456&action="
+        record = save_log.record
+        for mode in ("timer", "direct", "undo"):
+            cases = [(200, False), (409, False), (409, True)]
+            if mode == "direct":
+                cases.append((503, False))
+            elif mode == "undo":
+                cases = [(200, False)]
+            for status, kept in cases:
+                with self.subTest(mode=mode, status=status, kept=kept):
+                    folder = self.folder / f"{mode}-{status}-{kept}" / send_hold.HOLD_FOLDER
+                    outcome = HeldResponse(status, "text/plain", b"", kept=kept)
+                    holds = Holds(folder, lambda path, headers, data: outcome)
+                    self.addCleanup(holds.stop_if_idle)
+                    request = send_hold.new_hold_id()
+                    observed: list[str] = []
+
+                    def before_record(parent: Path, key: str, target: save_log.Target, state: save_log.State,
+                                      due: float, *, reply: Mapping[str, object] | None = None) -> None:
+                        if state != "stored":
+                            observed.append(holds.last_other_send("/images", body + b"feedback", frozenset()))
+                        record(parent, key, target, state, due, reply=reply)
+
+                    with patch.object(save_log, "record", before_record):
+                        if mode == "direct":
+                            with holds.direct("/images", {}, body + b"delete", request) as action:
+                                assert isinstance(action, send_hold.DirectSave)
+                                if status == 503:
+                                    action.repeats_failure = False
+                                action.result = outcome
+                        else:
+                            with patch.object(threading.Timer, "start"):
+                                seconds = 60 if mode == "undo" else 0
+                                _ = holds.hold("/images", {}, body + b"delete", seconds, request_id=request)
+                            if mode == "undo":
+                                self.assertIs(holds.undo(request), UndoResult.UNDONE)
+                                self.assertEqual(observed, [""])
+                                continue
+                            holds._release_admitted(request)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(observed, [request if status == 200 or kept else ""])
+                    if kept:
+                        # Older files have no kept flag. The log still records the saved words.
+                        path = folder / f"{request}.json"
+                        saved = cast(send_hold.ReleasedFile, json.loads(path.read_text()))
+                        _ = saved.pop("kept", None)
+                        _ = path.write_text(json.dumps(saved))
+                        self.assertEqual(holds.last_other_send("/images", body + b"feedback", frozenset()), request)
 
     def test_a_read_error_keeps_the_original_request_for_retry(self) -> None:
         before = Holds(self.folder, Replays())

@@ -233,7 +233,7 @@ class AccountsConfigurationTests(unittest.TestCase):
         routes = role_map.RoleMap({"units": "claude2", "showrunners": "claude1"}, "codex2")
         self.assertEqual(accounts.role_accounts(routes)["workers"], {"claude": "claude1", "codex": "codex2"})
         self.assertEqual(accounts.role_accounts(routes)["units"], {"claude": "claude2", "codex": "codex2"})
-        named = replace(routes, workers_claude=quota_alert.claude_workers_route("claude3"))
+        named = replace(routes, workers_claude=role_map.claude_workers_route("claude3"))
         self.assertEqual(accounts.role_accounts(named)["workers"], {"claude": "claude3", "codex": "codex2"})
 
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
@@ -2227,6 +2227,39 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(set(self.home.rglob("*")), paths)
         self.assertEqual({path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}, before)
+
+    def test_workers_role_follows_codex_default_with_named_claude_route(self) -> None:
+        self.login_directory("claude1", "first@example.invalid", note_label="claude1")
+        self.write_note("codex1", "second@example.invalid")
+        self.codex_login("second@example.invalid", self.home / ".codex1")
+        routes = role_map.RoleMap({}, "codex1", workers_claude=role_map.NamedWorkersClaudeAccount(
+            "claude1", datetime.now(timezone.utc) + timedelta(days=1)))
+        sessions = accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
+        with (patch.object(role_map, "read_role_map", return_value=routes),
+              patch.object(accounts, "_read_local_role_sessions", return_value=sessions),
+              patch.object(models_registry, "registry_text", return_value="[roles]\nworker=codex:sol:high, claude:opus:high\n") as registry):
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            rows = {row.label: row for row in reading.rows}
+            self.assertIn("workers", rows["codex1"].roles)
+            self.assertNotIn("workers", rows["claude1"].roles)
+
+            sessions.counts[(accounts.account_dir("claude1"), "workers")] = {"one": "busy"}
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            rows = {row.label: row for row in reading.rows}
+            self.assertIn("workers", rows["codex1"].selected_roles)
+            self.assertNotIn("workers", rows["claude1"].selected_roles)
+            table = accounts.render_status_table(reading)
+            self.assertIn("workers ✓ 0", table)
+            self.assertIn("workers 1 (busy 1", table)
+
+            registry.return_value = "[roles]\nworker=claude:opus:high, codex:sol:high\n"
+            for error in (None, OSError(), ValueError()):
+                with self.subTest(error=error):
+                    registry.side_effect = error
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    rows = {row.label: row for row in reading.rows}
+                    self.assertIn("workers", rows["claude1"].selected_roles)
+                    self.assertNotIn("workers", rows["codex1"].selected_roles)
 
     def test_local_role_counts_preserve_role_order_for_codex(self) -> None:
         now = datetime.now(timezone.utc)
@@ -12503,7 +12536,7 @@ class PickerTests(unittest.TestCase):
         self.reading("Claude", "third@example.invalid", 0, 2, five_left=0)
         result = accounts.placement("units", self.now, exclude=frozenset())
         self.assertEqual(result.label, "claude1")
-        self.assertIsInstance(result.reason, accounts.UnitsResetSoonest)
+        self.assertIsInstance(result.reason, accounts.EarliestWeeklyReset)
 
     def test_placement_unresolved_refusal_excludes_positive_room(self) -> None:
         refusals.write_refusal(refusals.AccountRefusal("claude", "third@example.invalid",

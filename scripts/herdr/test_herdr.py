@@ -5672,8 +5672,21 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             return screen if ansi else herdr.plain_screen(screen)
         return read
 
+    @staticmethod
+    def stopped_codex_status() -> str:
+        # Herdr joined the remaining status text and the zsh prompt in pane p75.
+        colors = "\x1b[38;2;255;255;255m\x1b[48;2;65;69;76m"
+        return (" \n \n \n\x1b[0m" + colors + " " * 70 + "\x1b[0m\n"
+                + "\x1b[0m\x1b[1m" + colors + "›\x1b[0m" + colors + " \x1b[0m"
+                + "zsh: terminated  codex --model gpt-6.3-astra -c 'model_reasoning_effort=\"xhigh\"' -c   -C  -c "
+                + "\x1b[0m" + colors + " " * 45 + "\x1b[0m\n"
+                + "  i1716-cx-producer test_\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 44 + "natedev i1716-cx-producer% ")
+
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
         mark = " " * 96 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
+        status = self.stopped_codex_status()
+        top, above, last = status.rsplit("\n", 2)
+        uncolored = above.replace("\x1b[48;2;65;69;76m", "")
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
                              ("wrapped", "natedev worktree% echo " + "x" * 190 + "%"),
@@ -5683,6 +5696,16 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                              ("typed mark", "natedev worktree% echo hello\n% natedev worktree%"),
                              ("pasted mark", "natedev worktree% echo hello\n\x1b[7m%\x1b[0m natedev worktree%"),
                              ("unsent space", mark + "natedev worktree% " + chr(160)),
+                             ("status and draft", status + "echo 50%"),
+                             ("colored draft", status.replace("  i1716", "\x1b[44m  i1716")),
+                             ("color from above", top + "\n" + above + "\x1b[41m\n" + last),
+                             ("reverse draft", status.replace("  i1716", "\x1b[7m  i1716")),
+                             ("no color above", top + "\n" + uncolored + "\n" + last),
+                             ("reverse above", top + "\n" + uncolored.replace("›", "\x1b[7m›") + "\n" + last),
+                             ("draft in the box", status.replace(" \x1b[0mzsh:", " x\x1b[0mzsh:").replace("xhigh", "high")),
+                             ("draft of two lines", status.replace(" \x1b[0mzsh:", " \n  y\x1b[0mzsh:")),
+                             ("no color under the box", top + "\n" + above + "\nzsh: terminated  codex\n" + last),
+                             ("unknown color", status.replace("  i1716", "\x1b[38;5;256m  i1716")),
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
@@ -5716,8 +5739,10 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
         colors = "\x1b[0m\x1b[38;2;16;16;16m\x1b[48;2;240;240;240m"
         mark = colors + " " * 96 + "\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
         shorter = " " * 60 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 82
-        for prompt in ("%", "natedev .claude%", "mac .claude%", mark + "natedev worktree%",
-                       shorter + "natedev worktree%", mark + "natedev " + "long-folder-" * 18 + "%"):
+        status = self.stopped_codex_status()
+        for prompt in (status, status.replace("  i1716", "\x1b[44m  \x1b[0mi1716"), "%", "natedev .claude%",
+                       "mac .claude%", mark + "natedev worktree%", shorter + "natedev worktree%",
+                       mark + "natedev " + "long-folder-" * 18 + "%"):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
                 listing = self.listing()
                 def close(*arguments: str) -> str:

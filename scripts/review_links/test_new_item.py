@@ -2325,6 +2325,30 @@ function storedRecipient(id) {
             result = the_list.main([*arguments[2:-1], words])
         self.assertEqual((result, output.getvalue(), errors.getvalue()), (0, f"answered {arguments[3]}\n", ""))
 
+    def test_delivery_finishes_before_review_fixture_cleanup(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        release = threading.Event()
+        observed: list[bool] = []
+
+        def deliver() -> None:
+            if release.wait(TEST_HANG_GUARD_SECS):
+                observed.append(case.fixture.temporary.is_dir())
+
+        delivery = server.server.start_new_item_delivery(deliver, claim=None)
+        assert delivery is not None
+        join = delivery.join
+
+        def release_at_join(timeout: float | None = None) -> None:
+            release.set()
+            join(timeout)
+
+        with mock.patch.object(delivery, "join", release_at_join):
+            self.assertTrue(server.doCleanups())
+        self.assertEqual(observed, [True])
+
     def test_identical_bugs_create_distinct_list_evidence_and_skip_review_queue(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)

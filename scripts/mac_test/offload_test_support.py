@@ -41,7 +41,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_LINES, stall_timeout_lines, write_config_fixture, write_private_build_roots)
 
-from scripts.mac_test import eligibility, offload, mac_test
+from scripts.mac_test import eligibility, offload, mac_test, offload_folder_record
 from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, install_saved_folder_recovery, write_shell
@@ -647,6 +647,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.unknown_directory: Path = Path()
         self.state_directory: Path = Path()
         self.claim_file: Path = Path()
+        self.interrupted_claims: set[claim_state.ClaimIdentity] = set()
         self.build_root: Path = Path()
         self.stub_directory: Path = Path()
         self.bin_directory: Path = Path()
@@ -823,6 +824,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                            runner_options: tuple[str, ...], *, environment: dict[str, str] | None = None,
                            source: offload.MacSource = WORKING_TREE_SOURCE) -> list[str]:
         """Give command fixtures one real queue assignment before the adapter starts."""
+        self.clear_interrupted_claims()
         if "--assignment-file" in runner_options:
             return []
         reply = self.fixture_placement(repository, verb, settings, runner_options, environment=environment, source=source)
@@ -900,6 +902,53 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                     _ = server.handle_request(wire.CancelPlacement(
                         uuid.uuid4().hex, episode, request.owner, "the command ended"))
 
+    def cancel_interrupted_attempts(self, admission: AdmissionFixture, before: dict[str, placement.LaunchPermission],
+                                    prior_claims: set[claim_state.ClaimIdentity]) -> None:
+        # The test process owns the grant even when a child runs the adapter.
+        server = admission.server
+        with admission.loop_turn():
+            for key in tuple(server.current_assignments.values()):
+                saved = server.assignments[key]
+                assignment = saved.assignment
+                if (assignment.owner.pid != os.getpid() or assignment.destination.provider != "mac"
+                        or before.get(key) == saved.permission):
+                    continue
+                reason = "the fixture command ended without a result"
+                if isinstance(saved.permission, placement.PermissionAvailable):
+                    _ = server.handle_request(wire.CancelPlacement(
+                        uuid.uuid4().hex, assignment.episode, assignment.owner, reason))
+                else:
+                    _ = server.handle_request(wire.ExecutionReport(
+                        uuid.uuid4().hex, assignment, saved.provider,
+                        execution_identity.ExecutionEvidenceUnavailable(reason, server.clock.now()),
+                        placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
+
+        # Keep the claim visible until the test asks for another command or assignment.
+        self.interrupted_claims = self.fixture_claim_identities() - prior_claims
+
+    def fixture_claim_identities(self) -> set[claim_state.ClaimIdentity]:
+        paths = claim_state.StatePaths(self.state_directory)
+        with self.protect_wait("the fixture claim lock"), claim_state.locked(paths.lock):
+            return {claim_state.claim_identity(claim.record) for claim in claim_state.read_claims(paths)}
+
+    def clear_interrupted_claims(self) -> None:
+        if not self.interrupted_claims:
+            return
+        paths = claim_state.StatePaths(self.state_directory)
+        with self.protect_wait("the fixture claim lock"), claim_state.locked(paths.lock):
+            for claim in claim_state.read_claims(paths):
+                record = claim.record
+                identity = claim_state.claim_identity(record)
+                if identity not in self.interrupted_claims:
+                    continue
+                scope = claim_state.claim_fence_scope_key(claim.path, record)
+                folder = offload.fixed_folder_record(identity, paths.target, scope)
+                saved_folder = offload_folder_record.SavedOffloadFolder(Path(self.environment["HOME"]) / folder.path)
+                offload_folder_record.clear_fixed_folder_record(saved_folder)
+                claim_state.claim_pending_start(paths, claim.path, record).unlink(missing_ok=True)
+                claim.path.unlink()
+        self.interrupted_claims.clear()
+
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
 
@@ -952,6 +1001,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         direct_placement: bool = False,
         assigned_adapter: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        self.clear_interrupted_claims()
         if direct_placement and "--assignment-file" not in runner_options:
             # The command asks the service for its own grant.
             self.end_fixture_placements()
@@ -983,17 +1033,37 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         arguments.extend(["--result", str(self.result_path), *adapter_options(runner_options), *assignment_options, "--"])
         arguments.extend(nextest_arguments)
         main = assigned_adapter_main if assigned_adapter else offload.main
-        if subprocess_cli:
-            with self.hang_timeout("the forked offload command"):
-                return forked_cli(main, arguments[2:], self.environment, self.root,
-                                  combined_output=not separate_stderr, guard=self.hang_guard, timeout=timeout,
-                                  admission=caller_admission(self, self.root, self.environment))
-        with self.protect_wait("the offload command"), reap_interrupted_commands():
-            result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
-                                combined_output=not separate_stderr,
-                                environment_lock=caller_admission(self, self.root, self.environment).loop_access)
-        self.end_fixture_placements()
-        return result
+        admission = caller_admission(self, self.root, self.environment)
+        server = admission.server
+        with admission.loop_turn():
+            before = {key: server.assignments[key].permission for key in server.current_assignments.values()}
+        prior_claims = self.fixture_claim_identities()
+
+        output = ""
+        try:
+            if subprocess_cli:
+                with self.hang_timeout("the forked offload command"):
+                    result = forked_cli(main, arguments[2:], self.environment, self.root,
+                                        combined_output=not separate_stderr, guard=self.hang_guard, timeout=timeout,
+                                        admission=admission)
+            else:
+                with self.protect_wait("the offload command"), reap_interrupted_commands():
+                    result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
+                                        combined_output=not separate_stderr, environment_lock=admission.loop_access)
+            output = f"Command exit status {result.returncode}\n{result.stdout}{result.stderr}"
+            return result
+        finally:
+            steps: list[tuple[str, Callable[[], object]]] = []
+            if not self.result_path.exists():
+                cancel = partial(self.cancel_interrupted_attempts, admission, before, prior_claims)
+                steps.append(("cancel interrupted Mac attempts", cancel))
+            if not subprocess_cli:
+                steps.append(("end fixture placements", self.end_fixture_placements))
+            try:
+                run_cleanup_steps(*steps)
+            except BaseException as error:
+                error.add_note(output)
+                raise
 
     def process_command(self, *arguments: str, separate_stderr: bool = False,
                         last_decline: str = "", assigned_adapter: bool = False,

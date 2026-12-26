@@ -1221,6 +1221,7 @@ class RefusalWatchTests(unittest.TestCase):
                         move_fault_notices={head.id: "delivered", other.id: "keep"}))
                     with quota_alert.state_file() as state:
                         state["workers_move_notices"] = {head.id: "delivered", other.id: "keep"}
+                        state["waiting_move_faults"] = {head.id: "sent", other.id: "keep"}
                     args = (["move", group, "2", "1"] if edit == "move" else
                             ["remove", group, "1"] if edit == "remove" else
                             ["add", group, "1", "claude" if group == "workers" else "claude2", "--at", "1"])
@@ -1237,6 +1238,8 @@ class RefusalWatchTests(unittest.TestCase):
                     self.assertEqual(saved.get("move_fault_notices"), {other.id: "keep"})
                     with quota_alert.state_file() as state:
                         self.assertEqual(state.get("workers_move_notices"), {other.id: "keep"})
+                        expected = {other.id: "keep"} if group == "workers" else {head.id: "sent", other.id: "keep"}
+                        self.assertEqual(state.get("waiting_move_faults"), expected)
                     self.assertEqual([entry for entry in next_moves.read_next_moves() if entry.group == other.group],
                                      [other])
 
@@ -4947,6 +4950,310 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(self.moves.calls, [])
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited"])
+
+    def refused_workers(self, *, codex: bool = False, named: bool = True) -> list[tuple[str, str]]:
+        from scripts.accounts import pane_moves
+
+        self.write_models()
+        with conf.path("models").open("a") as registry:
+            profiles = "codex:gpt-test:high, claude:opus:high" if codex else "claude:opus:high"
+            _ = registry.write(f"worker={profiles}\n")
+        if named:
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.claude_workers_route("claude1"), "Fixture.", (NOW - timedelta(hours=1)).isoformat()))
+        self.reading(TARGET_LOGIN, 0)
+        write_claude_move_credentials(accounts.account_dir("claude2"), expires_at=FIXTURE_REFRESH_EXPIRY)
+        rows: list[staff.StaffRow] = []
+        for name in ("one", "two"):
+            _ = self.owner(name)
+            rows.append(staff.StaffRow(staff.StaffId(name), "worker", name, staff.STAFF_ROOT,
+                                       current_session=staff.StaffId(name)))
+        _ = self.transcript("one")
+        record = staff.StaffSnapshot(tuple(rows), running_sessions=frozenset(("one", "two")))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=record))
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=record))
+        requested: list[tuple[str, str]] = []
+
+        def select(workers: tuple[staff.StaffRow, ...], _record: staff.StaffSnapshot) -> accounts.WorkerMoveSelection:
+            return accounts.WorkerMoveSelection(workers, ())
+
+        def move(_panes: object, row: staff.StaffRow, _record: staff.StaffSnapshot, target: str,
+                 _why: str, **_options: object) -> stop_resume.ClaudeUp:
+            requested.append((row.name, target))
+            return stop_resume.ClaudeUp(row.current_session, "fixture", target)
+
+        _ = self.enterContext(patch.object(pane_moves, "select_workers", new=select))
+        _ = self.enterContext(patch.object(accounts, "_move_worker_row", new=move))
+        return requested
+
+    @staticmethod
+    def worker_quota() -> None:
+        missing = agent_accounts.NoWorkersHome("Unset.")
+        _ = quota_alert.run_workers_next_moves(quota_alert.CodexAlertPassReadings(missing, missing, ()), NOW)
+
+    def test_refused_worker_moves_all_claude_workers(self) -> None:
+        requested = self.refused_workers()
+        profiles = conf.path("models").read_bytes()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        with quota_alert.state_file() as state:
+            pending = state.get("pending_claude_workers_move")
+            assert pending is not None
+            self.assertEqual(pending["phase"], "preparing")
+            self.assertEqual(pending["request"].get("cause"), "refusal")
+        self.worker_quota()
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+        self.assertCountEqual(requested, [("one", "claude2"), ("two", "claude2")])
+        self.assertEqual(conf.path("models").read_bytes(), profiles)
+
+    def test_refused_workers_with_no_room_send_one_fault(self) -> None:
+        requested = self.refused_workers()
+        self.reading("main@example.invalid", 0)
+        for _ in range(2):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.move_fault.assert_called_once()
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertEqual(fault.group, "workers")
+        self.assertEqual(fault.happened, "a refused group did not move.")
+
+    def test_refused_worker_waits_for_claude_entry(self) -> None:
+        requested = self.refused_workers()
+        entry = next_moves.add_next_move("workers", 0, "claude3")
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.move_fault.assert_not_called()
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_refused_worker_without_named_account(self) -> None:
+        requested = self.refused_workers(named=False)
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_refused_worker_moves_once(self) -> None:
+        requested = self.refused_workers()
+        for _ in range(2):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.worker_quota()
+        self.assertCountEqual(requested, [("one", "claude2"), ("two", "claude2")])
+        self.move_fault.assert_not_called()
+
+    def test_refused_worker_keeps_codex_entry_and_default(self) -> None:
+        requested = self.refused_workers(codex=True)
+        self.assertEqual(accounts.group_family("workers"), refusals.ModelFamily("opus"))
+        entry = next_moves.add_next_move("workers", 0, "codex2")
+        profiles = conf.path("models").read_bytes()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.worker_quota()
+        self.assertCountEqual(requested, [("one", "claude2"), ("two", "claude2")])
+        self.assertEqual(conf.path("models").read_bytes(), profiles)
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+
+    def test_refused_workers_retry_after_busy_move(self) -> None:
+        requested = self.refused_workers()
+        with accounts.hold_workers_move_for_stop():
+            lines = refusal_watch.run(NOW, recover_units=False)
+        self.assertIn("requested move to claude2", " ".join(lines))
+        self.assertEqual(requested, [])
+        with quota_alert.state_file() as state:
+            self.assertIn("pending_claude_workers_move", state)
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.worker_quota()
+        self.assertEqual(len(requested), 2)
+
+    def test_refused_workers_retry_after_busy_queue(self) -> None:
+        requested = self.refused_workers()
+        path = self.groups()
+        self.next_entries(self.low_rule())
+        lock = next_moves.next_moves_lock
+
+        @contextmanager
+        def busy(*, wait: bool = True) -> Generator[None]:
+            if not wait:
+                raise next_moves.NextMovesBusy()
+            with lock():
+                yield
+
+        with patch.object(next_moves, "next_moves_lock", new=busy):
+            lines = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertIn("busy", " ".join(lines))
+        self.assertEqual(requested, [])
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.worker_quota()
+        self.assertEqual(len(requested), 2)
+
+    def test_refused_workers_wait_for_short_reset(self) -> None:
+        requested = self.refused_workers()
+        _ = self.transcript("one", "You've hit your session limit")
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=NOW + timedelta(minutes=19))
+        for _ in range(2):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited"])
+
+    def assert_no_worker_request(self) -> None:
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_refused_workers_skip_inactive_and_test_rows(self) -> None:
+        requested = self.refused_workers()
+        row = staff.snapshot().rows[0]
+        for inactive in (replace(row, kind="test_worker"),
+                         replace(row, paused=staff.Paused(NOW.isoformat(), "fixture", "paused")),
+                         replace(row, exited=staff.Exited(NOW.isoformat(), "fixture", "exited"))):
+            with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((inactive,))):
+                _ = refusal_watch.run(NOW, recover_units=False)
+            self.assert_no_worker_request()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.worker_quota()
+        self.assertEqual(len(requested), 2)
+
+    def test_refused_workers_skip_old_process_and_other_account(self) -> None:
+        requested = self.refused_workers()
+        with patch.object(accounts, "session_started_at", return_value=NOW):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        with patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(accounts.account_dir("claude3"))):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assert_no_worker_request()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.worker_quota()
+        self.assertEqual(len(requested), 2)
+
+    def test_refused_workers_skip_refusal_before_latest_move(self) -> None:
+        requested = self.refused_workers()
+        move = moves.MoveProgress("latest", "workers", "claude1", "", moves.MoveInitiator.HAND, NOW, ())
+        with patch.object(moves, "read_move_progress", return_value=(move,)):
+            _ = refusal_watch.run(NOW, recover_units=False)
+            self.assert_no_worker_request()
+            _ = self.transcript("one", at=NOW + timedelta(seconds=1), entry_id="later")
+            _ = refusal_watch.run(NOW + timedelta(seconds=2), recover_units=False)
+        self.worker_quota()
+        self.assertEqual(len(requested), 2)
+
+    def interrupted_worker_request(self, *, saved: bool) -> None:
+        requested = self.refused_workers()
+        write = quota_alert._write_state  # pyright: ignore[reportPrivateUsage]
+
+        def interrupt(state: quota_alert.State) -> None:
+            if "pending_claude_workers_move" in state:
+                if saved:
+                    write(state)
+                raise KeyboardInterrupt
+            write(state)
+
+        with patch.object(quota_alert, "_write_state", new=interrupt), self.assertRaises(KeyboardInterrupt):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(requested, [])
+        self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude1"))
+        for _ in range(2):
+            self.worker_quota()
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertCountEqual(requested, [("one", "claude2"), ("two", "claude2")])
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_interrupted_worker_refusal_does_not_repeat_the_group_move(self) -> None:
+        self.interrupted_worker_request(saved=True)
+
+    def test_interrupted_worker_refusal_before_save_recovers(self) -> None:
+        self.interrupted_worker_request(saved=False)
+
+    def test_worker_refusal_interrupted_after_the_route_change_finishes(self) -> None:
+        requested = self.refused_workers()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        with patch.object(accounts, "_move_worker_row", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.worker_quota()
+        route = role_map.read_role_map(fresh=True).workers_claude
+        assert isinstance(route, role_map.NamedWorkersClaudeAccount)
+        self.assertEqual(route.label, "claude2")
+        for _ in range(2):
+            self.worker_quota()
+        self.assertCountEqual(requested, [("one", "claude2"), ("two", "claude2")])
+        self.move_fault.assert_not_called()
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_worker_refusal_drops_a_replaced_source(self) -> None:
+        requested = self.refused_workers()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.claude_workers_route("claude3"), "Fixture.", NOW.isoformat()))
+        self.worker_quota()
+        self.assertEqual(requested, [])
+        self.move_fault.assert_not_called()
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_worker_refusal_reports_a_refused_target_once(self) -> None:
+        requested = self.refused_workers()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.reading("main@example.invalid", 0)
+        for _ in range(2):
+            self.worker_quota()
+        self.assertEqual(requested, [])
+        self.move_fault.assert_called_once()
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "failed"])
+
+    def test_worker_refusal_reports_an_unmoved_worker_once(self) -> None:
+        _ = self.refused_workers()
+        _ = refusal_watch.run(NOW, recover_units=False)
+        with patch.object(accounts, "_move_worker_row", side_effect=[
+                accounts.SessionMoveRefused("one", "fixture failure"), stop_resume.ClaudeUp("two", "fixture", "claude2")]):
+            for _ in range(2):
+                self.worker_quota()
+        self.move_fault.assert_called_once()
+        self.assertEqual(cast(move_faults.MoveFault, self.move_fault.call_args.args[0]).happened,
+                         "the Claude workers did not all move after a refusal.")
+        self.assertIn("one", cast(move_faults.MoveFault, self.move_fault.call_args.args[0]).cause)
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "failed"])
+
+    def test_worker_no_room_fault_survives_history_removal(self) -> None:
+        _ = self.refused_workers()
+        self.reading("main@example.invalid", 0)
+        move = moves.MoveProgress("latest", "workers", "claude1", "", moves.MoveInitiator.HAND,
+                                  NOW - timedelta(hours=1), ())
+        with patch.object(moves, "read_move_progress", return_value=(move,)):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.move_fault.assert_called_once()
+
+    def test_worker_family_refusal_leaves_account_available_for_units(self) -> None:
+        _ = self.refused_workers()
+        path = self.groups(units="claude2")
+        self.reading(SOURCE_LOGIN, 80, fable_left=0)
+        self.reading("main@example.invalid", 0)
+        _ = self.owner("unit", host="unit", label="claude2")
+        _ = self.transcript("unit")
+        _ = self.transcript("one", FABLE_LIMIT_TEXT)
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "unit", staff.STAFF_ROOT,
+                              current_session=staff.StaffId("unit"), unit_type=staff.UnitDetails("direct"))
+        record = staff.snapshot()
+        members = replace(record, rows=(*record.rows, unit))
+        with patch.object(staff, "snapshot", return_value=members), patch.object(staff, "local_snapshot", return_value=members):
+            _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+
+    def test_worker_wait_holds_other_workers_until_continuation(self) -> None:
+        requested = self.refused_workers()
+        transcript = self.transcript("one", "You've hit your session limit")
+        self.reading(SOURCE_LOGIN, 80, five=0, five_reset=NOW + timedelta(minutes=1))
+        _ = refusal_watch.run(NOW, recover_units=False)
+        _ = self.transcript("two", entry_id="second")
+        with patch.object(refusal_watch, "_continue_session", return_value=refusal_watch.ContinuationNotDelivered("busy")):
+            _ = refusal_watch.run(NOW + timedelta(minutes=2), recover_units=False)
+            transcript.unlink()
+            _ = refusal_watch.run(NOW + timedelta(minutes=3), recover_units=False)
+        self.worker_quota()
+        self.assertEqual(requested, [])
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
 
     def test_no_room_keeps_group_account_and_alerts_once(self) -> None:
         path = self.groups()
