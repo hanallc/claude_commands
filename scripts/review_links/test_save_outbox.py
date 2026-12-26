@@ -786,6 +786,47 @@ window.fetch=(url,options={})=>{
     def test_a_press_that_the_server_lost_gives_its_reason_again(self) -> None:
         self.check_reasons_after_the_save(["", "no_answer no_answer", ""], lost=True)
 
+    def test_one_storage_read_error_keeps_the_proof_of_a_save(self) -> None:
+        self.applied_reads = 1
+        self.open_sender("""
+const send=window.fetch.bind(window),read=Storage.prototype.getItem;
+let missed=false;
+addEventListener('console-save-failed',()=>window.failed=true);
+window.fetch=async (url,options)=>{
+ if(missed) return Response.json({},{status:503});
+ const response=await send(url,options);
+ if(response.headers.get('X-Send-Hold')==='pending'){
+  Storage.prototype.getItem=function(){
+   Storage.prototype.getItem=read;
+   missed=true;
+   throw new Error('Unavailable');
+  };
+ }
+ return response;
+};
+""")
+        self.until("window.failed")
+        entry = cast(dict[str, object], self.browser.script("return saveOutbox.unanswered()[0];", []))
+        self.assertNotIn("unsavedReason", entry)
+        self.assertTrue(entry["reached"])
+
+    def test_on_pending_reports_the_proof_of_a_save_once(self) -> None:
+        self.failed_reads = 1
+        self.open_sender("""
+function onPending(){
+ window.before=saveOutbox.unanswered()[0].unsavedReason;
+ window.changes=[];
+ addEventListener('console-save-changed',()=>{
+  const entry=saveOutbox.unanswered()[0];
+  changes.push([entry.reached,entry.unsavedReason,entry.fault]);
+ });
+ window.fetch=()=>new Promise(()=>{window.nextRead=true;});
+ return true;
+}
+""", send=SEND.replace("itemName:", "onPending,itemName:"))
+        self.until("window.nextRead")
+        self.assertEqual(self.browser.script("return [before,changes];", []), ["save_failed", [[True, None, None]]])
+
     def test_a_full_browser_store_keeps_the_proof_of_a_save(self) -> None:
         self.applied_reads = 1
         self.open_sender("""

@@ -6721,7 +6721,7 @@ If an older save loses its connection, the newer save gets `no_answer`.
 When a pending reply says that the server applied the save, the entry gets `reached`. No later fault gives it a reason.
 If the server loses the press, the outbox removes `reached` and sends the press again.
 Each tab reads the stored `reached` before it sets a fault or writes the entry.
-If a write fails, the tab keeps its own `reached`, fault and `hold` until a write succeeds.
+If the tab cannot read or write the entry during an update, it keeps its own `reached`, fault and `hold` until a write succeeds.
 Only a server reply can change the shared `reached` or `hold`.
 If the window closes before that, the entry keeps its reason.
 If the server saved a Go but cannot read it back, the result stays pending without `save_failed`.

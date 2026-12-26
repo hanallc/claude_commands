@@ -45,7 +45,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
  const unavailable=Symbol('storage unavailable');
- // The last state of these entries did not fit in the browser store.
+ // The browser could not read or write these entries during their last update.
  const unwritten=new WeakSet();
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
@@ -202,7 +202,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  function sharedState(entry){
   const saved=entry.stored ? read(entry.key) : null;
-  if(!saved || saved===unavailable) return null;
+  if(!saved || saved===unavailable) return saved;
   if(saved.refusalRead) entry.refusalRead=true;
   if(!unwritten.has(entry)) entry.reached=saved.reached;
   return saved;
@@ -213,6 +213,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    delete entry.hold;
    delete entry.reached;
   }else if(fact==='applied') entry.reached=true;
+  if(saved===unavailable) unwritten.add(entry);
   const useStored=saved && !unwritten.has(entry) && (!fact || fact==='mark');
   if(entry.reached){
    delete entry.unsavedReason;
@@ -221,7 +222,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    entry.unsavedReason=saved.unsavedReason;
    entry.fault=saved.fault;
   }
-  if(!saved || saved.final && !(entry.final && (entry.confirmed || entry.refused))) return;
+  if(!saved || saved===unavailable || saved.final && !(entry.final && (entry.confirmed || entry.refused))) return;
   // Keep the hold of a running result read for its next request. Only a server reply changes the shared hold.
   write(entry,useStored ? {...entry,hold:saved.hold} : entry);
  }
@@ -236,14 +237,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function faultOf(reply){return reply?.headers.get(faultHeader);}
  // Each window reads this reason: 'save_failed' from the server, 'server_error', 'no_answer' or none.
  // The server names the cause of a failed save in the fault header. An older server gives no name.
- function mark(entry,unsavedReason,named,applied=false){
+ function mark(entry,state,named){
   const saved=sharedState(entry);
-  if(applied || entry.reached) unsavedReason=undefined;
+  const applied=state==='applied';
+  const unsavedReason=applied || entry.reached ? undefined : state;
   const fault=!unsavedReason ? undefined : unsavedReason==='no_answer' ? navigator.onLine===false ? 'no_network' : 'no_answer' :
    named || 'other';
   const same=save=>(!applied || save.reached) && save.unsavedReason===unsavedReason && save.fault===fault;
   // A different window can write its own reason, so compare also with the stored entry.
-  if(same(entry) && (!saved || same(saved))) return;
+  if(same(entry) && (!saved || saved===unavailable || same(saved))) return;
   entry.unsavedReason=unsavedReason;
   entry.fault=fault;
   update(entry,applied ? 'applied' : 'mark',saved);
@@ -351,7 +353,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202){
        // The server has the press. Only its delivery waits, so no later fault makes the press unsaved.
-       mark(entry,reply.save_failed ? 'save_failed' : undefined,faultOf(response),reply.save_applied);
+       mark(entry,reply.save_applied ? 'applied' : reply.save_failed ? 'save_failed' : undefined,faultOf(response));
        return response;
       }
       if(stage==='post' && state==='held'){mark(entry);return response;}
@@ -701,10 +703,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
    const told=onPending && await onPending(response);
    if(told) onPending=null;
-   if(told===true){
-    // The page read in the reply that the server has the press.
-    update(entry,'applied');
-   }
+   if(told===true) mark(entry,'applied');
    // The server can answer at once while a delivery waits.
    await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
