@@ -853,10 +853,10 @@ Launch state, launch logs, and reservations retain the box region.
 Recovery looks up the saved client token in the saved region.
 Status, termination, and expired-launch searches use that region.
 Reconciliation searches every configured region for an expired reservation without a recorded region.
-After a valid final result, the controller books the box end at the result receipt time.
-It still requests termination and requires AWS to confirm termination before it books that time.
-A box without a valid final result uses the termination confirmation time.
-Reconciliation and the expiry sweep retain their existing end times.
+The controller closes the booking only after AWS confirms termination.
+The charge ends at the earliest available time among valid result receipt, the billing stop and termination confirmation.
+The same rule applies when reconciliation closes a booking after the expiry sweep.
+If recovery records the launch after the billing end, the ledger uses the billing end as the start for pricing.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
@@ -1228,7 +1228,8 @@ Paired trials use this booked cost for completed gates.
 Open reservations retain `attempt_allowance_usd`.
 Admission includes these allowances when bills exist.
 An own-day bill corrects saved estimates that still include configured allowances.
-An unbilled day is idle only if every run exposure that starts before its end has a confirmed closure before its start.
+For an unbilled day to count as idle, all runs that started before the day ended must be closed.
+Billing for each run must end before the day starts.
 An expired permit or reservation still counts until the ledger confirms closure.
 The page, spending guard, and admission use the usual prices and bill carry on run days.
 After the latest bill, an unbilled idle day carries retained resource costs and unknown usage types.
@@ -1678,8 +1679,12 @@ The user asked for this check on 2026-11-14 through builds.
 It compares the billed Spot hours with the recorded box hours for each type, region and UTC day.
 1. Billed hours: the `UsageQuantity` of `<CODE>-SpotUsage:<type>` in the bill read for that day.
    A day with a bill read and no usage row for the type bills 0 hours.
-2. Box hours count each closed gate from launch (`reservation.at`) to closure (`reservation.state.at`).
-   If the observed termination time (`reservation.termination_observed_at`) comes first, the interval ends there.
+2. Box hours count each closed gate from booking (`reservation.at`) to the billing end (`reservation.state.at`).
+   The ledger uses the earliest of the result time, the billing stop time and the confirmed end.
+   The first observation of `stopping`, `stopped`, `shutting-down` or `terminated` sets the billing stop time.
+   An earlier time in `StateTransitionReason` takes precedence if it falls on or after booking.
+   A shutdown reply keeps the machine place in use until AWS confirms the end.
+   The check also limits the interval to `reservation.termination_observed_at` when available.
    The check splits the interval at UTC midnight. It excludes open and absent gates.
    If the ledger records termination, the gate needs a running record or a guest boot to count.
    The first hour is free if AWS interrupts the Spot box during that hour and the termination record names that interruption.
@@ -2264,7 +2269,11 @@ The export keeps the Rust overlay, NVIDIA driver, and NVIDIA kernel modules when
 The measured rebuild times and regional read estimates favor importing all three parts.
 The export cache uses those paths as its key.
 New trials share the export cache at `<build root>/claude/.aws/closure-cache`.
-The cache follows the existing unused-folder sweep rule.
+The full Linux sweep removes approved packages after two days without use.
+Each trial holds a hard link to the export while it needs the package.
+If the sweep stops after it removes the export, the next trial rebuilds the package under both locks.
+It removes the remaining checksum just before it renames the new package onto the empty folder.
+Any other file prevents the rename.
 The state folder keeps the cache lock, public path answers, and older exports.
 The bucket uses the export's SHA-256 as its key.
 Each box substitutes the public paths with the NixOS cache signing key.

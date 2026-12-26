@@ -25,7 +25,8 @@ A worker with the role `astra-reviewer` keeps its conversation for each assignme
 An assignment with another run or another phase is new work. It starts an empty native conversation.
 New work uses the family switch path without an extract, so it sends no `/compact` and no text of the old conversation.
 The old conversation file stays on disk. The old pane closes and a new pane opens in the director's tab.
-A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
+A retry of the same pass, a restore, an account move, an answer and a run result keep the conversation.
+The exception is an open change of program. A restore or an account move that finishes it can start a new session (`shutdown-and-restart.md`).
 A worker with no earlier pass keeps its conversation.
 A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
 The next assignment starts a new session for that worker, because Claude cannot resume such a session.

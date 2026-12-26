@@ -12,7 +12,7 @@ import stat
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import equal_changes, folder_publication, git_files, process_start
+from scripts.lib import equal_changes, folder_publication, git_files, process_start, removal_guard
 from scripts.lib.display_text import display_field
 
 
@@ -217,7 +217,7 @@ class WorktreeKeepReason(Enum):
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
     COMMIT_UNTOLD = "no message names its commit"
-    OWN_COMMITS = "the reflog of the copy names commits made in the copy that no branch or other ref holds"
+    OWN_COMMITS = "the reflog of the copy names commits that no branch or other ref holds"
     REFLOG_UNAVAILABLE = "Git could not check the reflog of the copy"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
@@ -294,12 +294,8 @@ _COMMIT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _WORKTREE_REFS = ("refs/bisect/*", "refs/worktree/*", "refs/rewritten/*")
 
 
-def _reflog_commits_made_here(registration: int) -> list[str]:
-    """Read the commits of the HEAD reflog entries that are no checkout.
-
-    A checkout only puts in a commit that was made in another place. Git writes the first entry with no message
-    when it creates the worktree. A later entry with no message counts as made in the copy.
-    """
+def _head_reflog_commits(registration: int) -> list[str]:
+    """Read each distinct new commit from all HEAD reflog entries, including the first entry and checkouts."""
     log = os.open("logs/HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=registration)
     with open(log, "rb") as opened:
         if not stat.S_ISREG(os.fstat(log).st_mode):
@@ -309,57 +305,82 @@ def _reflog_commits_made_here(registration: int) -> list[str]:
         raise ValueError("the reflog is empty, or its last entry is not complete")
     commits: dict[str, None] = {}
     for number, line in enumerate(data.split(b"\n")[:-1]):
-        head, _, message = line.partition(b"\t")
+        head, _, _ = line.partition(b"\t")
         old, _, rest = head.partition(b" ")
         new, separator, _ = rest.partition(b" ")
         if not separator or not _COMMIT_ID.fullmatch(old) or not _COMMIT_ID.fullmatch(new):
             raise ValueError(f"reflog entry {number + 1} is damaged")
-        created = number == 0 and not message and not old.strip(b"0")
-        if not created and not message.startswith(b"checkout: ") and new.strip(b"0"):
+        if new.strip(b"0"):
             commits[new.decode("ascii")] = None
     return list(commits)
 
 
 def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChildPaths, env: dict[str, str],
                   command: list[str], timeout: float, outside_heads: set[str], check: ReflogCheck) -> OwnCommits:
-    """Find commits that no shared ref holds. Only a named HEAD outside main adds its ancestors."""
-    made = set(_reflog_commits_made_here(checkout.registration))
-    if made:
+    """Return unshared commits without a discard or proof on main, and unknown discard hashes.
+
+    Check each reflog commit, a named HEAD outside main, and all their ancestors.
+    """
+    logged = set(_head_reflog_commits(checkout.registration))
+    if logged:
         # A copy cannot save a commit whose object is gone. Git answers "missing" for an object that it
         # cannot read too, but then it also writes an error.
         found = subprocess.run([*command, "cat-file", "--batch-check=%(objectname)"],
-                               input="".join(f"{commit}\n" for commit in sorted(made)).encode("ascii"),
+                               input="".join(f"{commit}\n" for commit in sorted(logged)).encode("ascii"),
                                cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                capture_output=True, timeout=timeout, check=True)
         if found.stderr:
             raise ValueError("Git cannot read a commit of the reflog")
-        made -= {line.removesuffix(" missing") for line in found.stdout.decode("ascii").splitlines()
-                 if line.endswith(" missing")}
+        logged -= {line.removesuffix(" missing") for line in found.stdout.decode("ascii").splitlines()
+                   if line.endswith(" missing")}
     own: list[OwnCommit] = []
-    if made or outside_heads:
+    unknown = set(check.not_needed) - outside_heads
+    if logged or outside_heads:
         # For a named HEAD, exclude only refs under refs/. The copy loses HEAD at removal.
         refs = "--glob=refs/*" if outside_heads else "--all"
         listed = subprocess.run(
             [*command, "rev-list", "--single-worktree", "--topo-order", "--no-commit-header", "--encoding=UTF-8",
-             "--format=%H%x09%P%x09%cI%x09%s", *sorted(made | outside_heads), "--not",
+             "--format=%H%x09%P%x09%cI%x09%s", *sorted(logged | outside_heads), "--not",
              *(f"--exclude={name}" for name in _WORKTREE_REFS), refs],
             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
             timeout=timeout, check=True)
-        # Git lists children before parents. Follow parents only from HEAD, never from an unrelated reflog entry.
-        reachable = outside_heads.copy()
+        # Git lists each unshared ancestor too, and children before parents. The copy can hold the last name of each.
+        proven: set[str] = set()
+        unproven: set[str] = set()
         for line in listed.stdout.decode(errors="replace").split("\n"):
             if not line:
                 continue
             commit, parents, date, subject = line.split("\t", 3)
             if not _COMMIT_ID.fullmatch(commit.encode()):
                 raise ValueError("Git gave a commit list that cannot be read")
-            if commit in reachable:
-                reachable.update(parents.split())
-            elif commit not in made:
-                continue
-            own.append(OwnCommit(commit, date, display_field(subject)))
-    unknown = check.not_needed - outside_heads - {commit.commit for commit in own}
-    return OwnCommits(tuple(commit for commit in own if commit.commit not in check.not_needed), tuple(sorted(unknown)))
+            unknown.discard(commit)
+            if commit not in proven:
+                if commit in check.not_needed:
+                    continue
+                # A proof costs time, and a commit without one already keeps the copy. So its ancestors get no proof.
+                if commit in unproven or not equal_changes.on_main(
+                        git_files.directory_path(checkout.worktree), commit, "refs/remotes/origin/main"):
+                    own.append(OwnCommit(commit, date, display_field(subject)))
+                    unproven.update(parents.split())
+                    continue
+            proven.update(parents.split())
+    return OwnCommits(tuple(own), tuple(sorted(unknown)))
+
+
+def hidden_work_reason(files: bytes, registration: int) -> str:
+    """Return the reason to keep work that Git status can omit."""
+    flagged = [removal_guard.single_line(os.fsdecode(entry[2:])) for entry in files.split(b"\0")
+               if entry[:1].islower() or entry[:1] == b"S"]
+    if flagged:
+        return f"git status can hide edits of {' '.join(flagged)} (assume-unchanged or skip-worktree)"
+    # The registration can hold the only record of an automatic stash.
+    for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
+        try:
+            _ = os.stat(name, dir_fd=registration, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return f"a stopped merge or rebase can hold saved edits ({name})"
+    return ""
 
 
 def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],
@@ -420,15 +441,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                        capture_output=True, timeout=timeout, check=False)
                 if status.returncode or status.stderr or files.returncode or files.stderr:
                     return failure
-                # Git status can omit edits to files with these index flags.
-                if any(entry[:1].islower() or entry[:1] == b"S" for entry in files.stdout.split(b"\0")):
-                    return WorktreeKeepReason.DIRTY
-                # The registration can hold the only record of an automatic stash.
-                for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
-                    try:
-                        _ = os.stat(name, dir_fd=checkout.registration, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
+                if hidden_work_reason(files.stdout, checkout.registration):
                     return WorktreeKeepReason.DIRTY
                 if head != "HEAD" and read_head() != head:
                     # The proof was for the old HEAD, so the new one counts as work outside main.

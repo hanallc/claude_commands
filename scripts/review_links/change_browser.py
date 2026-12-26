@@ -351,7 +351,8 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
         form = form.replace(
-            '<textarea ', f'<textarea {pasted_image.ATTRIBUTE}="change-{html.escape(change.key)}" ', 1)
+            '<textarea ', f'<textarea {pasted_image.ATTRIBUTE}="change-{html.escape(change.key)}" ', 1).replace(
+            '</textarea>', '</textarea>' + page_frame.SAVE_WAIT, 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -429,7 +430,7 @@ def item_html(entry: str) -> str:
     return "<br>".join(change_page.inline_html(line) for line in entry.splitlines())
 
 
-def item_list(items: list[str]) -> str:
+def item_list(items: list[str], link: Callable[[str], str] = str) -> str:
     entries: list[str] = []
     accepts_code = False
     for entry in items:
@@ -438,21 +439,21 @@ def item_list(items: list[str]) -> str:
         else:
             entries.append(entry)
             accepts_code = entry.rstrip().endswith(":")
-    return '<h2>Items</h2><ol class="question-items">' + "".join(f"<li>{item_html(entry)}</li>" for entry in entries) + "</ol>"
+    return '<h2>Items</h2><ol class="question-items">' + "".join(f"<li>{link(item_html(entry))}</li>" for entry in entries) + "</ol>"
 
 
-def choice_list(choices: list[str]) -> str:
+def choice_list(choices: list[str], link: Callable[[str], str]) -> str:
     """Show the choices as a list of radio items; a choice fills the answer box."""
     options = "".join(f'<label><input type="radio" name="choice" value="{html.escape(choice, quote=True)}">'
-                      + f'<span>{change_page.inline_html(choice)}</span></label>' for choice in choices)
+                      + f'<span>{link(change_page.inline_html(choice))}</span></label>' for choice in choices)
     return f'<fieldset class="question-choices"><legend>Choices</legend>{options}</fieldset>' if options else ""
 
 
-def followup_sections(item: update_registration.OutstandingItem) -> str:
+def followup_sections(item: update_registration.OutstandingItem, link: Callable[[str], str] = str) -> str:
     """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + pasted_image.render_joined_words(
-                       each["followup"], lambda words: change_page.review_text_html(words, inline=True))
-                   + '<h2>Reply</h2>' + answer_html(each["reply"])
+    return "".join('<h2>Follow-up</h2>' + link(pasted_image.render_joined_words(
+                       each["followup"], lambda words: change_page.review_text_html(words, inline=True)))
+                   + '<h2>Reply</h2>' + link(answer_html(each["reply"]))
                    for each in item.get("followups", []))
 
 
@@ -493,10 +494,10 @@ def paragraph_text_html(text: str) -> str:
     return "".join(change_page.review_prose_html(paragraph, inline=True) for paragraph in paragraphs if paragraph)
 
 
-def unmarked_choices_html(text: str) -> str:
+def unmarked_choices_html(text: str, link: Callable[[str], str]) -> str:
     """Show choice text without radio buttons when the choice boundaries are unknown."""
     lines = [part.strip() for part in re.split(r";\s+|\n+|(?<=[.!?])\s+", text) if part.strip()]
-    return "<ul>" + "".join(f"<li>{change_page.inline_html(line)}</li>" for line in lines) + "</ul>"
+    return "<ul>" + "".join(f"<li>{link(change_page.inline_html(line))}</li>" for line in lines) + "</ul>"
 
 
 def reviewed_choices(text: str) -> tuple[str, list[str]]:
@@ -511,7 +512,7 @@ def reviewed_choices(text: str) -> tuple[str, list[str]]:
     return "\n\n".join(paragraphs[:start]), choices
 
 
-def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
+def text_sections(text: str, *, reviewed: bool = False, link: Callable[[str], str] = str) -> tuple[str, str]:
     """Show context, items, choices and the recommendation as separate sections."""
     rest, recommend = split_at(text, RECOMMEND_MARK)
     lead, choice_text = split_at(rest, CHOICES_MARK)
@@ -531,18 +532,18 @@ def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
             choices = [choice_text[mark.start():end].strip().rstrip(";")
                        for mark, end in zip(marks, [mark.start() for mark in marks[1:]] + [len(choice_text)])]
             choice_lead = ""
-    body = question_paragraphs(lead) if lead else ""
-    body += (item_list(items) if items else "") + (question_paragraphs(trailing) if trailing else "")
+    body = link(question_paragraphs(lead)) if lead else ""
+    body += (item_list(items, link) if items else "") + (link(question_paragraphs(trailing)) if trailing else "")
     # Unmarked choices stay text because their boundaries do not identify safe answer values.
     if choice_text and not choices:
-        body += '<h2>Choices</h2>' + page_frame.render_code_blocks(choice_text, unmarked_choices_html)
+        body += '<h2>Choices</h2>' + page_frame.render_code_blocks(choice_text, lambda part: unmarked_choices_html(part, link))
     elif choice_lead:
-        body += '<h2>Choices</h2>' + question_paragraphs(choice_lead)
+        body += '<h2>Choices</h2>' + link(question_paragraphs(choice_lead))
     if choice_trailing:
-        body += question_paragraphs(choice_trailing)
+        body += link(question_paragraphs(choice_trailing))
     if recommend:
-        body += '<h2>Recommended</h2>' + question_paragraphs(recommend)
-    return body, choice_list(choices)
+        body += '<h2>Recommended</h2>' + link(question_paragraphs(recommend))
+    return body, choice_list(choices, link)
 
 
 def _refusal_command(context: str) -> tuple[str, str]:
@@ -559,25 +560,30 @@ def question_parts(item: update_registration.OutstandingItem, *,
                    targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                    location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
+    return render_question_parts(item, lambda text: item_links.link_html(text, targets, location))
+
+
+def render_question_parts(item: update_registration.OutstandingItem, link: Callable[[str], str]) -> tuple[str, str]:
+    """Give each question text to the same reader for links and target selection."""
     if "parts" not in item:
         _, context = question_text(item)
         command, context = _refusal_command(context) if "permission_refusals" in item else ("", context)
-        body, choices = text_sections(context, reviewed="reviewed" in item)
+        body, choices = text_sections(context, reviewed="reviewed" in item, link=link)
         body = command + body
     else:
         parts = item["parts"]
         same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
-        body = "" if same else page_frame.render_code_blocks(
-            parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
+        body = "" if same else link(page_frame.render_code_blocks(
+            parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>'))
         if parts["context"].strip():
-            body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
+            body += '<h2>Context</h2>' + link(question_paragraphs(parts["context"]))
         if parts["items"]:
-            body += item_list(parts["items"])
+            body += item_list(parts["items"], link)
         if parts["recommend"].strip():
-            body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
-        choices = choice_list(parts["choices"])
-    body += followup_sections(item)
-    return item_links.link_html(body, targets, location), item_links.link_html(choices, targets, location)
+            body += '<h2>Recommended</h2>' + link(change_page.review_text_html(parts["recommend"], inline=True))
+        choices = choice_list(parts["choices"], link)
+    body += followup_sections(item, link)
+    return body, choices
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."
@@ -618,7 +624,7 @@ def question_section(question: WaitingQuestion, browser: ReviewBrowser, feedback
 <input type="hidden" name="question_revision" value="{revision}">{choices}
 <label for="answer-{key}">Your answer</label>
 <p class="answer-help" id="answer-help-{key}">{ANSWER_HELP}</p>
-<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>
+<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>{page_frame.SAVE_WAIT}
 <div class="question-actions">{answer}
 {followup}
 {skip}</div></form>'''
@@ -791,10 +797,10 @@ section+section{border:0;margin:0;padding:0}
 .question-choices label{display:flex;gap:10px;align-items:flex-start;line-height:1.5;padding:10px 12px;border:1px solid #8886;border-radius:6px;cursor:pointer}
 .question-choices label:has(:checked){border-color:Highlight;outline:1px solid Highlight}
 .question-choices input{font:inherit;width:1em;height:1em;margin:.25em 0 0;flex:none}.question-choices label:has(:disabled){cursor:default}
-.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}
+""" + page_frame.ANSWER_HELP_STYLE + """
 [data-type="questions"] textarea{width:100%;box-sizing:border-box;font:inherit}
 .question-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.question-actions button{margin:0}
-.question-actions button:disabled{opacity:.45;cursor:default}
+:is(.question-actions,.answer-actions) button:disabled{opacity:.45;cursor:default}
 .navigation{padding:12px 0;background:Canvas}.navigation:empty{display:none}button{min-height:44px}
 </style>"""
 
@@ -1389,6 +1395,7 @@ async function save(row,form,outcome){
  let restored=false,skipPosition=position+1;
  function onUndo(){
   restored=true;
+  showActionFailure(form.querySelector('[data-save-wait]'));
   restore(true,new SendUndone().message);
   return message=>{
    restored=false;
@@ -1404,7 +1411,7 @@ async function save(row,form,outcome){
  }
  try{
   // Without a browser copy, the words stay in view until the server has them.
-  const options={onUndo,onStored:stored=>{if(stored) leave();},itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  const options={onUndo,onStored:stored=>{if(stored) leave();},closedStatus:form.querySelector('[data-save-wait]'),itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();

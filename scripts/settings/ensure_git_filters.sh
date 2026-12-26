@@ -91,6 +91,8 @@ ensure_watcher() {
     fi
 
     local dst="$HOME/Library/LaunchAgents/$GIT_FILTERS_LABEL.plist"
+    # The Nix job writes to the same file. launchd makes the file, but not its folder.
+    local log="$HOME/Library/Logs/nate-jobs/claude-git-filters.log"
     local watch_paths="" entry desired
     for entry in "${GIT_FILTERS[@]}"; do
         git_filters_parse "$entry"
@@ -120,11 +122,13 @@ $watch_paths    </array>
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/claude-settings-git-refresh.stderr.log</string>
+    <string>$log</string>
 </dict>
 </plist>
 PLIST
     )"
+
+    mkdir -p "$HOME/Library/LaunchAgents" "${log%/*}" || return 0
 
     # Reload only when the plist content or the loaded state actually changed;
     # a bootout/bootstrap cycle on every session start would be pure noise.
@@ -133,11 +137,17 @@ PLIST
         return 0
     fi
 
-    mkdir -p "$HOME/Library/LaunchAgents" || return 0
-    rm -f "$dst"
-    printf '%s\n' "$desired" > "$dst" || return 0
-
-    launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 || true
+    # Two sessions can start at the same time, so each run has its own new file.
+    local new="$dst.$$"
+    # The new job file takes its place only after the old job is unloaded.
+    # A failure or a stop before that keeps the difference that makes the next run try again.
+    printf '%s\n' "$desired" > "$new" || return 0
+    if ! launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 &&
+        launchctl print "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1; then
+        rm -f "$new"
+        return 0
+    fi
+    mv -f "$new" "$dst" || return 0
     launchctl bootstrap "gui/$(id -u)" "$dst" >/dev/null 2>&1 || true
     echo "ensure_git_filters: (re)loaded the $GIT_FILTERS_LABEL watcher"
 }

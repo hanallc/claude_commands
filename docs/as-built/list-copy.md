@@ -6,7 +6,11 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 
 ## The copy
 
-`box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
+`box.fresh_copy(settings)` makes the copy in `TMPDIR` and removes it at the end of the block.
+Start each long run through `detached_runs.py start`. Its `TMPDIR` belongs to that run.
+The end step of the run then removes the copy that a hard stop or the memory limit left.
+After a machine restart, the next recovery of detached runs removes it.
+That recovery reads the folder of each open run and of each staff member. Use no other `--session-dir`.
 Each `store.<name>` row selects a file or folder.
 The run copies private stores into `root`. The folder `work` holds the outbox and the results.
 For each store in `shared_copy.stores`, the run makes empty write and work folders in `layers`.
@@ -37,11 +41,16 @@ A new run waits until removal ends. A failed copy removes its own unfinished bas
 A stop signal ends the run through its normal exit. The run removes its copy and releases its base.
 A stop that comes during the removal takes effect after the removal ends.
 A stop through the run record gives the run `stop_grace_seconds` from `shutdown.conf`.
-A longer removal is killed. It leaves a part of the base or of the copy.
+A longer removal is killed. It leaves a part of the base. The end step of the run removes the rest of the copy.
 A killed program can leave a base without a holder.
 The tool reports the path and size of each such base. It never uses or removes that base.
-A person decides whether to remove it.
 The tool reports the path of an unreadable record and skips that base.
+
+The full nightly sweep on natedev lists free bases under `left-list-base`.
+A missing or unreadable lock file keeps the base. An empty lock file permits the lock test.
+Removal needs a proof and nate's approval. The kind is off until then.
+The sweep takes `bases.lock` and the exclusive base lock again before it removes one base and its lock file.
+A timeout, a new holder or a changed fingerprint keeps the base.
 
 Each base uses about 2.2 GB. Allow space for these bases.
 

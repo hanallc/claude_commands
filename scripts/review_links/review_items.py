@@ -20,11 +20,10 @@ import sys
 from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
 
-from scripts.production import list_destination, list_settings
+from scripts.production import list_destination, list_records, list_settings
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
-    from scripts.production import list_records
     from scripts.production.update_registration import QuestionStaff
 
 from scripts.lib import conf, urgency
@@ -2293,6 +2292,10 @@ def prepared_efficiency_rows(path: Path, revision: record_store.FileStamp) -> tu
     return prepared.rows
 
 
+class EfficiencyCandidateRead(Enum):
+    FROM_LIST = 'Read the candidates from the List.'
+
+
 class EfficiencyLedgerRead(Enum):
     DISCOVER = 'Discover the ledgers named in the production documents.'
 
@@ -2303,6 +2306,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      owner_options: dict[staff.StaffId, str] | None = None,
                      shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                      selection: ReviewSelection = ALL_RECORDS,
+                     saved_candidates: tuple[candidates.ListCandidate, ...] | EfficiencyCandidateRead
+                     = EfficiencyCandidateRead.FROM_LIST,
                      prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
@@ -2315,9 +2320,13 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
         ledgers = tuple(production_efficiency_ledgers(members, documents, sources))
     else:
         ledgers = prepared_ledgers
-    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path) else ""
+    only_items = (frozenset({selection.path.stem})
+                  if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path)
+                  else list_records.AllItems.INCLUDED)
     on_list: set[str] = set()
-    for saved in candidates.list_candidates(identity_filter):
+    list_rows = (candidates.list_candidates(only_items) if isinstance(saved_candidates, EfficiencyCandidateRead)
+                 else saved_candidates)
+    for saved in list_rows:
         on_list.add(saved.key)
         old_path = Path(saved.key.removeprefix("efficiency/").rpartition("/")[0])
         if not selection.includes(saved.path, saved.key) and not (old_path.is_absolute() and selection.includes(old_path, saved.key)):
@@ -2485,7 +2494,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
         if number.startswith('L'):
-            for efficiency in candidates.list_candidates(number):
+            for efficiency in candidates.list_candidates(frozenset({number})):
                 if efficiency.owner == owner_id:
                     return list_efficiency_item(efficiency, members, zone)
             for saved, _ in proposal_issue.list_proposals(owner_id, number):
@@ -2734,7 +2743,7 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
             selection = ReviewRecordPaths({path: frozenset({key})})
             items = change_items(root, members, zone=zone, states=states, selection=selection)
     elif kind == "efficiency" and ReviewType.EFFICIENCY in kinds and owner and re.fullmatch(r"L[1-9][0-9]*", filename):
-        for saved in candidates.list_candidates(filename):
+        for saved in candidates.list_candidates(frozenset({filename})):
             if saved.key == key:
                 item = list_efficiency_item(saved, members, zone)
                 if item.state in states:

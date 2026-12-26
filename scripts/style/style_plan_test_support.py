@@ -33,7 +33,8 @@ from scripts.agents import remote
 from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.git_test_support import (copy_fixture_file, fixture_git_environment, make_fixture_repository,
+                                          pack_fixture_repository)
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.style import fake_fmt
 from scripts.style.style_child_test_support import style_cli_command, unqueued_style_children
@@ -203,15 +204,11 @@ class StylePlanFixture(unittest.TestCase):
             _ = environment.pop(key, None)
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
         cls.template_repo = fixture_parent / "sample"
-        cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
-            _ = fixture.git("init", "-q", "--initial-branch=main")
-            _ = fixture.git("config", "core.fsync", "none")
-            _ = fixture.git("config", "user.name", "Planner tests")
-            _ = fixture.git("config", "user.email", "planner@example.invalid")
+            make_fixture_repository(cls.template_repo, "Planner tests", "planner@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
             for crate in ("alpha", "beta"):
                 fixture.write(f"crates/{crate}/Cargo.toml",
@@ -219,6 +216,7 @@ class StylePlanFixture(unittest.TestCase):
             for path in fixture.sources:
                 fixture.write(path, "pub fn value() {}\n")
             cls.template_tip = fixture.commit()
+            pack_fixture_repository(cls.template_repo)
 
         cls.fixture_root = cls.template_repo.parent / "case"
         cls.snapshot = cls.template_repo.parent / "snapshot"
@@ -230,7 +228,7 @@ class StylePlanFixture(unittest.TestCase):
         fixture = cls(methodName="runTest")
         try:
             fixture.build_fixture()
-            _ = shutil.copytree(cls.fixture_root, cls.snapshot, symlinks=True)
+            _ = shutil.copytree(cls.fixture_root, cls.snapshot, symlinks=True, copy_function=copy_fixture_file)
         finally:
             fixture.doCleanups()
         shutil.rmtree(cls.fixture_root)
@@ -244,7 +242,8 @@ class StylePlanFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture_root.mkdir()
         self.addCleanup(shutil.rmtree, self.fixture_root)
-        _ = shutil.copytree(self.snapshot, self.fixture_root, symlinks=True, dirs_exist_ok=True)
+        _ = shutil.copytree(self.snapshot, self.fixture_root, symlinks=True, dirs_exist_ok=True,
+                            copy_function=copy_fixture_file)
         self.configure_fixture()
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
 
@@ -286,7 +285,7 @@ class StylePlanFixture(unittest.TestCase):
                                  encoding=encoding, errors=errors, input=input, timeout=timeout)
 
     def build_fixture(self) -> None:
-        _ = shutil.copytree(self.template_repo, self.fixture_root / "sample", symlinks=True)
+        _ = shutil.copytree(self.template_repo, self.fixture_root / "sample", symlinks=True, copy_function=copy_fixture_file)
         self.configure_fixture()
         _ = recorded_showrunner("sample", self.repo / "docs/product-production.md")
         owner = recorded_showrunner("sample-style", self.doc, "sample")

@@ -11,12 +11,12 @@ import re
 from collections.abc import Callable
 
 from scripts.lib import conf
-from scripts.review_links import new_item_dialog, page_frame, review_submissions, save_fault
+from scripts.review_links import new_item_dialog, page_frame, review_submissions, save_fault, save_outbox
 
 PATH = "/console/pasted-image"
 PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
-LINE_PREFIX = "Image: "
+LINE_PREFIX = save_outbox.IMAGE_PREFIX
 
 _FOLDER = "/pasted/"
 _NAME = r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)"
@@ -61,9 +61,8 @@ const appendWords=(current,returned)=>{
 _SCRIPT = r"""<script>(() => {
 __SAVE_FAULT__if (window.pasteImageReady) return;
 window.pasteImageReady = true;
-const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, imageSide: SIDE, imagePixels: PIXELS, types: TYPES} = __SETTINGS__;
-const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
-const BOX = 'textarea[__ATTRIBUTE__]';
+const {path: PATH, imageBytes: LIMIT, imageSide: SIDE, imagePixels: PIXELS, types: TYPES} = __SETTINGS__;
+""" + save_outbox.IMAGE_LINES + r"""const BOX = 'textarea[__ATTRIBUTE__]';
 const parts = new WeakMap();
 const shown = new Set();
 // The record of each draft that has a picture to save. Its key is the draft, so the picture stays when a new box replaces the old one.
@@ -73,14 +72,10 @@ const draftKey = box => box.getAttribute('__ATTRIBUTE__') || box;
 // The box keeps its image paths here, out of the words that it shows (List 2553).
 // Its value is the shown words and one image line for each path, so the page code reads and writes both.
 const images = new WeakMap();
-const pictureOnly = PREFIX.trimEnd();
 // Keep the submitted value until the form compares it with the draft or the user edits the box.
 const sentPictureOnly = new WeakSet();
 const marked = box => box instanceof HTMLTextAreaElement && box.hasAttribute('__ATTRIBUTE__');
 const nativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
-function imageLine(line) {
- return line.startsWith(PREFIX) && NAME.test(line.slice(PREFIX.length).trim());
-}
 function withImages(words, paths) {
  if (!paths.length) return words;
  const text = words.replace(/\n+$/, '');
@@ -506,7 +501,7 @@ def _picture_html(name: str) -> str:
 def assets(config: conf.ConfigRead | None = None) -> str:
     """Return the style and the shared paste script for a console page."""
     limits = new_item_dialog.read_new_item_limits(config)
-    settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
+    settings = {"path": PATH, "imageBytes": limits.image_bytes,
                 "imageSide": review_submissions.PICTURE_SIDE_PIXELS, "imagePixels": review_submissions.PICTURE_AREA_PIXELS,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
     script = (_SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)

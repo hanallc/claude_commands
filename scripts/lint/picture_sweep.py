@@ -17,10 +17,10 @@ CAUSE = removal_approval.SweepCause.UNUSED_PICTURE
 RULE = removal_proof.RemovalProof(KIND.value, f"{KIND.value}-removal-proof.json", frozenset({REASON}))
 
 
-def print_error(message: str) -> None:
+def print_error(message: str, label: str = "picture") -> None:
     """A closed error output must not end the sweep."""
     with suppress(OSError, ValueError):
-        print(f"picture sweep: {message}", file=sys.stderr)
+        print(f"{label} sweep: {message}", file=sys.stderr)
 
 
 @contextmanager
@@ -91,12 +91,13 @@ def check_before_delete(name: str, stop_requested: Callable[[], bool]) -> None:
         raise removal_guard.ChangedEntry("a List item names the picture")
 
 
-def report_removal(path: Path, size: int, extent: Literal["whole", "partial"], message: str) -> int:
-    recorded = finished_output.record_sweep_removal(str(path), CAUSE, size, extent, time.time())
+def report_removal(path: Path, size: int, extent: Literal["whole", "partial"], message: str,
+                   cause: removal_approval.SweepCause = CAUSE, label: str = "picture") -> int:
+    recorded = finished_output.record_sweep_removal(str(path), cause, size, extent, time.time())
     try:
         print(message, flush=True)
     except (OSError, ValueError) as error:
-        print_error(f"could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}")
+        print_error(f"could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}", label)
         return 1
     return int(not recorded or extent == "partial")
 

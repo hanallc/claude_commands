@@ -591,7 +591,7 @@ def _complete_vault_lines(row: staff.StaffRow, path: Path, saved: Mapping[str, o
 
 
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
-    """Send the old-name and old-folder file lists to the renamed session, then tell each live session the new name."""
+    """Send the file lists to the renamed session. Broadcast the new name only for real producers."""
     notice = _text(saved, "notice")
     if saved.get("listed") is not True:
         folder = Path(_text(saved, "folder"))
@@ -613,9 +613,10 @@ def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], pr
         saved["listed"] = True
         _write(path, saved)
     if saved.get("notified") is not True:
-        deliveries = broadcast.broadcast("agents rename", {broadcast.AllRoles(): f"{previous} is now {row.name}"},
-                                         delivery_id=f"producer-rename:{notice}")
-        _ = broadcast.report(deliveries)
+        if not is_test_kind(row.kind):
+            deliveries = broadcast.broadcast("agents rename", {broadcast.AllRoles(): f"{previous} is now {row.name}"},
+                                             delivery_id=f"producer-rename:{notice}")
+            _ = broadcast.report(deliveries)
         saved["notified"] = True
         _write(path, saved)
 

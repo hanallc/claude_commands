@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.lib import atomic_file, boot_identity, build_folders, conf
+from scripts.lib import atomic_file, boot_identity, build_folders, conf, showrunner_state
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -1126,7 +1126,9 @@ class CourierIndexRecipientTests(StaffTestCase):
                               + "_ = pathlib.Path(__file__).with_name('sent.json').write_text("
                               + "json.dumps([*sys.argv[1:], sys.stdin.read()]))\nprint('SENT: ok')\n")
         # With a run marker, the process selects send.py of this checkout. TEST_SENDER_GUARD makes that program refuse.
-        markers = (build_folders.GATE_MODULE_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)
+        # With its own state folder, the process is a server on a copy of the List, which sends no message.
+        markers = (build_folders.GATE_MODULE_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV,
+                   showrunner_state.STATE_ROOT_ENV)
         refused = self.root / "refused"
         environment = {name: value for name, value in os.environ.items() if name not in markers}
         done = subprocess.run(commands[0], env={**environment, "TEST_SENDER_GUARD": str(refused)}, stdin=subprocess.DEVNULL,

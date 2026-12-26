@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.NO_LINKS,
+                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.ListLinks.empty(MORTY.id),
                                                definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
@@ -832,7 +832,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertNotIn('<label for="words-', form)
         self.assertIn('placeholder="Your words for morty about this item"', words)
         self.assertIn('aria-label="Your words for morty about this item"', words)
-        self.assertIn('</textarea><div class="list-composer-bar"><div class="list-actions">', words)
+        self.assertIn('</textarea>' + page_frame.SAVE_WAIT + '<div class="list-composer-bar"><div class="list-actions">', words)
         self.assertIn('<div class="list-tell"><span role="status" data-send-status hidden></span>'
                       + '<button data-send-receiver="morty" aria-label="Ask question, morty"'
                       + ' name="action" value="question" disabled>Ask question</button>'
@@ -3847,6 +3847,28 @@ window.scheduleChecks=(async function*(){
   'The automatic retry after a service error uses the same ID and instant');
  if(requests.length===2){finishPost({parked:'false',parked_until:''});await flush();}
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_reads_the_item_and_does_not_retry_an_unproved_park(self) -> None:
+        self.browser_action_sequence(r"""
+ show('working');
+ const request=window.fetch;
+ let posts=0,reads=0;
+ window.fetch=(path,options)=>{
+  if(options?.method!=='POST' || new URLSearchParams(options.body).get('action')!=='park') return request(path,options);
+  posts++;
+  return Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ };
+ readback=()=>{
+  reads++;
+  return {item_state:'Working',unread:'true',parked:'true',parked_until:'Dec 3 00:00 EST',park_request_saved:true};
+ };
+ form.elements.until.value='2026-12-03';
+ form.requestSubmit(form.querySelector('[value="park"]'));
+ await waitForAction(()=>reads && row.querySelector('[data-parked-note]').textContent==='Parked until Dec 3 00:00 EST');
+ check(posts===1,'The page does not send an unproved Park again.');
+ check(form.querySelector('[data-send-status]').hidden,'The saved receipt confirms Park.');
+""", reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_reopening_an_expired_park_retries_the_original_request(self) -> None:

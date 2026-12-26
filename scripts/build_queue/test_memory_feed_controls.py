@@ -5,7 +5,7 @@ from scripts.build_queue.test_memory_feed_render import BuildsPageProofFixture, 
 
 
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
-              "R1", "S1", "S2", "S3", "U1", "U2")
+              "R1", "R2", "R3", "S1", "S2", "S3", "U1", "U2")
 
 
 class BuildsPageProofTests(BuildsPageProofFixture):
@@ -117,8 +117,14 @@ class BuildsPageProofTests(BuildsPageProofFixture):
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
 
-    def test_the_next_dialog_shows_the_words_of_a_refused_kill(self) -> None:
+    def test_the_next_dialog_shows_the_words_of_a_refused_kill_also_after_a_reload(self) -> None:
         self.check_kill_cell("R1")
+
+    def test_a_reload_keeps_typed_kill_words_and_the_words_of_a_kill_without_a_reply(self) -> None:
+        self.check_kill_cell("R2")
+
+    def test_an_accepted_kill_leaves_no_words(self) -> None:
+        self.check_kill_cell("R3")
 
     def test_a_refused_kill_keeps_its_words_when_the_browser_cannot_store_them(self) -> None:
         self.check_kill_cell("S1")

@@ -511,6 +511,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/session_folder.py` | read | local_snapshot, by_current_session, by_id, StaffRow and StaffSnapshot (types), ReportsTo; member_of names the folder of a staff session |
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
+| `scripts/lint/astra_sweep.py` | read | StaffSnapshot, StaffRow; keeps the Astra reviews that a staff row names |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
 | `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
 | `scripts/lint/picture_sweep.py` | read | StaffRefused and StaffNotFound; a failed staff read during the search for picture names keeps the remaining pictures |
@@ -654,6 +655,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
+| `scripts/production/repair_move_history.py` | read | `caller_identity` and `by_current_session` verify that the caller is the List producer (List 6608). |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name, StaffRow, StaffSnapshot, LiveDoc, PresentWorktree. Retirement checks authority_snapshot, StaffCompleteness, by_id, all_rows, ProducerClone, WrappedDoc and RemovedWorktree before it removes test documents. require_list_producer_id blocks rename and retirement when page.list.owner names no producer row. add-producer checks the name and the free row before the first start. list_keeper_id names the List producer for the notice. |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
