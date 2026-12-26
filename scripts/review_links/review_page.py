@@ -2053,7 +2053,7 @@ class SnapshotNotReady(ValueError):
 
 
 class SnapshotBuildInProgress(SnapshotNotReady):
-    """The wait ended while the worker still builds the snapshot."""
+    """The wait ended during a build. The last check did not fail."""
 
 
 @dataclass(frozen=True)
@@ -2353,7 +2353,7 @@ class ReviewSnapshotCache:
                 view = record_store.list_view()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not self._thread.is_alive():
-                    if self._busy and self._thread.is_alive() and not self._stop.is_set():
+                    if self._busy and not self._check_failed and self._thread.is_alive() and not self._stop.is_set():
                         raise SnapshotBuildInProgress('The Review snapshot is not available.')
                     raise SnapshotNotReady('The Review snapshot is not available.')
                 self.readers.start_order.need(StartJob.REVIEW)

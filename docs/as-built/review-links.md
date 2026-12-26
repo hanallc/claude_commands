@@ -2791,8 +2791,9 @@ A page load does not wait for a render that only brings news from the files.
   - The recovery of open sends never waits.
 - Before the first Review publication, Studio reads a linked card or its image as an item read.
   The read does not start the Review build. Its snapshot serves one request and has no publication version.
-  If the snapshot wait ends while the build runs, Studio shows the answer as pending and retries the save.
-  If the worker stops or the build ends without a snapshot, Studio shows a save fault.
+  If the snapshot wait ends during the first build, Studio shows the answer as pending and retries the save.
+  If the worker stops or the build fails, Studio shows a save fault.
+  Studio keeps the fault during retries until Review publishes a snapshot.
   - Review reads the requested key. For a question, it also checks the List file in the link.
     A moved question can keep the name of its old file.
     If only a closed copy matches an old question name, Review waits for publication.

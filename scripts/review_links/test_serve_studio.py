@@ -3016,12 +3016,29 @@ return [new URL(location.href).searchParams.get('page'),
                     self.assertNotIn("save_failed", pending)
                     self.assertNotIn("save_applied", pending)
                     if mode == "failed build":
-                        with patch.object(cache, "_read_stores", side_effect=OSError("Cannot read Review.")):
-                            release.set()
-                            self.assertTrue(failed.wait(TEST_HANG_GUARD_SECS))
-                            self.assertIs(self.held_http("GET", path)[2].get("save_failed"), True)
-                            self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
-                        continue
+                        rebuilding, resume = threading.Event(), threading.Event()
+                        read = cache._read_stores  # pyright: ignore[reportPrivateUsage]
+
+                        def retry_build() -> review_page.ReviewSnapshot:
+                            if not failed.is_set():
+                                raise OSError("Cannot read Review.")
+                            rebuilding.set()
+                            if not resume.wait(TEST_HANG_GUARD_SECS):
+                                raise AssertionError("The test did not release the next build.")
+                            return read()
+
+                        with patch.object(cache, "_read_stores", retry_build):
+                            try:
+                                release.set()
+                                self.assertTrue(failed.wait(TEST_HANG_GUARD_SECS))
+                                self.assertIs(self.held_http("GET", path)[2].get("save_failed"), True)
+                                cache.invalidate()
+                                self.assertTrue(rebuilding.wait(TEST_HANG_GUARD_SECS))
+                                attempted.clear()
+                                self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                                self.assertIs(self.held_http("GET", path)[2].get("save_failed"), True)
+                            finally:
+                                resume.set()
                 release.set()
                 self.assertIsInstance(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
                 status, _, result = self.held_http("GET", path)
