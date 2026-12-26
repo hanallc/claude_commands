@@ -5172,14 +5172,14 @@ class StoppedAnswerRead(Enum):
 
 
 def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, shown: list_records.ListItem | None,
-                            shown_read: ShownReplyRead) -> list_records.ListItem | StoppedAnswerRead | None:
+                            shown_read: ShownReplyRead, *, tell: bool = False) -> list_records.ListItem | StoppedAnswerRead | None:
     """Read what the page showed after the save of the action. A failure never refuses the action."""
     replies_shown = isinstance(shown_read.cutoff, datetime)
     if not replies_shown and (shown is None or not isinstance(shown.unread_at, datetime)):
         return None
     try:
         if not replies_shown:
-            return the_list.mark_read_after_action(keeper, identity, shown)
+            return the_list.mark_read_after_action(keeper, identity, shown, tell=tell)
         item = list_records.load(keeper, identity)
         _read_list_before_lock(item)
         # Also read the answers of the linked Changes that the page showed.
@@ -5187,7 +5187,7 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
         with (the_list.start_notices_after_locks(),
               change_review.linked_answer_read_lock(root) if item.reviews else nullcontext()):
             return the_list.mark_read_after_action(
-                keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
+                keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read), tell=tell)
     except LinkedAnswerChanged:
         print(f"review-links answer read {identity}: a reply that the page did not show keeps the answers unread",
               file=sys.stderr)
@@ -6088,7 +6088,7 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
     # A refused Top does not save its words, so it reads nothing. It can have started the item.
-    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read)
+    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read, tell=action == "tell")
             if reads and delivery is not RefusedPriorityWords.NOT_SAVED else None)
     if isinstance(read, list_records.ListItem):
         changed_item = read
