@@ -5968,25 +5968,29 @@ def _report_elsewhere(rows: Iterable[ScannedListRow], keeper: staff.StaffId, ide
                and not _same_list_item(row.keeper, row.item.id, keeper, identity) for row in rows)
 
 
-def _closed_after_verdict(item: ListItem, key: str, attempt: str) -> bool:
+def _changes_after_verdict(item: ListItem, key: str, attempt: str) -> tuple[bool, bool]:
     """Use log order because the two writes can have the same time."""
     from scripts.production import change_review
 
     request = change_review.LIST_VERDICT_MARK + attempt
     if not _changes_moved():
+        if item.state is not ItemState.CLOSED:
+            return False, False
         from scripts.review_links import review_events
         owner, _, row = key.rpartition("/")
         rows = change_review.review_rows(change_review.list_file(owner))
-        return any(isinstance(item.closed, datetime) and item.closed > event.time
-                   for cells in rows if cells["#"] == row
-                   for event in review_events.decode(cells.get("Review log", "")) if event.feedback_request_id == request)
-    closed = False
+        closed = any(isinstance(item.closed, datetime) and item.closed > event.time
+                     for cells in rows if cells["#"] == row
+                     for event in review_events.decode(cells.get("Review log", "")) if event.feedback_request_id == request)
+        return closed, False
+    closed = step_changed = False
     for entry in reversed(item.log):
         if ("request", request) in entry.extra_keys and ("change", key) in entry.extra_keys:
-            return closed
-        if isinstance(entry.what, FieldChange) and entry.what.action == "Closed":
-            closed = True
-    return False
+            return closed, step_changed
+        if isinstance(entry.what, FieldChange):
+            closed |= entry.what.action == "Closed"
+            step_changed |= "next_step" in entry.what.fields
+    return False, False
 
 
 CHANGE_FEEDBACK_STEP = "The team answers your feedback."
@@ -6002,8 +6006,8 @@ def _return_change_to_team(item: ListItem, moment: datetime, *, next_step: str) 
             changed = replace(changed, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED))
     fields: LogFields = {}
     if ItemMark.NEEDS_ME in item.marks:
-        changed = with_marks(changed, item.marks - {ItemMark.NEEDS_ME})
-        fields = _mark_log_fields(item, changed)
+        # A Blocked mark with a next step in the same entry means a person blocked the item.
+        changed = _record_marks(changed, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
     elif item.state is not ItemState.WORKING:
         changed = _with_working_eta(replace(changed, state=ItemState.WORKING))
         fields["state"] = changed.state
@@ -6027,7 +6031,7 @@ def save_change_feedback(keeper: staff.StaffId, item: ListItem, key: str, tag: s
     changed = _return_change_to_team(item, moment, next_step=CHANGE_FEEDBACK_STEP)
     if changed.state is not ItemState.WORKING:
         changed = _start_working(changed, moment, PAGE_SOURCE)
-    changed = replace(changed, eta=EtaStatus.NO_ETA_YET, updated=moment,
+    changed = replace(changed, eta=EtaStatus.NO_ETA_YET, retired_eta=NoRetiredEta.ABSENT, updated=moment,
                       log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE)))
     _save(store, _work_change(store, item, changed, moment, PAGE_SOURCE))
 
@@ -6078,10 +6082,12 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         if key not in item.reviews or item.state is ItemState.SCHEDULED:
             raise ActionChanged(f'{identity}: The change no longer belongs to an active item.')
         moment = now()
-        if item.state is ItemState.CLOSED and _closed_after_verdict(item, key, attempt):
+        closed, step_changed = _changes_after_verdict(item, key, attempt)
+        if item.state is ItemState.CLOSED and closed:
             _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
             return
-        changed = _return_change_to_team(item, moment, next_step="The team repairs the change.")
+        step = item.next_step if step_changed else "The team repairs the change."
+        changed = _return_change_to_team(item, moment, next_step=step)
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():
             log += (ItemChange(moment, ChangeVerdict(key, words), CHANGE_VERDICT_SOURCE),)

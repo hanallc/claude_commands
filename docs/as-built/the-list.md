@@ -330,6 +330,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - A question on a change gets no order when the change has a verdict or its List item is parked.
 - **Send feedback** on a linked change returns the whole item to **Working** with **No ETA yet**.
   The next step says “The team answers your feedback.”
+  The saved ETA replaces any retired ETA value. The reminder job reads **No ETA yet**.
   The item log holds a `change-feedback` request receipt for each press.
   Only the newest feedback still with the team can cause urgent orders for a finish time.
   A press does not count if the change later gets a verdict or someone withdraws it.
@@ -468,6 +469,9 @@ The item stays closed.
 The next step says “The team repairs the change.”
 Both actions set the next step in the same write, even when the item is already **Working**.
 A retry keeps any next step that the team wrote after the press.
+If a save stops after the verdict, recovery keeps any next step that the team wrote after that verdict.
+Both actions record the removal of **Needs me** separately from the next step.
+If only an **After** link blocks the item, the **Blocked** mark clears when the dependency ends.
 The List shows a failed standalone Review verdict as an open change.
 A verdict preserves the linked change's image and other row fields.
 Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.

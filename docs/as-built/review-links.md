@@ -4314,11 +4314,13 @@ Words that the action does not send also keep the row. A row that stays keeps it
 - A question on a linked change leaves the change in its place.
 - **Send feedback** on a linked change shows **Working** at once and takes the item out of **Delivered**.
   The row shows “The team answers your feedback.” as the next step at the press.
+  The open panel hides the previous **Next step** or **How to try** section.
   The open item window keeps the item.
   Undo or a failed save restores the previous feedback line for that change.
   The item stays Working while another press is active or if any press saves.
   Each new or refreshed copy shows the same state.
-  If no press saves, the last Undo or failure restores the original item state and next step.
+  If no press saves, the last Undo or failure restores the original item state, next step and panel section.
+  Undo keeps the item Working if **Does not work** saved on another change.
   If delivery fails after a save, the item stays Working and the feedback line stays visible.
   The page shows the failure and **Retry**. The box keeps the words.
   A failed save shows the reason.

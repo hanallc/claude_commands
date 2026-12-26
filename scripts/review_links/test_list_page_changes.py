@@ -697,6 +697,11 @@ class ListPageTests(ListPageFixture):
         run(NOW + timedelta(days=1))
         self.assertEqual(orders, [])
         for number, message in ((2, "Earlier words."), (3, words), (4, "Set the width.")):
+            if number == 4:
+                retired = list_records.RetiredEta(list_records.LegacyEtaWord.NO_TIME_YET, "text")
+                with store.locked():
+                    the_list.save_item(store, replace(list_records.load(MORTY.id, item.id), retired_eta=retired))
+                self.assertEqual(list_records.load(MORTY.id, item.id).retired_eta, retired)
             action = self.press_change(item, status, number, "feedback", message)
             assert isinstance(action.delivery, change_page.MessageDelivery)
             status.record(action.delivery)
@@ -1589,6 +1594,35 @@ class ListPageTests(ListPageFixture):
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual(change_review.current_verdict(item_changes.cells(saved, "sdlc/" + row)).words, outcome)
 
+    def test_interrupted_fault_keeps_a_later_next_step(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        with patch.object(the_list, "apply_linked_change_fault"):
+            delivery = self.press_change(item, status, 1, "not works", "The filter resets.").delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        cleanup = delivery.scratch_cleanup
+        assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+        step = "Check the filter on both pages."
+        _ = the_list.update(MORTY.id, item.id, {"next_step": step}, source=OTHER.name)
+        change_page.apply_saved_linked_verdict(change_review.PendingVerdictCleanup.load(cleanup.intent), status)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((saved.state, saved.next_step), (list_records.ItemState.WORKING, step))
+
+    def test_feedback_preserves_the_reason_for_the_blocked_mark(self) -> None:
+        first = self.add("Prepare the filters")
+        marks = frozenset({list_records.ItemMark.NEEDS_ME, list_records.ItemMark.BLOCKED})
+        target = self.add("Check the filters", marks=marks, owner=OTHER.id)
+        link = list_records.ItemDependency(first.number, list_records.AFTER_CONDITION)
+        item = the_list.update(MORTY.id, target.id, {"blocked_by": (link,)}, source="nate")
+        _, page, status = self.linked_change_records(item)
+        self.move_linked_changes(item, page)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = self.press_change(item, status, 1, "feedback", "Keep both filters.")
+        self.assertEqual(list_records.load(MORTY.id, item.id).marks, {list_records.ItemMark.BLOCKED})
+        with patch.object(the_list, "deliver_start_notice"):
+            _ = the_list.close(MORTY.id, first.id, "The filters are ready.", source="nate")
+        self.assertNotIn(list_records.ItemMark.BLOCKED, list_records.load(MORTY.id, item.id).marks)
+
     def test_interrupted_fault_keeps_a_later_close(self) -> None:
         item, page, status = self.linked_change_records()
         self.move_linked_changes(item, page)
@@ -2456,7 +2490,8 @@ class ListPageTests(ListPageFixture):
         return prompt, list_records.load(MORTY.id, item.id), page, status
 
     def test_fault_reopens_a_closed_question_through_filing(self) -> None:
-        prompt, item, page, status = self.closed_filter_prompt()
+        prompt, item, _, status = self.closed_filter_prompt()
+        store = list_records.item_store(MORTY.id)
         thread = item.conversation
         assert thread is not None
         answer = list_exchange.ExchangeAnswer("The blue filter.", NOW, list_exchange.AnswerRead.NOT_TRACKED)
@@ -2467,14 +2502,16 @@ class ListPageTests(ListPageFixture):
                                                  for e in item.filed_exchanges))
         for number, closed in enumerate((item, answered), 1):
             with self.subTest(answered=number == 2):
-                item_changes.edit_change(page.review_list, f"C{number}", lambda _current, _: closed)
+                with store.locked():
+                    the_list.save_item(store, closed)
                 _ = self.press_change(closed, status, number, "not works", "The filter resets.")
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertIs(saved.state, list_records.ItemState.WORKING)
                 assert saved.conversation is not None
                 self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
                 events = [e.what for e in saved.log]
-                self.assertEqual(events[events.index(list_records.Reopened()) + 1], list_records.WORKING_CHANGE)
+                self.assertEqual(events[events.index(list_records.Reopened()) + 1], list_records.FieldChange(
+                    "Updated", {"state": list_records.ItemState.WORKING, "next_step": "The team repairs the change."}))
                 if closed is item:
                     self.assertIs(self.file_filter_prompt(prompt).state, list_records.ItemState.WORKING)
                 state = list_page.action_state(MORTY.id, saved, status=status, include_detail=True)
@@ -2483,7 +2520,8 @@ class ListPageTests(ListPageFixture):
                 self.assertFalse(the_list.needs_nate(saved, staff.snapshot(), parked=False, asked_after_park=False))
 
         # A prompt without a conversation keeps the existing display word.
-        item_changes.edit_change(page.review_list, "C3", lambda _current, _: replace(item, conversation=None))
+        with store.locked():
+            the_list.save_item(store, replace(item, conversation=None))
         self.check_fault_state_word(item, status, 3, "Answering")
 
     def check_fault_state_word(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
@@ -3959,6 +3997,15 @@ class ListPageTests(ListPageFixture):
  undo().click();
  for(const item of [row(1),copy]) check(note(item)===before,'Undo restores the note in each copy.');
  await ready(()=>!thumb(1,'works').disabled,'the cancelled question',null);
+ close();
+ const step=()=>recordDetails(row(1)).querySelector('.list-field-next_step');
+ check(step()?.getClientRects().length,'The closed item shows its next step.');
+ press(1,'feedback','Keep the filters.');
+ await ready(undo,'Undo for feedback on the closed item',null);
+ check(!step()?.getClientRects().length,'Feedback hides the previous next step.');
+ undo().click();
+ check(step()?.getClientRects().length,'Undo restores the previous next step.');
+ await ready(()=>!thumb(1,'works').disabled,'the cancelled feedback',null);
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4286,6 +4333,23 @@ class ListPageTests(ListPageFixture):
  check(!row(1).getClientRects().length,'Feedback hides the item before the save.');
  undo().click();
  await ready(()=>state()==='Delivered' && row(1).getClientRects().length,'Delivered after Undo');
+ await ready(()=>!undos().length && !change(1).dataset.changeSaving,'the confirmed Undo for C1');
+ await openChange(5);
+ const repair=Promise.withResolvers();
+ window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST' &&
+  new URLSearchParams(options.body).get('row')==='sdlc/C4' ? repair.promise : post(url,options);
+ try{
+  thumb(4,'not works').click();
+  const pending=window.fixturePendingChange;
+  press(5,'feedback','Keep the width.');
+  await ready(undo,'Undo while the repair saves',null);
+  const finished=ready(()=>true,'the saved repair',pending);
+  repair.resolve(Response.json({answer:'not works',words_saved:true}));
+  await finished;
+  undo().click();
+  check(state()==='Working','Undo keeps the saved repair in Working.');
+  await ready(()=>!undos().length && !change(5)?.dataset.changeSaving,'the confirmed Undo after the repair');
+ }finally{window.fetch=post;}
 """)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
             self.check_studio_linked_changes(r"""

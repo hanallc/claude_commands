@@ -8831,6 +8831,7 @@ background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
+.list-field-next_step[data-feedback-pending]{display:none}
 @media(min-width:961px) and (max-height:650px){
  .list-item-fields :is(.list-field-next_step,.list-field-done_when){grid-column:auto}
  .list-item-fields h3{margin-top:8px}
@@ -11538,6 +11539,7 @@ function syncFeedbackRows(item,action,saved=false){
   for(const row of [item,rowIn(content,key),...studioCopies(key)]) if(row) group.rows.add(row);
   for(const row of group.rows){
    row.dataset.feedbackPending='true';
+   recordDetails(row)?.querySelector('.list-field-next_step')?.setAttribute('data-feedback-pending','');
    row.dataset.needsMe='false';
    showFeedbackStep(row,'<p>'+changeFeedbackStep+'</p>',changeFeedbackStep.toLowerCase());
    showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
@@ -11548,6 +11550,7 @@ function syncFeedbackRows(item,action,saved=false){
   for(const row of group.rows){
    delete row.dataset.feedbackPending;
    if(group.saved) continue;
+   recordDetails(row)?.querySelector('.list-field-next_step')?.removeAttribute('data-feedback-pending');
    showFeedbackStep(row,step,sort);
    if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
    showListState(row,state,marks);
@@ -11744,6 +11747,7 @@ function bindLinkedChange(card,view){
    confirmedSave:result=>{
     refresh=true;
     saved=true;
+    if(action.outcome==='not works' && feedbackRows.has(itemKey)) feedbackRows.get(itemKey).saved=true;
     endPending();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
