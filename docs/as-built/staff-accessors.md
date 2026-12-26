@@ -727,6 +727,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture or of the alert for a missing picture. |
 | `scripts/review_links/receipt_alert.py` | read | `delivery_recorded` checks each receipt. `snapshot`, `by_id` and `active` identify the producer or the duty holder for an alert. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
+| `scripts/review_links/change_answer_test_support.py` | read | `snapshot` and `by_id` find the session of the agent that answers. StaffId (type) names it. |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.snapshot` supplies the recipient name at send time. |

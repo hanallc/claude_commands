@@ -7749,8 +7749,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(path.read_bytes(), before)
 
         # BOB is the new producer. The question goes to OTHER, and an old question goes to MORTY.
-        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, False, BOB), (MORTY.id, True, MORTY),
-                 (BOB.id, False, OTHER))
+        # RUNNER owns the item, so it gets the first order and can answer.
+        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, False, BOB), (MORTY.id, False, RUNNER),
+                 (MORTY.id, True, MORTY), (BOB.id, False, OTHER))
         for keeper, legacy_question, answerer in cases:
             with self.subTest(keeper=keeper, legacy_question=legacy_question, answerer=answerer.name):
                 assigned = (self.add(changes={"producer": OTHER.id}) if keeper == MORTY.id
@@ -7772,8 +7773,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         self.assertEqual(command[2:4], ["--keeper", keeper])
                         args = tuple("The check passed." if value == "<answer>" else value for value in command)
                 reassigned = the_list.update(keeper, assigned.id, {"producer": BOB.id}, source="morty")
-                # The old producer, or the item owner when the question names another recipient, gets no order.
-                refused = OTHER if legacy_question else RUNNER
+                # The old producer, or an agent with no part in the item, gets no order.
+                refused = OTHER if legacy_question else OWNER
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
                     self.assertEqual(self.command(*args),
                         (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"
