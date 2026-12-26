@@ -1,13 +1,16 @@
 """Many forms share one read of random bytes, and each form has its own value."""
 from __future__ import annotations
 
+import re
 import secrets
 import unittest
 from typing import override
 from unittest.mock import patch
 
 from scripts.lib.fork_test_support import ForkChildren
-from scripts.review_links import form_nonce, list_page, reply_tokens
+from scripts.review_links import form_nonce, list_page
+
+NONCE = re.compile(r"\A[0-9a-f]{32}\Z")
 
 
 class FormNonceTests(unittest.TestCase):
@@ -23,7 +26,8 @@ class FormNonceTests(unittest.TestCase):
             values.append(form_nonce.take())
             self.assertEqual(read.call_count, 2)
         self.assertEqual(len(set(values)), len(values))
-        self.assertTrue(all(map(reply_tokens.valid_nonce, values)))
+        for value in values:
+            self.assertRegex(value, NONCE)
 
     def test_a_child_process_reads_its_own_values(self) -> None:
         _ = form_nonce.take()
@@ -34,7 +38,7 @@ class FormNonceTests(unittest.TestCase):
 
         with ForkChildren() as children:
             value = children.start(show_value).result().stdout.strip()
-        self.assertTrue(reply_tokens.valid_nonce(value))
+        self.assertRegex(value, NONCE)
         self.assertNotIn(value, form_nonce._ready)  # pyright: ignore[reportPrivateUsage]
 
     def test_each_copy_of_a_page_gets_its_own_values_and_signatures(self) -> None:

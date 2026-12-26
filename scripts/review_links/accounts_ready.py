@@ -52,8 +52,9 @@ CHANGED = 75
 
 def accept_request(started_ns: int) -> bool:
     """Read one request and refuse code that changed during or after import."""
-    # Include the move retry modules in the source check before the request.
+    # The page imports these modules late. Include them in the source check before the request.
     _ = import_module("scripts.agents.shutdown_record")
+    _ = import_module("scripts.production.change_routing")
     checkout = Path(__file__).resolve().parents[2]
     stamps = loaded_module_stamps(checkout)
     _ = sys.stdout.buffer.write(READY)

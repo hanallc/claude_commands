@@ -333,7 +333,7 @@ class MovedQuestionTests(unittest.TestCase):
             unanswered = saved.path.read_bytes()
             item = list_records.load(keeper, f"L{destination.number}")
             native, = the_list.native_questions(item)
-            the_list.answer_native_question(keeper, item, native, "Use A.", fixture.members.rows[1], fixture.members)
+            _ = the_list.answer_native_question(keeper, item, native, "Use A.", fixture.members.rows[1], fixture.members)
             # This command leaves the filed copy open.
             copy, = the_list.question_item_exchanges(list_records.load(keeper, item.id))
             self.assertIs(copy.answer, list_exchange.QuestionWithoutAnswer.OPEN)
@@ -343,7 +343,7 @@ class MovedQuestionTests(unittest.TestCase):
             self.assertFalse(review_page.listed_in_review(card))
             _ = saved.path.write_bytes(unanswered)
         with self.subTest(writer="prepare_submission_reply"):
-            self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.reply_token))
+            self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.owner))
             conversation = list_records.load_question_item(saved.path).conversation
             assert conversation is not None
             self.assertEqual(conversation.messages[-1].words, "Use A.")

@@ -355,10 +355,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The page and the server share the row limit for one Studio batch request.",
     ),
     InternalLiteral(
-        "scripts/review_links/reply_tokens.py", "KEY_BYTES",
-        "Reply tokens use a fixed 32-byte key.",
-    ),
-    InternalLiteral(
         "scripts/review_links/serve.py", "FALLBACK_SAVE_BYTES",
         "Bound a save when the page server starts and cannot read the settings file.",
     ),
