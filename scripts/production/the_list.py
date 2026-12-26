@@ -8981,6 +8981,7 @@ class _FolderRow:
     tags: tuple[str, ...]
     dependencies: tuple[int, ...]
     changes: tuple[str, ...]
+    reviews: tuple[str, ...]
     part_of: int | list_records.NoPlan
     state: ItemState
 
@@ -8994,7 +8995,7 @@ class _FolderIndex:
 
 
 # Increase this number when the fields of a saved row or their meaning change.
-_LINK_ROWS_VERSION = 3
+_LINK_ROWS_VERSION = 4
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -9012,7 +9013,7 @@ def _link_rows_file() -> Path:
 
 def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
     return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
-                                               row.tags, row.dependencies, row.changes,
+                                               row.tags, row.dependencies, row.changes, row.reviews,
                                                row.part_of if isinstance(row.part_of, int) else None, row.state.value])
 
 
@@ -9021,14 +9022,15 @@ def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path
     rows: dict[Path, _FolderRow] = {}
     for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
         try:
-            number, befores, related, sources, tags, dependencies, changes, plan, state = cast(
-                tuple[object, object, object, list[_StoredSource], object, object, object, object, object], saved.value)
+            number, befores, related, sources, tags, dependencies, changes, reviews, plan, state = cast(
+                tuple[object, object, object, list[_StoredSource], object, object, object, object, object, object], saved.value)
             if type(number) is not int or not (plan is None or type(plan) is int):
                 raise ListError("invalid item or Plan number")
             rows[folder / name] = _FolderRow(
                 saved.stamp, number, read_related_items(befores), read_related_items(related),
                 _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies),
-                read_review_keys(changes), list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
+                read_review_keys(changes), read_review_keys(reviews),
+                list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
         except (TypeError, ValueError):
             continue
     return rows
@@ -9070,6 +9072,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
                           tuple(link.number for link in links),
                           tuple(key for key in record_keys if not key.startswith("investigation/")),
+                          read_review_keys(cast(object, json.loads(fields["reviews"]))),
                           list_records.NoPlan.ABSENT if plan is None else plan,
                           ItemState(fields["state"]))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
@@ -9108,14 +9111,14 @@ def _folder_index(keeper: staff.StaffId) -> _FolderIndex:
                         row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
                                          projected.sources, projected.tags,
                                          tuple(link.number for link in projected.summary.blocked_by),
-                                         list_records.held_change_keys(projected.studio.display),
+                                         list_records.held_change_keys(projected.studio.display), projected.summary.reviews,
                                          projected.summary.part_of, projected.summary.state)
                     else:
                         item = _load(store, path.stem, zone, retain=False)
                         row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
                                          tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags),
                                          tuple(link.number for link in item.blocked_by),
-                                         list_records.held_change_keys(item), item.part_of, item.state)
+                                         list_records.held_change_keys(item), item.reviews, item.part_of, item.state)
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
@@ -10373,6 +10376,41 @@ def change_item_records() -> dict[str, ScannedListRow]:
         if identity in result:
             raise ListError(f"{identity}: this List number exists in two List folders.")
         result[identity] = row
+    return result
+
+
+@dataclass(frozen=True)
+class ReviewHolder:
+    number: int
+    title: str
+
+
+def review_holders(keys: frozenset[str], exclude: int) -> dict[str, ReviewHolder]:
+    """Read only the items whose link rows name a requested review."""
+    if not keys:
+        return {}
+    candidates: dict[str, list[ScannedListRow]] = {}
+    try:
+        folders = _change_folder_stamps()
+        if isinstance(folders, _UnprovedHolders):
+            return {}
+        for keeper in folders:
+            for path, row in _folder_index(keeper).rows.items():
+                if row.number == exclude or keys.isdisjoint(row.reviews):
+                    continue
+                try:
+                    item = list_records.load(keeper, path.stem)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if item.number != exclude:
+                    for key in keys.intersection(item.reviews):
+                        candidates.setdefault(key, []).append(ScannedListRow(keeper, item))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    result: dict[str, ReviewHolder] = {}
+    for key, rows in candidates.items():
+        holder = item_links.select_old_item(frozenset({key}), rows).item
+        result[key] = ReviewHolder(holder.number, holder.title)
     return result
 
 

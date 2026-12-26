@@ -5711,14 +5711,15 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(list_page.review_summary(question, {}, NOW), "")
         self.assertEqual(list_page.review_links(question, {}, NOW), "<div data-list-review-links></div>")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
-        self.assertNotIn("Linked reviews", log)
+        self.assertNotIn("Linked", log)
         self.assertNotIn("morty/Q748", log)
         links = [html.escape(list_page.item_link(MORTY.id, number), quote=True) for number in (916, 750)]
         self.assertIn("Related to</dt><dd>" + ", ".join(
             f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
             for href, number in zip(links, (916, 750), strict=True)) + "</dd>", log)
         ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
-        self.assertIn("Linked reviews: question/morty/Q748", ordinary)
+        self.assertIn("Linked: a question", ordinary)
+        self.assertNotIn("morty/Q748", ordinary)
         self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
 
     def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
@@ -5776,8 +5777,10 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Recorded &lt;old words&gt;", log)
         self.assertIn("Unparked because a linked change is ready.", log)
         self.assertIn("ETA</dt><dd>16:00 EST</dd>", log)
-        self.assertIn("Linked reviews: review&lt;key&gt;", log)
-        self.assertIn("Unlinked reviews: review&lt;key&gt;", log)
+        self.assertIn("Linked: a review", log)
+        self.assertIn("Unlinked: a review", log)
+        self.assertNotIn("review&lt;key&gt;", log)
+        self.assertNotIn("review<key>", log)
         self.assertIn("Reopened <small>", log)
         self.assertIn("Removed the migration copy of checkins.json from Evidence", log)
 

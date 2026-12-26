@@ -43,7 +43,7 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import former_owner, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
+from scripts.review_links import former_owner, history_links, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -938,7 +938,8 @@ class VisibleLogField(NamedTuple):
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
                    visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
-                   definition: workflow.Definition, use_new_model: bool) -> str:
+                   definition: workflow.Definition, use_new_model: bool,
+                   labels: history_links.LinkLabels) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -1013,9 +1014,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.Unparked):
         body = "Unparked" + by
     elif isinstance(content, list_records.ReviewLinksChanged):
-        hide_keys = the_list.closed_import(record.item) or closed_with_investigation(record.item)
-        target = f"List {record.item.number}" if hide_keys else ", ".join(content.keys)
-        body = content.action + ": " + html.escape(target) + by
+        body = html.escape(labels.words(content))
     elif isinstance(content, list_records.EvidenceCopyRemoved):
         body = f"Removed the migration copy of {content.copy} from {FIELD_LABELS['evidence']}" + by
     elif isinstance(content, list_records.AgentQuestionAsked):
@@ -1077,10 +1076,12 @@ class ItemLog(NamedTuple):
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[list_records.UnreadAnswerId], *,
+             holders: Mapping[str, the_list.ReviewHolder] = history_links.NO_HOLDERS,
              extra_rows: Sequence[tuple[datetime, str]] = (),
              shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
              show_list_questions: bool = False, definition: workflow.Definition = workflow.FIXED) -> ItemLog:
     item = record.item
+    labels = history_links.LinkLabels(item, holders)
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
     answer_entries: dict[str, list_records.ItemChange] = {}
@@ -1091,7 +1092,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
-        content = change.what
+        content = history_links.event(change.what)
         if isinstance(content, list_records.ReturnedAnswer) and content.identity in shown_filed_answers:
             if has_item_link_text(content.words):
                 url_candidates.append(change)
@@ -1123,8 +1124,10 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                     and isinstance(content, list_records.FieldChange) and content.action == "Updated"
                     and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
                 continue
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
-                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
+            entry = change if content is change.what else replace(change, what=content)
+            markup = log_entry_html(entry, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model,
+                                    labels=labels)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -3561,7 +3564,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
                            and (item.state is not list_records.ItemState.CLOSED or bool(replies)))
-    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
+    log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows, holders=history_links.holders(item),
                    shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions, definition=definition)
     log_id = 'log-' + entry.key.replace('/', '-')
     asked = asked_words(item)
