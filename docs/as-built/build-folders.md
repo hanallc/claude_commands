@@ -19,7 +19,9 @@ Verify sets both the target directory and Cargo's intermediate build directory t
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
 `lint/invoke.sh` keeps each log, peak file and wait file of a run in the `lint-run` tool folder (`LINT_RUN_DIR`).
-The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folder of the Git checkout. Without a checkout, it is `target` in the start folder. The Mac runs have no `TMPDIR`, so their folder is `target/lint-run`.
+The script uses `TMPDIR` first, then `CARGO_TARGET_DIR`.
+If both are empty, it uses `target` in the Git root or the start folder outside a checkout.
+A native Mac offload uses `$TMPDIR/lint-run` in the private folder of the run.
 `lint` and `pre_release_checks.sh` remove the folder at their end. After a stop, the next claim in the same parent removes it.
 If the claim fails, the step prints one line and ends with exit 2.
 Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
@@ -58,6 +60,13 @@ The probe, source receiver, test, fetch, and cleanup use the same start fence.
 The holder retires the start fence when it clears the folder.
 A busy start fence prevents folder clearance.
 A retained keep file prevents allocation until cleanup confirms clearance.
+
+Each native Mac run uses `~/.local/state/mac-test/t/<build repository name>` with mode `0700`.
+Other Mac targets use `~/.local/state/build-targets/<target>/t/<build repository name>`.
+The fixed lease reserves that name for one run at a time.
+The folder stays outside the build inventory and the checkout.
+The holder checks the parent and refuses a symbolic link at the folder name.
+
 The smoke runner preserves the Cargo output when it prepares the requested commit.
 An offload run replaces the content of the fixed folder with the sent source, as it does with the mirror on main. A file that a sender copied there is kept only if a smoke or guest run rescues it first; a KILL in that rescue can lose it.
 

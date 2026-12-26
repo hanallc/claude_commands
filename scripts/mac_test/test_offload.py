@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
 from collections.abc import Buffer, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -1166,9 +1167,11 @@ class OffloadSettingsTests(unittest.TestCase):
         for answer, expected in (("leftovers=0\nrc=0\n", offload_folder_record.LeftoversEnded()),
                                  ("leftovers=4\nrc=0\n", offload_folder_record.LeftoversRemain(4))):
             with self.subTest(answer=answer):
-                response = subprocess.CompletedProcess(["ssh"], 0, answer, "")
-                with mock.patch.object(subprocess, "run", return_value=response) as run:
+                diagnostic = "mac_trim=status=1 detail=temporary folder removal failed: permission denied\n"
+                response = subprocess.CompletedProcess(["ssh"], 0, answer, diagnostic)
+                with mock.patch.object(subprocess, "run", return_value=response) as run, redirect_stderr(io.StringIO()) as log:
                     self.assertEqual(offload.check_leftovers(config.connection, "kept-host", HANA), expected)
+                self.assertEqual(log.getvalue(), diagnostic)
                 arguments = cast(list[str], run.call_args.args[0])
                 self.assertEqual(arguments[:-1], ["ssh", *offload.ssh_options(config.connection), "kept-host"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
@@ -1794,6 +1797,8 @@ class StandInHolder:
 
 
 class FixedFolderRouteTests(unittest.TestCase):
+    temp: Path = Path()
+    record: Path = Path()
     root: Path = Path()
     checkout: Path = Path()
     environment: dict[str, str] = {}
@@ -1821,6 +1826,115 @@ class FixedFolderRouteTests(unittest.TestCase):
         self.environment["PATH"] = str(selectors) + os.pathsep + self.environment["PATH"]
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         self.checkout = home / "build/hana/mac"
+        self.temp = home / ".local/state/mac-test/t/hana"
+        self.record = home / offload.start_fence_directory("mac") / "scope/current.folder"
+
+    @contextmanager
+    def run_holder(self) -> Generator[tuple[subprocess.Popen[bytes], offload.HeldOffloadFolder]]:
+        command = self.fixed_holder_command("darwin", self.record.relative_to(Path.home()))
+        environment = {**self.environment, offload_folder_record.CALLER_WAIT_ENVIRONMENT: str(TEST_HANG_GUARD_SECS),
+                       offload_folder_record.TEMP_REQUEST: "1"}
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=environment, text=False) as process:
+            assert process.stdin and process.stdout and process.stderr
+            try:
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                with closing(offload.bounded_output_lines(process.stdout, lambda: deadline - time.monotonic())) as lines:
+                    _, first = next(lines)
+                    self.assertTrue(first.startswith(b"build_folder="), first)
+                    _ = process.stdin.write(b"+")
+                    process.stdin.flush()
+                    _, confirmation = next(lines)
+                held = offload.HeldOffloadFolder.confirmed(self.checkout, confirmation)
+                self.assertEqual(held.temporary, self.temp, confirmation)
+                yield process, held
+            finally:
+                process.kill()
+
+    def temp_command(self, held: offload.HeldOffloadFolder) -> str:
+        settings = self.root / "mac_test.conf"
+        _ = write_config_fixture(settings, "delete_build_output=off\n")
+        request = offload.OffloadRequest(self.root, "hana", "temp", offload.NO_RESULT_FILE, (),
+                                         owner="demo", holder_session="fixture", verb="check",
+                                         environment=(("TMPDIR", "/wrong"), ("TMP", "/wrong"), ("TEMP", "/wrong")))
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(held))
+        return offload.remote_test_command(eligibility.read_config(settings), request, HANA)
+
+    def test_run_temp_through_clearance(self) -> None:
+        lint = Path.home() / ".claude/scripts/lint/lint"
+        lint.parent.mkdir(parents=True)
+        write_stdlib_tool(lint, """
+import os, sys
+from pathlib import Path
+folder = Path(os.environ['TMPDIR'])
+assert folder == Path(os.environ['TEMP']) == Path(os.environ['TMP'])
+assert folder == Path.home() / ".local/state/mac-test/t/hana"
+assert folder.stat().st_mode & 0o777 == 0o700
+(folder / 'from-test').write_text('result')
+sys.exit(int(os.environ['RESULT']))
+""")
+        self.temp.mkdir(parents=True)
+        _ = (self.temp / "old").write_text("failed cleanup")
+        for status in (0, 17):
+            with self.subTest(status=status), self.run_holder() as (process, held):
+                result = subprocess.run(["bash", "-c", self.temp_command(held)], text=True, capture_output=True,
+                                        env={**self.environment, "RESULT": str(status)})
+                self.assertIn(f"mac_exit={status}\n", result.stdout, result.stderr)
+                self.assertEqual(list(self.temp.iterdir()), [self.temp / "from-test"])
+                output, errors = process.communicate(b"\n", timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(output, b"build_folder_cleared\n", errors)
+                self.assertEqual(list(self.temp.parent.iterdir()), [], errors)
+
+    def test_disconnect_keeps_temp_until_the_last_fence_user_exits(self) -> None:
+        with self.run_holder() as (process, _):
+            assert process.stdin and process.stderr
+            with self.record.with_suffix(".lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process.stdin.close()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _ = process.wait(timeout=0.2)
+                _ = (self.temp / "still-running").write_text("last result")
+            self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 1)
+            self.assertEqual(list(self.temp.parent.iterdir()), [], process.stderr.read())
+            self.assertEqual(self.record.read_text().strip(), str(self.checkout))
+
+    def test_temp_failure_refuses_the_command(self) -> None:
+        self.checkout.mkdir(parents=True)
+        self.temp.parent.mkdir(parents=True)
+        self.temp.symlink_to(self.checkout)
+        with redirect_stderr(io.StringIO()) as errors:
+            offload_folder_record.remove_run_temp(self.checkout, self.record)
+        line, = errors.getvalue().splitlines()
+        self.assertTrue(line.startswith("mac_trim="), line)
+        confirmation = offload_folder_record.prepare_run_temp(self.checkout, self.record)
+        command = self.temp_command(offload.HeldOffloadFolder.confirmed(self.checkout, confirmation))
+        result = subprocess.run(["bash", "-c", command], text=True, capture_output=True)
+        self.assertIn(str(self.temp), result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [offload.MAC_NEXTTEST_SETUP_FAILURE, "mac_cleanup=kept"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Bubblewrap needs Linux")
+    def test_temp_removal_preserves_the_link_target(self) -> None:
+        from scripts.lib.removal_bwrap_test_support import inventory
+
+        self.checkout.mkdir(parents=True)
+        _ = (self.checkout / "data").write_text("keep")
+        self.temp.parent.mkdir(parents=True)
+        before = inventory(self.root)
+        child = self.temp / "locked"
+        child.mkdir(parents=True)
+        (child / "link").symlink_to(self.checkout)
+        child.chmod(0o500)
+        source = Path(mac_queue_worker.__file__).resolve().parents[2]
+        program = ("from pathlib import Path; import sys; "
+                   f"sys.path.insert(0, {str(source)!r}); "
+                   "from scripts.mac_test.offload_folder_record import remove_run_temp; "
+                   "remove_run_temp(Path(sys.argv[1]), Path(sys.argv[2]))")
+        command = ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev",
+                   "--proc", "/proc", "--bind", str(self.root), str(self.root), sys.executable, "-I", "-B",
+                   "-c", program, str(self.checkout), str(self.record)]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(inventory(self.root), before, result.stderr)
 
     def test_mac_coordinator_uses_configured_mirror_root(self) -> None:
         settings = self.root / "mac_test.conf"
@@ -1920,7 +2034,8 @@ if "scripts.mac_test.offload" in sys.modules:
         config = eligibility.read_config(self.root / "mac_test.conf")
         request = offload.OffloadRequest(self.root, "hana", "signs", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
-        for confirmation, signs in ((offload_folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT, True),
+        for confirmation, signs in ((offload_folder_record.TEMP_CONFIRMATION + os.fsencode(self.temp) + b"\n", True),
+                                    (offload_folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT, True),
                                     (offload_folder_record.FOLDER_CONFIRMED, False)):
             with self.subTest(confirmation=confirmation):
                 controller = offload.ProcessController()
@@ -1952,6 +2067,8 @@ if "scripts.mac_test.offload" in sys.modules:
                           offload.remote_fixed_folder(controller, config, request, eligibility.KnownRepository("hana"))):
                         if signs:
                             self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
+                        expected = self.temp if confirmation.startswith(offload_folder_record.TEMP_CONFIRMATION) else offload.InheritedRunTemp()
+                        self.assertEqual(offload.offload_fixed_folder.get(), offload.HeldOffloadFolder(self.checkout, expected))
                 self.assertEqual(sender.called, signs)
                 self.assertEqual(orders.getvalue().strip(offload_folder_record.CALLER_ALIVE), b"+")
                 command = cast(list[str], start.call_args.args[0])[-1]
@@ -2381,6 +2498,8 @@ exec(program)
         fence = record.with_suffix(".lock")
         with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", old_state), 1)
+        self.temp.mkdir(parents=True)
+        _ = (self.temp / "interrupted").write_text("unfinished")
         warm = self.checkout / "warm"
         _ = warm.write_text("build output")
 
@@ -2402,6 +2521,23 @@ exec(program)
         self.assertTrue(record.exists())
         self.assertTrue(marker.exists())
 
+        # Pause after the old holder opens the fence. Recovery can now retire it.
+        opened = threading.Event()
+        resume = threading.Event()
+        flock = fcntl.flock
+
+        def delayed_lock(lock: IO[str], operation: int) -> None:
+            opened.set()
+            self.assertTrue(resume.wait(TEST_HANG_GUARD_SECS))
+            flock(lock, operation)
+
+        worker = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        self.addCleanup(resume.set)
+        with mock.patch.object(fcntl, "flock", delayed_lock):
+            cleanup = worker.submit(offload_folder_record.finish_disconnected_run, self.checkout, record)
+            self.assertTrue(opened.wait(TEST_HANG_GUARD_SECS))
+
+        self.assertEqual((self.temp / "interrupted").read_text(), "unfinished")
         with (mock.patch.object(offload_folder_record, "fixed_folder_selector_script", return_value="select_leftovers() { :; }"),
               mock.patch.object(sys, "stdin", io.StringIO("+\n")), redirect_stdout(io.StringIO()) as output):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state), 0)
@@ -2410,6 +2546,15 @@ exec(program)
         self.assertFalse(fence.exists())
         self.assertFalse(marker.exists())
         self.assertEqual(warm.read_text(), "build output")
+        self.assertEqual(list(self.temp.parent.iterdir()), [])
+        # Reuse the name so the old descriptor and the current path name different files.
+        self.record = record
+        with self.run_holder() as (process, _):
+            _ = (self.temp / "new").write_text("live")
+            resume.set()
+            cleanup.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((self.temp / "new").read_text(), "live")
+            _ = process.communicate(b"\n", timeout=TEST_HANG_GUARD_SECS)
 
     def test_linux_clearance_checks_readable_processes(self) -> None:
         self.checkout.mkdir(parents=True)

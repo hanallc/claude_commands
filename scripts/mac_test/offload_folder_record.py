@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 
@@ -27,6 +28,64 @@ CALLER_WAIT_ENVIRONMENT = "MAC_HOLD_CALLER_WAIT_SECONDS"
 CALLER_ALIVE = b"."
 FOLDER_CONFIRMED = b"build_folder_confirmed\n"
 FOLDER_CONFIRMED_WITH_CALLER_WAIT = b"build_folder_confirmed caller_wait\n"
+# Only a caller that requests the folder understands the extended confirmation.
+TEMP_REQUEST = "MAC_HOLD_RUN_TEMP"
+TEMP_CONFIRMATION = b"build_folder_confirmed caller_wait temp="
+
+
+def reset_run_temp(checkout: Path, record: Path, *, prepare: bool) -> Path:
+    """The fixed lease and dispatch fence reserve one name per repository."""
+    fences = record.parent.parent
+    state = Path.home() / ".local/state"
+    if fences.name != "dispatch-fences" or not (
+            fences.parent == state / "mac-test" or fences.parent.parent == state / "build-targets"):
+        raise ValueError(f"{record} is outside the Mac dispatch fences")
+    path = fences.parent / "t" / checkout.parent.name
+    with build_folders.authorized_removal_parent(path, root=Path.home(), create=prepare) as parent:
+        if parent.contains(path.name):
+            info = parent.check_entry(path.name)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"{path} is not a real directory")
+            build_folders.CheckedRemovalTree(path, parent, info).remove(repair_access=True)
+        if prepare:
+            os.mkdir(path.name, 0o700, dir_fd=parent.directory)
+            if stat.S_IMODE(parent.check_entry(path.name).st_mode) != 0o700:
+                raise PermissionError(f"{path} needs mode 0700")
+    return path
+
+
+def prepare_run_temp(checkout: Path, record: Path) -> bytes:
+    try:
+        answer = str(reset_run_temp(checkout, record, prepare=True))
+    except (OSError, ValueError, RecursionError) as error:
+        answer = "failed " + " ".join(str(error).splitlines())
+    return TEMP_CONFIRMATION + answer.encode(errors="replace") + b"\n"
+
+
+def remove_run_temp(checkout: Path, record: Path) -> None:
+    """A failed removal leaves the same name for the next preparation."""
+    if checkout.name == "mac-linux" or record.parent.parent.name != "dispatch-fences":
+        return
+    try:
+        _ = reset_run_temp(checkout, record, prepare=False)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError) as error:
+        detail = " ".join(str(error).splitlines())
+        print(f"mac_trim=status=1 detail=temporary folder removal failed: {detail}", file=sys.stderr, flush=True)
+
+
+def finish_disconnected_run(checkout: Path, record: Path) -> None:
+    """Wait for the last copy of descriptor 8. Keep the fence for verdict recovery."""
+    fence = record.with_suffix(".lock")
+    try:
+        with fence.open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
+                remove_run_temp(checkout, record)
+    except FileNotFoundError:
+        # Another clearance already retired this fence.
+        return
 
 
 def extended_regex_literal(text: str) -> str:
@@ -331,6 +390,7 @@ def clear_saved_folder(record: SavedOffloadFolder, folder: RecordedOffloadChecko
                 check_fixed_folder_clearance(folder.path)
             else:
                 check_fixed_folder_clearance(folder.path, timeout=timeout)
+            remove_run_temp(folder.path, record.path)
             lease.clear_keep()
             sync_folder(folder.path.parent)
         record.path.unlink(missing_ok=True)
