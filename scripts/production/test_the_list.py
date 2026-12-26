@@ -3863,6 +3863,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(event, list_records.FieldChange)
                 self.assertEqual(event.fields.get("schedule"), item.schedule)
 
+    def test_page_schedule_with_an_open_after_link(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        start = START + timedelta(hours=1)
+        words = "Read the figures.\n" + "x" * LIST_TEXT_LIMITS["max_chars.next_step"]
+        for kind, finish in ((ItemType.TASK, True), (ItemType.BUG, False)):
+            with self.subTest(kind=kind):
+                first = self.add("Collect the figures")
+                links = (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)
+                item = self.add(changes={"item_type": kind, "state": ItemState.QUEUED, "blocked_by": links})
+                expected = the_list.ScheduleExpectation(list_records.schedule_revision(item.schedule),
+                                                        repeat_rule.NoNextRun.REMAINING)
+                receipt = list_records.PageRequest(uuid4().hex, "park", words)
+
+                def save() -> the_list.ListEdit:
+                    return the_list.save_page_schedule(
+                        MORTY.id, item.id, the_list.ScheduleOperation.EDIT, {"start": start, "words": words},
+                        scope=the_list.ScheduleScope.UNSPECIFIED, expected=expected, repeat_zone=ZoneInfo("UTC"),
+                        receipt=receipt)
+
+                _ = save()
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, ItemState.QUEUED)
+                self.assertEqual((saved.blocked_by, saved.not_before, saved.next_step), (links, start, words))
+                self.assertIs(saved.schedule, list_records.NoSchedule.UNSET)
+                self.assertIs(saved.parked_until, list_records.NoTimestamp.UNSET)
+                self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {
+                    "not_before": start, "next_step": words}))
+                self.assertIsInstance(save(), the_list.UnchangedEdit)
+                self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+                if finish:
+                    _ = the_list.close(MORTY.id, first.id, "Done.", source="nate")
+                    ready = list_records.load(MORTY.id, item.id)
+                    self.assertEqual(ready.schedule, list_records.ScheduledRun(start, words))
+                    with (patch.object(the_list, "now", return_value=start), fixed_scheduled_clock(),
+                          patch.object(remote, "local_machine", return_value="natedev"),
+                          accept_scheduled_sends(lambda identity, notice: None)):
+                        the_list.fire_scheduled(UPKEEP_INTERVAL)
+                    self.assertIs(list_records.load(MORTY.id, item.id).state, ItemState.WORKING)
+
     def test_schedule_actions_after_the_run_started(self) -> None:
         run = list_records.ScheduledRun(START + timedelta(hours=1), "Check the page.")
         item = self.add(changes={"state": list_records.ItemState.SCHEDULED, "schedule": run})

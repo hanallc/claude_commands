@@ -9005,6 +9005,8 @@ def save_page_schedule(keeper: staff.StaffId, identity: str, operation: Schedule
                        edits: ScheduleChanges, *, scope: ScheduleScope, expected: ScheduleExpectation,
                        repeat_zone: ZoneInfo, receipt: PageRequest, action_words: str = "") -> ListEdit:
     """Save the schedule and the page receipt in one write."""
+    fields: LogFields = {}
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if item.state is ItemState.CLOSED:
             raise ActionChanged("Reopen the item before changing its schedule.")
@@ -9025,10 +9027,21 @@ def save_page_schedule(keeper: staff.StaffId, identity: str, operation: Schedule
             if "start" in edits and edits["start"] <= moment:
                 raise question_record.AnswerRefused("Choose a future start time.")
             schedule = _schedule_edit(existing, edits, scope, moment, repeat_zone=repeat_zone, expected=expected)
+            if ("start" in edits and isinstance(schedule, ScheduledRun) and item_type(item) is not ItemType.SCHEDULED
+                    and _new_model(keeper) and any(link.condition == AFTER_CONDITION and not _done_before(keeper, link.number)
+                                                   for link in item.blocked_by)):
+                changed = replace(item, state=ItemState.QUEUED, work_group="", not_before=schedule.start,
+                                  next_step=schedule.words, schedule=NoSchedule.UNSET, parked_until=NoTimestamp.UNSET)
+                fields.update(followers.changed_fields(item, changed))
+                if item.next_step != changed.next_step:
+                    fields["next_step"] = changed.next_step
+                if item.parked_until != changed.parked_until:
+                    fields["parked_until"] = changed.parked_until
+                return changed
         _check_series_limit(schedule)
         return replace(item, state=ItemState.SCHEDULED, schedule=schedule, parked_until=NoTimestamp.UNSET)
 
-    return _change(keeper, identity, edit, FieldChange("Updated", {}), PAGE_SOURCE, page_action=receipt,
+    return _change(keeper, identity, edit, FieldChange("Updated", fields), PAGE_SOURCE, page_action=receipt,
                    action_words=action_words)
 
 

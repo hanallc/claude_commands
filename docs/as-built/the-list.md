@@ -978,6 +978,13 @@ The producer options and the owner and producer refusal messages include `--not-
 The time needs a UTC offset or a zone such as `[America/New_York]`.
 Use `--not-before none` to set the time to the moment of the edit.
 
+When nate saves a single start time on the page with an open After link, the item stays Queued.
+The List keeps the link, saves the time in `not_before` and shows the instruction as **Next step**.
+It clears the Paused time and leaves the item without a schedule.
+When the last link ends, a Task without a hold starts at the later of the earliest start time and the delay.
+The Task uses the instruction from **Next step**.
+A repeat or an item of type Scheduled keeps its schedule and enters Scheduled even with an open After link.
+
 The header field `scheduled_check` includes the earliest start time of a Queued item with an owner.
 The first scheduled check at or after that time sends the owner an “Item N can start” message.
 If the item has no owner or leaves Queued, the check waits until both conditions apply again.
