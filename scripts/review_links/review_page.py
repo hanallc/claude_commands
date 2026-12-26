@@ -919,7 +919,7 @@ class ReviewSnapshot:
         if kind in ('question', 'investigation'):
             copies = self.read_numbered_list_copy(link, kind, value)
         elif kind in ('proposal', 'efficiency'):
-            copies = read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
+            copies = read_linked_project_records(root, (link.key,), self.members, self.zone,
                                                  ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True))
         else:
             copies = read_linked_change_candidates(root, frozenset((link.key,)), self.members, zone=self.zone)
@@ -1473,30 +1473,44 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
-def _efficiency_paths(keys: Iterable[str]) -> dict[str, Path]:
-    """Find the List item or the ledger of each efficiency key. All the keys share one read of the List."""
-    wanted = tuple(keys)
-    items = {saved.key: saved.path for saved in candidates.list_candidates()} if wanted else {}
+def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
+                             zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
+    """Use the same List rows for the paths and the Review items."""
+    wanted = dict.fromkeys(key for key in keys if key.startswith(candidates.KEY_START))
+    if not wanted:
+        return []
+    documents = review_items.local_review_documents(members)
+    saved_candidates = tuple(candidates.list_candidates())
     paths: dict[str, Path] = {}
+    for saved in saved_candidates:
+        if saved.key in wanted:
+            sources.append(saved.path)
+            paths[saved.key] = saved.path
+    grouped: dict[Path, set[str]] = {}
     for key in wanted:
         ledger, _, position = key.removeprefix(candidates.KEY_START).rpartition("/")
-        paths[key] = items.get(key) or (Path(ledger) if position.isdecimal() else Path())
-    return paths
+        path = paths.get(key) or (Path(ledger) if position.isdecimal() else Path())
+        if path.is_absolute():
+            grouped.setdefault(path, set()).add(key)
+    if not grouped:
+        return []
+    selection = review_items.ReviewRecordPaths({path: frozenset(group) for path, group in grouped.items()})
+    return review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection,
+                                         saved_candidates=saved_candidates)
 
 
-def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
+def read_linked_project_records(root: Path, keys: Sequence[str], members: staff.StaffSnapshot,
                                 zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
-    """Use the main projection for linked proposals and efficiency ledger rows."""
-    if kind == 'proposal':
-        path, review_type = Path(value), ReviewType.PROPOSAL
-    elif kind == 'efficiency':
-        path, review_type = _efficiency_paths((key,))[key], ReviewType.EFFICIENCY
-    else:
-        return []
-    if not path.is_absolute():
-        return []
-    return review_items.project(root, members, (review_type,), review_items.REVIEW_STATES, None, sources,
-                                review_items.ReviewRecordPaths({path: frozenset({key})}), zone)
+    """The sorted keys put efficiencies before proposals."""
+    efficiencies = read_linked_efficiencies(keys, members, zone, sources)
+    items = review_items.ordered(review_items.with_later(efficiencies, sources, zone=zone), sources, zone)
+    items.sort(key=lambda item: item.key)
+    for key in keys:
+        kind, _, value = key.partition('/')
+        if kind == 'proposal' and (path := Path(value)).is_absolute():
+            items.extend(review_items.project(root, members, (ReviewType.PROPOSAL,), review_items.REVIEW_STATES,
+                                              None, sources, review_items.ReviewRecordPaths({path: frozenset({key})}), zone))
+    return items
 
 
 def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff.StaffSnapshot,
@@ -1506,7 +1520,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     """Read the Review stores that can supply the requested List links."""
     questions: dict[staff.StaffId, set[str]] = {}
     reports: dict[staff.StaffId, set[str]] = {}
-    projects: dict[ReviewType, dict[Path, set[str]]] = {ReviewType.PROPOSAL: {}, ReviewType.EFFICIENCY: {}}
+    proposals: dict[Path, set[str]] = {}
     for key in keys:
         kind, _, value = key.partition('/')
         if kind == 'question':
@@ -1521,10 +1535,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
             path = Path(value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
-                projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-    for key, path in _efficiency_paths(key for key in keys if key.startswith(candidates.KEY_START)).items():
-        if path.is_absolute():
-            projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
+                proposals.setdefault(path, set()).add(key)
 
     items: list[ReviewItem] = []
     items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
@@ -1534,15 +1545,12 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     if reports:
         items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources,
                                                       linked_ids=reports))
-    proposals, efficiencies = projects[ReviewType.PROPOSAL], projects[ReviewType.EFFICIENCY]
-    documents = review_items.local_review_documents(members) if proposals or efficiencies else ()
     if proposals:
+        documents = review_items.local_review_documents(members)
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in proposals.items()})
         items.extend(review_items.proposal_items(members, documents, sources=sources, include_registered=True,
                                                  zone=zone, selection=selection))
-    if efficiencies:
-        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
-        items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))
+    items.extend(read_linked_efficiencies(keys, members, zone, sources))
     ordered = review_items.ordered(review_items.with_later(items, sources, zone=zone), sources, zone)
     return review_items.apply_page_handoffs([item for item in ordered if item.key in keys], zone,
                                             sources=sources, members=members, opened=opened)
@@ -1598,9 +1606,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         if not wanted:
             return
         selected = list(read_linked_change_candidates(root, wanted, members, zone=zone, sources=inputs))
-        for key in sorted(wanted - {item.key for item in selected}):
-            kind, _, value = key.partition('/')
-            selected.extend(read_linked_project_records(root, kind, key, value, members, zone, inputs))
+        remaining = sorted(wanted - {item.key for item in selected})
+        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs))
         items = [item for item in selected if item.key in wanted]
         yield from review_items.ordered(review_items.with_later(items, inputs, zone=zone), inputs, zone)
 
@@ -4594,6 +4601,8 @@ const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' 
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
 const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
+// A page can add words after the reason.
+const reviewUnprovedReason=text=>text.startsWith(reviewUnconfirmedSave);
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4655,6 +4664,9 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
+   // The report can hold other words than the box, for example after Retry. Only equal words leave the box.
+   const boxWords=draft.edit.draft.feedback;
+   if(result.words_saved===true && boxWords && boxWords!==report.body.get('feedback')) result.words_saved=false;
    if(!reviewReceiptSavedWords(result)){
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message=result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';

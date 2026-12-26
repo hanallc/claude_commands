@@ -5090,6 +5090,44 @@ def move_result_line(result: SessionMoveOutcome) -> str:
     return stop_results.claude_up_line(result)
 
 
+# A reason can start with one of these commands. A command keeps its small letters.
+_COMMAND_NAMES = frozenset(("agents", "git", "herdr", "ssh"))
+# An error text can start with the name of its command. The row does not show this prefix.
+_COMMAND_PREFIX = re.compile(r"^(?:(?:accounts|next): )+")
+# A first word with a digit, a colon or a different sign can be a name, for example codex1, alpha: or w1:p1.
+# "anomaly:" and "unconfirmed:" are words, not names.
+_PLAIN_FIRST_WORD = re.compile(r"[a-z]+(?=[ ,]|$)|(?:anomaly|unconfirmed)(?=:)")
+
+
+def move_reason_sentence(reason: str) -> str:
+    """Start the reason with a capital and end it with a period. A name such as codex1 keeps its first letter."""
+    text = _COMMAND_PREFIX.sub("", reason.strip())
+    first = _PLAIN_FIRST_WORD.match(text)
+    if first is not None and first[0] not in _COMMAND_NAMES:
+        text = text[0].upper() + text[1:]
+    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
+
+
+def move_result_short_reason(result: SessionMoveOutcome) -> str:
+    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command."""
+    if isinstance(result, SessionMoveRefused):
+        return move_reason_sentence(result.reason)
+    if isinstance(result, stop_results.WorkerKeptStopped):
+        # The next sentence names the command.
+        return move_reason_sentence(result.reason.partition(". ")[0])
+    if isinstance(result, stop_results.ResumePending):
+        return f"The session stopped and waits to start on {result.account}."
+    if isinstance(result, moves.MoveInProgress):
+        return f"A move to {result.account} already runs."
+    if isinstance(result, moves.MoveWaitingForRow):
+        return "Another operation uses this session now."
+    if isinstance(result, stop_results.MoveHandedOff):
+        return "The move runs now."
+    if isinstance(result, SessionIdlePaneClosed):
+        return "The next task starts the session."
+    return f"The session runs on {result.account}."
+
+
 @dataclass(frozen=True)
 class MoveStarted:
     session_id: str

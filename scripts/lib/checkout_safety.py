@@ -12,7 +12,7 @@ import stat
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import equal_changes, folder_publication, git_files, process_start
+from scripts.lib import equal_changes, folder_publication, git_files, process_start, removal_guard
 from scripts.lib.display_text import display_field
 
 
@@ -367,6 +367,22 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
     return OwnCommits(tuple(own), tuple(sorted(unknown)))
 
 
+def hidden_work_reason(files: bytes, registration: int) -> str:
+    """Return the reason to keep work that Git status can omit."""
+    flagged = [removal_guard.single_line(os.fsdecode(entry[2:])) for entry in files.split(b"\0")
+               if entry[:1].islower() or entry[:1] == b"S"]
+    if flagged:
+        return f"git status can hide edits of {' '.join(flagged)} (assume-unchanged or skip-worktree)"
+    # The registration can hold the only record of an automatic stash.
+    for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
+        try:
+            _ = os.stat(name, dir_fd=registration, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return f"a stopped merge or rebase can hold saved edits ({name})"
+    return ""
+
+
 def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],
                      retired: bool, accept_equal_changes: bool = False, reflog: ReflogCheck | None = None,
                      ) -> WorktreeKeepReason | CheckedRetiredHead | OwnCommits | None:
@@ -425,15 +441,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                        capture_output=True, timeout=timeout, check=False)
                 if status.returncode or status.stderr or files.returncode or files.stderr:
                     return failure
-                # Git status can omit edits to files with these index flags.
-                if any(entry[:1].islower() or entry[:1] == b"S" for entry in files.stdout.split(b"\0")):
-                    return WorktreeKeepReason.DIRTY
-                # The registration can hold the only record of an automatic stash.
-                for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
-                    try:
-                        _ = os.stat(name, dir_fd=checkout.registration, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
+                if hidden_work_reason(files.stdout, checkout.registration):
                     return WorktreeKeepReason.DIRTY
                 if head != "HEAD" and read_head() != head:
                     # The proof was for the old HEAD, so the new one counts as work outside main.
