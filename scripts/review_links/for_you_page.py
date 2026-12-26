@@ -682,7 +682,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,enabled=true}){
+function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,followGo=(key,send)=>send(),enabled=true}){
  if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){},placeSaved(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
@@ -993,7 +993,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    target.hidden=false;
   };
   const endRead=card.dataset.listKey ? readShown(data,card.dataset.listKey) : undefined;
-  const result=await sendGoAnswer(form.action,data,()=>{
+  const send=onRequestId=>sendGoAnswer(form.action,data,()=>{
    card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
    drawCards();
@@ -1009,7 +1009,8 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    // An answer that did not apply has no delivery.
    undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body:goStatusBody(data)};
    drawCards();
-  },card.querySelector('h2').textContent,form.querySelector('button').textContent);
+  },card.querySelector('h2').textContent,form.querySelector('button').textContent,onRequestId);
+  const result=await (endRead ? followGo(card.dataset.listKey,send) : send());
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);

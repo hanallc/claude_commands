@@ -802,6 +802,9 @@ After a reload, a press that is on its way shows "The Studio is saving your answ
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
 Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
 When the save ends, each tab removes the text at once.
+While a press of the page is not saved, the page refreshes all other items (List 6338).
+The item of the press keeps its row, its words and its text, and shows its other changes after the save.
+A page with such a press does not reload for a new script before the save ends.
 The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
