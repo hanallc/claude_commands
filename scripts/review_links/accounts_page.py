@@ -3577,7 +3577,8 @@ const moveRequests=new Map();
 const pressedMoves=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
-let moveDraft=null, movePreviewRequest=0;
+// Save can use the preview request of the window's choice before the reply comes.
+let moveDraft=null, movePending=null, movePreviewRequest=0;
 let moveDataReading=null, moveDataVersion=0;
 // The open dialog's targets and the group's saved choice.
 let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
@@ -3975,7 +3976,7 @@ addEventListener('resize',position);addEventListener('scroll',position,{passive:
 function closeMoveDialog(){
  if(!moveButton || moveSaving) return;
  const button=moveButton;
- moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
+ moveButton=null;moveAccountButton=null;moveDraft=null;movePending=null;movePreviewRequest++;
  moveDialog.close();button.setAttribute('aria-expanded','false');
  if(pilotEntry) closeModelOptions();
  const focus=button.isConnected ? button : findProfileEntry(button.dataset) ??
@@ -4464,8 +4465,8 @@ function pilotTargetProfile(){
 function roleAccountMove({scope,target}){
  return scope.role && target.account && !target.profile;
 }
-function unchangedRoleAccount(preview){
- return roleAccountMove(preview) && !pilotEntry.retry && preview.members.length>0 &&
+function unchangedRoleAccount(preview,retry=pilotEntry.retry){
+ return roleAccountMove(preview) && !retry && preview.members.length>0 &&
   preview.members.every(member=>member.eligible && member.actual_account===preview.target.account);
 }
 function pilotSelection(){
@@ -4534,7 +4535,7 @@ function refreshPilotMove(){
   !profile && !pilotEntry.retry);
  if(groupTiming){
   if(!pilotEntry.groupTiming){
-   movePreviewRequest++;moveDraft=null;
+   movePreviewRequest++;moveDraft=null;movePending=null;
    showAccountMove();
    const members=moveEndpoint.members.filter(member=>
     !member.live && (scope.role==='worker' ? member.group==='workers' : member.role===scope.role) && member.family===targetFamily);
@@ -4600,13 +4601,25 @@ function refreshPilotMove(){
  void previewMove();
 }
 
-function profileWhen(){
- if(!moveDraft?.target.profile || pilotEntry.scope.profile_key) return null;
+function profileWhen(target){
+ if(!target.profile || pilotEntry.scope.profile_key) return null;
  const when=moveWhen.querySelector('[name=when]:checked')?.value;
  if(when==='reset') return {reset:moveReset.dataset.reset};
  if(when==='percent') return {source:moveWhen.querySelector('[data-move-source]').textContent,
   percent:movePercent.valueAsNumber,measure:moveForm.elements.namedItem('measure').value};
  return null;
+}
+function moveWhenFault(when){
+ if(when?.reset==='') return 'The account has no known reset time.';
+ if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
+  return 'Select a source account and a percent from 0 to 100.';
+ return '';
+}
+// A complete choice can be saved before its preview comes.
+function showMoveBeforePreview({target}){
+ const fault=moveWhenFault(profileWhen(target));
+ moveHint.textContent=fault || (target.remove_override ? 'Save removes the override.' : '');
+ moveSubmit.disabled=Boolean(fault);
 }
 
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
@@ -4619,15 +4632,12 @@ function describePilotMove(preview){
  const account=target.account;
  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
  const noChange=unchangedRoleAccount(preview);
- const when=profileWhen();
+ const when=profileWhen(target);
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
  const timing=when?.reset ? ' when '+account+' resets' :
   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
   target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
- let invalid='';
- if(when?.reset==='') invalid='The account has no known reset time.';
- if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
-  invalid='Select a source account and a percent from 0 to 100.';
+ const invalid=moveWhenFault(when);
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
  else if(invalid) moveHint.textContent=invalid;
@@ -4694,13 +4704,24 @@ function moveMemberRow(member,state=''){
  }
  return row;
 }
+// Each request reads fresh data. Only an open move keeps its preview.
+function requestMovePreview({scope,target,key}){
+ const open=moveRequests.get(key);
+ if(open) return {...open,reply:Promise.resolve(open)};
+ const prefix=pilotEntry.timing==='now' ? '' : 'timed-';
+ const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte=>byte.toString(16).padStart(2,'0')).join('');
+ const request={key,scope,target,request_id};
+ return {...request,reply:moveEndpoint.preview_move({scope,target,request_id}).then(({preview_id,members,actual_account})=>
+  ({...request,preview_id,members,actual_account}))};
+}
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
  moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  const selection=pilotSelection();
  const {profileMembers,scope,liveRole}=pilotEntry;
- moveDraft=null;moveError.hidden=true;
+ moveDraft=null;movePending=null;moveError.hidden=true;
  // The names of a live role stay until the next preview replaces them.
  if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
  if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
@@ -4715,17 +4736,11 @@ async function previewMove(){
   moveSubmit.disabled=false;positionMoveDialog();return;
  }
  if(!selection.ready){positionMoveDialog();return;}
- const {target,key}=selection;
+ const {target}=selection;
+ movePending=requestMovePreview(selection);
+ showMoveBeforePreview(selection);
  try{
-  let preview=moveRequests.get(key);
-  if(!preview){
-   const prefix=pilotEntry.timing==='now' ? '' : 'timed-';
-   const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    byte=>byte.toString(16).padStart(2,'0')).join('');
-   const result=await moveEndpoint.preview_move({scope,target,request_id});
-   preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members,
-    actual_account:result.actual_account};
-  }
+  const preview=await movePending.reply;
   if(sequence!==movePreviewRequest) return;
   moveDraft=preview;
   const {members}=preview;
@@ -4756,6 +4771,8 @@ async function previewMove(){
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
+  // The server refused this choice. After a different failure, Save asks one more time.
+  movePending=null;moveSubmit.disabled=error instanceof PageSaveRefusal;
   movePreview.hidden=movePreview.hidden || liveRole;
   moveError.textContent=error.message || 'The preview could not be read.';
   moveError.hidden=false;
@@ -5260,6 +5277,7 @@ for(const kind of ['input','change','click']){
   if(!pilotEntry || pilotEntry.groupTiming) updateMoveHint();
   else if(moveWhen.querySelector('[name=when]:checked')?.value!==pilotEntry.timing) refreshPilotMove();
   else if(moveDraft) describePilotMove(moveDraft);
+  else if(movePending) showMoveBeforePreview(movePending);
  });
 }
 moveCancel.addEventListener('click',closeMoveDialog);
@@ -5287,13 +5305,30 @@ function showMoveFailure(now,busy,focus,reason){
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
-async function startMove(draft,when){
- const {scope,target,preview_id,request_id}=draft;
+async function startMove(request,when){
+ const {scope,target,preview_id,request_id}=request, retry=pilotEntry.retry;
  const move=pressMove({scope,target,when,request_id});
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
- await finishMove(move,moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})}));
+ await finishMove(move,preview_id ? applyMove(move,preview_id) : applyAfterPreview(move,request.reply,retry));
+}
+function applyMove({scope,target,when,request_id},preview_id){
+ return moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
+}
+// The window is closed. Its row shows a preview that fails, and a later save of the row replaces this one.
+async function applyAfterPreview(move,reply,retry){
+ const key=moveScopeKey(move.scope), replaced=()=>pressedMoves.get(key)!==move;
+ pendingMoves.add(move);
+ try{
+  let preview;
+  try{preview=await reply;}catch(error){if(replaced()) return;throw error;}
+  if(replaced()) return;
+  if(unchangedRoleAccount(preview,retry)){pressedMoves.delete(key);return;}
+  const refused=preview.members.find(member=>!member.eligible);
+  if(refused || !preview.members.length) throw new PageSaveRefusal(refused?.reason || 'No member can move.');
+  return applyMove(move,preview.preview_id);
+ }finally{pendingMoves.delete(move);updates.changed();}
 }
 function pressMove({scope,target,when,request_id}){
  const move={scope,target,when,request_id,state:'moving',reason:''};
@@ -5342,8 +5377,8 @@ async function submitMoveDialog(){
   if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){
    closeMoveDialog();return;
   }
-  if(selection.key===moveDraft?.key) await startMove(moveDraft,profileWhen());
-  else void previewMove();
+  const request=[moveDraft,movePending].find(request=>request?.key===selection.key) ?? requestMovePreview(selection);
+  await startMove(request,profileWhen(selection.target));
   return;
  }
  const {moveGroup:group,nextTarget:savedTarget}=moveAccountButton.dataset;
