@@ -660,7 +660,8 @@ addEventListener('load', async () => {
                                      console.AvailablePage("/console/review.html"))
         keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f2")
         target = item_links.ItemLinkTarget(keeper, 2262, "Compare the result", True)
-        link = item_links.link_html("Check item 2262.", {2262: target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+        link = item_links.link_html("Check item 2262.", item_links.LinkTargets({2262: target}, frozenset()),
+                                    item_links.ItemLinkLocation.STUDIO_PAGE)
         question = f'<details open><summary>The question</summary><p>{link}</p></details>'
         probe = b"""<script>
 addEventListener('load',async()=>{
@@ -726,10 +727,12 @@ addEventListener('load',async()=>{
                         surface=review_page.CardSurface.STUDIO_LINKED)
             second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
             second_link = item_links.link_html(
-                "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+                "Then check item 2264.", item_links.LinkTargets({second.number: second_target}, frozenset()),
+                item_links.ItemLinkLocation.STUDIO_PAGE)
             editor_target = item_links.ItemLinkTarget(str(keeper), dialog_draft.number, dialog_draft.title, False)
             editor_link = item_links.link_html(
-                "Return to item 2263.", {dialog_draft.number: editor_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
+                "Return to item 2263.", item_links.LinkTargets({dialog_draft.number: editor_target}, frozenset()),
+                item_links.ItemLinkLocation.STUDIO_PAGE)
             warm_question = question.replace("</details>", f"<p>{second_link}</p><p>{editor_link}</p></details>")
             studio_setup = br"""<script>
 const fixtureDetails=FIXTURE_DETAILS,nativeFetch=window.fetch.bind(window);
@@ -977,7 +980,7 @@ addEventListener('load',async()=>{
 
         with self.subTest(studio="open without an editor"):
             late_target = item_links.ItemLinkTarget(str(keeper), late.number, late.title, True)
-            late_link = item_links.link_html("Read item 2265.", {late.number: late_target}.get,
+            late_link = item_links.link_html("Read item 2265.", item_links.LinkTargets({late.number: late_target}, frozenset()),
                                             item_links.ItemLinkLocation.STUDIO_PAGE)
             reveal_question = change_page.document(
                 page_frame.title("Review", "review")

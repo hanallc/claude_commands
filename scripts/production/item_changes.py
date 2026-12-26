@@ -421,6 +421,12 @@ def selected_rows(path: Path, numbers: Collection[str]) -> list[dict[str, str]]:
     return [row.copy() for row in entries.values() if row["#"] in numbers]
 
 
+def listing(item: ListItem, key: str) -> Path:
+    """Give the review list of one change of this item."""
+    details = cast(ChangeDetails, item.record_details[key])
+    return change_routing.lists_directory() / Path(details["listing"]).name
+
+
 def row_key(path: Path, row: str) -> str:
     return qualified(path.stem.removeprefix(change_routing.PREFIX), row)
 

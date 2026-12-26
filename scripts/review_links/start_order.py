@@ -2,6 +2,7 @@
 
 A start job and an item read share one Python process, so a read beside a job is slow. After a code restart the server
 has the Studio page of the server before it, and nothing waits for the jobs. They then run one at a time.
+Without this page, the Review build and the Studio render start at once, and the other jobs run after them.
 """
 from __future__ import annotations
 
