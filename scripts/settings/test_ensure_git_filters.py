@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,38 @@ else:
             self.assertEqual((clean.returncode, clean.stdout, clean.stderr),
                              (retried.returncode, retried.stdout, retried.stderr))
             self.assertEqual(json.loads(path.read_text()), expected)
+
+    def test_watcher_writes_its_errors_outside_the_temporary_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / "home"
+            settings = home / ".claude/scripts/settings"
+            settings.mkdir(parents=True)
+            script = settings / "ensure_git_filters.sh"
+            _ = shutil.copy2(Path(__file__).with_name(script.name), script)
+            _ = (settings / "git_filters_table.sh").write_text('''GIT_FILTERS=(fixture)
+GIT_FILTERS_LABEL=fixture.watcher
+git_filters_parse() { GF_NAME=fixture; GF_PATH=settings.json; GF_CLEAN=set; GF_SMUDGE=set; }
+git_filters_retire() { :; }
+git_filters_refresh_all() { :; }
+''')
+            _ = (settings / "settings_local_keys.sh").write_text('''settings_local_keys_restore() { :; }
+settings_local_keys_notices() { :; }
+''')
+            bin_dir = Path(temporary) / "bin"
+            bin_dir.mkdir()
+            # No agent is loaded, so launchctl refuses each request.
+            for name, body in (("git", "exit 0"), ("launchctl", "exit 1")):
+                program = bin_dir / name
+                _ = program.write_text(f"#!/bin/sh\n{body}\n")
+                program.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(home)}
+            result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with (home / "Library/LaunchAgents/fixture.watcher.plist").open("rb") as source:
+                plist = cast(dict[str, object], plistlib.load(source))
+            log = home / "Library/Logs/nate-jobs/claude-git-filters.log"
+            self.assertEqual(plist["StandardErrorPath"], str(log))
+            self.assertTrue(log.parent.is_dir())
 
 
 if __name__ == "__main__":

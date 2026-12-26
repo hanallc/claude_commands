@@ -91,6 +91,8 @@ ensure_watcher() {
     fi
 
     local dst="$HOME/Library/LaunchAgents/$GIT_FILTERS_LABEL.plist"
+    # The Nix job writes to the same file. launchd makes the file, but not its folder.
+    local log="$HOME/Library/Logs/nate-jobs/claude-git-filters.log"
     local watch_paths="" entry desired
     for entry in "${GIT_FILTERS[@]}"; do
         git_filters_parse "$entry"
@@ -120,7 +122,7 @@ $watch_paths    </array>
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/claude-settings-git-refresh.stderr.log</string>
+    <string>$log</string>
 </dict>
 </plist>
 PLIST
@@ -133,7 +135,7 @@ PLIST
         return 0
     fi
 
-    mkdir -p "$HOME/Library/LaunchAgents" || return 0
+    mkdir -p "$HOME/Library/LaunchAgents" "${log%/*}" || return 0
     rm -f "$dst"
     printf '%s\n' "$desired" > "$dst" || return 0
 
