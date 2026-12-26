@@ -287,6 +287,9 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
             self.assertEqual([ask.is_open for ask in list_records.load(MORTY.id, item.id).asks], [False])
 
+    def request_studio_refresh(self) -> None:
+        _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
     def test_a_failed_answer_shows_its_reason_on_the_page_of_the_press(self) -> None:
         for kind, place in ((list_records.AskKind.GO, '[data-stops-now] [data-go-box-form="go"] button'),
                             (list_records.AskKind.GO, '[data-stops-now] [data-go-box-form="no"] button'),
@@ -302,8 +305,9 @@ class SavedAnswerTests(ListPageFixture):
                     self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
                     shown = self.shown()
                     self.assertEqual((shown["saved"], shown["buttons"], shown["open"], shown["chip"]), ([NOT_SAVED], [], 0, "0"))
-                    # The page shows the other changes while this answer is not saved. The answer keeps its text and gets no button.
+                    # The refresh must show the new row and keep the unsaved answer without buttons.
                     other = self.add("Read the plan")
+                    self.request_studio_refresh()
                     self.studio_wait(f"document.querySelector('[data-list-item][data-number=\"{other.number}\"]')")
                     self.assertEqual(self.shown(), shown)
                     _ = the_list.close(MORTY.id, other.id, "The test is complete.", source="nate")
@@ -871,6 +875,8 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
 """.replace("PATH", json.dumps(path)).replace("FIELDS", json.dumps(fields)))
                 self.reload_studio()
                 self.studio_review_check(f"await openRow(row({item.number}));")
+                self.studio_wait("document.body.innerText.includes('The item changed.')")
+                self.request_studio_refresh()
                 self.studio_wait("document.body.innerText.split('The item changed.').length===2")
 
     def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:
