@@ -565,7 +565,7 @@ The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person for uncommitted work or ignored files that no tool makes again.
-It also needs a person for commits outside `origin/main` or commits that only its HEAD reflog names.
+It also needs a person for HEAD outside `origin/main` or an unshared reflog commit without proof of equal changes.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
@@ -777,8 +777,10 @@ The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has change
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-The sweep keeps a copy if its HEAD reflog names an existing commit that no shared ref holds.
-It checks the new commit in each entry, including the first entry and each checkout. The line names the commits and the owner. See `copies.md`.
+For each existing HEAD reflog commit that no shared ref holds, the sweep checks for equal changes on `origin/main`.
+The copy stays if the proof fails for the commit or any ancestor outside main.
+A merge passes only if Git reproduces the same tree without a conflict.
+The sweep checks the new commit in each entry, including the first entry and each checkout. The line names the commits and the owner. See `copies.md`.
 The hand commands and the unit release make the same check.
 A checkout can change after its removal was saved. So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.

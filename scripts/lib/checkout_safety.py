@@ -317,7 +317,10 @@ def _head_reflog_commits(registration: int) -> list[str]:
 
 def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChildPaths, env: dict[str, str],
                   command: list[str], timeout: float, outside_heads: set[str], check: ReflogCheck) -> OwnCommits:
-    """Find commits that no shared ref holds. Only a named HEAD outside main adds its ancestors."""
+    """Return unshared commits without a discard or proof on main, and unknown discard hashes.
+
+    Check each reflog commit and the ancestors of a named HEAD outside main.
+    """
     logged = set(_head_reflog_commits(checkout.registration))
     if logged:
         # A copy cannot save a commit whose object is gone. Git answers "missing" for an object that it
@@ -331,6 +334,7 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
         logged -= {line.removesuffix(" missing") for line in found.stdout.decode("ascii").splitlines()
                    if line.endswith(" missing")}
     own: list[OwnCommit] = []
+    unknown = set(check.not_needed) - outside_heads
     if logged or outside_heads:
         # For a named HEAD, exclude only refs under refs/. The copy loses HEAD at removal.
         refs = "--glob=refs/*" if outside_heads else "--all"
@@ -342,19 +346,28 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
             timeout=timeout, check=True)
         # Git lists children before parents. Follow parents only from HEAD, never from an unrelated reflog entry.
         reachable = outside_heads.copy()
+        covered: set[str] = set()
         for line in listed.stdout.decode(errors="replace").split("\n"):
             if not line:
                 continue
             commit, parents, date, subject = line.split("\t", 3)
             if not _COMMIT_ID.fullmatch(commit.encode()):
                 raise ValueError("Git gave a commit list that cannot be read")
+            ancestors = parents.split()
             if commit in reachable:
-                reachable.update(parents.split())
-            elif commit not in logged:
-                continue
-            own.append(OwnCommit(commit, date, display_field(subject)))
-    unknown = check.not_needed - outside_heads - {commit.commit for commit in own}
-    return OwnCommits(tuple(commit for commit in own if commit.commit not in check.not_needed), tuple(sorted(unknown)))
+                reachable.update(ancestors)
+            candidate = commit in reachable or commit in logged
+            if candidate:
+                unknown.discard(commit)
+            # Pass the proof through parents even when the reflog does not name them.
+            if commit in covered:
+                covered.update(ancestors)
+            elif candidate and commit not in check.not_needed:
+                if equal_changes.on_main(git_files.directory_path(checkout.worktree), commit, "refs/remotes/origin/main"):
+                    covered.update(ancestors)
+                else:
+                    own.append(OwnCommit(commit, date, display_field(subject)))
+    return OwnCommits(tuple(own), tuple(sorted(unknown)))
 
 
 def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],

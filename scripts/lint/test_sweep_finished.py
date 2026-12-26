@@ -3461,6 +3461,19 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         _, printed = self.run_sweep("remove")
         self.assertNotIn(f"kept {str(path)!r}", printed)
 
+    def test_expired_copy_with_only_equal_reflog_changes_goes(self) -> None:
+        path, tip = self.unpublished_copy(1)
+        _ = worktree_records.git(path, "checkout", "--detach", self.commit)
+        _ = (self.source / "source.txt").write_text("unpublished 1")
+        main = commit_repository(self.source, "Publish the same change")
+        _ = worktree_records.git(self.source, "update-ref", "refs/remotes/origin/main", main)
+        self.assertNotEqual(tip, main)
+        self.assertEqual(worktree_records.git(path, "for-each-ref", "--contains", tip).stdout, "")
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertFalse(path.exists())
+
     def test_expired_copy_with_equal_changes_on_main_stays(self) -> None:
         path, head = self.unpublished_copy(1)
         _ = (self.source / "other.txt").write_text("other work")

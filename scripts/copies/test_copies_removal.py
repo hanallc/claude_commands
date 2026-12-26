@@ -282,6 +282,59 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertFalse(tree.exists())
 
+    def test_copy_removal_checks_equal_changes_in_the_reflog(self) -> None:
+        cases = (("equal", False), ("clean merge", False), ("conflict repair", True),
+                 ("unpublished parent", True), ("named equal", False))
+        for case, stays in cases:
+            with self.subTest(case=case):
+                with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+                    pass
+
+                def change(name: str, text: str) -> str:
+                    _ = (tree / name).write_text(text + "\n")
+                    _ = self.git(tree, "add", name)
+                    _ = self.git(tree, "commit", "-qm", text)
+                    return self.git(tree, "rev-parse", "HEAD")
+
+                if case in ("clean merge", "conflict repair"):
+                    left = change("left.txt", "Left")
+                    _ = self.git(tree, "checkout", "-q", "--detach", self.head)
+                    right = change("right.txt" if case == "clean merge" else "left.txt", "Right")
+                    if case == "clean merge":
+                        _ = self.git(tree, "merge", "-q", "-m", "Clean merge", left)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            _ = self.git(tree, "merge", "-q", "-m", "Conflict", left)
+                        self.assertIn("left.txt", self.git(tree, "ls-files", "-u"))
+                        _ = change("left.txt", "Repair")
+                    tip = self.git(tree, "rev-parse", "HEAD")
+                    # Both parents are on main. Main resolves the conflict differently.
+                    main_tree = "HEAD^{tree}" if case == "clean merge" else f"{left}^{{tree}}"
+                    main = self.git(tree, "commit-tree", main_tree, "-p", right, "-p", left, "-m", "Main merge")
+                else:
+                    if case == "unpublished parent":
+                        _ = change("private.txt", "Private work")
+                    tip = change("equal.txt", "Same change")
+                    _ = self.git(tree, "checkout", "-q", "--detach", self.head)
+                    _ = change("other.txt", "Other work")
+                    main = change("equal.txt", "Same change")
+                self.assertNotEqual(tip, main)
+                _ = self.git(tree, "update-ref", "refs/remotes/origin/main", main)
+                _ = self.git(tree, "checkout", "-q", "--detach", self.head)
+                arguments = ("--not-needed", tip) if case == "named equal" else ()
+                result = self.cli("remove", "--copy", str(tree), *arguments)
+                self.assertEqual(result.returncode, 2 if stays else 0, result.stderr)
+                self.assertEqual(tree.exists(), stays)
+                if stays:
+                    self.assertIn(f"only in {tree}: {tip} ", result.stdout)
+                    hashes = [tip]
+                    if case == "unpublished parent":
+                        parent = self.git(tree, "rev-parse", f"{tip}^")
+                        self.assertIn(f"only in {tree}: {parent} ", result.stdout)
+                        hashes.append(parent)
+                    result = self.cli("remove", "--copy", str(tree), "--not-needed", *hashes)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_reflog_that_cannot_prove_the_commits_keeps_the_copy(self) -> None:
         self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:

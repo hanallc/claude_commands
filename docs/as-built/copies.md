@@ -219,16 +219,22 @@ Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove -
 The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
 When HEAD is on `origin/main`, the command refuses its hash.
 
-Also name each commit in these groups that no shared ref reaches.
+For the following groups, name each commit that no shared ref reaches unless Git proves equal changes on `origin/main`.
 
 - The new commit in each entry of `logs/HEAD`. This includes the first entry, checkout entries and entries without a message.
   The check skips a commit if the repository no longer contains its object.
 - When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
 
+The proof covers the commit and all its ancestors outside `origin/main`.
+Git must reproduce each merge without a conflict and with the same tree.
+If the proof fails or exceeds the time limit, the commit still needs a hash.
+The command also accepts the hash of an unshared commit with equal changes.
+Equal changes never remove the requirement to name HEAD outside `origin/main`.
+
 The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
 After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
 The refusal names the short hashes and the unit that owns the copy.
-If the owner gives a hash that is not in this list, the refusal names only that extra hash.
+If the owner gives an unknown hash, the refusal names only that extra hash.
 The owner can save these commits on a branch instead. All other checks still apply.
 The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
 The sweep and the hand commands use the same reflog check.

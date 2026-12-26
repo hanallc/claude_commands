@@ -157,7 +157,13 @@ One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read
 It reads no `.gitattributes` file and no file of the checkout, so each checkout of the repository gives the same answer. A missing object gives no proof.
 The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal, and such a worktree has its own removal kind `finished-worktree-equal`. `finish` without `--discard` uses it for each branch tip.
 If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it.
-`end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
+For worktrees, `end_landed`, unit retirement and `make_worktree.sh` do not use this proof.
+
+For numbered copies, the sweep and hand removal use this proof for unshared HEAD reflog commits.
+Hand removal also checks unshared ancestors of a HEAD that the owner names with `--not-needed`.
+The check skips commits that the owner names or that a proof for a descendant covers.
+Equal changes never permit the sweep to remove an idle copy with HEAD outside `origin/main`.
+For hand removal, the owner must still name that HEAD.
 
 ### Settings template copy
 
