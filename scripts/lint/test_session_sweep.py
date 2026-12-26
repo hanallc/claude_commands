@@ -255,7 +255,8 @@ class SessionSweepProofTests(unittest.TestCase):
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         if records == "order":
-            sandbox.write_proof(session_sweep.SESSION_RULE.record)
+            for rule in (session_sweep.SESSION_RULE, sweep.IDLE_COPY_RULE):
+                sandbox.write_proof(rule.record)
             sandbox.host_path(sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
             _ = output(sandbox.host_path(Path("/build")), "gone")
         outside = sandbox.outside.read_bytes()

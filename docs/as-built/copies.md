@@ -188,11 +188,40 @@ For a remote mirror, the command uses `<host>:<path>`.
 An empty selection exits with status 0 and prints `No copies selected. Use copies.py remove --copy PATH to request a specific copy.`
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
+A copy also stays when its checkout has work that only it holds (List 6506). The checkout check below gives the reasons.
+The command exits with status 0 when a numbered copy stays, so a kept copy does not fail the caller's step.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
 The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
 Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
+
+Both commands use the checkout check of the disk cleanup, `finished_output.check_numbered_checkout` (List 6506).
+The remover does the check under the claim lock and the lease lock, directly before it moves and deletes the folder.
+Only `--not-needed` takes away one reason, for exact commits. The copy stays for each of these reasons:
+
+- The checkout has a changed tracked file or an untracked file.
+- HEAD is a commit outside `origin/main`, or Git cannot prove that it is not.
+- The checkout has an ignored file that no build or tool makes again.
+- The checkout holds a lint copy that must stay.
+- Only the HEAD reflog of the copy names a commit that was made in the copy.
+- The HEAD reflog of the copy is absent, empty or damaged, or Git cannot read one of its commits.
+- The Git status or the process scan gives no answer, or a process works in the checkout.
+
+A copy of an unmerged commit thus stays until `origin/main` holds that commit.
+After an interrupted delete, the checkout at its staging path can miss files. The next command then does only the process check and finishes the delete.
+After a delete that failed with an OSError, the partly deleted checkout is back at its own path. The full check then finds the deleted files and keeps the copy.
+
+The reflog of a copy goes with the copy, so a commit that only this reflog names is then lost.
+The check reads the entries of `logs/HEAD` that are no checkout: commit, amend, merge, cherry-pick, rebase and reset, for example.
+A checkout only puts in a commit that was made in another place.
+Git writes the first entry with no message when it creates the copy. A later entry with no message counts as made in the copy.
+The copy stays if no ref of the repository reaches the commit of such an entry. An entry whose object is gone from the repository does not keep the copy, because the copy cannot save that commit. The refs `refs/bisect`, `refs/worktree` and `refs/rewritten` of the copy do not count, because they go with it.
+Each command prints `only in <path>: <hash> <date> <subject>` for each such commit. The reason names the short hashes and the unit that owns the copy.
+The owner puts each commit on a branch, or names it as not needed: `copies.py remove --copy <path> --not-needed <full hash> ...`.
+`--not-needed` accepts full hashes only and needs `--copy`. The command refuses a hash that is not in its own list for the copy. It changes no other reason.
+`worktrees.py finish` and the cleanup of finished worktrees do not read the reflog.
+The Hana guest has no module for the check, so a copy there stays.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 An active staff row keeps access to its former unit names after promotion.
@@ -201,7 +230,8 @@ A former name grants access only if no other active row uses it as its current n
 A showrunner can also remove a copy whose unit name no active row holds as a current or former name.
 This includes an empty unit name (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
-It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept or borrowed copy, and a copy that the checkout check keeps.
+A refusal prints `copies: kept <path>: <reason>` on stderr, and the command exits with status 2.
 It reads the Git link files through the held directories and removes only this copy's Git worktree entry.
 When a saved removal exists, it checks the Git worktree entry and its borrowers before it clears the copy lease.
 When the copy folder is gone without a saved removal, it removes the lock and lease pair under the free lock.
@@ -268,7 +298,7 @@ The output must pass the process use and removal guard checks.
 The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
 The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
-In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim. It needs the approval and the proof record of the kind `idle-copy`.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.

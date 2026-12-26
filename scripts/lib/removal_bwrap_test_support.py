@@ -21,7 +21,6 @@ from typing import override
 from unittest import mock
 
 from scripts.lib import build_folders, conf, conf_fixture, prompt_ledger, removal_approval, removal_proof
-from scripts.lib.git_test_support import fixture_git_environment
 from scripts.worktree.worktree_links import project_folder
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -58,11 +57,12 @@ class ProvedRule(removal_proof.RemovalProof):
 
 
 def proved_build_output() -> AbstractContextManager[object]:
-    """Let a test in this process remove build output, as if the live proof record exists."""
+    """Let a test in this process remove build output and idle copies, as if the live proof records exist."""
     from scripts.lint import sweep
 
-    rule = sweep.BUILD_OUTPUT_RULE
-    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", ProvedRule(rule.rule, rule.record, rule.reasons))
+    build, copy = (ProvedRule(rule.rule, rule.record, rule.reasons)
+                   for rule in (sweep.BUILD_OUTPUT_RULE, sweep.IDLE_COPY_RULE))
+    return mock.patch.multiple(sweep, BUILD_OUTPUT_RULE=build, IDLE_COPY_RULE=copy)
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
@@ -77,6 +77,20 @@ def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
             payload = path.read_bytes()
         entries[path.relative_to(root)] = (mode, payload)
     return entries
+
+
+def write_proof_checkout(source: Path) -> None:
+    """Create an empty main checkout without starting Git for each sandbox."""
+    git = source / ".git"
+    # The worktree tests write info/exclude before they add their worktrees.
+    for folder in ("info", "objects/info", "objects/pack", "refs/heads", "refs/tags"):
+        (git / folder).mkdir(parents=True)
+    _ = (git / "HEAD").write_text("ref: refs/heads/main\n")
+    _ = (git / "config").write_text(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        + '[remote "origin"]\n\turl = https://example.invalid/proof.git\n'
+        + "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+    )
 
 
 def staff_text(checkout: Path) -> str:
@@ -267,13 +281,7 @@ class RemovalSandbox:
         else:
             (self.fixture / LINUX_CHECKOUT.relative_to("/")).mkdir()
         source = self.home / "rust" / "proof"
-        local_source = self.host_path(source)
-        git_environment = fixture_git_environment(self.fixture)
-        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(local_source)],
-                           env=git_environment, check=True, capture_output=True, timeout=10)
-        _ = subprocess.run(["git", "-C", str(local_source), "remote", "add", "origin",
-                            "https://example.invalid/proof.git"],
-                           env=git_environment, check=True, capture_output=True, timeout=10)
+        write_proof_checkout(self.host_path(source))
         with (config / "build_folders.conf").open("a", encoding="utf-8") as stream:
             _ = stream.write("\n" + conf_fixture.main_checkout_setting("proof", source))
         _ = (self.host_path(self.home) / "staff.json").write_text(staff_text(source))

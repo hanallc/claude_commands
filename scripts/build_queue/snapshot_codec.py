@@ -223,6 +223,8 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
                 identity = ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))
                 record = {**record, "identity": identity, "lifetime": lifetime}
         elif schema.__name__ == "RunningStep":
+            if writing and record.get("trace_id") == "":
+                del record["trace_id"]
             if writing and isinstance(guest := record.get("confirmed_guest"), dict):
                 # Keep the confirmation and count fields for older readers.
                 fields = cast(dict[str, object], guest)

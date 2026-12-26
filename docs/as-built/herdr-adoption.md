@@ -217,14 +217,12 @@ The pass stays active, and the pane stays open, including a managed worker with 
 The matching DONE reply then uses the normal completion hook.
 The command refuses workers held by another parent.
 A restore retry (`--retry-pass`) reads the transcript and returns without another submission when the prompt was delivered.
-A repeated assign opens a new pass. For a completed managed Astra review, each explicit rerun sends one completion notice through the shared hook code.
+A repeated assign opens a new pass.
 Each completion notice ends its first line with `; pass <dispatch instance id>`.
 An explicit rerun repeats the saved completion text with the same pass id.
-This rule also applies to a completed managed Astra review.
 The saved completion preserves the reason and pane for a close anomaly.
 A successful completed rerun sets its status file to `done` after it sends the notice.
 Each notice names the worker and uses its native identity, including reruns from the director.
-The saved completion supplies the sender identity for a retired managed Astra reviewer.
 The sender identity remains the same after a session change and retirement.
 Turn and run events send one notice when the outcome, reply, or run ids change.
 An unchanged outcome, reply, and run ids send no notice.

@@ -440,7 +440,7 @@ def _accounts_profile_choices(snapshot: models_registry.ConfigurationSources) ->
             family, _, kind = section.partition(".")
             allowed = values.get((f"{family}.agents", value), "") if kind == "families" else value
             choices.update(f"{family}:{name}:{effort.strip()}" for effort in allowed.split(",") if effort.strip())
-    return sorted(choices)
+    return sorted(choices, key=lambda choice: (choice.rpartition(":")[0], accounts.effort_rank(choice.rpartition(":")[2]), choice))
 
 
 def _profile_model_labels(snapshot: models_registry.ConfigurationSources) -> dict[str, str]:

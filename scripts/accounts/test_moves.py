@@ -2263,10 +2263,10 @@ class WorkerGroupPendingTests(StaffTestCase):
                 for row in record.find(kind="worker", parent=parent)]
 
     def stop_worker(self, move: pane_moves.WorkerMove,
-                    hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, idle_save: pane_moves.IdleSave, *,
+                    hold: worker_panes.WorkerLockHold, claim_renewals: ExitStack, *,
                     prepared: object = moves.NoAdmittedMemberMove.NONE
                     ) -> accounts.SessionMoveOutcome | pane_moves.WorkerMoveNeedsAdmission:
-        del hold, claim_renewals, idle_save
+        del hold, claim_renewals
         if move.row.id == self.failed_worker and prepared is moves.NoAdmittedMemberMove.NONE:
             return pane_moves.WorkerMoveNeedsAdmission(move, "claude2")
         self.stop_requests.append(move.row.id)
@@ -2760,7 +2760,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(len(fixture.world.launches), 1)
         self.assertEqual(len([command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]), 1)
 
-    def test_an_account_save_with_a_lost_authority_finish_leaves_no_local_claim(self) -> None:
+    def test_a_page_save_of_an_idle_worker_takes_no_claim_at_the_authority(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
@@ -2771,12 +2771,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                                                      datetime.now(timezone.utc).isoformat()))
         authority_store = moves.store_file()
         serve = self.use_pane_peer(fixture)
-        finish_fails = True
 
         def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
             del record_timeout
-            if finish_fails and arguments[:2] == ("member-move-claim", "finish"):
-                raise OSError("Fixture lost the authority finish call.")
+            self.assertNotEqual(arguments[:1], ("member-move-claim",))
             return serve(arguments)
 
         def save(operation: str) -> accounts.SessionMoveOutcome:
@@ -2792,20 +2790,16 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         with (patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=send)):
-            self.assertEqual(save("a" * 32), accounts.SessionMoveRefused(worker.id, accounts.UnconfirmedMove.COMPLETION))
+            self.assertEqual(save("a" * 32), accounts.SessionIdlePaneClosed(worker.id))
             assert_saved()
             with patch.object(moves, "store_file", return_value=authority_store):
                 remaining = moves.read_member_move_claims(worker.id).admitted
-            assert isinstance(remaining, moves.MemberMoveClaim)
-            self.assertEqual(remaining.request.operation, "a" * 32)
-            finish_fails = False
+            self.assertIs(remaining, moves.NoAdmittedMemberMove.NONE)
             self.assertEqual(save("b" * 32), accounts.SessionIdlePaneClosed(worker.id))
             assert_saved()
-            finish_fails = True
             _ = staff.set_hold(worker.id, staff.Paused("now", "user", "Fixture pause."))
-            self.assertEqual(save("c" * 32), accounts.SessionMoveRefused(worker.id, accounts.UnconfirmedMove.COMPLETION, stopped=True))
+            self.assertIsInstance(save("c" * 32), stop_results.WorkerKeptStopped)
             assert_saved()
-            finish_fails = False
             self.assertIsInstance(save("d" * 32), stop_results.WorkerKeptStopped)
             assert_saved()
         with patch.object(moves, "store_file", return_value=authority_store):

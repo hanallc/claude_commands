@@ -92,6 +92,7 @@ def program_memory_fixture(*, started: bool, with_past: bool = True) -> program_
                  "test": test_phase if started else not_started, "hana_crate_bands": (), "hana_compile_ms": 0},
         "past": past if with_past else None,
         "peak_run": {"kind": "saved", "started_at_ms": PEAK_RUN_START_MS} if with_past else None,
+        "part_name": "Compile",
         "compile_reserve": {"bytes": 5 * GIB, "source": "live"},
         "test_reserve": ({"bytes": 3 * GIB, "source": "live"} if started else
                          {"bytes": 4 * GIB, "source": "past"} if with_past else None),
@@ -1770,18 +1771,24 @@ document.querySelector('#result').textContent = JSON.stringify(measured);
         row = {"name": "demo nextest", "about": "Checks the workspace targets and runs the selected tests", "changes": "", "verify": verify}
         mac = {**row, "kind": "mac-build", "used": {"kind": "MacMemoryUnavailable"}}
         folder = {"kind": "RecordedRunFolder", "path": "/Users/guest/build/7", "home": "/Users/guest"}
-        data = {"walk": [mac, {**mac, "run_folder": folder}],
+        data = {"walk": [mac, {**mac, "run_folder": folder},
+                         {**mac, "program_memory": PROGRAM_MEMORY_PATH, "run_folder": folder},
+                         {**mac, "program_memory": PROGRAM_MEMORY_PATH, "used": None}],
                 "waiters": [{**row, "head_room": {"unavailable": True}}]}
         # List 913: the title shows the run state, never unavailable.
-        for key, state, location in (("row:fixture-run-0", "running", []),
-                                     ("row:fixture-run-1", "running", [("Folder", "~/build/7")]),
-                                     ("wait:fixture-wait-0", "waiting", [])):
+        missing = ("Memory", "no memory reading")
+        machine = ("Runs on", "mac")
+        path = ("Folder", "~/build/7")
+        for key, state, fields in (("row:fixture-run-0", "running", [missing]),
+                                   ("row:fixture-run-1", "running", [path, missing]),
+                                   ("row:fixture-run-2", "running", [machine, path, missing]),
+                                   ("row:fixture-run-3", "running", [machine, missing, ("In queue cap", "no")]),
+                                   ("wait:fixture-wait-0", "waiting", [])):
             with self.subTest(key=key):
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
                 tokens = [("Tokens", "—")] if state == "running" else []
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
-                                 [("demo nextest", state), *tokens, ("Step", "nextest (2 of 2)"), *location,
-                                  *([("Memory", "no memory reading")] if state == "running" else [])])
+                                 [("demo nextest", state), *tokens, ("Step", "nextest (2 of 2)"), *fields])
                 self.assertNotIn("unavailable", str(rows))
 
     def test_the_done_column_uses_each_counter_and_preserves_unknown_progress(self) -> None:
@@ -2541,6 +2548,19 @@ document.querySelector('#result').textContent = JSON.stringify({
                 hover = cast(list[str], self.page_expression(
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nTokens  —\n" + expected.removesuffix("\n"))
+
+    def test_a_running_gpu_row_shows_its_download_below_the_spot_price(self) -> None:
+        run = {"name": "fixture nextest", "unit": "fixture", "used": 1, "reserved": 0, "counted": 1, "queued": True,
+               "keep_text": "", "started_at": 100, "machine": "hana-gpu", "aws_region": "eu-south-2"}
+        place = "Tokens  —\nRuns on  hana-gpu\nAWS region  eu-south-2"
+        for download, expected in (({"size_bytes": 10_415_295_693, "usd": "0.20830591386"}, "\nDownload  9.7 GiB · $0.21"),
+                                   ({"size_bytes": 10_415_295_693, "usd": "0"}, "\nDownload  9.7 GiB · $0.00"),
+                                   (None, "")):
+            with self.subTest(download=download):
+                row = {**run, **({"download": download} if download else {})}
+                hover = cast(list[str], self.page_expression(
+                    "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
+                self.assertEqual(hover[1], place + expected)
 
     def test_running_trial_row_and_hover_show_the_wait_and_its_details(self) -> None:
         run: dict[str, object] = {"name": "fixture nextest", "unit": "fixture", "queued": True,

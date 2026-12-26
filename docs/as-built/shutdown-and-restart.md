@@ -20,7 +20,8 @@ Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
 Every headless Firefox and Chrome run starts with `run_process_group`, or with `Popen(start_new_session=True)` and ends with `stop_process_group`.
 On macOS the gate has no subreaper, and its group kill does not reach a browser group when it stops a module during a browser run.
-The Node proof `memory_page_proof.mjs` starts Chrome, so its tests start Node with `run_process_group`.
+The Node proof `memory_page_proof.mjs` uses the Chrome of its test class.
+Without such a Chrome, one Python process (`hold_proof_chrome`) starts it in its own session and ends it when the proof ends.
 A browser leaves helper processes after its own exit or a timeout, and a plain `subprocess.run` stops only the leader.
 
 ## Session commands
@@ -619,6 +620,9 @@ An alert error does not stop the move.
 The group, the target, the pending sessions and their causes identify the message for repeat suppression.
 The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
+If the move program dies before each session has a result, it sends no alert. The next refusal watch pass then sends alert 82 for each session of that move that does not run.
+These sessions get no such alert: a paused or exited session, a worker with no task, a session of a move that the user stopped, a session with a newer move request, and a session that a restart or another operation holds.
+The batch ID is the key of this alert, because this pass makes no retry.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.

@@ -517,6 +517,17 @@ class RemoteFile(NamedTuple):
     path: str
 
 
+class RemoteFolderPending(NamedTuple):
+    """This run has no folder on another machine now."""
+
+
+class RemoteFolder(NamedTuple):
+    """The folder of one run on another machine, and the SSH process whose end removes it there."""
+
+    holder: subprocess.Popen[bytes]
+    path: str
+
+
 class Bounds(NamedTuple):
     """The visible hierarchy and its mesh picking rules."""
 
@@ -969,6 +980,8 @@ class Session:
         self.remote: str | None = remote
         self.owner: str = owner
         self.remote_shots: int = 0
+        self.remote_folder: RemoteFolderPending | RemoteFolder = RemoteFolderPending()
+        self.capture_unanswered: bool = False
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
         self.mac_lock_alert_sent: bool = False
@@ -1078,11 +1091,14 @@ class Session:
         print(f"hana_shot: could not retire the Mac lock alert: {detail}", file=sys.stderr)
 
     def close(self) -> None:
-        """Retire the alert and restore the window."""
-        try:
+        """Retire the alert, restore the window and remove the shot folder on the remote host."""
+        with ExitStack() as cleanup:
+            _ = cleanup.callback(self.retire_mac_lock_alert)
+            if isinstance(self.remote_folder, RemoteFolder):
+                _ = cleanup.callback(end_remote_folder, self.remote_folder, self.settings,
+                                     capture_unanswered=self.capture_unanswered)
+                self.remote_folder = RemoteFolderPending()
             self.restore_window_and_end_keep_awake()
-        finally:
-            self.retire_mac_lock_alert()
 
     def restore_window_and_end_keep_awake(self) -> None:
         """Undo window preparation without changing the active outcome."""
@@ -1098,14 +1114,9 @@ class Session:
         self.window_level = WindowLevelPending()
         if self.keep_awake is None:
             return
-        keep_awake_process = self.keep_awake
-        try:
-            if self.remote is None:
-                keep_awake_process.terminate()
-            _ = keep_awake_process.communicate(timeout=self.settings.number("call_timeout_seconds"))
-        except subprocess.TimeoutExpired:
-            keep_awake_process.kill()
-            _ = keep_awake_process.wait()
+        if self.remote is None:
+            self.keep_awake.terminate()
+        end_held(self.keep_awake, self.settings)
         self.keep_awake = None
 
     def read_camera(self) -> CameraState:
@@ -1877,6 +1888,8 @@ def capture(session: Session, params: dict[str, object]) -> ShotReply:
     deadline = time.monotonic() + hana_shot_settings.number("resend_seconds")
     capture_timeout = hana_shot_settings.number("capture_timeout_seconds")
     while True:
+        if isinstance(session.remote_folder, RemoteFolder) and session.remote_folder.holder.poll() is not None:
+            raise Failure(f"the SSH connection to {session.remote} ended, so the folder for the shot is gone there")
         try:
             return cast(ShotReply, session.brp.call("brp_extras/screenshot", params, timeout=capture_timeout))
         except BrpCallError as exc:
@@ -1884,6 +1897,10 @@ def capture(session: Session, params: dict[str, object]) -> ShotReply:
                 raise
             time.sleep(session.frame_seconds())
             session.wait_for_mac()
+        except BaseException:
+            # Hana can still write this shot. A later answer is not about it, so nothing clears this.
+            session.capture_unanswered = True
+            raise
 
 
 def png_size(path: Path) -> tuple[int, int]:
@@ -1906,14 +1923,22 @@ def remote_file(session: Session) -> RemoteFile | None:
     """A unique name on the remote host, for the same reason staging_path gives one."""
     if session.remote is None:
         return None
+    folder = session.remote_folder
+    if isinstance(folder, RemoteFolder) and folder.holder.poll() is not None:
+        # A folder whose holder ended is gone there, so the run needs a new one.
+        session.remote_folder = RemoteFolderPending()
+        end_remote_folder(folder, session.settings, capture_unanswered=False)
+        folder = session.remote_folder
+    if isinstance(folder, RemoteFolderPending):
+        folder = session.remote_folder = remote_folder(session.remote, session.settings)
     session.remote_shots += 1
-    return RemoteFile(session.remote, f"/tmp/hana_shot_{os.getpid()}_{session.remote_shots}.png")
+    return RemoteFile(session.remote, f"{folder.path}/{session.remote_shots}.png")
 
 
 def fetch(remote: RemoteFile, staging: Path, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> None:
-    """Copy a shot from the remote host to staging, then remove it there in the background.
+    """Copy a shot from the remote host to staging. The end of the run removes it there.
 
     Tailscale SSH can report exit 0 after a failure, so the copy counts only when a PNG arrived.
     """
@@ -1929,19 +1954,71 @@ def fetch(remote: RemoteFile, staging: Path, *,
         raise Failure(f"could not copy {source}: {exc}") from exc
     if copied.returncode != 0 or not is_png(staging):
         detail = copied.stderr.strip() or f"scp exited {copied.returncode}"
-        raise Failure(f"no PNG came back from {source} ({detail}); the shot is left there")
-    _ = worker_pool().submit(remove_remote, remote, hana_shot_settings=hana_shot_settings)
+        raise Failure(f"no PNG came back from {source} ({detail})")
 
 
-def remove_remote(remote: RemoteFile, *,
-    hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-) -> None:
-    if isinstance(hana_shot_settings, UseConfiguredValue):
-        hana_shot_settings = conf.read("hana_shot")
-    _ = subprocess.run(
-        ["ssh", remote.host, "rm", "-f", remote.path],
-        stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=hana_shot_settings.number("copy_timeout_seconds"),
+def hold_remote(host: str, command: str, settings: conf.ConfigRead) -> tuple[subprocess.Popen[bytes], str]:
+    """Start a command on the host that ends when its stdin closes. Give its first line, or "" after the time limit."""
+    process = subprocess.Popen(
+        ["ssh", host, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
+    first = worker_pool().submit(cast(IO[bytes], process.stdout).readline)
+    try:
+        return process, first.result(timeout=settings.number("call_timeout_seconds")).decode(errors="replace").strip()
+    except TimeoutError:
+        return process, ""
+    except BaseException:
+        process.kill()
+        _ = process.wait()
+        raise
+
+
+def end_held(process: subprocess.Popen[bytes], settings: conf.ConfigRead) -> None:
+    """Close the stdin of the process and wait for its end."""
+    try:
+        _ = process.communicate(timeout=settings.number("call_timeout_seconds"))
+    except subprocess.TimeoutExpired:
+        process.kill()
+        _ = process.wait()
+
+
+def remote_folder_command(root: str, late_seconds: float) -> str:
+    """Make a folder below the scratch root, print it, and remove it at a line on stdin or when stdin closes.
+
+    The end of the SSH connection closes stdin, so the folder also goes after a stop of this script.
+    No line came then, and Hana can still write a shot, so the removal waits `late_seconds`.
+    """
+    root = shlex.quote(root)
+    return (f"trap '' HUP PIPE; folder=$(mkdir -p {root} && mktemp -d {root}/hana-shot-XXXXXX) || exit 1; "
+            f'echo "$folder"; read -r _ || sleep {late_seconds}; rm -rf -- "$folder"')
+
+
+def remote_folder(host: str, settings: conf.ConfigRead) -> RemoteFolder:
+    """Make the shot folder of this run on the host. Session.close removes it."""
+    root = conf.read("build_folders").text("roots.scratch")
+    command = remote_folder_command(root, settings.number("capture_timeout_seconds"))
+    holder, path = hold_remote(host, command, settings)
+    if re.fullmatch(re.escape(root) + "/hana-shot-[A-Za-z0-9]{6}", path) is None:
+        holder.kill()
+        _ = holder.wait()
+        raise Failure(f"could not make a folder for the shots below {root} on {host} over ssh")
+    return RemoteFolder(holder, path)
+
+
+def end_remote_folder(folder: RemoteFolder, settings: conf.ConfigRead, *, capture_unanswered: bool) -> None:
+    """Remove the folder on the host. After an unanswered capture the host removes it later, without this script."""
+    holder = folder.holder
+    if capture_unanswered:
+        holder.kill()
+        _ = holder.communicate()
+        return
+    try:
+        _ = holder.communicate(b"\n", timeout=settings.number("call_timeout_seconds"))
+    except subprocess.TimeoutExpired:
+        holder.kill()
+        _ = holder.wait()
+    if holder.returncode != 0:
+        print(f"hana_shot: could not confirm the removal of the remote folder {folder.path}", file=sys.stderr)
 
 
 def remote_system(host: str, *,
@@ -1971,15 +2048,11 @@ def keep_awake(host: str, *,
     """Hold the remote display awake until Session.close; returns once caffeinate runs."""
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
-    process = subprocess.Popen(
-        ["ssh", host, f"caffeinate -u -t {hana_shot_settings.whole('remote_awake_seconds')} & echo awake; cat > /dev/null; kill $!"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    process, answer = hold_remote(
+        host, f"caffeinate -u -t {hana_shot_settings.whole('remote_awake_seconds')} & echo awake; cat > /dev/null; kill $!",
+        hana_shot_settings,
     )
-    started = worker_pool().submit(cast(IO[bytes], process.stdout).readline)
-    try:
-        awake = started.result(timeout=hana_shot_settings.number("call_timeout_seconds")).strip() == b"awake"
-    except TimeoutError:
-        awake = False
-    if not awake:
+    if answer != "awake":
         process.kill()
         _ = process.wait()
         raise Failure(f"could not keep the display awake on {host}: caffeinate did not start over ssh")

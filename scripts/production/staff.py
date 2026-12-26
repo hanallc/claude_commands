@@ -41,6 +41,7 @@ from scripts.agents.staff_record import (
     GUARD_UNRELATED_FIELDS as GUARD_UNRELATED_FIELDS,
     GuardMembership as GuardMembership,
     Kind as Kind,
+    NativeFamily as NativeFamily,
     OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
     StaffCompleteness as StaffCompleteness,
@@ -54,6 +55,7 @@ from scripts.lib import conf
 from scripts.production.development_roles import (
     TEST_KINDS, BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
+from scripts.production.document_callers import SessionAddress, SessionCaller
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -146,9 +148,18 @@ ORDINARY_WORKER_ROLES: tuple[WorkerRole, ...] = ("impl", "test", "review", "fix"
 WORKER_ROLES: tuple[WorkerRole, ...] = (*ORDINARY_WORKER_ROLES, "astra-designer", "astra-reviewer")
 
 
+def shown_worker_role(role: str) -> str:
+    return role.removeprefix("astra-")
+
+
 @dataclass(frozen=True)
 class KnownWorkerRole:
     value: WorkerRole
+
+    @property
+    def shown(self) -> str:
+        """The name that a person sees. Saved records keep the value."""
+        return shown_worker_role(self.value)
 
 
 @dataclass(frozen=True)
@@ -319,8 +330,10 @@ class StaffSlotBusy(StaffRefused):
 
 
 DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
-DOCUMENT_ROLE_HELP = ("A producer starts a designer with ~/.claude/scripts/direct/assign.sh --role designer. "
-                      "Use /astra_review for a document review. See ~/.claude/docs/direct/ad_hoc_design_roles.md for options.")
+DOCUMENT_JOB_CONTINUE_HELP = ("Run `~/.claude/scripts/direct/assign.sh --role <designer or reviewer> --request-id <request ID>` "
+                              "to continue the job.")
+DOCUMENT_ROLE_HELP = ("Use /designer <document> for a design and /reviewer <document> for a document review. "
+                      "See ~/.claude/docs/direct/ad_hoc_design_roles.md for options.")
 
 
 class UpkeepRowBusy(StaffSlotBusy):
@@ -758,9 +771,6 @@ class ApplyPriorityRequest:
 
 class RefuseUnappliedPriority(Enum):
     REQUEST = "refuse an unapplied priority request"
-
-
-type NativeFamily = Literal["claude", "codex"]
 
 
 @dataclass(frozen=True)
@@ -1296,6 +1306,7 @@ class OwnerUnproved:
     reason: str
 
 
+type DocumentJobCaller = StaffRow | SessionCaller
 type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | OwnerUnproved
 
 
@@ -2214,40 +2225,15 @@ def session_operation(session: str, *, native_key: str) -> Generator[StaffSnapsh
         yield record
 
 
-@dataclass(frozen=True)
-class ReviewerRowWait:
-    deadline: float
-
-
-def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: float, *, slot_key: str) -> None:
-    from scripts.agents import worker_lifecycle
-
-    holder = None
-    try:
-        try:
-            # The slot deadline limits the wait after contention.
-            worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            holder = _slot_holder(lock)
-        worker_lifecycle.acquire_flock(lock, deadline=deadline)
-    except worker_lifecycle.OperationDeadlineExpired as error:
-        holder = _slot_holder(lock) or holder
-        named = holder.description if holder else _operation_lock_holder(path)
-        raise StaffRefused(f"{name}: timed out waiting for lock ({named})", holder=named, slot_key=slot_key) from error
-
-
 def slot_operation(key: str, name: str, *, join: bool = True,
-                   layout_deadline: float | Literal["no_wait"] = "no_wait",
-                   reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> AbstractContextManager[None]:
+                   layout_deadline: float | Literal["no_wait"] = "no_wait") -> AbstractContextManager[None]:
     """Lock a row or a named worker slot across inherited children."""
-    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline, reviewer_wait=reviewer_wait)
+    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline)
 
 
 @contextmanager
 def _slot_operation(key: str, name: str, *, join: bool = True,
-                    wait_deadline: float | Literal["no_wait"] = "no_wait",
-                    reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> Generator[None]:
+                    wait_deadline: float | Literal["no_wait"] = "no_wait") -> Generator[None]:
     path, variable = _row_lock(key)
     if join and _joined_operation(path, variable):
         yield
@@ -2255,10 +2241,7 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
         with path.open("a+b", buffering=0) as lock, _release_staff_lock_on_exit(lock, joinable=True):
-            if isinstance(reviewer_wait, ReviewerRowWait):
-                _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
-            else:
-                _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
+            _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
             # Retirement can unlink the file while an opener waits for the lock.
             if not _current_slot_file(path, lock.fileno()):
                 continue
@@ -2269,19 +2252,6 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
             finally:
                 _clear_slot_holder(lock)
             return
-
-
-@contextmanager
-def reviewer_startup(caller: StaffRow) -> Generator[None]:
-    """Wait for reviewer startup and limit the wait for the caller's row."""
-    from scripts.lib import file_lock
-
-    path = _file().parent / "locks" / f"astra-review-start-{caller.id}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path):
-        deadline = time.monotonic() + _wait_seconds("operation_lock_seconds")
-        with slot_operation(caller.id, f"{caller.name}: caller row", reviewer_wait=ReviewerRowWait(deadline)):
-            yield
 
 
 @dataclass(frozen=True)
@@ -3521,17 +3491,18 @@ def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
     """
     from scripts.production import courier_index
 
-    has_mailboxes = courier_index.has_mailboxes()
-    members = [row for row in rows if has_mailboxes or row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    rows = list(rows)
+    waiting = courier_index.find_waiting(record_path(), (name for row in rows if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                                        for name in courier_mailboxes(row)))
+    members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER
+               or waiting and not waiting.isdisjoint(courier_mailboxes(row))]
     if not members:
         return []
     from scripts.agents import remote
 
-    members = [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
-    waiting = courier_index.find_waiting(name for row in members if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
-                                         for name in courier_mailboxes(row))
-    return [row for row in members if row.mailbox_owner is MailboxOwner.CARGO_COURIER
-            or not waiting.isdisjoint(courier_mailboxes(row))]
+    # The comparison of two machines reads the settings, so each name needs only one.
+    here = {name: same_worktree_host(name, remote.local_machine()) for name in {member_machine(row) for row in members}}
+    return [row for row in members if here[member_machine(row)]]
 
 
 def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
@@ -4584,13 +4555,15 @@ def _require_unclaimed_document_paths(request: Path, plan_paths: tuple[str, ...]
             raise StaffRefused(f"An open designer job already owns {conflicts[0]}.")
 
 
-def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: str, *, request_digest: str = "",
+def reserve_document_job_host(caller: DocumentJobCaller, job_id: str, digest: str, host: str, *, request_digest: str = "",
                               plan_paths: tuple[str, ...] = ()) -> str:
-    """Bind this staff request to a single launch host."""
+    """Bind this request to a single launch host."""
+    address: dict[str, object] = {"caller_address": str(caller.address)} if isinstance(caller, SessionCaller) else {}
     if not is_owner():
-        saved = _remote_owner_write("reserve-job", caller, {
-            "job_id": job_id, "digest": digest, "host": host, "request_digest": request_digest,
-            "plan_paths": list(plan_paths)})
+        fields: dict[str, object] = {"job_id": job_id, "digest": digest, "host": host, "request_digest": request_digest,
+                                     "plan_paths": list(plan_paths)}
+        saved = (_remote(["owner-write", "reserve-job"], input_text=json.dumps({**address, **fields}))
+                 if isinstance(caller, SessionCaller) else _remote_owner_write("reserve-job", caller, fields))
         if isinstance(saved, str) and saved:
             return saved
         raise StaffUnreadable("invalid document job host receipt")
@@ -4600,11 +4573,12 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not host
             or (request_digest and not re.fullmatch(r"[0-9a-f]{64}", request_digest))):
         raise StaffRefused("invalid document job request")
-    current = authority_snapshot().by_id(caller.id)
-    if (current is None or current.kind != caller.kind or not document_job_caller_kind(current.kind)
-            or not isinstance(_resolve_owner(current, current.id), (StaffOwner, LegacyOwner))):
-        raise StaffRefused(f"{caller.id}: no verified document job caller. {DOCUMENT_JOB_STAFF_HELP}")
-    _check_owner_version(current, caller)
+    if isinstance(caller, StaffRow):
+        current = authority_snapshot().by_id(caller.id)
+        if (current is None or current.kind != caller.kind or not document_job_caller_kind(current.kind)
+                or not isinstance(_resolve_owner(current, current.id), (StaffOwner, LegacyOwner))):
+            raise StaffRefused(f"{caller.id}: no verified document job caller. {DOCUMENT_JOB_STAFF_HELP}")
+        _check_owner_version(current, caller)
     path = _document_job_request_path(caller.id, job_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     plan_paths = _document_job_plan_paths(plan_paths)
@@ -4612,7 +4586,7 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
         if not path.exists():
             if plan_paths:
                 _require_unclaimed_document_paths(path, plan_paths)
-            fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths)}
+            fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths), **address}
             _ = create_text_atomic(path, json.dumps(fields) + "\n")
         saved = _decode(path.read_text(encoding="utf-8"))
         if isinstance(saved, dict):
@@ -4660,17 +4634,19 @@ def document_job_reply(caller: StaffId, job_id: str) -> DocumentJobReply | NoDoc
 
 
 @dataclass(frozen=True)
-class DocumentJobStartupExit:
+class DocumentJobHostProof:
+    """The reserved launch host proves a reply when no worker row can prove it."""
+
     host: str
     brief_digest: str
 
 
-def publish_document_job_reply(caller: StaffId, source: StaffId | DocumentJobStartupExit,
+def publish_document_job_reply(caller: StaffId, source: StaffId | DocumentJobHostProof,
                                job_id: str, reply: DocumentJobReply) -> bool:
     """Save the reply from the bound worker or the reserved launch host."""
     if not is_owner():
         fields = {"caller": caller, "job_id": job_id, "reply": reply.fields(),
-                  **({"startup_exit": asdict(source)} if isinstance(source, DocumentJobStartupExit)
+                  **({"startup_exit": asdict(source)} if isinstance(source, DocumentJobHostProof)
                      else {"native_session": source})}
         return _remote(["owner-write", "publish-job-reply"], input_text=json.dumps(fields)) is True
     from scripts.lib.atomic_file import create_text_atomic
@@ -4679,10 +4655,7 @@ def publish_document_job_reply(caller: StaffId, source: StaffId | DocumentJobSta
     if isinstance(saved, DocumentJobReply):
         return saved == reply
     record = authority_snapshot()
-    if isinstance(source, DocumentJobStartupExit):
-        row = record.by_id(caller)
-        if row is None or not document_job_caller_kind(row.kind) or reply.status != "interrupted":
-            return False
+    if isinstance(source, DocumentJobHostProof):
         try:
             request = _decode(_document_job_request_path(caller, job_id).read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -4692,6 +4665,11 @@ def publish_document_job_reply(caller: StaffId, source: StaffId | DocumentJobSta
         fields = cast(dict[str, object], request)
         if fields.get("host") != source.host or fields.get("digest") != source.brief_digest:
             return False
+        if "caller_address" not in fields:
+            # A caller with a staff row has a worker row that proves a completed reply.
+            row = record.by_id(caller)
+            if row is None or not document_job_caller_kind(row.kind) or reply.status != "interrupted":
+                return False
         if any(isinstance(member.job_binding, DocumentJobBinding) and member.job_binding.job_id == job_id
                for member in record.rows):
             return False
@@ -8905,7 +8883,10 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if action in ("confirm-delivery", "release-delivery"):
         return _settle_delivery(DeliveryReservation.from_json(fields), accepted=action == "confirm-delivery")
     if action == "reserve-job":
-        return reserve_document_job_host(StaffRow.from_json(fields.get("expected")), cast(str, fields.get("job_id")),
+        address = fields.get("caller_address")
+        caller = (SessionCaller(SessionAddress.read(address)) if isinstance(address, str)
+                  else StaffRow.from_json(fields.get("expected")))
+        return reserve_document_job_host(caller, cast(str, fields.get("job_id")),
                                          cast(str, fields.get("digest")), cast(str, fields.get("host")),
                                          request_digest=cast(str, fields.get("request_digest", "")),
                                          plan_paths=_document_job_plan_paths(fields.get("plan_paths", ())))
@@ -8924,7 +8905,7 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
             host, digest = proof.get("host"), proof.get("brief_digest")
             if not isinstance(host, str) or not isinstance(digest, str):
                 raise StaffUnreadable("invalid document job startup exit")
-            source = DocumentJobStartupExit(host, digest)
+            source = DocumentJobHostProof(host, digest)
         else:
             source = native_id(cast(str, fields.get("native_session")))
         return publish_document_job_reply(caller, source, job_id, DocumentJobReply.read(fields.get("reply")))

@@ -505,23 +505,8 @@ class CleanupBounds:
 
 
 @dataclass(frozen=True)
-class CheckedCleanup:
-    path: Path
-    parent: int
-    info: os.stat_result
-    parent_identity: removal_guard.Identity
-    mount: str
+class CheckedCleanup(removal_guard.HeldEntry):
     bounds: CleanupBounds
-
-    @property
-    def name(self) -> str:
-        return self.path.name
-
-
-    def recheck(self) -> None:
-        if removal_guard.identity(self.path.parent.stat()) != self.parent_identity:
-            raise removal_guard.ChangedEntry("the parent folder changed")
-        removal_guard.require_identity(self.parent, self.name, removal_guard.identity(self.info))
 
 
 @dataclass(frozen=True)
@@ -3569,16 +3554,17 @@ def run_cli(argv: Sequence[str], *, run_ssh: SshRunner = run_remote) -> int:
     args = parse_arguments(argv)
     try:
         _ = local_machine()
-        checkout = Path(__file__).absolute().parents[2]
         child = (
             "from pathlib import Path\n"
             + "import sys\n"
-            + "sys.path.insert(0, sys.argv[1])\n"
+            + "del sys.argv[0]\n"
+            + "sys.path.insert(0, str(Path(sys.argv[0]).parents[2]))\n"
             + "from scripts.disks.cleanup_old_folders import masked_child\n"
-            + "raise SystemExit(masked_child(Path(sys.argv[2]), frozenset(map(Path, sys.argv[3:]))))"
+            + "raise SystemExit(masked_child(Path(sys.argv[1]), frozenset(map(Path, sys.argv[2:]))))"
         )
         mounts = protected_mounts(Path.home(), LINUX_BUILD_ROOT)
-        command = masked_cleanup_command(mounts, (sys.executable, "-B", "-c", child, str(checkout),
+        # The startup helper selects the checkout of argv[0], and the start folder when argv[0] is no script.
+        command = masked_cleanup_command(mounts, (sys.executable, "-I", "-B", "-c", child, os.path.abspath(__file__),
                                                   str(LINUX_BUILD_ROOT), *map(str, mounts)))
         return run_masked_cleanup(command, args, run_ssh)
     except (OSError, ValueError) as error:

@@ -172,6 +172,11 @@ def parent_of(name: str) -> staff.StaffId:
     return max(records, key=lambda record: record.retired_ns).parent if records else staff.StaffId("")
 
 
+def parent_of_id(identity: staff.StaffId) -> staff.StaffId:
+    """Return the showrunner of this retired unit. An empty ID means that no showrunner is known."""
+    return next((record.parent for record in read_records().records if record.staff_id == identity), staff.StaffId(""))
+
+
 def free_names() -> CleanupNames:
     history = read_records()
     try:
