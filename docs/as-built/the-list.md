@@ -987,7 +987,9 @@ When nate saves a single start time on an existing item, the page checks for ope
 A Task waits for every open link. Other types wait only for open After links.
 A repeat or an item of type Scheduled keeps its schedule and enters Scheduled even with open links.
 
-An item that must wait enters the end of its owner's queue or keeps its place if already Queued.
+An item that must wait enters the end of its owner's queue.
+If the queue has a saved place for the item, the item keeps that place.
+The place can be from an earlier time in Queued.
 The List keeps the links, saves the time in `not_before` and shows the instruction as **Next step**.
 It clears the Paused time and leaves the item without a schedule.
 When the last link ends, Blocked prevents an automatic Task start. Paused allows it.
