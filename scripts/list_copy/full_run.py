@@ -92,9 +92,13 @@ class PlanEntry(TypedDict):
     reasons: list[str]
 
 
+class SourceEntry(TypedDict):
+    key: str
+
+
 class MovedEntry(TypedDict):
     """The keys of one entry in the report of an owner move that the report uses."""
-    entry: dict[str, str]
+    entry: SourceEntry
     items: list[int]
     made: bool
 
