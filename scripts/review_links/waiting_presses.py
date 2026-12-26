@@ -248,10 +248,11 @@ function createWaitingPresses({resolve,changed}){
    const failed=presses.filter(press=>press.failed && !shown.includes(press) && resolve(press.item)===item);
    if(!failed.length) return;
    const composed=failed.filter(({composer})=>composer);
+   const press=failed.find(press=>press.words.trim()) ?? failed.find(press=>press.kind==='answer') ?? failed[0];
    return {ids:failed.map(({id})=>id),actions:new Set(composed.filter(({message})=>!message).map(({value})=>value)),
     words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),
-    kind:failed.some(press=>press.words.trim()) ? 'words' : failed.some(press=>press.kind==='answer') ? 'answer' : 'action',
-    unsavedReason:failed[0].unsavedReason,fault:failed[0].fault,stored:failed.every(({stored})=>stored)};
+    kind:press.words.trim() ? 'words' : press.kind,
+    unsavedReason:press.unsavedReason,fault:press.fault,stored:failed.every(({stored})=>stored)};
   },
   unsavedItems:()=>new Set(presses.filter(press=>press.failed && press.item).map(press=>resolve(press.item))),
   /** Say if the last try to save this send failed. */

@@ -1139,19 +1139,24 @@ holds.result("f"*24, wait=10)
                 self.addCleanup(after.stop_if_idle)
                 # Run each timer only when the test needs its result.
                 timers: list[threading.Timer] = []
+
+                def release_now() -> None:
+                    timer = timers.pop()
+                    timer.function(*timer.args, **timer.kwargs)
+
                 with patch.object(threading.Timer, "start", autospec=True, side_effect=timers.append):
                     key = holds.hold("/review", {}, b"words", 0)["hold"]
                     self.assertTrue(holds.update_approval(key, {**holds.open_saves()[key], "state": "applying", "request_id": key}))
                     self.assertTrue(holds.stop_if_idle())
                     after.recover()
-                    timers[-1].run()
+                    release_now()
                     self.assertIs(after.result(key, wait=0), HoldState.PENDING)
                     self.assertEqual(replay.sent, [])
                     self.assertIs(after.save_applied(key), applied)
                     if not applied:
                         self.assertEqual(after.fault(key), "check_failed")
                     self.assertIs(after.fault(key), None if applied else SaveFault.CHECK_FAILED)
-                    timers[-1].run()
+                    release_now()
                     self.assertEqual(after.result(key, wait=0), replace(OK, body=b'{"saved": true}'))
                     self.assertIsNone(after.fault(key))
                     self.assertEqual(replay.sent, [])

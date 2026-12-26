@@ -398,8 +398,8 @@ class SavedAnswerTests(ListPageFixture):
   """ + waiting_presses.script(LIST_PATHS) + """
   const presses=createWaitingPresses({resolve:key=>key,changed:ended=>changes.push(ended)});
   return {
-   scan(state){
-    entries=state ? [{key:'one',id:'one',stored:true,...save,...state}] : [];
+   scan(...states){
+    entries=states.filter(Boolean).map((state,index)=>({key:String(index),id:String(index),stored:true,...save,...state}));
     changes.length=0;
     check();
     return [...changes];
@@ -411,6 +411,13 @@ class SavedAnswerTests(ListPageFixture):
  }
  const result={};
  result.pending=[reply.status,(await reply.json()).save_failed,fault];
+ const tag={...actions['add-tag'],unsavedReason:'server_error',fault:'write_failed'};
+ const message={...tell,unsavedReason:'save_failed',fault:'check_failed'};
+ result.bothOrders=[[tag,message],[message,tag]].map(pair=>{
+  const page=opened({});
+  page.scan(...pair);
+  return page.text('');
+ });
  result.check=[works,tell,{...works,stored:false}].map(save=>{
   const page=opened(save);
   page.scan({hold,unsavedReason:'save_failed',fault});
@@ -463,15 +470,17 @@ class SavedAnswerTests(ListPageFixture):
         words = "The Studio is saving your words. They stay here until they are saved."
         not_stored_words = [f"Your words are not saved yet, {reason}. Keep this page open until they are saved."
                             for reason in REASONS.values()]
+        check_words = "The Studio could not check if your words are saved. It tries again. They stay here until they are saved. You do nothing."
         self.assertEqual(shown, {
             **{name: [[text, [False]], [failed, [False]], [self.waiting_text(button), [True]]]
                for name, button, text, failed in (
                    ("go", "Go", words, words_not_saved("disk_full")), ("works", "Works", ON_ITS_WAY, not_saved("disk_full")),
                    ("tell", "Tell", words, words_not_saved("disk_full")))},
             "pending": [202, True, "check_failed"],
+            "bothOrders": [check_words, check_words],
             "check": [
                 "The Studio could not check if your answer is saved. It tries again. It stays here until it is saved. You do nothing.",
-                "The Studio could not check if your words are saved. It tries again. They stay here until they are saved. You do nothing.",
+                check_words,
                 "The Studio could not check if your answer is saved. It tries again. Keep this page open until it is saved.",
             ],
             "olderPage": NO_ANSWER,
