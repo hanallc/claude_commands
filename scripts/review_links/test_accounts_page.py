@@ -7206,7 +7206,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
                            mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False,
-                           live_showrunner: bool = False, live_workers: bool = False, normal: bool = False) -> str:
+                           live_showrunner: bool = False, live_workers: bool = False, normal: bool = False,
+                           page_buttons: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -7251,6 +7252,10 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
             content = accounts_page.page() if normal else accounts_page.page(document_jobs=staff.StaffSnapshot(roster), serve_move_form=True)
             html = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
+        if page_buttons:
+            html = page_frame.with_owner(html.encode(), "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
+                                         lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
+                                         actions=accounts_page.page_actions()).decode()
         roles = [dict(role=role, group=group, name=name, live=normal, editable=bool(group) or not normal,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
                  for role, group, _, name in moves.PROFILE_ROLES]
@@ -7865,6 +7870,229 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_windows_clear_the_page_buttons(self) -> None:
+        markup = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, page_buttons=True)
+        probe = r"""<script>
+(async()=>{
+ const failures=[],paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const find=selector=>document.querySelector(selector), dialog=find('[data-move-dialog]');
+ const rect=node=>node.getBoundingClientRect();
+ try{
+  await paint();
+  find('[data-role-toggle=producer]').click();
+  const card=find('[data-scheduled-targets]'), original=card.dataset.scheduledTargets;
+  const targets=JSON.parse(original),claude=targets.find(([label])=>label==='claude1');
+  for(const label of ['claude4','claude5','claude6','claude7']) targets.push([label,...claude.slice(1)]);
+  for(const [width,height] of [[390,660],[1440,1000],[1440,800]]){
+   Object.assign(frameElement.style,{width:width+'px',height:height+'px'});await paint();
+   for(const [name,selector] of [
+    ['role','[data-pilot-role=impl] [data-move-profile-entry=role]'],
+    ['session','[data-profile-member=producer-1] [data-move-profile-entry=change]'],
+    ['Next','[data-next-button][data-move-group=workers]']]){
+    const label=name+' '+height, trigger=find(selector);
+    card.dataset.scheduledTargets=name==='role' ? JSON.stringify(targets) : original;
+    trigger.click();await paint();
+    const checkFooter=step=>{
+     const box=rect(dialog),save=rect(find('[data-move-submit]')),cancel=rect(find('[data-move-cancel]'));
+     for(const button of [save,cancel]){
+      if(!button.height || button.top<box.top || button.bottom>box.bottom || button.left<0 || button.right>width)
+       failures.push(step+' hides an action');
+     }
+     if(name==='Next') return;
+     let edge=Math.min(save.top,cancel.top);
+     for(const [selector,part] of [['[data-move-error]','error'],['[data-move-hint]','Save note']]){
+      const node=find(selector),text=rect(node);
+      if(node.hidden && part==='error') continue;
+      const center=document.elementFromPoint(text.x+text.width/2,text.y+text.height/2);
+      if(!text.height || text.left<box.left || text.right>box.right || text.top<box.top ||
+         text.bottom>edge || !node.contains(center)) failures.push(step+' hides the '+part);
+      edge=text.top;
+     }
+    };
+    const checkVisible=step=>{
+     const box=rect(dialog),title=rect(find('#move-title'));
+     const buttons=[...dialog.querySelectorAll('[data-page-window-actions] button')].map(rect).filter(b=>b.width && b.height);
+     if(!dialog.open || !title.height || !buttons.length) throw Error(step+' missing window, title or buttons');
+     if(buttons.some(b=>b.left<title.right && b.right>title.left && b.top<title.bottom && b.bottom>title.top))
+      failures.push(step+' page buttons cover the title');
+     if(box.bottom>height-8+0.01) failures.push(step+' window exceeds the view');
+     checkFooter(step);
+     const limit=dialog.style.getPropertyValue('--page-window-top');
+     if(width===1440 && limit) failures.push(step+' has a top limit');
+     const bottom=Math.max(...buttons.map(b=>b.bottom));
+     if(width===390 && (!limit || box.top<bottom)) failures.push(step+' starts above the buttons');
+     return box;
+    };
+    const box=checkVisible(label);
+    if(width===390 && name==='role' && dialog.scrollHeight<=dialog.clientHeight)
+     failures.push(label+' must scroll');
+    if(width===1440){
+     const anchor=rect(trigger);
+     const x=name==='Next' ? anchor.left : (document.documentElement.clientWidth-box.width)/2;
+     const y=name==='Next' ? Math.min(anchor.bottom+4,height-8-box.height) : (height-box.height)/2;
+     if(Math.abs(box.x-x)>.01 || Math.abs(box.y-y)>.01) failures.push(label+' changed position '+[x,y]);
+     if(name==='Next' ? box.width!==330 : Math.abs(box.height-parseFloat(dialog.style.height))>.01)
+      failures.push(label+' changed size');
+    }
+    const place=()=>[dialog,find('[data-move-submit]'),find('[data-move-cancel]')].map(node=>{
+     const r=rect(node);return [r.x,r.y,r.width,r.height];
+    }).join();
+    const start=place(), hintTop=rect(find('[data-move-hint]')).top;
+    const check=async change=>{
+     await paint();
+     checkVisible(label+' '+change);
+     if(name==='Next') return;
+     if(rect(find('[data-move-hint]')).top!==hintTop) failures.push(label+' '+change+' moves the Save note');
+     if(place()!==start) failures.push(label+' '+change+' moves the window or actions '+start+' to '+place());
+    };
+    if(name==='role'){
+     const model=find('[data-pilot-model]');
+     model.value='opus';model.dispatchEvent(new Event('input',{bubbles:true}));
+     model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+     await check('model');
+     const effort=find('[data-pilot-effort]');
+     effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await check('effort');
+    }
+    find('[name=target][value=claude2]').click();await check('account');
+    find('[name=when][value=now]').click();await check('time');
+    if(width===390 && name==='role'){
+     const error=find('[data-move-error]');
+     error.textContent='The settings were not saved.';error.hidden=false;
+     for(const fraction of [0,.5,1]){
+      dialog.scrollTop=fraction*(dialog.scrollHeight-dialog.clientHeight);await paint();
+      checkFooter(label+' scroll '+fraction);
+     }
+     if(rect(find('[data-move-preview]')).bottom>rect(find('[data-move-instructions]')).top+1)
+      failures.push(label+' cannot scroll the preview above the note');
+     error.hidden=true;error.textContent='';dialog.scrollTop=0;
+    }
+    find('[data-move-cancel]').click();await paint();
+   }
+   if(width===390){
+    for(const [selector,windowSelector] of [
+     ['[data-next-button][data-move-group=workers]','[data-move-dialog]'],
+     ['[data-color-key="account.claude1"]','[data-color-picker]']]){
+     const trigger=find(selector), popup=find(windowSelector);
+     trigger.scrollIntoView();await paint();
+     trigger.click();await paint();
+     const limit=parseFloat(popup.style.getPropertyValue('--page-window-top'));
+     if(!popup.open || !limit || rect(popup).top<limit) failures.push(windowSelector+' overlaps the buttons');
+     popup.querySelector('[data-move-cancel],[data-color-cancel]').click();scrollTo(0,0);await paint();
+    }
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(markup.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_worker_move_keeps_the_buttons_in_place_across_models(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const pick=async words=>{
+  const model=field('[data-pilot-model]');
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ try{
+  const card=document.querySelector('[data-scheduled-targets]');
+  const targets=JSON.parse(card.dataset.scheduledTargets).filter(([name])=>name!=='codex3');
+  for(const label of ['claude4','claude5','claude6','claude7']){
+   targets.push([label,...targets.find(([name])=>name==='claude1').slice(1)]);
+   claudeCapacity.push({label,left:'50.0%',picked:false});
+  }
+  card.dataset.scheduledTargets=JSON.stringify(targets);
+  previewFields={actual_account:'codex1'};
+  releaseMoveData();await flush();
+  frameElement.style.width='1440px';
+  for(const [font,height] of [['',1000],['',800],['"DejaVu Sans", sans-serif',1000],['"DejaVu Sans", sans-serif',800]]){
+   dialog.style.fontFamily=font;frameElement.style.height=height+'px';await flush();
+   document.querySelector('[data-pilot-role=impl] [data-move-profile-entry=role]').click();await flush();
+   let sessionsTop;
+   const measure=count=>{
+    const box=dialog.getBoundingClientRect(), save=field('[data-move-submit]').getBoundingClientRect();
+    const cancel=field('[data-move-cancel]').getBoundingClientRect(), hint=field('[data-move-hint]').getBoundingClientRect();
+    const accounts=field('[data-move-accounts]');
+    const top=selector=>field(selector).getBoundingClientRect().top;
+    const position=[box.top,box.height,save.x,save.y,cancel.x,cancel.y,
+     ...['[data-pilot-model]','[data-pilot-effort]','[data-move-accounts]','[data-move-when]'].map(top)].join();
+    const sessions=field('.move-preview-status');
+    if(sessions.getClientRects().length){
+     const place=top('.move-preview-status');
+     if(place!==(sessionsTop??=place)) failures.push(height+' px The sessions line moves from '+sessionsTop+' to '+place);
+    }
+    if(dialog.querySelectorAll('[name=target]').length!==count) failures.push('Wrong account count.');
+    if(dialog.scrollHeight>dialog.clientHeight || accounts.scrollHeight>accounts.clientHeight) failures.push('Scroll bar.');
+    if(!hint.height || hint.top<box.top || hint.bottom>save.top || save.bottom>box.bottom) failures.push('Hidden hint or Save.');
+    return position;
+   };
+   const start=measure(2), hintTop=field('[data-move-hint]').getBoundingClientRect().top;
+   await pick('opus');
+   const claude=measure(7);
+   if(claude!==start) failures.push(height+' px Claude layout '+claude+' differs from '+start);
+   if(field('[data-move-hint]').getBoundingClientRect().top!==hintTop) failures.push(height+' px The model moves the text above Save.');
+   if(field('[data-move-hint]').textContent!=='Choose an account that can run this model.') failures.push('Wrong hint.');
+   field('[name=target][value=claude2]').click();await flush();
+   if(measure(7)!==start) failures.push('The account changes the layout.');
+   const effort=field('[data-pilot-effort]');
+   effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
+   if(measure(7)!==start) failures.push('The effort changes the layout.');
+   field('[name=when][value=percent]').click();await flush();
+   if(measure(7)!==start) failures.push('The time changes the layout.');
+   await pick('sol');
+   const codex=measure(2);
+   if(codex!==start) failures.push(height+' px Codex layout '+codex+' differs from '+start);
+   field('[data-move-cancel]').click();
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_aligns_when_rows_and_selected_backgrounds(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  frameElement.style.width='1440px';
+  document.querySelector('[data-profile-resets]').dataset.profileResets=JSON.stringify(
+   Object.fromEntries(['claude1','claude2','codex1'].map(name=>[name,['reset','Mon 12-28 13:00 +07']])));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  document.querySelector('[data-pilot-role=producer] [data-move-profile-entry=role]').click();
+  const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+  const radios=[...dialog.querySelectorAll('[name=when]')];
+  const left=node=>node.getBoundingClientRect().left;
+  const range=document.createRange();
+  range.selectNode(radios[0].nextSibling);
+  const starts=[left(range),left(radios[1].nextElementSibling),left(field('.move-when')),left(field('.move-measures'))];
+  if(new Set(radios.map(left)).size!==1) failures.push('Radio positions '+radios.map(left));
+  if(new Set(starts).size!==1) failures.push('Text positions '+starts);
+  const heights=radios.slice(0,2).map(radio=>radio.closest('.move-choice').offsetHeight);
+  if(new Set(heights).size!==1) failures.push('The reset time uses a second line '+heights+' '+radios[1].closest('.move-choice').textContent);
+  dialog.style.fontFamily='"DejaVu Sans", sans-serif';
+  if(new Set(radios.slice(0,2).map(radio=>radio.closest('.move-choice').offsetHeight)).size!==1) failures.push('The reset time uses a second line in a wide font.');
+  dialog.style.fontFamily='';
+  const head=field('.move-head').getBoundingClientRect();
+  for(const name of ['target','when']){
+   const row=field('[name='+name+']:checked').closest('.move-choice').getBoundingClientRect();
+   if(row.left!==head.left-8 || row.right!==head.right+8) failures.push(name+' edges '+[row.left,row.right]);
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_a_new_page_shows_a_scheduled_move_that_still_waits(self) -> None:
         waiting = r"""<script>
 let store;
@@ -8444,8 +8672,8 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
    'The Opus match fits on one line.');
   key('Escape');
   const [modelBox,effortBox]=[model,effort].map(input=>input.getBoundingClientRect());
-  check(dialog.open && dialog.getBoundingClientRect().width===nextWidth &&
-   dialog.scrollWidth===dialog.clientWidth,'The pilot dialog fits the account Next width.');
+  check(dialog.open && dialog.getBoundingClientRect().width>=340 &&
+   dialog.scrollWidth===dialog.clientWidth,'The Move window is at least 340 px wide and has no scroll bar.');
   check(modelBox.top===effortBox.top && modelBox.right<effortBox.left,'The profile fields share one row.');
   const text=new Range();
   const nameWidth=Math.max(...[...field('[data-model-width]').children].map(name=>{
