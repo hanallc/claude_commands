@@ -1295,6 +1295,16 @@ unit.director=flex
         row = replace(self.member(name), home=staff.SessionHome(home))
         return self.row(name, FakePane("claude", "Fixture history", status=status, account_home=home), member=row)
 
+    def test_fable_account_preview(self) -> None:
+        desk = self.live_producer("desk", "claude1 | Fable 5.2 high 91.0% | 346,489 | weekly 77% left")
+        scope = moves.ProfileMoveScope("producer", desk[0].id)
+        launch = herdr.ForegroundLaunch(self.native_pane_process("desk", "claude", 1), 11, str(self.root), ["claude"])
+        with self.live_role(desk), patch.object(FakeHerdr, "foreground_launch", return_value=launch):
+            preview = accounts.preview_move(scope, moves.ProfileMoveTarget(account="claude2"), uuid4().hex, pilot=True)
+        self.assertEqual(preview["reason"], "")
+        self.assertTrue(preview["eligible"])
+        self.assertEqual(preview["actual_profile"], {"family": "claude", "model": "fable-5-2", "effort": "high"})
+
     def test_role_default_restarts_each_live_session_that_uses_it(self) -> None:
         from scripts.agents import stop_results
 
