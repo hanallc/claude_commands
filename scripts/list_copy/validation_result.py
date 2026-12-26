@@ -101,12 +101,13 @@ class Names:
         if key == "question_registration" and text:
             registration = cast(list[object], json.loads(text))
             details = cast(dict[str, object], registration[2])
-            submission = cast(dict[str, object], details["review_submission"])
-            evidence = cast(dict[str, object], submission["evidence"])
-            sections = cast(list[dict[str, object]], evidence.get("sections", []))
-            for table in [evidence, *sections]:
-                if "rows" in table:
-                    table["has_rows"] = bool(table.pop("rows"))
+            if "review_submission" in details:
+                submission = cast(dict[str, object], details["review_submission"])
+                evidence = cast(dict[str, object], submission["evidence"])
+                sections = cast(list[dict[str, object]], evidence.get("sections", []))
+                for table in [evidence, *sections]:
+                    if "rows" in table:
+                        table["has_rows"] = bool(table.pop("rows"))
             text = json.dumps(registration, ensure_ascii=False)
         for number, name in self.questions.items():
             if key == "question_counter" and text.strip() == number.removeprefix("Q"):

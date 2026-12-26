@@ -280,6 +280,15 @@ class ResultTests(unittest.TestCase):
                                           "exchanges": {"id:take.2": {"item": "bug", "number": "bug"},
                                                         "id:take.3": {"item": "task", "number": "task"}}})
 
+    def test_a_question_without_a_review_submission_gets_stable_names(self) -> None:
+        names = Names({}, {}, validation.START)
+        names.operation("scan", validation.START)
+        names.questions["Q12"] = "scan"
+        fields = {"review_id": "Q12", "draft": "r6-" + "a" * 32, "sha256": "b" * 64}
+        actual = names.normalize({"question_registration": json.dumps(["north", "open", fields])})
+        expected = {"review_id": "review:scan", "draft": "draft:scan", "sha256": "proof:scan"}
+        self.assertEqual(actual, {"question_registration": json.dumps(["north", "open", expected])})
+
     def test_outbox_preserves_the_request_without_the_session_or_style_text(self) -> None:
         names = Names({}, {}, validation.START)
         names.operation("add", validation.START)

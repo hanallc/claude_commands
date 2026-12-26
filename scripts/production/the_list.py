@@ -5880,6 +5880,27 @@ def _report_elsewhere(rows: Iterable[ScannedListRow], keeper: staff.StaffId, ide
                and not _same_list_item(row.keeper, row.item.id, keeper, identity) for row in rows)
 
 
+def _closed_after_verdict(item: ListItem, key: str, attempt: str) -> bool:
+    """Use log order because the two writes can have the same time."""
+    from scripts.production import change_review
+
+    request = change_review.LIST_VERDICT_MARK + attempt
+    if not _changes_moved():
+        from scripts.review_links import review_events
+        owner, _, row = key.rpartition("/")
+        rows = change_review.review_rows(change_review.list_file(owner))
+        return any(isinstance(item.closed, datetime) and item.closed > event.time
+                   for cells in rows if cells["#"] == row
+                   for event in review_events.decode(cells.get("Review log", "")) if event.feedback_request_id == request)
+    closed = False
+    for entry in reversed(item.log):
+        if ("request", request) in entry.extra_keys and ("change", key) in entry.extra_keys:
+            return closed
+        if isinstance(entry.what, FieldChange) and entry.what.action == "Closed":
+            closed = True
+    return False
+
+
 def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
     """Record the verdict words and return the linked item to Working once."""
     store = item_store(keeper)
@@ -5889,14 +5910,23 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         if previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
             sync_folder(store.folder())
             return
-        _open(item)
         if key not in item.reviews or item.state is ItemState.SCHEDULED:
             raise ActionChanged(f'{identity}: The change no longer belongs to an active item.')
         moment = now()
+        changed = item
+        if item.state is ItemState.CLOSED:
+            if _closed_after_verdict(item, key, attempt):
+                _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
+                return
+            changed = replace(_reopened_item(item), log=(*item.log, ItemChange(moment, Reopened(), PAGE_SOURCE)))
+            conversation = changed.conversation
+            if (conversation is not None and conversation.origin is list_exchange.ConversationOrigin.TO_NATE
+                    and conversation.turn is list_exchange.ConversationTurn.NATE):
+                changed = replace(changed, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED))
         if ItemMark.NEEDS_ME in item.marks:
             changed = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
-        else:
-            changed = _start_working(item, moment, PAGE_SOURCE) if item.state is not ItemState.WORKING else item
+        elif item.state is not ItemState.WORKING:
+            changed = _start_working(changed, moment, PAGE_SOURCE)
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():
             log += (ItemChange(moment, ChangeVerdict(key, words), CHANGE_VERDICT_SOURCE),)
@@ -11891,7 +11921,12 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
                 raise ListError("This request already has a different action.")
             if item.state is ItemState.SCHEDULED:
                 raise ActionChanged("Start the Scheduled item before you change its type.")
-            if item_type not in turn_targets(item):
+            eligibility = item
+            if (source == list_records.OWNER_MOVE_SOURCE and item_type is ItemType.PLAN
+                    and list_records.item_type(item) in (ItemType.FEATURE, ItemType.TASK)):
+                eligibility = replace(item, item_type=ItemType.ENHANCEMENT)
+                title = item.title
+            if item_type not in turn_targets(eligibility):
                 raise ActionChanged(f"You cannot turn {identity} into a {item_type.value}.")
             if item_type is not ItemType.TASK:
                 state = ItemState.NEW
@@ -12654,6 +12689,20 @@ def close_reports(kind: ReportKind, evidence_key: str, words: str, *, source: st
     prepare_report_closure(kind, evidence_key, source=source)(words)
 
 
+def _reopened_item(item: ListItem) -> ListItem:
+    """Restore the conversation and clear the closing data and parking time."""
+    if item.conversation is not None:
+        from scripts.production import item_changes
+        # The close gives each open change its verdict. The question on the change ended then.
+        ended = item_changes.ended_questions(item)
+        conversation = replace(item.conversation, cancelled=item.conversation.cancelled | ended)
+        turn = conversation.next_turn(reopen=True)
+        if ended and turn is list_exchange.ConversationTurn.NATE:
+            turn = list_exchange.ConversationTurn.CLOSED
+        item = replace(item, conversation=replace(conversation, turn=turn))
+    return replace(item, closed=NoTimestamp.UNSET, closing_words="", closed_by="", parked_until=NoTimestamp.UNSET)
+
+
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,
            assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
     def edit(item: ListItem, _: datetime) -> ListItem:
@@ -12671,20 +12720,12 @@ def reopen(keeper: staff.StaffId, identity: str, *, source: str,
             fields = _task_start(keeper, kind, item.owner, {"blocked_by": item.blocked_by}, reopening=True)
             item = _with_item_changes(item, fields)
             state = item.state
-        if item.conversation is not None:
-            from scripts.production import item_changes
-            # The close gives each open change its verdict. The question on the change ended then.
-            ended = item_changes.ended_questions(item)
-            conversation = replace(item.conversation, cancelled=item.conversation.cancelled | ended)
-            turn = conversation.next_turn(reopen=True)
-            if ended and turn is list_exchange.ConversationTurn.NATE:
-                turn = list_exchange.ConversationTurn.CLOSED
-            item = replace(item, conversation=replace(conversation, turn=turn))
+        item = _reopened_item(item)
         if not answered and item.question_kind is QuestionItemKind.TO_NATE and _new_model(keeper):
             state = ItemState.WORKING
             if waits_for_nate_answer(item):
                 item = with_marks(item, item.marks | {ItemMark.NEEDS_ME})
-        return replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", closed_by="", parked_until=NoTimestamp.UNSET)
+        return replace(item, state=state)
     return _change(keeper, identity, edit, Reopened(), source, assigned_to=assigned_to,
                    question_move=QuestionMove.REOPEN).item
 
