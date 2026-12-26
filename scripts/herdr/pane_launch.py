@@ -228,14 +228,27 @@ def producer_launch_request(request: ProducerLaunchRequest) -> Generator[None]:
             os.environ[request.environment_key] = previous
 
 
-_producer_publication_configuration = ContextVar[models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration](
+@dataclass(frozen=True)
+class ProducerProfileStop:
+    """The producer and program that the profile change stops."""
+
+    member: staff.StaffId
+    session: staff.StaffId
+    kind: staff.NativeFamily
+
+
+_producer_publication_configuration = ContextVar[
+    models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration | ProducerProfileStop
+](
     "producer_publication_model", default=models_registry.FRESH_LAUNCH_CONFIGURATION
 )
 
 
 @contextmanager
-def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration) -> Generator[None]:
-    """Use the launch configuration when publishing a producer pane."""
+def producer_publication_configuration(
+    configuration: models_registry.LaunchModelConfiguration | ProducerProfileStop,
+) -> Generator[None]:
+    """Use the launch configuration or the source program for this publication."""
     scope = _producer_publication_configuration.set(configuration)
     try:
         yield
@@ -890,10 +903,16 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    expected["kind"] = (request.kind if test_role and isinstance(request, ProducerLaunchRequest) else
-                        models_registry.producer_launch_settings(
-                            name=owner.name, staff_id=owner.id, kind=owner.kind,
-                            configuration=_producer_publication_configuration.get()).kind)
+    configuration = _producer_publication_configuration.get()
+    if isinstance(configuration, ProducerProfileStop):
+        if (configuration.member, configuration.session) != (owner.id, owner.current_session):
+            raise ValueError("producer stop names another conversation")
+        expected["kind"] = configuration.kind
+    elif test_role and isinstance(request, ProducerLaunchRequest):
+        expected["kind"] = request.kind
+    else:
+        expected["kind"] = models_registry.producer_launch_settings(
+            name=owner.name, staff_id=owner.id, kind=owner.kind, configuration=configuration).kind
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
             raise ValueError("producer start expectation names another conversation")
