@@ -22,7 +22,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
@@ -668,6 +668,12 @@ class RunningSpotPrice(TypedDict):
     zone: str
 
 
+class RunningDownload(TypedDict):
+    """The input files of a GPU run and the price to bring them to its machine."""
+    size_bytes: int
+    usd: str
+
+
 class RunningLaunch(TypedDict):
     launch_id: str
     elapsed_seconds: NotRequired[float]
@@ -734,6 +740,7 @@ class RunningMachineFields(TypedDict):
     aws_region: NotRequired[str]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
+    download: NotRequired[RunningDownload]
     trial_wait: NotRequired[RunningTrialWait]
 
 
@@ -1184,6 +1191,10 @@ class RunningAwsPrices:
                 fields["machine_name"] = launched_size
             reported_type = fields["machine_name"]
         fields.update(self.hana_kind_fields(reported_type, command_kind))
+        with suppress(OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
+            download = ledger.mapping(gpu_trial_records.read_json(box / "request.json").get("download"))
+            fields["download"] = {"size_bytes": ledger.nonnegative_integer(download, "size_bytes"),
+                                  "usd": format(money(ledger.text(download, "usd")), "f")}
         try:
             price = ledger.mapping(launch.get("spot_price"))
             rate = money(str(price.get("usd_per_hour")))
