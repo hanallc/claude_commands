@@ -1687,7 +1687,9 @@ class FinishedWorktreeTests(unittest.TestCase):
         snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
         runner_id, owner_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
         runner = staff.StaffRow(runner_id, "test_showrunner", "trial", staff.StaffRoot(), current_session=runner_id)
-        owner = staff.StaffRow(owner_id, "test_unit", "trial-unit", staff.ReportsTo(runner_id), current_session=owner_id)
+        owner = staff.StaffRow(
+            owner_id, "test_unit", "trial-unit", staff.ReportsTo(runner_id),
+            unit_type=staff.UnitDetails("direct"), current_session=owner_id)
         _ = staff_file.write_text(replace(snapshot, rows=(*snapshot.rows, runner, owner)).encode())
         trial = units / "trial"
         self.git(self.source, "worktree", "add", "-q", "-b", "trial", str(trial), "origin/main")
