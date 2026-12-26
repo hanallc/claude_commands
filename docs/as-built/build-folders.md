@@ -508,7 +508,14 @@ A lease marked `removing` stays a pending removal record, because its Git direct
 
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
-`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps folders that have no stamp, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
+`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the age again under the folder lock.
+For a numbered copy, the stamp, `target` and each direct entry in `target` must have modification times at or before the cutoff.
+The sweep reads no deeper for this check. It follows no links.
+If `target` is absent, only the stamp sets the age. A link at `target` or a read error keeps the copy.
+Reads and Git index writes do not count as use.
+The sweep keeps folders without a stamp, except for an unfinished numbered copy with `ready` false.
+For that copy, it checks the lease time and the copy record.
+The sweep keeps folders in use and CI folders. It lists eligible folders and keeps unit and repository parents.
 A sweep of all managed repositories on Linux with `removal.mode=remove` gives a stamp to each worktree or main output that has none (`scripts/lint/first_marks.py`). It does this after the worktrees step and before it judges a build folder. It gives none to a Verify output. A dry run, a report run and a sweep of one repository give none.
 The sweep makes no lock and no stamp when `.git` is in the output folder or in its parent.
 The time of this first stamp is the end of the last build step that the build log index records for the folder or a path in it. A step can also record the `target` link of a checkout. That step counts only for the folder that the link names now. The time of the folder, its `.rustc_info.json`, `debug` or `release` replaces it when it is newer.
@@ -557,7 +564,8 @@ The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
-An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, commits that only its reflog names, or ignored files that no tool makes again.
+An expired numbered copy needs a person for uncommitted work or ignored files that no tool makes again.
+It also needs a person for HEAD outside `origin/main` or an unshared reflog commit without proof of equal changes.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
@@ -769,7 +777,10 @@ The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has change
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-The sweep keeps a copy if only its reflog names a commit that was made in it. The line names the commits and the owner. See `copies.md`.
+For each existing HEAD reflog commit that no shared ref holds, the sweep checks for equal changes on `origin/main`. The proof covers the ancestors of the commit too.
+The copy stays if one proof fails.
+A merge passes only if Git reproduces the same tree without a conflict.
+The sweep checks the new commit in each entry, including the first entry and each checkout. The line names the commits and the owner. See `copies.md`.
 The hand commands and the unit release make the same check.
 A checkout can change after its removal was saved. So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
