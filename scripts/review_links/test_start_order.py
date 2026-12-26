@@ -39,6 +39,7 @@ class Turns:
     """Record the end of each wait of a start job."""
 
     def __init__(self) -> None:
+        self.recovery_started: threading.Event = threading.Event()
         self.ended: queue.Queue[tuple[StartJob, bool]] = queue.Queue()
         self.waiting: dict[StartJob, threading.Event] = {job: threading.Event() for job in StartJob}
 
@@ -186,6 +187,14 @@ class RestartedServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
         self.turns = Turns()
+        wait_for_recovery = serve.StudioSendHolds.wait_for_recovery
+
+        def record_recovery(holds: serve.StudioSendHolds) -> None:
+            if holds is not self.server.send_holds:
+                self.turns.recovery_started.set()
+            wait_for_recovery(holds)
+
+        _ = self.enterContext(patch.object(serve.StudioSendHolds, "wait_for_recovery", record_recovery))
         self.enterContext(self.turns.recorded(self.server.studio_cache.readers.start_order))
 
     @contextmanager
@@ -227,6 +236,7 @@ class RestartedServerTests(ReviewLinksServerFixture):
 
         path = studio_page.PAGE_PATH + "?" + urlencode({"item": self.item_key, "detail": "1"})
         with self.restarted():
+            self.assertTrue(self.turns.recovery_started.wait(TEST_HANG_GUARD_SECS))
             self.wait_for_all_jobs()
             statuses: list[int] = []
             with patch.object(list_records, "load", held):
@@ -309,8 +319,10 @@ class RestartedServerTests(ReviewLinksServerFixture):
                 self.assertGreater(order._end, -math.inf)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(order._start(StartJob.REVIEW), order._end)  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(self.turns.ended.empty())
+                self.assertFalse(self.turns.recovery_started.is_set())
             finally:
                 release.set()
+            self.assertTrue(self.turns.recovery_started.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
             self.assertEqual([self.turns.next() for _ in range(4)], [(job, True) for job in (
                 StartJob.REVIEW, StartJob.INDEX, StartJob.SWEEP, StartJob.REPLY_PROOFS)])

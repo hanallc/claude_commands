@@ -9079,6 +9079,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
             try:
+                if not self.studio_cache.readers.start_order.wait_for_needed_jobs():
+                    return
                 self.send_holds.wait_for_recovery()
                 if defer_moves:
                     recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
@@ -9099,6 +9101,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
                 held=self.list_request_held))
             recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
+
+        inherit_studio_page(self.studio_cache)
+        START_STEPS.end("kept Studio page")
         startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
         startup_recovery.start()
         self._startup_workers.append(startup_recovery)
@@ -9108,8 +9113,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
         START_STEPS.end("source watcher")
-        inherit_studio_page(self.studio_cache)
-        START_STEPS.end("kept Studio page")
         self.review_cache.start()
         START_STEPS.end("Review cache")
         self.studio_cache.start()

@@ -80,6 +80,16 @@ class StartOrder:
             self._stopped = True
             self._condition.notify_all()
 
+    def wait_for_needed_jobs(self) -> bool:
+        """Wait only for jobs that a reader needs. Return False when the server stops."""
+        with self._condition:
+            while not self._stopped and self._needed - self._finished:
+                remaining = self._end - time.monotonic()
+                if remaining <= 0:
+                    break
+                _ = self._condition.wait(remaining)
+            return not self._stopped
+
     def wait_turn(self, job: StartJob) -> bool:
         """Wait until this job can run. Return False when the server stops."""
         with self._condition:

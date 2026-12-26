@@ -2774,7 +2774,9 @@ A page load does not wait for a render that only brings news from the files.
   - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
     The first Studio render then starts at once, and the other jobs wait for its end, with the same limits.
     A Review build beside the render makes both slow, because they do the same reads in one process (List 6415).
-  - The recovery of open sends never waits.
+  - With a kept Studio page, recovery of open sends starts at once.
+    Without a kept page, recovery waits for the first Studio render and any other job that a reader needs.
+    The same hard limit applies. The server still recovers held presses before this wait.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A List stop and its release each change the List view, so no kept page is valid (List 6415).
   If the view changes during a Review build, the worker stops that build at the end of the current step.
