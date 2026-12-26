@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.NO_LINKS,
+                                               staff_names.StaffNames(staff.snapshot()), links=lambda: list_page.ListLinks.empty(MORTY.id),
                                                definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:

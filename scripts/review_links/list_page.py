@@ -8326,7 +8326,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers, definition=definition,
-                           links=lambda keeper: folder_links.get(folder_identity(keeper), NO_LINKS)) + read_status
+                           links=lambda keeper: folder_links.get(folder_identity(keeper)) or ListLinks.empty(keeper)) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
                + '<button type="button" data-retry-linked-read>Retry</button></p>'
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
