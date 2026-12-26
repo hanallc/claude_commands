@@ -557,7 +557,7 @@ The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
-An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
+An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, commits that only its reflog names, or ignored files that no tool makes again.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
@@ -769,8 +769,9 @@ The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has change
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-A saved removal can come from the hand command or the unit release, which make no Git check.
-So a saved removal whose checkout is still at its own path gets every Git and process check.
+The sweep keeps a copy if only its reflog names a commit that was made in it. The line names the commits and the owner. See `copies.md`.
+The hand commands and the unit release make the same check.
+A checkout can change after its removal was saved. So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
 If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path if that name is free.
