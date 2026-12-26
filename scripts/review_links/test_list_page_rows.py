@@ -1333,6 +1333,51 @@ const savedStudioTop=""", 1)
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_item_draft_follows_its_item_across_replies_and_windows(self) -> None:
+        source = self.add("Ask about the result", number=1)
+        target = self.add("Keep the draft", number=2)
+        _ = self.add("Check the draft", number=3)
+        self.add_after(source, 2)
+        self.add_after(target, 3)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = markup.replace("function giveBackWords(entry,message){",
+            "Object.assign(window,{giveBackWords,clearSavedWords});\nfunction giveBackWords(entry,message){", 1)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const close=()=>document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const open=(item,number)=>recordDetails(item).querySelector('[data-sequence-number="'+number+'"] [data-list-linked-card]').click();
+ const other=document.querySelector('[data-list-item][data-number="2"]'),key=other.dataset.key;
+ const words='Return these words.';
+ const copy=item=>recordDetails(item).querySelector('[data-review-draft]');
+ recordDetails(other).querySelector('[data-feedback-form]').remove();
+ open(row,2);
+ const card=()=>overlay.querySelector('[data-list-item]');
+ giveBackWords([key,{words},'words'],'Tell failed.');
+ check(copy(card())?.value===words,'The open window shows the returned Tell words.');
+ close();
+ open(row,2);
+ const covered=card();
+ check(copy(covered)?.value===words,'The window has a copy before another card covers it.');
+ covered.querySelector('[data-edit-description]').click();
+ open(covered,3);
+ check(card()?.dataset.number==='3','Item 3 covers item 2.');
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ close();
+ check(card()===covered && !copy(covered),'The restored window has no copy after delivery.');
+ close();
+ giveBackWords([key,{words},'words'],'Another Tell failed.');
+ form.elements.words.value='What was the result?';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('question');
+ other.querySelector('.list-toggle').click();
+ check(recordIsOpen(other) && copy(other)?.value===words,'Item 2 shows the draft before the Ask reply.');
+ finishPost({item_state:'Working',detail_revision:'asked',detail_html:initialCards.get(row.dataset.key)});
+ await flush();
+ check(row.dataset.detailRevision==='asked','Item 1 receives the Ask reply.');
+ check(recordIsOpen(other) && copy(other)?.value===words,'The Ask reply for item 1 keeps the draft of item 2.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_item_window_action_changes_the_list_row(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         source = self.add("Open the related item", number=1)
