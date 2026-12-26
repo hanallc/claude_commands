@@ -91,19 +91,35 @@ settings_local_keys_notices() { :; }
 ''')
             bin_dir = Path(temporary) / "bin"
             bin_dir.mkdir()
-            # No agent is loaded, so launchctl refuses each request.
-            for name, body in (("git", "exit 0"), ("launchctl", "exit 1")):
+            agents = home / "Library/LaunchAgents"
+            agents.mkdir(parents=True)
+            job = agents / "fixture.watcher.plist"
+            _ = job.write_text("old job")
+            loaded, unloaded = home / "loaded", home / "unloaded"
+            _ = loaded.write_text("")
+            # The old job is loaded. launchctl saves the job file that it sees at the unload.
+            launchctl = f'''case "$1 $2" in
+"print "*/fixture.watcher) test -e "{loaded}";;
+bootout*) cp "{job}" "{unloaded}"; rm "{loaded}";;
+bootstrap*) touch "{loaded}";;
+*) exit 1;;
+esac'''
+            for name, body in (("git", "exit 0"), ("launchctl", launchctl)):
                 program = bin_dir / name
                 _ = program.write_text(f"#!/bin/sh\n{body}\n")
                 program.chmod(0o755)
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(home)}
-            result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with (home / "Library/LaunchAgents/fixture.watcher.plist").open("rb") as source:
-                plist = cast(dict[str, object], plistlib.load(source))
             log = home / "Library/Logs/nate-jobs/claude-git-filters.log"
+            for run in ("replaces the old job", "keeps the job and makes the log folder again"):
+                with self.subTest(run=run):
+                    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(loaded.exists())
+                    self.assertEqual(unloaded.read_text(), "old job")
+                    log.parent.rmdir()
+            with job.open("rb") as source:
+                plist = cast(dict[str, object], plistlib.load(source))
             self.assertEqual(plist["StandardErrorPath"], str(log))
-            self.assertTrue(log.parent.is_dir())
 
 
 if __name__ == "__main__":

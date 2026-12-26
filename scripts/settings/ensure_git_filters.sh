@@ -128,6 +128,8 @@ $watch_paths    </array>
 PLIST
     )"
 
+    mkdir -p "$HOME/Library/LaunchAgents" "${log%/*}" || return 0
+
     # Reload only when the plist content or the loaded state actually changed;
     # a bootout/bootstrap cycle on every session start would be pure noise.
     if [[ -f "$dst" && ! -L "$dst" ]] && [[ "$(cat "$dst" 2>/dev/null)" == "$desired" ]] &&
@@ -135,11 +137,10 @@ PLIST
         return 0
     fi
 
-    mkdir -p "$HOME/Library/LaunchAgents" "${log%/*}" || return 0
+    # Unload first: a stop after this line leaves no loaded job, so the next run loads the new one.
+    launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 || true
     rm -f "$dst"
     printf '%s\n' "$desired" > "$dst" || return 0
-
-    launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$dst" >/dev/null 2>&1 || true
     echo "ensure_git_filters: (re)loaded the $GIT_FILTERS_LABEL watcher"
 }
