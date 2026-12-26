@@ -263,6 +263,35 @@ class MemoryTraceTests(unittest.TestCase):
         self.assertEqual(sealed.compile_samples, (sample,))
         self.assertEqual(self.whole_runs(store), [])
 
+    def test_writer_resumes_at_the_verified_byte_count_with_the_original_sample_count(self) -> None:
+        for limit in (traces.TraceLimit.FILE_SIZE, traces.TraceLimit.SAMPLE_COUNT):
+            with self.subTest(limit=limit):
+                policy = (replace(POLICY, max_bytes_per_run=320) if limit == traces.TraceLimit.FILE_SIZE
+                          else replace(POLICY, max_samples_per_run=2))
+                store = traces.TraceStore(self.root, policy)
+                writer = store.start(self.header(limit.name))
+                sample = compile_sample(2000, 8)
+                _ = writer.append(sample)
+                with writer.path.open("ab") as stream:
+                    _ = stream.write(b'["c",4000')
+                resumed: list[traces.TraceWriter] = []
+
+                def continue_run(candidate: traces.TraceWriter) -> bool:
+                    resumed.append(candidate)
+                    return True
+
+                store.recover_abandoned(continue_run)
+                active, = resumed
+                second = compile_sample(4000, 9)
+                self.assertIsInstance(active.append(second), traces.TraceRecording)
+                self.assertIs(active.append(compile_sample(6000, 10, crate="crate_" * 15)), limit)
+                _ = active.seal(traces.TraceEnd(NOW_MS, 8000, 0, WHOLE_RUN))
+                path = self.root / "finished" / KEY / f"{NOW_MS}-{limit.name}.jsonl"
+                trace = traces.read_trace(path, policy)
+                assert isinstance(trace, traces.MemoryTrace) and isinstance(trace.state, traces.TraceEnd)
+                self.assertEqual(trace.compile_samples, (sample, second))
+                self.assertEqual(trace.state.coverage, traces.IncompleteRun(limit))
+
     def test_writer_reserves_space_for_the_end_and_reader_enforces_both_limits(self) -> None:
         policy = replace(POLICY, max_bytes_per_run=300)
         store = traces.TraceStore(self.root, policy)

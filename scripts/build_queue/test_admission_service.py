@@ -19360,6 +19360,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             worker = self.trace_worker(run)
             row, = worker._rows.values()  # pyright: ignore[reportPrivateUsage]
             scoped = row.grant
+            assert isinstance(scoped, memory_trace.TraceGrant)
             capture = worker.capture
             capture.start(scoped)
             with (redirect_stderr(io.StringIO()) as errors,
@@ -20458,27 +20459,82 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             self.assertEqual(trace.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.SCOPE_LOST))
 
     def test_a_restart_seals_the_readable_prefix_as_incomplete(self) -> None:
-        with AdmissionFixture() as fixture:
-            run = self.grant(fixture)
-            self.drive(fixture, run, 1, ())
-            live = run.store.read_live(run.grant.reservation)
-            assert isinstance(live, memory_trace.MemoryTrace)
-            partial = run.store.root / "live" / f"{run.grant.reservation}.jsonl"
-            self.append(partial, '["t",')
-            original = partial.read_bytes()
-            with mock.patch.object(threading.Thread, "start"):
-                restarted = service.OperatingSystemReader(run.reader.plan, run.reader.latest,
-                    fixture.readings, fixture.proc, fixture.clock, fixture.server.reading_events,
-                    traces=memory_trace.TraceCapture(run.store, fixture.root, "", fixture.clock))
-            updated = replace(run, reader=restarted)
-            self.drive(fixture, updated, 1, ())
-            trace = self.sealed(run)
-            self.assertEqual(trace.compile_samples, live.compile_samples)
-            self.assertEqual(partial.read_bytes(), original)
-            assert isinstance(trace.state, memory_trace.TraceEnd)
-            self.assertEqual(trace.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART))
-            file, = run.store.finished_files(trace.header.shape_key, ended_since_ms=0)
-            self.assertIsNone(run.store.read_whole_run(file, trace.header.shape_key))
+        for reason in ("ended", "replaced"):
+            with self.subTest(reason=reason), AdmissionFixture() as fixture:
+                run = self.grant(fixture)
+                self.drive(fixture, run, 1, ())
+                live = run.store.read_live(run.grant.reservation)
+                assert isinstance(live, memory_trace.MemoryTrace)
+                partial = run.store.root / "live" / f"{run.grant.reservation}.jsonl"
+                self.append(partial, '["t",')
+                original = partial.read_bytes()
+                if reason == "ended":
+                    fixture.proc.kill(run.request.owner)
+                    _ = (run.scope / "cgroup.procs").write_text("")
+                    _ = (run.scope / "cgroup.events").write_text("populated 0\n")
+                else:
+                    _ = fixture.scope(run.request.owner, folder="replacement", anonymous=9 * GIB)
+                    os.utime(run.sidecar, (fixture.clock.now(), fixture.clock.now()))
+                with mock.patch.object(run.reader.thread, "join"):
+                    fixture.restart()
+                updated = replace(run, reader=self.start_trace_reader(fixture, TRACE_POLICY))
+                self.drive(fixture, updated, 1, ())
+                trace = self.sealed(run)
+                self.assertEqual(trace.compile_samples, live.compile_samples)
+                self.assertEqual(partial.read_bytes(), original)
+                assert isinstance(trace.state, memory_trace.TraceEnd)
+                self.assertEqual(trace.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART))
+                file, = run.store.finished_files(trace.header.shape_key, ended_since_ms=0)
+                self.assertIsNone(run.store.read_whole_run(file, trace.header.shape_key))
+
+    def test_reload_continues_the_local_trace_through_release(self) -> None:
+        for phase, pause in (("before", 2), ("during", 5), ("after", 2)):
+            with self.subTest(phase=phase), AdmissionFixture() as fixture:
+                run = self.grant(fixture)
+                worker = self.trace_worker(run)
+                identifier = run.grant.reservation
+                self.dispatch(worker)
+                fixture.clock.advance(2)
+                if phase == "before":
+                    self.append(run.log, "    Starting 1 test\n")
+                    worker.record_reserves({identifier: 3 * GIB})
+                self.dispatch(worker)
+                worker.capture.close()
+                live = run.store.read_live(identifier)
+                assert isinstance(live, memory_trace.MemoryTrace)
+                if phase == "during":
+                    self.append(run.store.root / "live" / f"{identifier}.jsonl", '["t",')
+                    self.append(run.log, "    Starting 1 test\n")
+                fixture.clock.advance(pause)
+                with mock.patch.object(run.reader.thread, "join"):
+                    fixture.restart()
+                updated = replace(run, reader=self.start_trace_reader(fixture, TRACE_POLICY))
+                worker = self.trace_worker(updated)
+                worker.capture.recover()
+                self.dispatch(worker)
+                if phase == "after":
+                    self.append(run.log, "    Starting 1 test\n")
+                worker.record_reserves({identifier: 4 * GIB})
+                fixture.clock.advance(2)
+                self.dispatch(worker)
+                self.append(run.log, "    Summary [  1.0s] 1 test run: 1 passed\n")
+                fixture.clock.advance(1)
+                self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                    "reload-release", identifier, 0)), [wire.Ok()])
+                self.dispatch(worker)
+                worker.capture.close()
+                trace = self.sealed(run)
+                self.assertEqual(trace.header, live.header)
+                resumed = (2 + pause) * 1000
+                times = [0, 2000, resumed, resumed + 2000]
+                split = {"before": 1, "during": 2, "after": 3}[phase]
+                self.assertEqual([point.elapsed_ms for point in trace.compile_samples], times[:split])
+                self.assertEqual(trace.test_start, memory_trace.TestStarted(times[split], (3 if phase == "before" else 4) * GIB))
+                self.assertEqual([point.elapsed_ms for point in trace.test_samples], times[split:])
+                coverage = (memory_trace.IncompleteRun(memory_trace.IncompleteReason.SAMPLE_GAP)
+                            if phase == "during" else memory_trace.WholeRun())
+                self.assertEqual(trace.state, memory_trace.TraceEnd(round(fixture.clock.now() * 1000),
+                                                                   resumed + 3000, 0, coverage))
 
     def test_general_nextest_records_the_test_start_without_a_log(self) -> None:
         for step, late in (("nextest", False), ("nextest", True), ("clippy", False)):
