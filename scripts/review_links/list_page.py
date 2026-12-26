@@ -788,6 +788,8 @@ def parking_notice_label(moment: datetime | list_records.ParkUntilDelivered, zon
 def shown_list_text(value: str | list_records.PageFeedback) -> str:
     """Omit local IDs from generated sources, status lines and notices. Keep the saved words for delivery."""
     if isinstance(value, str):
+        if re.fullmatch(r"Marked read: Q[1-9][0-9]*", value):
+            return "Marked read"
         return re.sub(r"^(Found work on L[1-9]\d*) W[1-9]\d*(\.?)\Z", r"\1\2", value)
     if value.action == "go-no":
         return re.sub(r"^(nate pressed No on the Go request) A[1-9]\d*(?= of L[1-9]\d* \()", r"\1", value.words)
@@ -1079,7 +1081,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         elif isinstance(ask.status, list_records.GoResult):
             body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
-        body = item_text_html(content) + by
+        body = item_text_html(shown_list_text(content)) + by
     else:
         return ""
     return log_row(str(index), change.time, link(body), today, question=question, answerer=answerer, unread=unread)

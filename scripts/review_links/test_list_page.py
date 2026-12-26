@@ -975,7 +975,10 @@ class ListPageTests(ListPageFixture):
         status = saved.agent_questions[0].status
         assert isinstance(status, list_records.AgentQuestionAnswer)
         child = list_records.load(MORTY.id, f"L{status.number}")
-        detail = self.render_sequence_detail(child)
+        receipt = list_records.ItemChange(NOW, "Marked read: Q12", "nate", extra_keys=(("change", "sdlc/C1"),))
+        detail = self.render_sequence_detail(replace(child, log=(*child.log, receipt)))
+        self.assertIn("<div>Marked read <small>", detail)
+        self.assertNotIn("Marked read: Q12", detail)
         self.assertNotIn(f"Found work on {item.id} W1", detail)
         self.assertIn(f"Found work on {item.id}.", detail)
         no = list_records.PageFeedback("no", "nate pressed No on the Go request A2 of L42 (Chart): Check W1.",
@@ -988,6 +991,9 @@ class ListPageTests(ListPageFixture):
             (personal, personal.words),
             ("Found work on L42 W1", "Found work on L42"),
             ("Found work on L42 W1 in Q1.", "Found work on L42 W1 in Q1."),
+            ("Marked read: Q1", "Marked read"),
+            ("Marked read: great", "Marked read: great"),
+            ("Marked read: Q1 is correct", "Marked read: Q1 is correct"),
         ):
             with self.subTest(value=value):
                 self.assertEqual(list_page.shown_list_text(value), shown)
