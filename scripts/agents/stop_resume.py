@@ -6620,11 +6620,12 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     from scripts.accounts import move_faults
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
+    admission_closed = False
     if batch.failed_before_claim and isinstance(batch.intent, moves.SelectedGroupMove):
         try:
             accounts.check_group_admission(batch.intent, batch.request_id)
         except moves.GroupAdmissionClosed:
-            return
+            admission_closed = True
         except Exception as error:
             print(f"shutdown: could not report pending moves: {error}", file=sys.stderr)
     pending: dict[str, str] = {}
@@ -6642,7 +6643,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
             continue
         try:
             if session in batch.failed_before_claim:
-                if moves.move_holds_session(identity, except_request=batch.request_id):
+                if admission_closed or moves.move_holds_session(identity, except_request=batch.request_id):
                     continue
             else:
                 current = moves.read_latest_request(identity)

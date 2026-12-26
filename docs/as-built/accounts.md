@@ -700,7 +700,10 @@ It names the group, the account to leave, the next account, the sessions on the 
 If several live processes use one session, alert 82 names that session.
 If the mover cannot read the pane or staff record, the alert lists each affected member by name or ID.
 If the sender cannot find a recipient after a staff read fails, it logs the error without sending a phone message.
-A user stop or a newer move cancels the alert. The mover omits members that another live move owns.
+The mover skips alerts for members that the user stopped or a newer move replaced.
+Closed group admission suppresses alerts only for members that failed before their claim.
+For failures after a claim, the mover alerts only if the latest request still belongs to this batch.
+The mover omits members that another live move owns.
 A refused group with no destination sends the same alert.
 The account to leave, the group selection and the refused windows identify that fault. A changed use number does not send it again.
 With a test role set, only test staff can get alert 82.

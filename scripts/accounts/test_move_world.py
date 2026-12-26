@@ -21,6 +21,7 @@ from datetime import datetime
 from scripts.accounts import accounts, move_faults, moves, refusal_watch
 from scripts.accounts.move_test_support import MoveWorld
 from scripts.agents import inventory, pane_record, shutdown_record, stop_resume
+from scripts.herdr import pane_launch
 from scripts.message import sessions
 from scripts.lib import unit_runs
 from scripts.lib.fork_test_support import ForkChildren
@@ -257,6 +258,25 @@ print("released", flush=True)
                 _ = accounts.move_sessions(tuple(world.sessions), "claude1", why="weekly limit", cause="auto",
                                            intent=moves.SelectedGroupMove("units", uuid4().hex, uuid4().hex))
             sender.assert_not_called()
+
+    def test_closed_admission_alerts_only_the_member_that_failed_after_its_claim(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            before, after = world.sessions.values()
+            members = {row.session_id: stop_resume.ResolvedMoveMember(pane_launch.NativeLaunchReference(row.session_id), row.name)
+                       for row in world.sessions.values()}
+            intent = moves.SelectedGroupMove("units", uuid4().hex, uuid4().hex)
+            batch = stop_resume.MoveBatch(members, intent, stop_resume.NewMoveRequest(), "claude1")
+            batch.failed_before_claim[before.session_id] = before.session_id
+            batch.results[before.session_id] = stop_resume.StopFailed(before.session_id, "record unreadable")
+            batch.native_sessions[after.session_id] = after.session_id
+            batch.results[after.session_id] = stop_resume.StopFailed(after.session_id, "stop failed")
+            moves.write_latest_request(after.session_id, moves.LatestMoveRequest(batch.request_id, batch.target), name=after.name)
+            with self.assertRaises(moves.GroupAdmissionClosed):
+                accounts.check_group_admission(intent, batch.request_id)
+            stop_resume._alert_pending_moves(batch, {})  # pyright: ignore[reportPrivateUsage]
+            sender.assert_called_once()
+            self.assertEqual(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions, (after.name,))
 
     def test_scheduled_failures_before_and_after_a_wait_each_reach_the_move_faults_duty_once(self) -> None:
         with MoveWorld() as world, ExitStack() as holder:
