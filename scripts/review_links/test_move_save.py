@@ -30,7 +30,6 @@ from scripts.review_links.server_test_support import JoiningHTTPServer
 DIALOG = "[data-move-dialog] "
 ENTER = chr(0xE007)
 SAVE = DIALOG + "[data-move-submit]"
-WAIT_SECONDS = 10
 REGISTRY = test_set_model.REGISTRY.replace("producer=claude:fable:high", "producer=claude:opus:high").replace(
     "worker=codex:gpt-6.1-sol:medium", "worker=codex:gpt-6.1-sol:high").replace(
         "gpt-6-astra=medium,high", "gpt-6-astra=medium,high,xhigh")
@@ -77,7 +76,7 @@ class MoveWindow:
         return self.browser.script(f"return {expression};", [])
 
     def wait(self, expression: str) -> bool:
-        deadline = time.monotonic() + WAIT_SECONDS
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not (found := bool(self.read(expression))) and time.monotonic() < deadline:
             time.sleep(0.02)
         return found
@@ -115,7 +114,7 @@ class MoveSaveTests(unittest.TestCase):
     fixture: test_set_model.SetModelTests = test_set_model.SetModelTests()
 
     @contextmanager
-    def move_window(self, *, request_seconds: int = 15) -> Generator[MoveWindow]:
+    def move_window(self, *, request_seconds: int = TEST_HANG_GUARD_SECS) -> Generator[MoveWindow]:
         pages = set_up_fixture(self.addCleanup, test_accounts_page.AccountsPageTests(
             test_accounts_page.AccountsPageTests.test_live_role_move_sends_the_profile_and_the_account.__name__))
         page = pages.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True)
@@ -167,6 +166,7 @@ class MoveSaveTests(unittest.TestCase):
             server = PreviewServer(reply)
             with served_page(page.encode(), server) as destination, shared_firefox().page(destination, 1440, 1000, dark=True):
                 try:
+                    shared_firefox().wait_for_load(destination)
                     yield MoveWindow(shared_firefox(), server, destination)
                 finally:
                     server.release.set()
@@ -177,9 +177,9 @@ class MoveSaveTests(unittest.TestCase):
         window.server.release.clear()
         window.open(entry)
         change()
-        asked = cast(SavedMove, json.loads(window.server.asked.get(timeout=WAIT_SECONDS)))
+        asked = cast(SavedMove, json.loads(window.server.asked.get(timeout=TEST_HANG_GUARD_SECS)))
         while asked["target"] != target or asked["scope"] != scope:
-            asked = cast(SavedMove, json.loads(window.server.asked.get(timeout=WAIT_SECONDS)))
+            asked = cast(SavedMove, json.loads(window.server.asked.get(timeout=TEST_HANG_GUARD_SECS)))
         self.assertTrue(window.save_is_active(), "Save is grey while the preview waits.")
         if enter:
             window.keys(SAVE, ENTER)
@@ -190,7 +190,7 @@ class MoveSaveTests(unittest.TestCase):
         self.assertFalse(window.read(f"document.querySelector({json.dumps(entry)})"), "The row offers no second move.")
         self.assertTrue(window.server.submits.empty(), "No move starts before its preview.")
         window.server.release.set()
-        saved = window.server.submits.get(timeout=WAIT_SECONDS)
+        saved = window.server.submits.get(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual((saved["scope"], saved["target"], saved["request_id"]), (scope, target, asked["request_id"]))
         self.assertTrue(saved["preview_id"])
         self.assertTrue(window.wait("!document.querySelector('[data-move-running]')"), "The server names the move.")
@@ -251,7 +251,7 @@ class MoveSaveTests(unittest.TestCase):
         with self.move_window() as window:
             window.open("[data-pilot-role=producer] [data-move-profile-entry=role]")
             window.effort("medium")
-            _ = window.server.asked.get(timeout=WAIT_SECONDS)
+            _ = window.server.asked.get(timeout=TEST_HANG_GUARD_SECS)
             self.assertTrue(window.save_is_active(), "Save is grey while the preview waits.")
             self.assertEqual(window.text(DIALOG + "[data-move-hint]"), "")
             window.server.release.set()
@@ -280,7 +280,7 @@ class MoveSaveTests(unittest.TestCase):
               patch.object(accounts, "preview_move", side_effect=ValueError("The account is not ready."))):
             window.open("[data-pilot-role=producer] [data-move-profile-entry=role]")
             window.effort("medium")
-            _ = window.server.asked.get(timeout=WAIT_SECONDS)
+            _ = window.server.asked.get(timeout=TEST_HANG_GUARD_SECS)
             window.click(SAVE)
             window.server.release.set()
             failure = "[data-pilot-role=producer] .move-failed"

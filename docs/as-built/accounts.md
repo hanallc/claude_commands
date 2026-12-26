@@ -1964,11 +1964,11 @@ It names each live session that restarts. A session with its own profile is not 
    Each session stops one time and continues its conversation.
 
 The list in the window is a preview. The sessions of the role can change while the window is open.
-**Save** does not ask for a new preview.
+**Save** uses the current preview or waits for it.
+After a preview fails, a press of **Save** asks for one new preview.
 **Save** is active as soon as the choice is complete, also before the preview comes.
 A press closes the window at once and the row shows **Moving**. The move starts when the preview comes.
 If the preview fails or gives no answer in its time limit, the row shows "Not moved:" and the reason.
-While a move waits for its preview, a later save of the same row replaces it.
 A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
 **Save** refuses only if the selected model or account is not valid at that time.
 The page, the command and a scheduled move use the same rule.
