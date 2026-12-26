@@ -5213,6 +5213,29 @@ addEventListener('DOMContentLoaded', async () => {
         prefix = "There is no screenshot of the page that you sent this from."
         workers: list[Callable[[], None]] = []
 
+        configuration = conf.path("review_links")
+        self.addCleanup(configuration.write_bytes, configuration.read_bytes())
+        _ = write_config_fixture(configuration, "page_capture.limit_seconds=7\n")
+
+        def timeout(command: Sequence[str], **options: object) -> None:
+            limit = options["timeout"]
+            assert isinstance(limit, (int, float))
+            raise subprocess.TimeoutExpired(command, limit)
+
+        def versions() -> dict[str, str]:
+            body = server.studio_cache.read("").body.decode()
+            return {row.split('data-key="', 1)[1].split('"', 1)[0]:
+                    row.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+                    for row in body.split('<tbody data-list-item')[1:]}
+
+        bind = server.page_captures.bind
+
+        def fail_before_bind(key: str, draft: str, target: new_item_dialog.ScopedSubmissionKey
+                             ) -> new_item_dialog.SubmissionScreenshot | serve.UnavailableBoundCapture:
+            with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
+                server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}/", live_capture())
+            return bind(key, draft, target)
+
         def hold_capture(name: str, operation: Callable[[], None]) -> bool:
             self.assertEqual(name, "Page capture")
             workers.append(operation)
@@ -5228,7 +5251,8 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(capture_profile, "remove_left_profiles")):
             for failure, reason in (
                     ("off", ""), ("before Send", ""),
-                    ("timeout", "natedev did not finish it in 15 seconds."),
+                    ("before bind", "Firefox on natedev stopped with an error."),
+                    ("timeout", "natedev did not finish it in 7 seconds."),
                     ("error", "Firefox on natedev stopped with an error."),
                     ("queue", "Too many screenshots waited before it."),
                     ("missing", "The screenshot program did not start on natedev."),
@@ -5252,7 +5276,12 @@ addEventListener('DOMContentLoaded', async () => {
                         with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
                             server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}/", live_capture())
                         fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
-                    response = self.new_item_http(json.dumps(fields).encode(), finished=True)
+                    if failure == "before bind":
+                        _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
+                        fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
+                    with (patch.object(server.page_captures, "bind", side_effect=fail_before_bind)
+                          if failure == "before bind" else nullcontext()):
+                        response = self.new_item_http(json.dumps(fields).encode(), finished=True)
                     self.assertEqual(response.status, 200, response.body)
                     saved = cast(dict[str, str], json.loads(response.body))
                     _ = cache.get()
@@ -5262,15 +5291,22 @@ addEventListener('DOMContentLoaded', async () => {
                     if workers:
                         self.assertNotIn(prefix, detail(identity))
                         self.assertIsNotNone(server.kept_item_detail(identity))
+                        before = versions() if failure == "timeout" else {}
                         run = workers.pop()
                         if failure == "queue":
                             with patch.object(server.capture_slot, "acquire", return_value=False):
                                 run()
                         else:
-                            errors = {"timeout": subprocess.TimeoutExpired("firefox", 15),
+                            errors = {"timeout": timeout,
                                       "error": subprocess.CalledProcessError(1, "firefox")}
                             with patch.object(serve, "run_process_group", side_effect=errors.get(failure)):
                                 run()
+                        if failure == "timeout":
+                            with self.subTest(check="Studio versions"):
+                                after = versions()
+                                self.assertNotEqual(before.pop(identity), after.pop(identity))
+                                self.assertTrue(before)
+                                self.assertEqual(before, after)
                     kept = server.kept_item_detail(identity)
                     content = kept.body().decode() if kept else detail(identity)
                     if not reason:
@@ -5279,6 +5315,12 @@ addEventListener('DOMContentLoaded', async () => {
                     line = f'<p class="description-empty">{prefix} {reason}</p>'
                     attachments = content.partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
                     self.assertEqual(attachments, line)
+                    if failure == "error":
+                        query = urlencode({"item-state": row.id, "keeper": keeper.id})
+                        reply = self.request(list_page.PAGE_PATH + "?" + query)
+                        self.assertEqual(reply.status, 200, reply.body)
+                        action = cast(dict[str, str], json.loads(reply.body))
+                        self.assertIn(line, action["detail_html"])
                     if failure == "timeout":
                         with patch.object(server, "page_captures", serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)):
                             server.recover_page_captures()

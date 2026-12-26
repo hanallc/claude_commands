@@ -39,6 +39,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from io import BufferedIOBase, BytesIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import BinaryIO, Literal, NamedTuple, cast, override
 from weakref import finalize, ref
 from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
@@ -535,10 +536,15 @@ class PageCapture:
     target: (new_item_dialog.ScopedSubmissionKey
              | new_item_dialog.NoBoundCaptureTarget) = new_item_dialog.NoBoundCaptureTarget.UNBOUND
     completed: threading.Event = field(default_factory=threading.Event)
+    sent: bool = False
     filing: bool = False
     discard_after_filing: bool = False
     attaching: bool = False
     filed_image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
+
+
+def capture_evidence_key(target: new_item_dialog.ScopedSubmissionKey) -> str:
+    return f"investigation/{target.recipient_id}/{target.item_id}"
 
 
 class PageCaptures:
@@ -598,7 +604,7 @@ class PageCaptures:
                             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                                 raise ValueError("Invalid screenshot digest.")
                             state = new_item_dialog.FiledPageScreenshot(digest)
-                        case "unavailable" if isinstance(target, str):
+                        case "unavailable" if isinstance(target, str) or values.get("sent") is True:
                             seconds = values.get("seconds", 0)
                             try:
                                 cause = ScreenshotFailure(values.get("cause", ""))
@@ -609,7 +615,7 @@ class PageCaptures:
                             state = UnavailableScreenshot(cause, seconds if type(seconds) is int else 0)
                         case _:
                             raise ValueError("Invalid capture state.")
-                capture = PageCapture(cast(float, expires), state)
+                capture = PageCapture(cast(float, expires), state, sent=values.get("sent") is True)
                 if values.get("filed") and isinstance(state, new_item_dialog.PageScreenshot):
                     capture.filed_image = state
                     capture.state = new_item_dialog.FiledPageScreenshot(state.digest)
@@ -618,8 +624,9 @@ class PageCaptures:
                 if not isinstance(state, PageCaptureToResume):
                     capture.completed.set()
                 self._sessions[path.name] = capture
-                if isinstance(state, UnavailableScreenshot) and state.cause:
-                    self._failures[path.name] = state
+                if (isinstance(state, UnavailableScreenshot) and state.cause
+                        and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
+                    self._failures[capture_evidence_key(capture.target)] = state
             except conf.Unusable as error:
                 print(f"review-links page captures: {error}", file=sys.stderr)
             except (OSError, ValueError, RecursionError):
@@ -641,6 +648,8 @@ class PageCaptures:
             target = capture.target
             header["target"] = new_item_dialog.submission_key(
                 target.kind, target.recipient_id, target.item_id, target.request_id)
+        elif capture.sent:
+            header["sent"] = True
         payload = b""
         match state:
             case PageCapturePending(live) | PageCaptureToResume(live):
@@ -658,8 +667,9 @@ class PageCaptures:
                 header.update(kind="unavailable")
                 if cause:
                     header.update(cause=cause.value, seconds=seconds)
-                    # A detail can still use the previous snapshot.
-                    self._failures = {**self._failures, key: state}
+                    if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
+                        # A render can still use the previous snapshot.
+                        self._failures = {**self._failures, capture_evidence_key(capture.target): state}
             case PageCaptureForSavedItem():
                 self._forget(key)
                 return
@@ -669,13 +679,20 @@ class PageCaptures:
         except OSError as error:
             print(f"review-links page capture save: {error}", file=sys.stderr)
 
-    def failures(self) -> Mapping[str, UnavailableScreenshot]:
+    def failures(self) -> item_details.ScreenshotFailures:
         with self._lock:
-            return self._failures
+            return MappingProxyType(self._failures)
+
+    def mark_sent(self, key: str) -> None:
+        """Keep a preview failure until Send supplies the saved target."""
+        with self._lock:
+            capture = self._active(key)
+            if capture is not None:
+                capture.sent = True
 
     def shows_failures(self, detail: item_details.ItemDetail) -> bool:
         with self._lock:
-            return all(self._failures.get(key, UnavailableScreenshot()) == outcome
+            return all(self._failures.get(key, item_details.NO_SCREENSHOT_FAILURE) == outcome
                        for key, outcome in detail.screenshots.items())
 
     def _remove(self, key: str) -> None:
@@ -709,12 +726,15 @@ class PageCaptures:
         with self._lock:
             self._expire()
             if key in self._sessions:
+                if isinstance(pending, PageCaptureToResume):
+                    self._sessions[key].sent = True
                 return CaptureReservation.PRESENT
             active = sum(1 for capture in self._sessions.values() if not isinstance(
                 capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableScreenshot)))
             if active >= limit:
                 return CaptureReservation.FULL
-            capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending)
+            capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending,
+                                                        sent=isinstance(pending, PageCaptureToResume))
             self._save(key, capture)
             return CaptureReservation.STARTED
 
@@ -751,10 +771,13 @@ class PageCaptures:
             if capture is None:
                 capture = self._sessions[key] = PageCapture(time.time(), UnavailableScreenshot(cause), target)
             elif capture.target in (target, new_item_dialog.NoBoundCaptureTarget.UNBOUND):
-                if isinstance(capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableScreenshot)):
+                if isinstance(capture.state, new_item_dialog.FiledPageScreenshot):
+                    return
+                if capture.target == target and isinstance(capture.state, UnavailableScreenshot):
                     return
                 capture.target = target
-                capture.state = UnavailableScreenshot(cause)
+                if not isinstance(capture.state, UnavailableScreenshot):
+                    capture.state = UnavailableScreenshot(cause)
             else:
                 raise record_store.SubmissionConflict("This screenshot belongs to another item.")
             capture.completed.set()
@@ -932,7 +955,7 @@ class PageCaptures:
             if capture is None or not isinstance(capture.state, (PageCapturePending, PageCaptureForSavedItem)):
                 return None
             if not isinstance(image, new_item_dialog.PageScreenshot):
-                if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
+                if capture.sent or isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
                     capture.state = image if isinstance(image, UnavailableScreenshot) else UnavailableScreenshot()
                     capture.completed.set()
                     self._save(key, capture)
@@ -4395,9 +4418,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                     and review_submissions.DRAFT_ID.fullmatch(draft))
                             or not new_item_dialog.capture_key_matches_draft(key, draft)):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
+                    if valid_token:
+                        server.page_captures.mark_sent(key)
                     if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
                         staged, stage_failure = server.stage_page_capture(key, page, fields["defer_capture"], limits=limits)
                         deferred = new_item_dialog.DeferredCaptureIntent(key, draft, staged)
+                elif key and valid_token:
+                    server.page_captures.mark_sent(key)
             except record_store.SubmissionError as error:
                 if not list_draft_id:
                     raise
@@ -6568,7 +6595,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         started = time.monotonic()
         try:
-            with server.list_store_access(), server.staff_read_scope():
+            with (server.list_store_access(), server.staff_read_scope(),
+                  item_details.screenshot_view(server.page_captures.failures())):
                 content = list_page.render_closed_rows(server.root, held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             print(f"review-links List closed rows: {error}", file=sys.stderr)
@@ -6614,7 +6642,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 (tag,) = fields.get("tag-removal", [])
                 tag_removal = list_page.TagRemoval(request, list_records.Tag(tag))
             staff_scope = nullcontext() if park_request else server.staff_read_scope()
-            with server.list_store_access(), staff_scope:
+            with server.list_store_access(), staff_scope, item_details.screenshot_view(server.page_captures.failures()):
                 current = list_page.saved_action_state(keeper, identity, status=server.delivery_status,
                                                        park_request=park_request, include_detail=True,
                                                        not_fixed_request=not_fixed_request,
@@ -6746,7 +6774,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 list_page.validate_held_action(body)
             if self.end_replaced_press(server, body, fields):
                 return
-            with server.list_store_access():
+            with server.list_store_access(), item_details.screenshot_view(server.page_captures.failures()):
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
                     review_records=server.list_review_records(), include_detail=True,
@@ -7057,7 +7085,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
             label = "answer" if "answer" in fields else "Go"
-            with server.list_store_access(), server.staff_save_scope():
+            with (server.list_store_access(), server.staff_save_scope(),
+                  item_details.screenshot_view(server.page_captures.failures())):
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    token_checked=token_checked, review_records=server.list_review_records())
         except (OSError, ValueError) as error:
@@ -9259,24 +9288,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
         sources = studio_cache.source_stamps()
         reviews: list_page.ImmediateReviewRecords
         if sources is not None and sources.inputs is not None:
+            screenshots = sources.inputs.screenshots
             held_unlinks = sources.inputs.held_unlinks
             publication = sources.inputs.publication
             reviews = list_page.LinkedReviewRead.FROM_DISK if publication is None else publication
         else:
+            screenshots = self.page_captures.failures()
             reviews = self.list_review_records()
             held_unlinks = self.send_holds.sequence_unlinks()
         if sources is not None and isinstance(reviews, review_page.ReviewCardRecords):
             reads = review_page.StudioReviewReads(ref(reviews))
             sources.reviews = reads.current
             reviews = replace(reviews, studio_reads=reads)
-        content = list_page.render(self.root, include_counts=live, defer_links=True,
-                                   status=self.delivery_status, query=query, request_token=self.new_item_token,
-                                   rows_from=list_page.StudioRows.PUBLISHED,
-                                   source_stamps=sources,
-                                   held_unlinks=held_unlinks,
-                                   review_records=(list_page.LinkedReviewRead.AFTER_RENDER
-                                                   if reviews is list_page.LinkedReviewRead.FROM_DISK
-                                                   else reviews))
+        with item_details.screenshot_view(screenshots):
+            content = list_page.render(self.root, include_counts=live, defer_links=True,
+                                       status=self.delivery_status, query=query, request_token=self.new_item_token,
+                                       rows_from=list_page.StudioRows.PUBLISHED,
+                                       source_stamps=sources,
+                                       held_unlinks=held_unlinks,
+                                       review_records=(list_page.LinkedReviewRead.AFTER_RENDER
+                                                       if reviews is list_page.LinkedReviewRead.FROM_DISK
+                                                       else reviews))
         return owned_document(content, "studio")
 
     def studio_build(self, query: str) -> bytes:
@@ -9296,7 +9328,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return linked_review_reads.LinkedReviewAnswer(b"", 503)
             if query != list_page.COUNTS_QUERY:
                 try:
-                    with self.list_store_access():
+                    with self.list_store_access(), item_details.screenshot_view(self.page_captures.failures()):
                         if query == list_page.CLOSED_REVIEWS_QUERY:
                             content = list_page.render_closed_review_updates(
                                 self.root, members, disk_cache=self.closed_review_cache)
@@ -9326,7 +9358,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             held_unlinks = self.send_holds.sequence_unlinks()
             item_details.end_step("kept records")
             with (form_nonce.recording() as forms,
-                  item_details.detail_screenshots(item, self.page_captures.failures()) as screenshots):
+                  item_details.screenshot_view(self.page_captures.failures()) as screenshots):
                 body = list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item),
                                                     status=self.delivery_status, review_records=records,
                                                     held_unlinks=held_unlinks)
@@ -9355,7 +9387,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             publication = records if isinstance(records, review_page.ReviewCardRecords) else None
             return studio_cache.StudioInputs(staff.snapshot(), user_zone(), repr((held_ids, record_store.list_view())),
                                              settings_page.theme(self.store_folder), publication is not None, publication,
-                                             held_unlinks=unlinks)
+                                             held_unlinks=unlinks, screenshots=self.page_captures.failures())
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache

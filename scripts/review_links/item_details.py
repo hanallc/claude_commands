@@ -53,34 +53,47 @@ class UnavailableScreenshot:
     seconds: int = 0
 
 
+NO_SCREENSHOT_FAILURE = UnavailableScreenshot()
+type ScreenshotFailures = Mapping[str, UnavailableScreenshot]
+
+
 @dataclass
-class DetailScreenshots:
-    """Keep the outcomes that this detail uses, including captures that can still fail."""
-    failures: Mapping[str, UnavailableScreenshot]
+class RenderScreenshots:
+    """Use one snapshot for a render. Keep the outcomes that the detail shows."""
+    failures: ScreenshotFailures
     used: dict[str, UnavailableScreenshot] = field(default_factory=dict)
 
 
-_screenshots: ContextVar[DetailScreenshots | None] = ContextVar("detail_screenshots", default=None)
+_screenshots: ContextVar[RenderScreenshots | None] = ContextVar("render_screenshots", default=None)
 
 
 @contextmanager
-def detail_screenshots(item: list_records.ListItem, failures: Mapping[str, UnavailableScreenshot]
-                       ) -> Generator[DetailScreenshots]:
-    detail = DetailScreenshots(failures)
-    token = _screenshots.set(None if list_records.is_question_type(item) else detail)
+def screenshot_view(failures: ScreenshotFailures) -> Generator[RenderScreenshots]:
+    view = RenderScreenshots(failures)
+    token = _screenshots.set(view)
     try:
-        yield detail
+        yield view
     finally:
         _screenshots.reset(token)
 
 
-def screenshot_reason(key: str) -> str:
-    detail = _screenshots.get()
-    if detail is None:
-        return ""
-    outcome = detail.failures.get(key, UnavailableScreenshot())
-    detail.used[key] = outcome
-    return outcome.cause.sentence(outcome.seconds)
+def screenshot_failure(item: list_records.ListItem, evidence_key: str, *, detail: bool = True) -> UnavailableScreenshot:
+    view = _screenshots.get()
+    if view is None or list_records.is_question_type(item):
+        return NO_SCREENSHOT_FAILURE
+    outcome = view.failures.get(evidence_key, NO_SCREENSHOT_FAILURE)
+    if detail:
+        view.used[evidence_key] = outcome
+    return outcome
+
+
+def screenshot_version(item: list_records.ListItem) -> tuple[UnavailableScreenshot, ...]:
+    report = list_records.ask_report(item)
+    if isinstance(report, list_records.ListReport):
+        failure = screenshot_failure(item, report.evidence_key, detail=False)
+        if failure.cause:
+            return (failure,)
+    return ()
 
 
 class DetailSource(StrEnum):

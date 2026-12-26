@@ -1095,7 +1095,8 @@ def filed_item_target(destination: ListDestination,
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
-def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
+def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem],
+                         failure: item_details.UnavailableScreenshot) -> str:
     """Render the answer and attachments from the selected Investigation."""
     if not report.evidence_key.startswith('investigation/'):
         return ''
@@ -1107,7 +1108,7 @@ def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, 
     if original.answer:
         content += answer_section(original.answer)
     if isinstance(original.submission, new_item_dialog.ReviewSubmission):
-        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item))
+        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item), failure=failure)
     return content
 
 
@@ -1193,6 +1194,7 @@ SUBMISSION_EVIDENCE_STYLE = """
 
 
 def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
+                      failure: item_details.UnavailableScreenshot = item_details.NO_SCREENSHOT_FAILURE,
                       list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> str:
     """Render the saved evidence and references for one lazy card."""
     evidence = origin.evidence
@@ -1224,7 +1226,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
     reason = ""
     intent = origin.capture_intent
     if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
-        reason = item_details.screenshot_reason(intent.capture_key)
+        reason = failure.cause.sentence(failure.seconds)
     if images or reason:
         links: list[str] = []
         if reason:

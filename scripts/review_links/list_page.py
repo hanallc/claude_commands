@@ -3561,7 +3561,8 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
         if record.answer and record.answer not in filed_answers:
             sections.append(review_page.answer_section(record.answer))
         if isinstance(record.submission, new_item_dialog.ReviewSubmission):
-            sections.append(review_page.submission_assets(key, record.submission))
+            sections.append(review_page.submission_assets(
+                key, record.submission, failure=item_details.screenshot_failure(item, key)))
         if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
             sections.append(review_page.waiting_reason_html(record.waiting_why))
         zone = user_zone()
@@ -3936,7 +3937,7 @@ def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
         if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
                                        for key in investigation.moved_keys(item)):
             return ""
-        return review_page.list_report_evidence(report, reviews)
+        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(item, report.evidence_key))
     return ''
 
 
@@ -4719,6 +4720,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
         version_data = (*version_data, rank, waits)
+    version_data += item_details.screenshot_version(item)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
@@ -7840,6 +7842,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     prose_version = prose_links_version(targets, (), row.studio.facts)
     sequence = links.sequence_version(item, today, model=model)
     version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
+    version_data += item_details.screenshot_version(row.studio.display)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], "", *cells[2:])
