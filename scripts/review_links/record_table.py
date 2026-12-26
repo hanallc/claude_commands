@@ -1365,6 +1365,8 @@ function showHiddenActionResults(items){
  };
  // The last action can also have a hidden message. Show each reason once.
  const messages=new Set();
+ // The page computes these reasons at each draw, so an item needs no loaded row and no text stays after the save.
+ for(const {key,message} of options.unsavedReasons?.() ?? []) if(hidden(key)) messages.add(message);
  for(const {key,questionKey,hiddenMessage} of actionNotices.values())
   if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
  if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))

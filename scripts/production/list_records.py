@@ -3948,6 +3948,11 @@ def is_page_source(source: str) -> bool:
     return source in PAGE_SOURCES
 
 
+def shown_source(source: str) -> str:
+    """Name the person or the agent behind a saved source. An action on the Studio is from nate."""
+    return "nate" if is_page_source(source) else source
+
+
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
     if origin is PageNoticeOrigin.CLI and action == "unpause":
         return
