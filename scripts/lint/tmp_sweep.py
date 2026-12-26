@@ -2152,7 +2152,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     judged = roots.all() + inner + temps + tuple(phase_parents)
     pairs = tuple(str(pair) for root in roots.copies
                   for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies))
-    uses = entry_uses(paths.paths, judged + pairs + (str(astra),))
+    use_roots = (str(astra),) if isinstance(scope, EndedAstraReview) else judged + pairs + (str(astra),)
+    uses = entry_uses(paths.paths, use_roots)
     # A temporary folder holds the Claude scratch tree whose project folders are roots.
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
     # Only the first candidate starts the read. The check before each removal reads the changed files again.

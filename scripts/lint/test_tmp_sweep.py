@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 from errno import EACCES, EINVAL, EIO, ENOTEMPTY
 import select
 import signal
@@ -2647,6 +2648,11 @@ class AstraReviewTests(RunDataCase):
             return tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
 
         with mock.patch.object(tmp_sweep, "default_roots", return_value=roots):
+            fake_process(self.proc, 105, fds=(str(reply),))
+            self.assertEqual(remove(), tmp_sweep.IN_USE)
+            self.assertEqual(reply.read_text(), "old")
+            shutil.rmtree(self.proc / "105")
+
             for lock, reason in ((job_lock, "document job lock"), (dispatch, "dispatch lock")):
                 descriptor = lock.fileno()
 
