@@ -65,8 +65,9 @@ def record_courier_prompt(prompt: SubmittedPrompt, at: datetime) -> None:
         from scripts.lib import time_limit
         from scripts.production import courier_index
 
+        program = courier_index.find_courier()
         _ = time_limit.run(time.monotonic() + COURIER_PROMPT_SECONDS, 0, [
-            courier_index.find_courier(), "prompt", "record", "--native", f"session:{prompt.session}",
+            program, "prompt", "record", "--native", f"session:{prompt.session}",
             "--at", at.isoformat().replace("+00:00", "Z")], output=time_limit.CommandOutput.DISCARD)
     except Exception:
         pass
