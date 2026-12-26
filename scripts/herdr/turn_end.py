@@ -16,9 +16,13 @@ def _start_hook(args: list[str]) -> int:
         if not isinstance(json.loads(payload), dict):
             raise ValueError("hook payload must be a JSON object")
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--handle-hook"],
-            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-        with cast(io.BufferedWriter, child.stdin) as stream:
-            _ = stream.write(payload.encode())
+            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with cast(io.BufferedReader, child.stderr) as errors:
+            with cast(io.BufferedWriter, child.stdin) as stream:
+                _ = stream.write(payload.encode())
+            if message := errors.read():
+                print(message.decode(errors="replace"), end="", file=sys.stderr)
+                return 1
         return 0
     except (OSError, ValueError) as error:
         print(f"turn_end: {error}", file=sys.stderr)

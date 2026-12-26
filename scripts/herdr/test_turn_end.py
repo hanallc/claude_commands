@@ -101,7 +101,7 @@ with ExitStack() as children, patch.object(subprocess, "Popen", side_effect=rece
                 'import sys\nif sys.argv[1:] == ["--handle-hook"]:\n    sys.modules["scripts.production.development_roles"] = None\n')
             result = subprocess.run(command, cwd=home, env={**environment, "PYTHONPATH": str(home)},
                                     input=stop, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("Traceback (most recent call last)", result.stderr)
             self.assertIn("ModuleNotFoundError: import of scripts.production.development_roles", result.stderr)
 
@@ -128,11 +128,11 @@ with ExitStack() as children, patch.object(subprocess, "Popen", side_effect=rece
                 children: list[ManagedProcess[bytes]] = []
 
                 def receive(arguments: list[str], *, start_new_session: bool, stdin: int,
-                            stdout: int) -> ManagedProcess[bytes]:
+                            stdout: int, stderr: int) -> ManagedProcess[bytes]:
                     self.assertTrue(start_new_session)
                     with patch.object(subprocess, "Popen", real_popen):
                         child = self.enterContext(launch([arguments[0], str(receiver), str(receipt), *arguments[2:]],
-                            stdin=stdin, stdout=stdout))
+                            stdin=stdin, stdout=stdout, stderr=stderr))
                     children.append(child)
                     return child
 
@@ -145,7 +145,7 @@ with ExitStack() as children, patch.object(subprocess, "Popen", side_effect=rece
                 handler.assert_not_called()
                 start.assert_called_once_with(
                     [sys.executable, str(Path(turn_end.__file__).resolve()), "--handle-hook"],
-                    start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+                    start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 self.assertEqual(children[0].wait(timeout=TEST_HANG_GUARD_SECS), 0)
                 self.assertEqual(json.loads(receipt.read_text()),
                                  {"thread_id": "native-thread", "kind": "turn end", "reply": reply, "cwd": folder,
@@ -1076,13 +1076,13 @@ class TurnEndTests(unittest.TestCase):
                                          turn_end.TurnOutcome.DONE)
                 elif close == "scratch":
                     with io.BytesIO() as pipe:
-                        child = SimpleNamespace(stdin=nullcontext(pipe))
+                        child = SimpleNamespace(stdin=nullcontext(pipe), stderr=io.BytesIO())
                         with (patch.object(subprocess, "Popen", return_value=child) as start,
                               patch.object(sys, "stdin", io.StringIO(json.dumps(payload)))):
                             self.assertEqual(turn_end.main([]), 0)
                         start.assert_called_once_with(
                             [sys.executable, str(Path(turn_end.__file__).resolve()), "--handle-hook"],
-                            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+                            start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                         handler_input = io.StringIO(pipe.getvalue().decode())
                     # Use the fixture's pane and delivery stubs in the hook handler.
                     with (handler_input, patch.object(sys, "stdin", handler_input),
