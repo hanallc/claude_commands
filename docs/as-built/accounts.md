@@ -2062,7 +2062,7 @@ If the role default uses the other program, a live member changes its program.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
-### Role moves
+### Move
 
 **Move** on a producer, showrunner, unit or worker role changes the default of that role.
 The designer and reviewer rows have no button.
@@ -2179,11 +2179,21 @@ It answers 409, and the page shows **The console did not finish this action. Rea
 If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
 A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
 The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
-The **Role moves** window uses the same table and Clear action as **Moves**.
+
+### Role moves
+
+The **Role moves** button opens a separate log beside **Moves**.
+The button shows a mark and the number of pending requests when any request remains open.
 The move data response includes the log and the member receipts for the **Role profiles** table.
-Each file in `profile-move-requests` supplies one log row, even when the request covers several members.
+The log shows one row for each readable request in `profile-move-requests` until you clear it.
 The log shows pending requests first, then finished requests in reverse order of completion.
-A live session stays pending until the observed account, profile and revision match the receipt or the controller reports a failure.
+An open request shows **Pending**.
+A final result without proof shows **Not confirmed.** with the reason and a **Clear** button.
+**Saved** means the controller saved a setting.
+**Moved** means the observed account, profile and revision match the receipt for each member.
+A failure shows **Not moved.** and the reason.
+For a group, the row gives the number and names of the members that failed.
+Point to the row to read the full reason.
 For an interrupted save on an idle worker, recovery records the result time and keeps the original file time for request order.
 `finish_profile_submission` records `ended_ns` with the result.
 For older results, the log reads the file modification time without changing the file.
@@ -2193,8 +2203,8 @@ If the save fails, the page restores the row and shows the error.
 The `clear_moves` form sends `role:` and the file stem for one request.
 **Clear all** sends `role:all:` and the end time of the newest finished row in nanoseconds.
 The server clears only requests that finished at or before that time.
-Recovery uses the same time and skips unreadable files.
-Both Clear actions use the same proof as the log.
+Both Clear actions use the completion time from the log.
+**Clear all** skips unreadable files.
 Under the claim lock, Clear saves the original file modification time in `cleared_order_ns`.
 This field hides the row and preserves the request order for recovery.
 The queue and repeated requests can still read the result.

@@ -2009,7 +2009,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  const submit=document.querySelector('[data-move-submit]');
  await until(()=>!submit.disabled,'The endpoint did not return a preview.');
  submit.click();
- await until(()=>document.querySelector('[data-role-history] .success'),
+ await until(()=>document.querySelector('[data-role-history] [data-move-state="saved"]'),
   'The endpoint did not save the move.');
  await until(()=>document.querySelector('[data-job-profile="'+key+'"] [data-job-setting]')?.textContent==='codex:astra:medium',
   'The page did not reload the new profile.');
@@ -2070,7 +2070,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  const submit=document.querySelector('[data-move-submit]');
  await until(()=>!submit.disabled,'The saved request did not load.');
  submit.click();
- await until(()=>document.querySelector('[data-role-history] .success') && !row(),
+ await until(()=>document.querySelector('[data-role-history] [data-move-state="saved"]') && !row(),
   'The retry did not save the removal.');
 })();
 """.replace("PROFILE_KEY", json.dumps(key))}, browser.session)
@@ -2133,7 +2133,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  const submit=document.querySelector('[data-move-submit]');
  await until(()=>!submit.disabled,'The saved request did not load.');
  submit.click();
- await until(()=>document.querySelector('[data-role-history] .success') && !retry(),
+ await until(()=>document.querySelector('[data-role-history] [data-move-state="proved"]') && !retry(),
   'The retry did not prove the removal.');
 })();
 """.replace("MEMBER", json.dumps(director.id))}, browser.session)
@@ -2634,9 +2634,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIn("claude2", history)
                     self.assertNotIn(str(operation), history)
                     self.assertNotIn(str(proof["revision"]), history)
-                    self.assertEqual("data-clear-move=" in history, expected != "pending")
+                    self.assertIn("data-clear-move=", history)
                     self.assertEqual(">Moved</strong>" in history, expected == "proved")
-                    self.assertEqual(">Pending</strong>" in history, expected == "pending")
+                    self.assertEqual(">Not confirmed.</strong>" in history, expected == "pending")
                     self.assertEqual("Not moved.</strong> The fixture restart failed." in history, expected == "failed")
                     self.assertEqual((restored["state"], restored["desired_account"]), (expected, "claude2"))
                     self.assertEqual((restored["desired_profile"], restored["revision"]), (proof["profile"], proof["revision"]))
@@ -2646,7 +2646,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertNotIn("proof", restored)
                     if expected == "pending":
                         self.assertEqual(restored["reason"], "The page cannot confirm the selected model and account.")
-                        self.assertIn(f'Pending</strong> {restored["reason"]}', history)
+                        self.assertIn(f'Not confirmed.</strong> {restored["reason"]}', history)
                     if expected == "failed":
                         self.assertIn("The fixture restart failed.", str(restored["reason"]))
 
@@ -2787,7 +2787,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
   while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
   if(!test()) throw new Error(message);
  };
- const current=state=>document.querySelector('[data-move-member-mark="'+MEMBER+'"]')?.textContent.toLowerCase().startsWith(state);
+ const current=state=>document.querySelector('[data-move-member-mark="'+MEMBER+'"]')?.dataset.moveState===state;
  await until(()=>current('pending'),'The worker move is missing after reload.');
  document.querySelector('[data-move-profile-entry="change"][data-move-selected-member="'+MEMBER+'"]').click();
  const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
@@ -3376,9 +3376,8 @@ const choose=async(group,target,when)=>{
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(moves, "store_file", return_value=self.root / "history" / "store")):
-            pending = finish("unproved", "claude3")
-            self.assertIsInstance(console.clear_moves(pending), accounts_page.Refused)
-            for index in range(100):
+            _ = finish("unproved", "claude3")
+            for index in range(99):
                 _ = finish(str(index))
             _, history = console._move_receipts({})  # pyright: ignore[reportPrivateUsage]
             page = accounts_page.role_move_history(history, timezone.utc, {})
@@ -3390,8 +3389,8 @@ const choose=async(group,target,when)=>{
             status, content = self.post(accounts_page.PAGE_PATH, body, origin=origin)
             self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
             records = list(moves.profile_submissions())
-            self.assertEqual(len(records), 102)
-            self.assertEqual({"role:" + row.log_id for row in records if row.cleared_order_ns is None}, {pending, later})
+            self.assertEqual(len(records), 101)
+            self.assertEqual({"role:" + row.log_id for row in records if row.cleared_order_ns is None}, {later})
 
     def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")

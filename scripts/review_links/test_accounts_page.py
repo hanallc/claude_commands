@@ -2116,7 +2116,7 @@ window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve
    'Clear all sends the exact end time of the newest finished move.');
   answer({state:'saved'});await paint();""".replace("BATCH", ended.batch_id)
         profile = moves.PreviewProfile(family="claude", model="opus", effort="high")
-        entry = accounts_page.RoleMove("d" * 64, 1, "workers · test", profile, profile, "claude6", True, "")
+        entry = accounts_page.RoleMove("d" * 64, 1, "workers · test", profile, profile, "claude6", "proved", "")
         clear = clear.replace("ROLE_LOG", json.dumps(accounts_page.role_move_history([entry], timezone.utc, {})))
         pair = accounts_page.role_move_history([entry, replace(entry, log_id="e" * 64, ended_ns=1700000000000000001)],
                                                timezone.utc, {})
@@ -8989,8 +8989,18 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
             saved_settings = accounts_page.page(serve_move_form=True).decode()
             _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
             later_settings = accounts_page.page(serve_move_form=True).decode()
-        initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
+        content = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,))
+        initial = page_frame.with_owner(content, "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
+                                        lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
+                                        actions=accounts_page.page_actions()).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
+        profile = moves.PreviewProfile(family="claude", model="opus", effort="high")
+        moved = accounts_page.RoleMove("a" * 64, 1, "one", profile, profile, "claude2", "proved", "")
+        pending = replace(moved, log_id="b" * 64, name="two", ended_ns=None, state="pending")
+        failed = replace(moved, log_id="c" * 64, name="three", ended_ns=2, state="failed", reason='The "tab" closed.')
+        later = replace(moved, log_id="d" * 64, name="four", ended_ns=3)
+        logs = [accounts_page.role_move_history(entries, timezone.utc, {}) for entries in
+                ([pending, moved], [pending, moved, failed], [pending, failed], [pending, later], [later])]
         adapter = r"""<script>
 const fixtureFetch=fetch;
 const prefix=FIXTURE_PREFIX;
@@ -9023,7 +9033,8 @@ const claudeCapacity=[
 const capacity={'claude:opus':claudeCapacity,'claude:fable':claudeCapacity,
  'codex:sol':[{label:'codex1',left:'60.0%',picked:true}]};
 const previews=[],applies=[],publications=new Map(),runs=new Map();
-let roleHistory='';
+const logs=ROLE_LOGS;
+let roleHistory=logs[0];
 let previewRows=[],resultRows=[],refuse='',applyReason='',moving=false,lost=false;
 const row=(member,profile,account,source,revision)=>({
  member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
@@ -9032,6 +9043,7 @@ const row=(member,profile,account,source,revision)=>({
 const data=(value,ok=true)=>({ok,status:ok ? 200 : 400,json:async()=>value});
 window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
+  if(roleHistory===null) return data({},false);
   const refreshed=new DOMParser().parseFromString(freshPage,'text/html');
   const setting=refreshed.querySelector('[data-job-profile=designer] [data-job-setting]');
   return data({members:[...unitMembers,worker,producer,{...designer,profile:setting.textContent,source:setting.title}],
@@ -9060,6 +9072,7 @@ window.fetch=async(path,options)=>{
  return Response.json({state:'moving'});
 };
 </script>""".replace("FIXTURE_PREFIX", json.dumps(prefix)).replace("FIXTURE_SOURCE", json.dumps(source))
+        adapter = adapter.replace("ROLE_LOGS", json.dumps(logs).replace("</", "<\\/"))
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,reason)=>{if(!ok) failures.push(reason);};
@@ -9095,14 +9108,49 @@ window.fetch=async(path,options)=>{
  try{
   await flush();
   const log=document.getElementById('accounts-role-moves-dialog');
-  roleHistory='<button data-clear-move="role:a">Clear</button>';
-  await refresh();
+  const icon=document.querySelector('[data-page-action="accounts-role-moves"]');
+  const state=name=>log.querySelector('[data-move-state="'+name+'"]');
   log.showModal();
-  const clear=log.querySelector('[data-clear-move]');
+  const clear=state('proved').querySelector('button');
   clear.focus();
-  roleHistory='<button data-clear-move="role:b">Clear</button>'+roleHistory;
+  roleHistory=logs[1];
   await refresh();
-  check(!clear.isConnected && document.activeElement.dataset.clearMove==='role:a','Refresh keeps focus on the same request.');
+  check(!clear.isConnected && document.activeElement.dataset.clearMove===clear.dataset.clearMove,
+   'Refresh keeps focus on the same request.');
+  const failedRow=state('failed');
+  check(state('pending') && failedRow && state('proved') && icon.title==='Role moves: 1 pending' &&
+   icon.hasAttribute('data-moves-running'),'The log shows all states and marks the pending move.');
+  const dot=getComputedStyle(icon,'::after'), right=parseFloat(dot.right), top=parseFloat(dot.top);
+  check(getComputedStyle(icon).position==='relative' && dot.position==='absolute' &&
+   right>=0 && top>=0 && right+parseFloat(dot.width)<=icon.clientWidth && top+parseFloat(dot.height)<=icon.clientHeight,
+   'The pending mark stays inside the Role moves button.');
+  await refresh();
+  check(failedRow.isConnected,'A quoted reason keeps the same row.');
+  roleHistory=null;
+  await refresh();
+  check(log.querySelector('#role-moves-read-failure').innerText==='The Accounts move data could not be read.',
+   'The log shows a read failure.');
+  roleHistory=logs[1];
+  await refresh();
+  check(log.querySelector('#role-moves-read-failure').hidden,'A good read removes the error.');
+  state('proved').querySelector('button').click();
+  await flush();
+  const single=saves.shift();
+  check(new URLSearchParams(single.options.body).get('clear_moves')===clear.dataset.clearMove,'Clear selects one move.');
+  roleHistory=logs[2];
+  single.resolve(Response.json({state:'saved'}));await flush();
+  check(!state('proved') && state('pending') && state('failed'),'Clear keeps the other rows.');
+  log.querySelector('[data-clear-move^="role:all:"]').click();
+  await flush();
+  const all=saves.shift();
+  check(new URLSearchParams(all.options.body).get('clear_moves')==='role:all:2','Clear all uses the displayed time.');
+  roleHistory=logs[3];
+  all.resolve(Response.json({state:'saved'}));await flush();
+  check(state('pending') && !state('failed') && state('proved').textContent.includes('four'),'The later result stays.');
+  state('proved').querySelector('button').focus();
+  roleHistory=logs[4];
+  await refresh();
+  check(!icon.hasAttribute('data-moves-running') && icon.title==='Role moves','The pending mark disappears.');
   roleHistory='';
   await refresh();
   check(document.activeElement===log,'The dialog receives focus when the request disappears.');

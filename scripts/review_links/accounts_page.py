@@ -2444,8 +2444,9 @@ class RoleMove:
     before: moves.PreviewProfile
     after: moves.PreviewProfile
     account: str
-    moved: bool
+    state: Literal["pending", "unconfirmed", "failed", "saved", "proved"]
     reason: str
+    title: str = ""
 
 
 def role_move_history(entries: Sequence[RoleMove], zone: tzinfo, labels: dict[str, str]) -> str:
@@ -2458,12 +2459,20 @@ def role_move_history(entries: Sequence[RoleMove], zone: tzinfo, labels: dict[st
             model = labels.get(f"{family}:{model}", model)
         return " · ".join(filter(None, (family.capitalize(), model, value["effort"])))
 
+    states = {
+        "pending": ("warning", "Pending"),
+        "unconfirmed": ("warning", "Not confirmed."),
+        "failed": ("error", "Not moved."),
+        "saved": ("success", "Saved"),
+        "proved": ("success", "Moved"),
+    }
     running: list[str] = []
     finished: list[str] = []
     clear_id = ""
     for entry in sorted(reversed(entries), key=lambda item: item.ended_ns or 0, reverse=True):
         end = marker = clear = ""
-        result = '<strong class="warning">Pending</strong>'
+        tone, text = states[entry.state]
+        result = f'<strong class="{tone}">{text}</strong>'
         if entry.ended_ns is not None:
             if not finished:
                 clear_id = f"role:all:{entry.ended_ns}"
@@ -2471,10 +2480,11 @@ def role_move_history(entries: Sequence[RoleMove], zone: tzinfo, labels: dict[st
             identity = f"role:{entry.log_id}"
             marker = f' data-move-row="{identity}"'
             clear = _clear_button(identity, end)
-            result = ('<strong class="success">Moved</strong>' if entry.moved else
-                      '<strong class="error">Not moved.</strong>')
-        if not entry.moved and entry.reason:
+        if entry.reason:
             result += " " + html.escape(entry.reason)
+        marker += f' data-move-state="{entry.state}"'
+        if entry.title:
+            marker += f' title="{html.escape(entry.title)}"'
         values = (entry.name, profile(entry.before), profile(entry.after), entry.account)
         row = (f'<tr{marker}>' + _cell(end) + "".join(_cell(html.escape(value)) for value in values)
                + _cell(result) + _cell(clear, "right") + "</tr>")
@@ -2485,7 +2495,8 @@ def role_move_history(entries: Sequence[RoleMove], zone: tzinfo, labels: dict[st
 
 def role_moves_dialog() -> str:
     body = (page_frame.action_failure("role-moves-clear-failure")
-            + '<div class="mv-card" data-role-history><div data-earlier-moves></div></div>')
+            + page_frame.action_failure("role-moves-read-failure")
+            + '<div class="mv-card" data-role-history><div data-earlier-moves>Reading role moves…</div></div>')
     return page_frame.console_dialog(ROLE_MOVES_DIALOG, "accounts-role-moves-title", "Role moves", body)
 
 
@@ -2888,7 +2899,7 @@ box-sizing:border-box;width:32px;height:32px;margin:-1px;
 border:2px solid light-dark(#101010,#eee);border-radius:8px}
 :is([data-close-move-progress],:is(#accounts-moves-dialog,#accounts-role-moves-dialog) [data-close]):focus-visible{
 outline:2px solid var(--accent);outline-offset:2px}
-[data-page-action="accounts-moves"]{position:relative}
+[data-page-action="accounts-moves"],[data-page-action="accounts-role-moves"]{position:relative}
 [data-moves-running]::after{content:"";position:absolute;inset-block-start:5px;inset-inline-end:5px;
 width:6px;height:6px;border-radius:50%;background:var(--accent)}
 .mv-dialog-result{display:flex;align-items:center;white-space:nowrap}
@@ -2907,7 +2918,7 @@ font-weight:400;padding:5px 11px;line-height:18px}
 .mv-clear{padding:5px 12px;border-radius:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);
 font:13px/18px system-ui,sans-serif;cursor:pointer}
 .mv-clear:hover{background:var(--hover)}
-#moves-clear-failure,#role-moves-clear-failure{color:var(--error);margin:0 0 8px}
+#moves-clear-failure,#role-moves-clear-failure,#role-moves-read-failure{color:var(--error);margin:0 0 8px}
 #accounts-faults-dialog td,#accounts-faults-dialog th{padding:4px 18px 4px 0;white-space:nowrap}
 #accounts-faults-dialog td:first-child{white-space:normal;min-width:24ch}
 #accounts-faults-dialog a{color:var(--accent)}
@@ -3796,8 +3807,11 @@ function placeMoveProgress(){
  for(const entry of entries) entry.parentElement.hidden=closedMoves.has(entry.dataset.moveBatch);
  countDownMoves(card);
  const running=card?.querySelectorAll('[data-move-active]').length ?? 0;
- const label=running ? 'Moves: '+running+' running' : 'Moves';
- for(const button of document.querySelectorAll(movesButton)){
+ markMoves(movesButton,'Moves',running,'running');
+}
+function markMoves(selector,name,running,state){
+ const label=running ? name+': '+running+' '+state : name;
+ for(const button of document.querySelectorAll(selector)){
   button.title=label;
   button.setAttribute('aria-label',label);
   button.toggleAttribute('data-moves-running',running>0);
@@ -3823,6 +3837,50 @@ document.addEventListener('click',event=>{
  },{once:true});
  dialog.close();
 });
+function clearAccountRows(history,gone){
+ const before=history.cloneNode(true);
+ for(const row of gone) row.remove();
+ const earlier=history.querySelector('[data-earlier-moves]');
+ if(!earlier.querySelector('[data-move-row]')){
+  if(earlier.querySelector('[data-show-move-progress]')){
+   earlier.querySelector('.mv-clear-all')?.remove();
+   earlier.querySelector('tbody[aria-label="Earlier moves"]')?.remove();
+  }
+  else earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
+ }
+ return failed=>{if(failed && history.isConnected) history.replaceWith(before);};
+}
+function clearRoleRows(history,gone){
+ const earlier=history.querySelector('[data-earlier-moves]');
+ // Each request owns its placeholders, even when replies arrive in reverse order.
+ const slots=gone.map(row=>{
+  const slot=document.createComment('Clear');
+  row.replaceWith(slot);
+  return slot;
+ });
+ history.clearing=(history.clearing || 0)+1;
+ const showRows=()=>{
+  const empty=!earlier.querySelector('[data-move-row]');
+  const all=earlier.querySelector('.mv-clear-all');
+  if(all) all.hidden=empty;
+  const table=earlier.querySelector('.scroll');
+  if(table) table.hidden=empty && !table.querySelector('tbody[aria-label="Running moves"]');
+  earlier.querySelector('.next-muted')?.remove();
+  if(!table || table.hidden)
+   earlier.insertAdjacentHTML('beforeend','<p class="next-muted">No earlier moves.</p>');
+ };
+ showRows();
+ return failed=>{
+  if(failed){
+   slots.forEach((slot,i)=>slot.replaceWith(gone[i]));
+   showRows();
+  }else{
+   slots.forEach(slot=>slot.remove());
+   earlier.serverText=null;
+  }
+  history.clearing--;
+ };
+}
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
 // A clear acts at once: the rows leave the dialog before the server answers. A failed clear puts them back.
 document.addEventListener('click',async event=>{
@@ -3834,36 +3892,17 @@ document.addEventListener('click',async event=>{
  failure.hidden=true;failure.textContent='';
  const rows=[...history.querySelectorAll('[data-move-row]')];
  const gone=batch==='all' || batch.startsWith('role:all:') ? rows : rows.filter(row=>row.dataset.moveRow===batch);
- // Each request owns its placeholders, even when replies arrive in reverse order.
- const slots=gone.map(row=>{
-  const slot=document.createComment('Clear');
-  row.replaceWith(slot);
-  return slot;
- });
- history.clearing=(history.clearing || 0)+1;
- const earlier=history.querySelector('[data-earlier-moves]');
- const showRows=()=>{
-  const empty=!earlier.querySelector('[data-move-row]');
-  const all=earlier.querySelector('.mv-clear-all');
-  if(all) all.hidden=empty;
-  const table=earlier.querySelector('.scroll');
-  if(table) table.hidden=empty && !table.querySelector('tbody[aria-label="Running moves"]');
-  earlier.querySelector('.next-muted')?.remove();
-  if((!table || table.hidden) && !history.querySelector('.mv-current'))
-   earlier.insertAdjacentHTML('beforeend','<p class="next-muted">No earlier moves.</p>');
- };
- showRows();
+ let failed=false;
+ const finishClear=role ? clearRoleRows(history,gone) : clearAccountRows(history,gone);
  try{
   const response=await sendAccountAction('Clear',new URLSearchParams({clear_moves:batch}));
   await pageSaveReply(response);
   noteAccountSuccess('Accounts');
  }catch(error){
-  slots.forEach((slot,i)=>slot.replaceWith(gone[i]));
-  showRows();
+  failed=true;
   showAccountFailure(failure,'Accounts',error);
  }finally{
-  slots.forEach(slot=>slot.remove());
-  history.clearing--;
+  finishClear(failed);
   if(role){
    moveDataReading=null;moveDataVersion++;
    void readMoveReceipts();
@@ -3895,7 +3934,7 @@ document.addEventListener('click',async event=>{
 });
 function refreshMovesHistory(page){
  const old=document.querySelector('[data-moves-history]'), fresh=page.querySelector('[data-moves-history]');
- if(old && fresh && !old.clearing){keepMoveDetails(fresh,old);old.replaceWith(fresh);}
+ if(old && fresh){keepMoveDetails(fresh,old);old.replaceWith(fresh);}
  const faults=document.querySelector('[data-faults]'), freshFaults=page.querySelector('[data-faults]');
  if(faults && freshFaults) faults.replaceWith(freshFaults);
 }
@@ -4339,7 +4378,7 @@ function memberMoveState(id,move,again){
   mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
   return mark;
  }
- again.dataset.moveMemberMark=id;again.className='move-failed '+moveStateTone(move.state);
+ again.dataset.moveMemberMark=id;again.dataset.moveState=move.state;again.className='move-failed '+moveStateTone(move.state);
  again.textContent=moveFailureText(move);again.title=move.reason || '';
  return again;
 }
@@ -4372,7 +4411,7 @@ function renderWorkersMove(){
 }
 function memberMoveMark(id,state){
  const mark=document.createElement('span');
- mark.dataset.moveMemberMark=id;
+ mark.dataset.moveMemberMark=id;mark.dataset.moveState=state;
  mark.className=moveStateTone(state);
  mark.textContent=state[0].toUpperCase()+state.slice(1);
  return mark;
@@ -4991,9 +5030,12 @@ async function refreshMoveReceipts(version){
    queued_profiles:queued_profiles ?? [],moves,receipts,ready:true,readFailed:false});
   if(role_history!==undefined){
    const log=document.querySelector('[data-role-history] [data-earlier-moves]');
-   if(log && !log.parentElement.clearing && log.innerHTML!==role_history){
+   showActionFailure(document.getElementById('role-moves-read-failure'));
+   if(log && !log.parentElement.clearing && log.serverText!==role_history){
     const restore=log.contains(document.activeElement) ? keepMoveFocus() : null;
-    log.innerHTML=role_history;
+    log.innerHTML=log.serverText=role_history;
+    const pending=log.querySelectorAll('[data-move-state="pending"]').length;
+    markMoves('[data-page-action="accounts-role-moves"]','Role moves',pending,'pending');
     restore?.();
    }
   }
@@ -5021,6 +5063,9 @@ async function refreshMoveReceipts(version){
  }catch(error){
   if(error.name==='AbortError' || version!==moveDataVersion) return;
   moveEndpoint.readFailed=true;
+  showActionFailure(document.getElementById('role-moves-read-failure'),moveReadFailure);
+  const log=document.querySelector('[data-role-history] [data-earlier-moves]');
+  if(log && log.serverText===undefined) log.textContent='';
   showProfileReadStatus();
   return;
  }

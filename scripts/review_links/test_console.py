@@ -20,6 +20,7 @@ import unittest
 from typing import Literal, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from scripts.accounts import moves
 from scripts.console_text.test_support import accepting_console_text
@@ -111,9 +112,9 @@ class AccountsMoveRequestTests(unittest.TestCase):
             self.assertLess(page.index(new), page.index(old))
             self.assertNotIn(running, page)
             self.assertEqual(page.count(">Pending</strong>"), 1)
-            self.assertEqual(page.count(">Moved</strong>"), 1)
-            self.assertIn("Not moved.</strong> The tab closed.", page)
-            self.assertNotIn("Full reason", page)
+            self.assertEqual(page.count(">Saved</strong>"), 1)
+            self.assertIn("Not moved.</strong> 2 did not move (first, second). The tab closed.", page)
+            self.assertIn('title="first: Full reason\nsecond: Full reason"', page)
             self.assertIn("Claude · fable · medium", page)
             self.assertIsInstance(console.clear_moves(running), accounts_page.Refused)
             self.assertIsInstance(console.clear_moves(old), accounts_page.Saved)
@@ -158,6 +159,67 @@ class AccountsMoveRequestTests(unittest.TestCase):
             page = log()
             self.assertIn("alpha/impl", page)
             self.assertIn("beta/impl", page)
+
+    def test_role_history_skips_bad_fields_and_keeps_mixed_results(self) -> None:
+        profile = dict(family="claude", model="opus", effort="high")
+        inputs = moves.profile_submission_inputs(moves.ProfileMoveScope("test"), moves.ProfileMoveTarget("opus", "high"))
+        with tempfile.TemporaryDirectory() as directory, patch.object(moves, "store_file", return_value=Path(directory) / "store"):
+            for request in ("family", "account", "time", "mixed"):
+                report: dict[str, object] = dict(role="test", request_id=request, preview_id="preview", source="test",
+                    eligible=True, reason="", actual_profile=profile, profile=profile, account="claude6", revision="rev")
+                with moves.claim_profile_submission(request, inputs, "preview", json.dumps(report)) as saved:
+                    if request == "family":
+                        report["profile"] = {**profile, "family": None}
+                    elif request == "account":
+                        report["account"] = None
+                    elif request == "time":
+                        # The last UTC second of year 9999 falls in year 10000 in this zone.
+                        with patch("time.time_ns", return_value=253402300799 * 10**9):
+                            moves.finish_profile_submission(saved, json.dumps(report))
+                        continue
+                    else:
+                        item = dict(account="claude6", actual_profile=profile, profile=profile, eligible=True,
+                                    revision="rev", operation_id=request)
+                        report["members"] = [
+                            dict(item, member="one", owner="a", status="pending", reason="Waiting."),
+                            dict(item, member="two", owner="b", status="rolled back", reason='A "long" reason.',
+                                 short_reason="tab closed")]
+                    moves.finish_profile_submission(saved, json.dumps(report))
+            zone = ZoneInfo("Asia/Ho_Chi_Minh")
+            with redirect_stderr(StringIO()) as errors:
+                rows, history = console._move_receipts({}, zone)  # pyright: ignore[reportPrivateUsage]
+            for field in ("family", "account", "time"):
+                self.assertIn(f"Accounts move receipt {field}:", errors.getvalue())
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(history), 1)
+            page = accounts_page.role_move_history(history, timezone.utc, {})
+            self.assertIn("Not confirmed.</strong> 1 did not move (two). Tab closed.", page)
+            self.assertIn('title="two: A &quot;long&quot; reason."', page)
+            self.assertIsInstance(console.clear_moves("role:" + history[0].log_id), accounts_page.Saved)
+            self.assertFalse(console._move_receipts({}, zone)[1])  # pyright: ignore[reportPrivateUsage]
+
+    def test_open_role_move_shows_the_failure_of_a_finished_member(self) -> None:
+        profile = dict(family="claude", model="opus", effort="high")
+        inputs = moves.profile_submission_inputs(moves.ProfileMoveScope("unit"), moves.ProfileMoveTarget("opus", "high"))
+        item = dict(account="claude6", actual_profile=profile, profile=profile, eligible=True, reason="", revision="rev",
+                    operation_id="", status="preview")
+        members = [dict(item, member=name, owner=name) for name in ("one", "two")]
+        preview = dict(item, role="unit", source="unit", request_id="open", preview_id="preview", members=members)
+        failed = dict(members[1], status="rolled back", reason="The tab closed. Start again.", short_reason="the tab closed")
+        saved = moves.ProfileSubmission("open", inputs, "preview", "a" * 32, json.dumps(preview))
+
+        def line(progress: str) -> accounts_page.RoleMove:
+            with patch.object(moves, "ordered_profile_submissions", return_value=[(1, replace(saved, progress=progress))]):
+                _, history = console._move_receipts({})  # pyright: ignore[reportPrivateUsage]
+            [entry] = history
+            self.assertEqual((entry.state, entry.ended_ns), ("pending", None))
+            return entry
+
+        entry = line(json.dumps({"members": [failed]}))
+        self.assertEqual(entry.reason, "1 did not move (two). The tab closed.")
+        self.assertEqual(entry.title, "two: The tab closed. Start again.")
+        for progress in ('{"members":null}', '[]', '{'):
+            self.assertEqual(line(progress), line(""))
 
     def test_profile_requests_reject_account_timing_fields(self) -> None:
         request = {"action": "preview", "scope": {"role": "unit"}, "request_id": "a" * 32,

@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import hashlib
@@ -424,18 +424,28 @@ class RoleMoveReceipt:
     ended_ns: int | None
 
 
-def _role_move_receipt(saved: moves.ProfileSubmission, modified: int) -> RoleMoveReceipt:
-    """The log and both Clear actions require the same proof."""
+def _role_move_receipt(saved: moves.ProfileSubmission, modified: int, zone: tzinfo) -> RoleMoveReceipt:
+    """Use the same completion time for the log and both Clear actions."""
     scope, target = saved.request_target()
     key = (f"{scope.role}.{registry_rows.encode_component(scope.member)}"
            if scope.role in DOCUMENT_PROFILE_ROLES and scope.member else "")
     report = _move_report(saved)
+    for item in (report, *report.get("members", ())):
+        for profile in (item["actual_profile"], item["profile"]):
+            if not all(type(value) is str for value in (profile["family"], profile["model"], profile["effort"])):
+                raise ValueError("Invalid move profile.")
+        if type(item["account"]) is not str:
+            raise ValueError("Invalid move account.")
     reply = accounts_move_reply(report, profile_key=key, admitted=True, target=target,
                                 preview=_read_move_report(saved.preview), scope=scope)
     rows = cast(list[dict[str, object]], reply["members"])
     ended = None
-    if saved.result and rows and reply["state"] == "saved":
+    if saved.result:
         ended = saved.ended_ns if saved.ended_ns is not None else modified
+        try:
+            _ = datetime.fromtimestamp(ended // 10**9, zone)
+        except (OverflowError, OSError) as error:
+            raise ValueError("Invalid local move time.") from error
     return RoleMoveReceipt(scope, report, rows, ended)
 
 
@@ -448,7 +458,8 @@ def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | acc
     else:
         return accounts_page.clear_moves(batch)
     try:
-        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified).ended_ns)
+        zone = user_zone()
+        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified, zone).ended_ns)
     except moves.ActiveMoveNotCleared as error:
         return accounts_page.Refused(str(error))
     except (OSError, ValueError):
@@ -456,12 +467,25 @@ def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | acc
     return accounts_page.Saved()
 
 
-def _move_receipts(member_names: dict[staff.StaffId, str]) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+def _open_role_failures(progress: str, rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Read completed failures from role progress. Other moves store different progress data."""
+    try:
+        members = _read_move_report(progress).get("members", [])
+        failures = {item["owner"]: item for item in members if item["status"] == "rolled back"}
+        return [dict(row, reason=item["reason"], short_reason=accounts.move_reason_sentence(item.get("short_reason", "")))
+                for row in rows if (item := failures.get(str(row["member_id"]))) is not None and type(item["reason"]) is str]
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return []
+
+
+def _move_receipts(member_names: dict[staff.StaffId, str], zone: tzinfo | None = None
+                   ) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+    zone = zone or user_zone()
     history: list[accounts_page.RoleMove] = []
     receipts: list[dict[str, object]] = []
     for modified, saved in moves.ordered_profile_submissions():
         try:
-            receipt = _role_move_receipt(saved, modified)
+            receipt = _role_move_receipt(saved, modified, zone)
             receipts.extend(receipt.rows)
             if saved.cleared_order_ns is not None:
                 continue
@@ -474,16 +498,34 @@ def _move_receipts(member_names: dict[staff.StaffId, str]) -> tuple[list[dict[st
                 name = member_names.get(owner, str(rows[0]["name"]) or member)
                 if items := report.get("members"):
                     before, after, destination = items[0]["actual_profile"], items[0]["profile"], items[0]["account"]
-            state = "pending" if ended is None else "failed"
-            issue = next((row for row in rows if row["state"] == state), None)
-            reason = ""
-            if saved.result:
-                if issue:
-                    reason = str(issue.get("short_reason") or issue["reason"])
-                reason = reason or accounts.move_reason_sentence(report["reason"])
-            moved = ended is not None and issue is None and report.get("status") != "rolled back" and not report.get("exit_code")
+            failed = [row for row in rows if row["state"] == "failed"]
+            pending = [row for row in rows if row["state"] == "pending"]
+            if ended is None:
+                state = "pending"
+                if saved.progress:
+                    failed = _open_role_failures(saved.progress, rows) or failed
+            elif pending or not rows or report.get("status") == "pending":
+                state = "unconfirmed"
+            elif failed or report.get("status") == "rolled back" or report.get("exit_code"):
+                state = "failed"
+            elif any(row["state"] == "saved" for row in rows):
+                state = "saved"
+            else:
+                state = "proved"
+            reason = title = ""
+            if failed or state in ("failed", "unconfirmed"):
+                issues = failed or pending
+                title = str(issues[0]["reason"] if issues else "") or report["reason"]
+                short = issues[0].get("short_reason") if issues else ""
+                reason = str(short or accounts.move_reason_sentence(title))
+                if not reason:
+                    reason = "The page cannot confirm the selected model and account."
+                if failed and len(rows) > 1:
+                    names = [member_names.get(staff.StaffId(str(row["member_id"])), str(row["name"])) for row in failed]
+                    reason = f'{len(names)} did not move ({", ".join(names)}). {reason}'
+                    title = "\n".join(f'{name}: {row["reason"]}' for name, row in zip(names, failed))
             history.append(accounts_page.RoleMove(saved.log_id, ended, name, before, after,
-                                                   destination, moved, reason))
+                                                   destination, state, reason, title))
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
     return receipts, history
@@ -602,7 +644,8 @@ def accounts_move_data() -> dict[str, object]:
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
-    receipts, history = _move_receipts(member_names)
+    zone = user_zone()
+    receipts, history = _move_receipts(member_names, zone)
     model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
                       if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
                       and isinstance(key := receipt.get("profile_key"), str))
@@ -624,7 +667,7 @@ def accounts_move_data() -> dict[str, object]:
         capacity = {}
         capacity_error = "The account capacity could not be read."
     return dict(members=members, accounts=account_rows, profiles=profiles, receipts=receipts,
-                role_history=accounts_page.role_move_history(history, user_zone(), labels),
+                role_history=accounts_page.role_move_history(history, zone, labels),
                 roles=role_defaults, model_labels=labels, capacity=capacity, capacity_error=capacity_error)
 
 
