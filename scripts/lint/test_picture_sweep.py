@@ -137,18 +137,20 @@ class PictureChangeTests(PictureCase):
         build = self.sandbox.host_path(self.sandbox.build)
         self.sandbox.host_path(self.sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
         before = inventory(self.pictures)
-        for source, damage in ((self.item, b"\xff"), (self.review, b"\xff"),
-                               (self.document, b"- **Change review:** ~nouser/review.md")):
-            with self.subTest(source=source):
+        closed_errors = DURING_REMOVAL.replace("EVENT", "sys.stderr.close()")
+        for source, damage, program in ((self.item, b"\xff", ""), (self.review, b"\xff", ""),
+                                        (self.document, b"- **Change review:** ~nouser/review.md", ""),
+                                        (self.item, b"\xff", closed_errors)):
+            with self.subTest(source=source, program=program):
                 saved = source.read_bytes()
                 _ = source.write_bytes(damage)
                 folder = output(build, "gone")
-                printed, rows = self.sweep()
+                printed, rows = self.sweep(program)
                 _ = source.write_bytes(saved)
                 self.assertEqual([row.path.name for row in rows], ["gone"], printed)
                 self.assertFalse(folder.exists(), printed)
                 self.assertEqual(inventory(self.pictures), before, printed)
-                self.assertEqual(printed.count("picture sweep:"), 1, printed)
+                self.assertEqual(printed.count("picture sweep:"), 0 if program else 1, printed)
 
     def test_the_picture_lock_is_free_between_removals(self) -> None:
         printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", BETWEEN_REMOVALS))
