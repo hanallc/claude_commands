@@ -390,6 +390,23 @@ class AgentNotesTests(unittest.TestCase):
                 _ = agent_notes.update_alert_pass(selection, home)
                 self.assertEqual(collect.called, live)
 
+    def test_timer_checks_named_claude_workers_at_threshold(self) -> None:
+        from scripts.accounts import next_moves
+
+        worker = agent_accounts.KnownCodexAccount(self.root / ".codex1", "worker@example.invalid", "codex1")
+        login = "timer@example.invalid"
+        notes = [self.note("claude1.md", login, "weekly_remaining_usage: 30\n"),
+                 self.note("codex1.md", worker.login, "weekly_remaining_usage: 60\n")]
+        reports = [Report("Claude", email=login, quotas=[Quota("Weekly", 70, self.future)]),
+                   Report("Codex", email=worker.login, source=CodexHomeSource(worker.home),
+                          quotas=[Quota("Weekly", 40, self.future)])]
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(quota_alert, "_worker_family", return_value="claude")):
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.claude_workers_route("claude1"), "Fixture.", self.now.isoformat()))
+            _ = next_moves.add_next_move("workers", 30, "claude2")
+            self.assertTrue(agent_notes.next_move_needs_usage(notes, worker, reports, 10, self.now))
+
     def test_timer_checks_the_selected_accounts_before_reuse(self) -> None:
         from scripts.accounts import next_moves
 

@@ -379,6 +379,18 @@ class OffloadCommandTests(MacCommandFixture):
         self.assert_wire("declined", "blocked")
         self.assertEqual(self.events(), [])
 
+    def test_next_command_clears_an_interrupted_claim(self) -> None:
+        with mock.patch.object(offload.ProcessController, "stream_mac_run", side_effect=SystemExit("stream stopped")):
+            interrupted = self.command()
+        self.assertEqual(interrupted.returncode, 1, interrupted.stdout)
+        self.assertIn("stream stopped", interrupted.stdout)
+        self.assertFalse(self.result_path.exists())
+        self.assertTrue(self.claim_file.exists())
+
+        retry = self.command(direct_placement=True)
+        self.assertEqual(retry.returncode, 0, retry.stdout)
+        self.assert_wire("passed", "")
+
     def test_copy_failure_releases_claim(self) -> None:
         self.environment["CLAUDE_SESSION_NAME"] = "fixture offload copy"
         self.config["mirror_busy_backoff_s"] = "120"
