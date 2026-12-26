@@ -466,7 +466,11 @@ def _take_back(member: staff.StaffRow, *, needs_all: bool) -> str:
                  + "When cargo-courier works again, "
                  + f"`mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
     current = staff.courier_mailboxes(*staff.local_snapshot().rows)
-    former = courier_index.waiting_conversations_without_owner(staff.record_path(), current)
+    try:
+        former = courier_index.waiting_conversations_without_owner(staff.record_path(), current)
+    except OSError as error:
+        former = set[str]()
+        text += f"\nThe mailboxes of former conversations are not readable, so mail can also wait there: {error}"
     if former:
         text += (f"\nMail stays in cargo-courier in {', '.join(sorted(former))}. "
                  + "The owner of each of these conversations is unknown.")

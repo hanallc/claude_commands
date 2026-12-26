@@ -781,6 +781,14 @@ class MailboxTransferTests(StaffTestCase):
                     for mailbox in (current, taken, "staff-former"):
                         self.assertNotIn(mailbox, line)
 
+    def test_a_mailbox_folder_that_is_not_readable_does_not_hide_the_result_of_the_move_back(self) -> None:
+        self.assertEqual(self.transfer("start")[0], 0)
+        with patch.object(courier_index, "waiting_conversations_without_owner", side_effect=PermissionError("denied")):
+            code, output = self.transfer("rollback", "courier", "--take-mail")
+        self.assertEqual(code, 0, output)
+        self.assertIn("send.py owns the mailbox", output)
+        self.assertIn("mail can also wait there: denied", output)
+
     def test_a_new_conversation_during_the_stop_needs_a_second_run(self) -> None:
         self.assertEqual(self.transfer("start")[0], 0)
         self.save_in_courier(staff.courier_mailboxes(self.member)[1], self.courier_message(courier_move.MessageState.WAITING, "One."))

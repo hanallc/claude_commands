@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from typing import override
 import unittest
 from unittest import mock
@@ -155,8 +155,10 @@ class ReturnedMailTests(CourierSendFixture):
                 message = CourierMessage(MessageState.WAITING, uuid.UUID(identity).hex, "Writer", "", "session:writer",
                                          send.now(), urgent, BODY)
                 with send.locked():
-                    with mock.patch.object(send, "read_key_states", side_effect=OSError("unreadable keys")):
+                    with (redirect_stderr(io.StringIO()) as warning,
+                          mock.patch.object(send, "read_key_states", side_effect=OSError("unreadable keys"))):
                         send.keep_courier_mail(MEMBER, [message])
+                    self.assertIn("the page stays open", warning.getvalue())
                     self.assertEqual(len(self.queued(MEMBER)), 1)
                     send.keep_courier_mail(MEMBER, [message])
                 self.assertEqual(len(self.queued(MEMBER)), 1)

@@ -19067,8 +19067,11 @@ def _returned_reviews(owner: str, rows: list[QueueRow], returned: set[str]) -> K
                   for key, state in states.items() if "pending" in state
                   for slot, attempt in pending_deliveries(state).items()
                   if (claim := attempt.get("courier")) and claim.get("accepted") and STAFF_PREFIX + claim["staff_id"] == owner}
-    except (OSError, ValueError, AttributeError, KeyError, TypeError):
-        # The key file can also contain a record that the reader cannot decode.
+    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+        # The key file can also contain a record that the reader cannot decode. The mail is more important than the page.
+        if returned:
+            print(f"send.py: the message keys are not readable: {error!r}. The returned mail is saved. If it has words of a review "
+                  + "page, the page stays open after their delivery. Close it by hand.", file=sys.stderr)
         return {}
     changed = False
     for index, row in enumerate(rows):
