@@ -18,13 +18,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
 from scripts.feature_log import feature_log
 from scripts.lib import conf, file_lock
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -72,7 +74,52 @@ SENT_FORMS = (QUESTION_FORM, *(SentForm(kind, family, route) for route in (Route
     (new_item_dialog.SubmissionKind.PROPOSAL, Family.PROPOSALS))))
 
 
+class QuestionAgents:
+    """Create each producer once per temporary staff record."""
+
+    @cached_property
+    def asked(self) -> staff.StaffRow:
+        return fixture_member("producer", name="asked-producer")
+
+    @cached_property
+    def producer(self) -> staff.StaffRow:
+        return fixture_member("producer", name="page-producer")
+
+    @cached_property
+    def last(self) -> staff.StaffRow:
+        last = fixture_member("producer", name="last-producer")
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, last.id)
+        return last
+
+
+@dataclass
+class RunnerFixture:
+    case: ReviewPageFixture
+    keeper: staff.StaffId
+    runner: staff.StaffRow
+    agents: QuestionAgents
+
+
 class MovedSaveTests(ReviewLinksServerFixture):
+    # Keep separate Lists when later cases can send orders for earlier items.
+    share_runner_fixture: bool = False
+    runner_fixture: RunnerFixture | None = None
+
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
+        super().setUp()
+
+    def shorten_save_retries(self) -> None:
+        """Keep the server timer and the full undo period. Shorten only the one-second retry."""
+        holds = self.server.send_holds
+        start = cast(Callable[[str, float], None], getattr(holds, "_start_timer"))
+
+        def schedule(hold_id: str, seconds: float) -> None:
+            start(hold_id, 0.05 if seconds == 1 else seconds)
+
+        _ = self.enterContext(patch.object(holds, "_start_timer", schedule))
+
     def move_change(self, case: ReviewPageFixture, row: list_page.ListRecord,
                     keys: tuple[str, ...] = ("page-owner/C1",), *, stored: tuple[str, ...] = ()) -> None:
         path = case.fixture.review_list
@@ -317,12 +364,13 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual(verdict(), "")
             sent.assert_not_called()
             for _ in range(2):
-                status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+                with patch.object(send_hold, "RESULT_WAIT_SECONDS", 0.25):
+                    status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
                 self.assertIn(status, (200, 202), body)
                 if status == 202:
                     hold = cast(dict[str, str], json.loads(body))["hold"]
                     _ = self.server.send_holds.send_now(hold)
-                    status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                    status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
                     self.assertEqual(status, 200, result)
         self.assertEqual(verdict(), "not works: " + words)
         self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
@@ -487,6 +535,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         kinds = ("review", "studio")
         case, row, keys = self.filed_changes(len(kinds))
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
+        self.shorten_save_retries()
         row = self.link_changes(case, row, keys[1:])
         words = "The page is empty."
         forms = {key: self.old_form(case, row, kind, key, "not works", words) for key, kind in zip(keys, kinds, strict=True)}
@@ -520,7 +569,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                         self.assertTrue(self.server.send_holds.send_now(holds[key]))
                         for _ in range(2):
                             self.assertTrue(refused.acquire(timeout=TEST_HANG_GUARD_SECS), "The hold did not send again.")
-                    sent.assert_not_called()
+                        sent.assert_not_called()
                     status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{holds[key]}")
                     self.assertEqual(status, 200, result)
                     item = list_records.load(row.keeper, row.item.id)
@@ -1252,6 +1301,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         update_registration.write_question_record(replace(record, status="closed"))
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\nsave.retry_seconds=1\n")
+        self.shorten_save_retries()
         producer = review_submissions.list_producer
         receipt = review_actions.submission_list_receipt
         for fault, words in (("keeper", "Use blue."), ("address", "Use green.")):
@@ -1877,21 +1927,22 @@ class MovedSaveTests(ReviewLinksServerFixture):
         A filer is an agent that files the item with its own words.
         """
         question = form.kind is new_item_dialog.SubmissionKind.QUESTION
-        case, _, row = self.filed_studio_team_question()
-        runner = case.ready_submission_recipient()
-        recipient = fixture_member("producer", name="asked-producer") if form.to_producer or assigned else runner
+        if not self.share_runner_fixture or self.runner_fixture is None:
+            case, _, row = self.filed_studio_team_question()
+            self.runner_fixture = RunnerFixture(case, row.keeper, case.ready_submission_recipient(), QuestionAgents())
+        base = self.runner_fixture
+        recipient = base.agents.asked if form.to_producer or assigned else base.runner
         if form.route is Route.MOVED:
             if not question:
-                family_move.write_plan(family_move.Plan(form.family, row.keeper, ()))
-            list_settings.write_routes(list_records.folder(row.keeper), {form.family: Route.MOVED})
-        producer = fixture_member("producer", name="page-producer")
+                family_move.write_plan(family_move.Plan(form.family, base.keeper, ()))
+            list_settings.write_routes(list_records.folder(base.keeper), {form.family: Route.MOVED})
         # The dialog sends a report to a producer only. An older report can have a showrunner.
         purpose = (investigation.InvestigationPurpose.BUG_REPORT if form.kind is new_item_dialog.SubmissionKind.BUG
                    else investigation.InvestigationPurpose.LIST_INVESTIGATION)
         with (investigation.file_for_list(purpose),
-              patch.object(review_submissions, "_list_filing_producer", return_value=producer),
+              patch.object(review_submissions, "_list_filing_producer", return_value=base.agents.producer),
               nullcontext() if question else patch.object(review_submissions, "base_kind", return_value="producer")):
-            request = replace(case.submission_request(form.kind, recipient.id), words=words, page="studio",
+            request = replace(base.case.submission_request(form.kind, recipient.id), words=words, page="studio",
                               page_recipient=new_item_dialog.PageRecipient.SELECTED)
             delivery = review_submissions.InitialDelivery()
             if filer is not None:
@@ -1900,7 +1951,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 delivery = review_submissions.InitialDelivery(author=filer)
             if assigned:
                 request = replace(request, page_recipient=new_item_dialog.PageRecipient.PRODUCER,
-                                  assignment=new_item_dialog.ChosenAssignee(runner.id))
+                                  assignment=new_item_dialog.ChosenAssignee(base.runner.id))
             saved = review_submissions.submit(request, initial_delivery=(
                     review_submissions.NO_INITIAL_DELIVERY if question and not assigned
                     else delivery))
@@ -1915,9 +1966,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
         waiting = new_item_dialog.read_submission_key(saved.key)
         runner = staff.snapshot().by_id(waiting.recipient_id)
         assert runner is not None
-        producer = fixture_member("producer", name="page-producer")
-        last = fixture_member("producer", name="last-producer")
-        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, last.id)
+        agents = self.runner_fixture.agents if self.runner_fixture is not None else QuestionAgents()
+        producer, last = agents.producer, agents.last
         rows = producer_map.ProducerMapSnapshot({runner.id.lower(): producer.id.lower()})
         _ = self.enterContext(patch.object(producer_map, "read_rows", return_value=rows))
         return runner, producer, last
@@ -2555,11 +2605,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
         assert question.answer is not None
         self.assertEqual(question.answer.text, "The low one.")
 
-    def test_an_answer_goes_to_the_new_item_question_then_to_the_list_question_with_the_same_id(self) -> None:
-        self.check_two_questions_with_one_id(list_answer_first=False)
-
-    def test_an_answer_goes_to_the_open_new_item_question_after_the_list_question_has_its_answer(self) -> None:
-        self.check_two_questions_with_one_id(list_answer_first=True)
+    def test_answers_to_two_questions_with_one_id(self) -> None:
+        for list_answer_first in (False, True):
+            with self.subTest(list_answer_first=list_answer_first):
+                self.check_two_questions_with_one_id(list_answer_first=list_answer_first)
 
     def test_each_agent_on_the_route_can_answer_and_the_first_answer_stays(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")
@@ -2594,6 +2643,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_each_new_item_goes_along_one_route_until_an_agent_answers(self) -> None:
         """List 6378: each kind has the same agents, the same times, the same Late mark and the same command."""
+        self.share_runner_fixture = True
         for number, form in enumerate(SENT_FORMS):
             with self.subTest(form=form):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
@@ -2653,11 +2703,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
         del cast(dict[str, str], row["studio_fields"])["waiting_question_ids"]
         _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": version}).encode()))
 
-    def test_the_studio_row_of_a_report_shows_each_state(self) -> None:
-        self.check_report_rows(Route.MOVED)
-
-    def test_the_studio_row_of_a_report_in_its_source_store_shows_each_state(self) -> None:
-        self.check_report_rows(Route.SOURCE)
+    def test_the_studio_row_of_a_report_shows_each_state_in_both_stores(self) -> None:
+        # A route stays moved, so the source store comes first.
+        for route in (Route.SOURCE, Route.MOVED):
+            with self.subTest(route=route):
+                self.check_report_rows(route)
 
     def check_report_rows(self, route: Route) -> None:
         """The chip follows the answer and its read. The Late mark follows the wait for the first answer."""
@@ -2697,6 +2747,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_only_an_answer_to_a_report_of_nate_makes_a_new_answer(self) -> None:
         """List 6378: a status line, a report from before the route and a report of an agent give no mark."""
+        self.share_runner_fixture = True
         unmarked = (the_list.OrdinaryStateChip.FROM_ITEM_STATE, False, False)
         for form in SENT_FORMS:
             if form.kind not in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.PROPOSAL):
@@ -2732,6 +2783,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
         A new record in the List has no other item, so its time is the time of its item.
         """
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             if form.route is not Route.SOURCE:
                 continue
@@ -2751,6 +2803,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_an_answer_that_does_not_reach_the_list_fails_and_the_same_command_finishes_it(self) -> None:
         """List 6378: nate gets the mark only when the List has the answer, so the agent must know about the fault."""
+        self.share_runner_fixture = True
         unmarked = (the_list.OrdinaryStateChip.FROM_ITEM_STATE, False, False)
         no_space = OSError(28, "No space left on device")
         faults = (("scan_exchange_destinations", ValueError("L7: Invalid item."), "L7: Invalid item"),
@@ -2826,6 +2879,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.studio_row(identity, keeper), unmarked, "An action reads the answer.")
 
     def test_a_closed_report_shows_only_an_answer_from_after_the_close(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             if form.kind is new_item_dialog.SubmissionKind.QUESTION:
                 continue
@@ -2862,6 +2916,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(shown(), ("closed", False))
 
     def test_the_first_message_of_a_report_tells_how_to_answer(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             with self.subTest(form=form):
                 saved, _, _ = self.runner_item(form, "Find why the label moved.")
@@ -3182,6 +3237,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, producer))
 
     def test_the_linked_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS[1:4]:
             with self.subTest(form=form):
                 saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
@@ -3209,6 +3265,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.linked_reasons(saved), [reason])
 
     def test_the_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS[1:-1]:
             with self.subTest(form=form):
                 saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
@@ -3256,6 +3313,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                          (False, [review_submissions.answer_reason(agent.name) for agent in (producer, assignee)]))
 
     def test_the_card_hides_the_new_item_reason_while_it_names_who_answers(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             with self.subTest(form=form):
                 saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
@@ -3272,6 +3330,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(self.shown_reasons(identity, keeper), (True, ["The build must end first."]))
 
     def test_the_card_of_a_report_hides_the_reason_while_a_list_question_is_open(self) -> None:
+        self.share_runner_fixture = True
         waiting = list_question_delivery.WaitingForAnswer()
         for form in (form for form in SENT_FORMS if form is not QUESTION_FORM):
             with self.subTest(form=form):
@@ -3294,6 +3353,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                                      (True, [review_submissions.answer_reason(producer.name)]))
 
     def test_only_a_reason_of_new_item_is_hidden(self) -> None:
+        self.share_runner_fixture = True
         reason = review_submissions.answer_reason("page-producer")
         reasons = list_page.NewItemReasons(frozenset({reason}), line_shown=True)
         saved, identity, keeper, _ = self.assigned_item(QUESTION_FORM)
@@ -3316,6 +3376,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_the_assignee_of_a_new_item_has_the_first_order_and_its_producer_the_second(self) -> None:
         """List 6378: nate chose the assignee, so the assignee answers first."""
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             for place in range(3):
                 with self.subTest(form=form, place=place):
@@ -3335,6 +3396,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_the_new_assignee_of_a_new_item_answers_first(self) -> None:
         """A wait that runs keeps its start time. An agent that had an order can still answer."""
+        self.share_runner_fixture = True
         # Before the move, a new owner approves a Proposal, so it waits no more.
         for form in (form for form in SENT_FORMS if form != SENT_FORMS[3]):
             for name, before, after, answers_new in (
@@ -3402,6 +3464,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual([receivers(minutes) for minutes in (20, 21)], [[], [agents[1].id]])
 
     def test_each_agent_of_the_longer_route_can_answer(self) -> None:
+        self.share_runner_fixture = True
         for form in (QUESTION_FORM, SENT_FORMS[4]):
             for place in range(4):
                 with self.subTest(form=form, place=place):
@@ -3705,6 +3768,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_a_report_names_an_agent_only_while_a_list_question_is_open(self) -> None:
         """The List question replaces the report, so its recipient has the order. An open report shows no line, only its reason."""
+        self.share_runner_fixture = True
         for form in SENT_FORMS[1:]:
             with self.subTest(form=form):
                 saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
@@ -3735,6 +3799,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.report_names(identity, keeper), ([], []))
 
     def test_a_report_that_an_agent_took_or_answered_names_no_agent(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS[1:]:
             with self.subTest(form=form):
                 saved, identity, keeper, (assignee, *_) = self.assigned_item(form)
@@ -3824,6 +3889,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def test_an_answer_to_a_new_item_never_waits_for_a_delivery(self) -> None:
         """A close takes the delivery lock before the owner lock. The save of an answer has the owner lock."""
+        self.share_runner_fixture = True
         delivery = review_link.review_root().resolve() / ".review-link-delivery.lock"
         for form in SENT_FORMS:
             with self.subTest(form=form):
@@ -3837,6 +3903,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                                  review_submissions.SavedAnswer(asked.id, "The label was wrong."))
 
     def test_each_agent_of_the_route_can_answer_each_kind(self) -> None:
+        self.share_runner_fixture = True
         for form in (form for form in SENT_FORMS if not form.to_producer):
             for place in range(3):
                 with self.subTest(form=form, place=place):
@@ -3912,6 +3979,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         return errors.getvalue() if status else ""
 
     def test_an_old_command_with_a_password_uses_the_check_of_the_list_command(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS:
             with self.subTest(form=form):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
@@ -4173,6 +4241,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertIn("Your words were:\nThe low label.\nNo question waits for this answer.\n", refusal)
 
     def test_a_question_that_comes_during_the_save_of_a_proposal_stops_the_answer(self) -> None:
+        self.share_runner_fixture = True
         for form in (SENT_FORMS[3], SENT_FORMS[6]):
             with self.subTest(form=form):
                 saved, identity, keeper = self.runner_item(form, "Move the label.")
@@ -4193,6 +4262,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertIsNone(review_submissions.sent_item(saved.key).answer)
 
     def test_an_unknown_question_names_each_open_report_in_any_state(self) -> None:
+        self.share_runner_fixture = True
         for form in SENT_FORMS[1:]:
             with self.subTest(form=form):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
