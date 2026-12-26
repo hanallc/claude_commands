@@ -66,7 +66,7 @@ def proved_build_output() -> AbstractContextManager[object]:
 
 
 def config_read_mounts() -> list[str]:
-    """Keep the folder of each config read log visible and writable in a sandbox with a new /dev or /dev/shm."""
+    """Keep the folder of each config read log visible and writable in a sandbox that hides the shared memory folder."""
     logs = map(os.environ.get, (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG))
     folders = {str(Path(log).parent) for log in logs if log}
     return [word for folder in sorted(folders) for word in ("--bind", folder, folder)]
