@@ -32,6 +32,10 @@ class NextMoveError(ValueError):
     """The next-move log or requested change is invalid or unavailable."""
 
 
+class NextMovesBusy(RuntimeError):
+    """Another pass holds the queue lock."""
+
+
 class NextMoveCommit(Protocol):
     def commit(self, entries: tuple[NextMove, ...]) -> None: ...
 
@@ -297,7 +301,7 @@ class ClaudeWorkersTarget:
 
 @dataclass(frozen=True)
 class WorkersToClaude:
-    """Route future workers work to Claude until the source weekly reset."""
+    """Route the workers to Claude until the next move of the workers."""
 
     account: ClaudeWorkersTarget | DefaultClaudeAccount = DefaultClaudeAccount()
 
@@ -626,13 +630,16 @@ def _check_log_host() -> None:
 
 
 @contextmanager
-def next_moves_lock() -> Generator[None]:
+def next_moves_lock(*, wait: bool = True) -> Generator[None]:
     """Serialize local edits and the engine's selection/consumption pass."""
     _check_log_host()
     path = next_moves_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise NextMovesBusy() from error
         yield
 
 

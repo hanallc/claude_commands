@@ -331,12 +331,12 @@ class OwnerMappingTests(unittest.TestCase):
         plans.mkdir()
         plan = plans / "mail.md"
         _ = plan.write_text("# Mail\n\n### Phase 1 — Prepare  · status: done\n\n"
-                            + "### Phase 2 — Send mail  · status: todo\n\n"
+                            + "### Phase 2 — Send mail\n\n"
                             + "### Phase 3 — Read mail  · status: todo\n**Depends on:** 1, 2\n")
         later = plans / "mail-next.md"
         _ = later.write_text("- [ ] **Receipts**\n  Show the date.\n- [x] **Labels**\n")
         extra = plans / "archive.md"
-        _ = extra.write_text("# Archive\n\n### Phase 4 — Save mail  · status: todo\n")
+        _ = extra.write_text("# Archive\n\n### Phase 4 — Save mail\n")
         finished = plans / "past.md"
         _ = finished.write_text("# Past\n\n### Phase 5 — Finish  · status: done\n")
         history = unit_runs.history_root() / "runs"
@@ -366,6 +366,10 @@ class OwnerMappingTests(unittest.TestCase):
         self.assertIn(missing, mapping.absent)
         self.assertEqual([row.number for row in mapping.unit_rows], [work.number])
         entries = [row.entry for row in mapping.reviewed]
+        with redirect_stdout(io.StringIO()) as preview:
+            _ = owner_mapping.main(["show", unit.id])
+        with self.subTest(review="phases with no status"):
+            self.assertIn("Send mail (no status, read as open)", preview.getvalue())
         self.assertCountEqual([(entry.path, entry.source, entry.words) for entry in entries], [
             (queue, Source.QUEUE, f"{work.id} Address"), (queue, Source.QUEUE, "Send a copy"),
             (plan, Source.PLAN, "Mail"), (plan, Source.PHASE, "Send mail"), (plan, Source.PHASE, "Read mail"),

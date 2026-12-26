@@ -129,8 +129,8 @@ class VerifyLintCommitTests(VerifyLintCacheFixture):
 
     def test_lint_does_not_start_when_git_cannot_read_the_state(self) -> None:
         git = self.root / "bin/git"
-        self.write_executable(git, git.read_text(encoding="utf-8").replace(
-            "import os, sys\n", 'import os, sys\nif "--porcelain=v2" in sys.argv:\n    raise SystemExit(128)\n', 1))
+        forward = git.read_text(encoding="utf-8").removeprefix("#!/bin/sh\n")
+        self.write_shell(git, 'for arg do if [ "$arg" = "--porcelain=v2" ]; then exit 128; fi; done\n' + forward)
         before = self.source.read_text(encoding="utf-8")
         result = self.invoke_verify("lint", cwd=self.root)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

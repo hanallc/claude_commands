@@ -1446,7 +1446,8 @@ The console address supplies the base for relative asset paths.
 The server restores scroll positions and focus after layout.
 The browser compresses the copy with gzip.
 The screenshot uses a maximum of 5 MiB of compressed data and 32 MiB of decompressed HTML.
-If the snapshot exceeds either limit, Send uses page data and visible text.
+If the copy exceeds a limit or fails, Send keeps the page data and visible text.
+In this case, Send includes the draft capture key and `defer_capture: null` if you selected a screenshot and it has space.
 The draft keeps one copy of the snapshot while editing or sending.
 Closing the draft or confirming a filing releases the browser snapshot and its page context.
 If a filing leaves edits in the dialog, the next draft captures fresh page data and a fresh snapshot.
@@ -1454,19 +1455,47 @@ Closing the draft aborts the preview upload and polling. The browser asks the se
 Expiry removes an unfiled capture if the discard request reaches the server before it reserves the key.
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
-Send uses page data if the preview is still pending.
+If you select a screenshot and it fits, the preview determines what Send includes.
+For a ready preview, Send uses only the capture key for the screenshot.
+For a pending or failed preview, Send keeps the page data and includes the prepared copy and its capture key.
+After a failed preview, the server tries again for the saved item.
+The item shows the picture or the reason that this attempt failed.
 If you press Send while the browser still compresses the copy of the page, the words go first.
-The words name the screenshot as a later picture. The outbox keeps the compressed copy in IndexedDB.
+The words give the capture key in `X-Save-Page-Copy`. The last picture in the batch is the screenshot.
+The outbox keeps the compressed copy in IndexedDB.
 It sends the copy to the server and reads the image. It repeats both steps after a lost connection, a 5xx reply or a change of page.
 A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
-Send saves the capture intent with the native item and links the List draft to it.
+The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
+The server records the arrival of the page copy in the picture batch before Firefox starts.
+It keeps the key so each attempt can find the items that still need the picture.
+If Firefox fails, each item shows the reason under **Attachments**, even if the page closes.
+An empty picture without `X-No-Page-Copy` keeps that reason.
+The item keeps its reason during a retry. A new failure replaces the reason. A stored picture removes it.
+Only the outbox sends the picture to the item.
+If a picture arrives during an attempt, a later failure of that attempt does not affect that item.
+The worker can report a queue timeout even after the preview expires.
+After a restart, the server resumes unfinished copies that have not expired.
+The receipt survives a restart and the expiry of the preview.
+At the picture alert time, the server checks the batch for a missing last picture and a missing page copy.
+The alert stays the same.
+If the browser sent no copy, the item shows this text under **Attachments**.
+
+> There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page.
+
+Each item that needs the same missing page copy shows the message.
+A late page copy removes the message from all those items.
+A late picture removes the message only from its item.
+The server keeps the result after a restart.
+Questions do not show the message.
+When Send includes `defer_capture`, the server saves the capture intent with the native item.
+It links the List draft to that item.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
 Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
 Firefox waits for its profile writes. A busy disk can delay the picture past the 15-second limit.
-If the capture fails after Send, the item shows the saved reason under **Attachments**.
+If the server links the capture to an item, the item shows the saved failure reason under **Attachments**.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
 The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.
@@ -3427,6 +3456,8 @@ The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
+Disabled buttons on item and review forms look grey and show the default cursor.
+This includes the buttons on a question card while the page sends the answer.
 Record text uses the shared review formatter for bold text, headings, lists, code spans, and links.
 Code spans take priority over links and bold text.
 URLs keep unmatched backticks and interior `*` characters, but a URL never ends with `*`.
@@ -3469,6 +3500,9 @@ The store keeps the unread update if the read write fails or a newer update exis
 Tell shows only the fading Undo message, which names the producer.
 Tell applies the current filters.
 Tell with empty words changes no record.
+If the server refuses a Tell, the draft keeps the words.
+If the item has no text box, the row and the item dialog show the draft at the end of the detail.
+The read-only field has the label **Your unsaved words**.
 Ask question saves an open question in the item record under the List lock.
 List and Mockups share the code that saves and sends a question.
 Ask saves the current producer as the question recipient.

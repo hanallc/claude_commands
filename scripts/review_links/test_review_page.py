@@ -2837,13 +2837,21 @@ function installCardTransport(view){
             snapshot.browser, snapshot.members, snapshot.words_rows, assets, snapshot.zone, snapshot.names,
             linked_change=change_page.LinkedChange(keeper, 'L1', keeper, keeper)))
 
+    def date_cards(self, item: review_items.ReviewItem) -> tuple[str, str]:
+        # Random hexadecimal values can contain the year 1970.
+        with (patch.object(change_browser, 'row_token', return_value='token'),
+              patch.object(change_review, 'image_path', return_value='/change-images/aaaaaaaaaaaa/image.png'),
+              patch.object(review_page, 'record_revision', return_value='revision'),
+              patch.object(review_page, 'linked_change_revision', return_value='revision')):
+            return self.card_details(item), self.linked_card(item)
+
     def test_a_change_date_is_its_merge_date_or_its_verdict_date(self) -> None:
         for merged, day in (('', 20), ('4ed9960e42 on main', 20), ('2026-11-18 4ed9960e42', 18)):
             with self.subTest(merged=merged):
                 item = self.change_with_dates(merged, '2026-11-20')
                 self.assertEqual(item.times.filed, datetime(2026, 11, day, tzinfo=user_zone()))
                 self.assertEqual(item.undated_log, ())
-                for card in (self.card_details(item), self.linked_card(item)):
+                for card in self.date_cards(item):
                     self.assertIn(f'Nov {day} 00:00</time>', card)
                     self.assertNotIn('1970', card)
 
@@ -2857,7 +2865,7 @@ function installCardTransport(view){
                 members = staff.snapshot()
                 entry = review_page.card_entry(item, members, staff_names.StaffNames(members), user_zone())
                 self.assertEqual((entry['filed'], entry['updated']), (0, ''))
-                for card in (self.card_details(item), self.linked_card(item)):
+                for card in self.date_cards(item):
                     self.assertIn('Filed for your check', card)
                     for text in ('1970', 'Jan 01', '<time'):
                         self.assertNotIn(text, card)

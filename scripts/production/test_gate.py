@@ -1023,23 +1023,48 @@ sys.exit(7)
 
 
 class GateBytecodeTests(unittest.TestCase):
-    def test_compile_writes_hash_checked_files_beside_the_sources_and_skips_tests(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            repo = Path(temporary) / "repo"
-            (repo / "scripts/lib").mkdir(parents=True)
-            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
-            _ = source.write_text("VALUE = 1\n")
-            _ = test.write_text("VALUE = 2\n")
-            previous = sys.pycache_prefix
-            with mock.patch.object(sys, "pycache_prefix", str(Path(temporary) / "inherited")):
-                gate.compile_bytecode(repo)
-                self.assertEqual(sys.pycache_prefix, str(Path(temporary) / "inherited"))
-            self.assertEqual(sys.pycache_prefix, previous)
-            self.assertFalse((Path(temporary) / "inherited").exists())
-            compiled = source.parent / "__pycache__" / f"helper.{sys.implementation.cache_tag}.pyc"
-            # Flags 3 mark a file that checks the hash of its source at each import.
-            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
-            self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
+    def test_compile_writes_hash_checked_files_beside_sources_including_tests(self) -> None:
+        for case in ("ordinary", "syntax error", "environment prefix"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary) / "repo"
+                folder = repo / "scripts/lib"
+                folder.mkdir(parents=True)
+                source, test = folder / "helper.py", folder / "test_helper.py"
+                _ = source.write_text("VALUE = 1\n")
+                _ = test.write_text("VALUE = 2\n")
+                if case == "syntax error":
+                    # The walk visits scripts before lib. All three sources share one chunk.
+                    _ = (repo / "scripts/broken.py").write_text("BROKEN_VALUE =\n")
+                prefix = Path(temporary) / "environment"
+                environment = {"PYTHONPYCACHEPREFIX": str(prefix)} if case == "environment prefix" else {}
+                previous = sys.pycache_prefix
+                inherited = Path(temporary) / "inherited"
+                with (mock.patch.object(sys, "pycache_prefix", str(inherited)), mock.patch.dict(os.environ, environment),
+                      tempfile.TemporaryFile(mode="w+") as output, redirect_stdout(output), redirect_stderr(output)):
+                    saved = os.dup(1), os.dup(2)
+                    try:
+                        _ = os.dup2(output.fileno(), 1)
+                        _ = os.dup2(output.fileno(), 2)
+                        gate.compile_bytecode(repo)
+                    finally:
+                        for descriptor, original in enumerate(saved, 1):
+                            _ = os.dup2(original, descriptor)
+                            os.close(original)
+                    _ = output.seek(0)
+                    self.assertEqual(output.read(), "")
+                    self.assertEqual(sys.pycache_prefix, str(inherited))
+                self.assertEqual(sys.pycache_prefix, previous)
+                self.assertFalse(inherited.exists())
+                self.assertEqual(list(prefix.rglob("*.pyc")), [])
+                compiled = [folder / "__pycache__" / f"{path.stem}.{sys.implementation.cache_tag}.pyc"
+                            for path in (source, test)]
+                self.assertCountEqual(repo.rglob("*.pyc"), compiled)
+                for path, cache in zip((source, test), compiled, strict=True):
+                    header = cache.read_bytes()[:16]
+                    self.assertEqual(header[:4], importlib.util.MAGIC_NUMBER)
+                    # Flags 3 tell Python to check the source hash at each import.
+                    self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
+                    self.assertEqual(header[8:], importlib.util.source_hash(path.read_bytes()))
 
     def test_a_second_compile_keeps_current_files_and_compiles_changed_and_stale_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1049,7 +1074,13 @@ class GateBytecodeTests(unittest.TestCase):
             for name, source in sources.items():
                 _ = source.write_text(f"NAME = {name!r}\n")
             gate.compile_bytecode(repo)
-            compiled = {name: Path(importlib.util.cache_from_source(str(source))) for name, source in sources.items()}
+            compiled = {name: Path(importlib.util.cache_from_source(str(source), optimization=""))
+                        for name, source in sources.items()}
+            current = compiled["unchanged"].stat()
+            with mock.patch.object(sys, "flags", mock.Mock(optimize=1)):
+                gate.compile_bytecode(repo)
+            kept = compiled["unchanged"].stat()
+            self.assertEqual((kept.st_ino, kept.st_ctime_ns), (current.st_ino, current.st_ctime_ns))
             _ = sources["changed"].write_text("NAME = 'changed again'\n")
             _ = py_compile.compile(str(sources["timestamp"]), str(compiled["timestamp"]), doraise=True,
                                    invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
@@ -1068,6 +1099,40 @@ class GateBytecodeTests(unittest.TestCase):
                     # Flags 3 mark a file that checks the hash of its source at each import.
                     self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
                     self.assertEqual(header[8:], importlib.util.source_hash(sources[name].read_bytes()))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux gives each worker a parent death signal.")
+    def test_pool_workers_exit_when_the_compiler_receives_sigkill(self) -> None:
+        # The supervisor owns the compiler. Block each worker when it opens its first source.
+        setup = """
+import os, signal, sys
+os.environ["GATE_PARENT_PID"] = str(os.getppid())
+def block_source(event: str, args: tuple[object, ...]) -> None:
+    if event == "open" and args[0] in sys.argv[1:]:
+        print(os.getpid(), flush=True)
+        signal.pause()
+sys.addaudithook(block_source)
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / f"module{index}.py" for index in range(9)]
+            for path in paths:
+                _ = path.write_text("VALUE = 1\n")
+            with launch([sys.executable, "-I", "-S", "-c", setup + gate.COMPILE_BYTECODE, *map(str, paths)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) as compiler:
+                assert compiler.stdin is not None and compiler.stdout is not None
+                _ = compiler.stdin.write(b"\0".join(map(os.fsencode, paths)))
+                compiler.stdin.close()
+                self.assertTrue(select.select([compiler.stdout], [], [], 10)[0], "No worker opened a source.")
+                worker = int(cast(bytes, compiler.stdout.readline()))
+                workers = gate.process_tree({compiler.pid})[compiler.pid] - {compiler.pid}
+                self.assertIn(worker, workers)
+                descriptors = [os.pidfd_open(pid) for pid in workers]
+                try:
+                    compiler.kill()
+                    for descriptor in descriptors:
+                        self.assertTrue(select.select([descriptor], [], [], 3)[0], "A worker survived the compiler.")
+                finally:
+                    for descriptor in descriptors:
+                        os.close(descriptor)
 
     def test_compile_writes_nothing_in_a_git_checkout_that_does_not_ignore_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

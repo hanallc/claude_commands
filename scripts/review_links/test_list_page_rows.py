@@ -1000,6 +1000,75 @@ const savedStudioTop=""", 1)
         return item
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_disabled_item_and_question_buttons_match_tell(self) -> None:
+        _ = self.studio_team_question()
+        item = self.add("Check the update", number=2)
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const opacity=button=>Number(getComputedStyle(button).opacity);
+ let tellColors;
+ function checkContrast(buttons){
+  const root=document.documentElement,theme=root.dataset.theme;
+  try{
+   root.dataset.theme='contrast';
+   if(buttons[0].value==='tell'){
+    const preset=buttons[0].form.querySelector('[data-later-preset]');
+    check(preset.disabled && getComputedStyle(preset).borderTopWidth==='0px','A disabled Park preset must stay borderless.');
+    const save=preset.form.querySelector('.later-save button');
+    const sample=document.createElement('span');
+    sample.style.cssText='color:var(--bg);background:var(--accent)';
+    document.body.append(sample);
+    const style=getComputedStyle(save),expected=getComputedStyle(sample);
+    check(save.disabled && style.color===expected.color && style.backgroundColor===expected.backgroundColor &&
+     opacity(save)===0.4,'Disabled Park Save must keep its High contrast colors and opacity.');
+    sample.remove();
+   }
+   for(const button of buttons){
+    for(const animation of button.getAnimations()) if(animation instanceof CSSTransition) animation.finish();
+    const style=getComputedStyle(button);
+    const colors=[style.color,style.backgroundColor,style.borderColor].join('/');
+    if(button.value==='tell') tellColors=colors;
+    check(style.opacity==='1' && colors===tellColors,button.textContent+' must match disabled Tell in High contrast.');
+   }
+  }finally{
+   if(theme===undefined) delete root.dataset.theme;
+   else root.dataset.theme=theme;
+  }
+ }
+ async function send(words,buttons,expected){
+  words.value='Use the wide layout.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  const [submit]=buttons;
+  submit.click();
+  await until(()=>reply);
+  const grey=expected ?? opacity(submit);
+  check(grey<1,'Tell must dim during the send.');
+  for(const button of buttons){
+   const style=getComputedStyle(button);
+   check(button.disabled && opacity(button)===grey && style.cursor==='default',button.textContent+' must match disabled Tell.');
+  }
+  checkContrast(buttons);
+  reply();
+  reply=undefined;
+  await until(()=>!words.form.dataset.sending);
+  for(const button of buttons){
+   check(button.isConnected && !button.disabled && opacity(button)===1,button.textContent+' must return to full opacity.');
+  }
+  return grey;
+ }
+ const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
+ const buttons=['tell','remove','read','question'].map(value=>form.querySelector('button[value="'+value+'"]'));
+ buttons.push(form.querySelector('[data-later-toggle]'));
+ const grey=await send(form.elements.words,buttons);
+ const detail=await openRow(row(1));
+ await until(()=>detail.querySelector('[data-studio-question-card] [value="answer"]'));
+ const answer=detail.querySelector('[data-studio-question-card] [value="answer"]');
+ await send(answer.form.elements.feedback,[answer,answer.form.querySelector('[value="question"]')],grey);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
         item = self.question_item_with_an_unread_answer()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
@@ -1288,6 +1357,107 @@ const savedStudioTop=""", 1)
   check(target.elements.words.value==='Keep my words.',action+' keeps the draft.');
  }
 """, add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_overlay_shows_one_draft_without_a_text_box_after_refusal(self) -> None:
+        source = self.add("Open the related item", number=1)
+        _ = self.add("Check the result", number=2)
+        self.add_after(source, 2)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const openWindow=()=>recordDetails(row).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const listed=document.querySelector('[data-list-item][data-number="2"]');
+ const words='Keep my words.';
+ const reviewWords='Keep the Review words.';
+ const checkCopy=when=>{
+  const review=overlay.querySelector('[data-unsaved-review-key] textarea');
+  check(review?.value===reviewWords,when+' keeps the Review words. Found '+review?.value);
+  const copies=recordDetails(overlay.querySelector('[data-list-item]')).querySelectorAll(':scope>label>[data-review-draft]');
+  check(copies.length===1,when+' shows one draft copy. Found '+copies.length+'.');
+  const field=copies[0];
+  check(field?.readOnly && field.value===words && field.getClientRects().length &&
+   field.closest('label')?.textContent==='Your unsaved words',when+' shows the returned words in a read-only field.');
+ };
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const target=overlay.querySelector('[data-feedback-form]');
+ target.elements.words.value=words;
+ target.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell',target);
+ const detail=recordDetails(listed);
+ detail.querySelector('[data-feedback-form]').remove();
+ reviewDrafts.set('review',{edit:{draft:{feedback:reviewWords}}});
+ showReviewDraftNotice('review',detail.querySelector('[data-list-item-content]'));
+ // Include the field value in the HTML of the reply.
+ const notice=detail.querySelector('[data-unsaved-review-key] textarea');
+ notice.defaultValue=notice.value;
+ readback=key=>({...itemSnapshots.get(key),detail_revision:'replacement',detail_html:detail.innerHTML});
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!target.isConnected && overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The refusal');
+ document.querySelector('[data-list-review-dialog] [data-close]').click();
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The reopened window');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_item_draft_follows_its_item_across_replies_and_windows(self) -> None:
+        source = self.add("Ask about the result", number=1)
+        target = self.add("Keep the draft", number=2)
+        _ = self.add("Check the draft", number=3)
+        self.add_after(source, 2)
+        self.add_after(target, 3)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = markup.replace("function giveBackWords(entry,message){",
+            "Object.assign(window,{giveBackWords,clearSavedWords,offerReturnedReview});\nfunction giveBackWords(entry,message){", 1)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const close=()=>document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const open=(item,number)=>recordDetails(item).querySelector('[data-sequence-number="'+number+'"] [data-list-linked-card]').click();
+ const other=document.querySelector('[data-list-item][data-number="2"]'),key=other.dataset.key;
+ const words='Return these words.';
+ const copy=item=>recordDetails(item).querySelector('[data-review-draft]');
+ recordDetails(other).querySelector('[data-feedback-form]').remove();
+ open(row,2);
+ const card=()=>overlay.querySelector('[data-list-item]');
+ giveBackWords([key,{words},'words'],'Tell failed.');
+ check(copy(card())?.value===words,'The open window shows the returned Tell words.');
+ close();
+ open(row,2);
+ const covered=card();
+ check(copy(covered)?.value===words,'The window has a copy before another card covers it.');
+ covered.querySelector('[data-edit-description]').click();
+ open(covered,3);
+ check(card()?.dataset.number==='3','Item 3 covers item 2.');
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ close();
+ check(card()===covered && !copy(covered),'The restored window has no copy after delivery.');
+ giveBackWords([key,{words},'words'],'Tell failed again.');
+ open(covered,3);
+ // Supply the Review card that Undo returns while item 3 covers the editor.
+ const review={kind:'review',frame:document.createElement('iframe'),title:'Review',returnFocus:{key}};
+ document.querySelector('[data-list-review-dialog]').append(review.frame);
+ offerReturnedReview(review);
+ review.offer.querySelector('button').click();
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ check(overlay.hidden && copy(covered)?.value===words,'The two cards cover the copy during delivery.');
+ close();
+ check(!overlay.hidden && card()?.dataset.number==='3','Closing the Review restores item 3.');
+ close();
+ check(card()===covered && !copy(covered),'Closing both cards removes the delivered words from item 2.');
+ close();
+ giveBackWords([key,{words},'words'],'Another Tell failed.');
+ form.elements.words.value='What was the result?';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('question');
+ other.querySelector('.list-toggle').click();
+ check(recordIsOpen(other) && copy(other)?.value===words,'Item 2 shows the draft before the Ask reply.');
+ finishPost({item_state:'Working',detail_revision:'asked',detail_html:initialCards.get(row.dataset.key)});
+ await flush();
+ check(row.dataset.detailRevision==='asked','Item 1 receives the Ask reply.');
+ check(recordIsOpen(other) && copy(other)?.value===words,'The Ask reply for item 1 keeps the draft of item 2.');
+""", add_item=False, reduced_motion=True, markup=markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_item_window_action_changes_the_list_row(self) -> None:

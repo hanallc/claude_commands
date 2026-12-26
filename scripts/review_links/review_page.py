@@ -1234,8 +1234,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
     reason = ""
-    intent = origin.capture_intent
-    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+    if screenshot not in origin.images:
         reason = failure.cause.sentence(failure.seconds)
     if images or reason:
         links: list[str] = []
@@ -4593,6 +4592,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 
 QUESTION_COLOR_RULE = '.question{--type-color:#b99aff}'
 REVIEW_FORM_STYLE = REFUSAL_STYLE + '''
+:is([data-feedback-form],[data-review-form],.list-ask) button:disabled{opacity:.45;cursor:default}
 [data-review-form] label,label.review-words-label{display:block;font-weight:600;margin-bottom:6px}
 label.review-words-label{font-size:inherit;color:var(--ink)}
 [data-review-form] textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);
