@@ -222,6 +222,8 @@ function createWaitingPresses({resolve,changed}){
     unsavedReason:failed[0].unsavedReason,fault:failed[0].fault,stored:failed.every(({stored})=>stored)};
   },
   unsavedItems:()=>new Set(presses.filter(press=>press.failed && press.item).map(press=>resolve(press.item))),
+  /** Say if the last try to save this send failed. */
+  isFailed:id=>[...saves.values()].some(({press,ended})=>press?.id===id && press.failed && ended===undefined),
   /** Say if this send or a different press on this item is not saved. A send with its final reply gives undefined. */
   showsUnsaved(id,item){
    const press=[...saves.values()].find(save=>save.press?.id===id && save.ended===undefined)?.press;
