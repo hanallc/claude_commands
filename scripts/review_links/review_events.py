@@ -10,6 +10,9 @@ from typing import NotRequired, TypedDict, cast
 from scripts.lib.user_zone import user_zone
 
 
+RECORDED_ANSWER_PREFIX = "nate, recorded by "
+
+
 @dataclass(frozen=True)
 class ReviewLog:
     time: datetime
@@ -17,6 +20,9 @@ class ReviewLog:
     words: str
     feedback_request_id: str = ''
     explicit_fault: bool = field(default=False, compare=False, kw_only=True)
+
+    def recorded_for_nate(self) -> bool:
+        return self.who.startswith(RECORDED_ANSWER_PREFIX)
 
     def matches_feedback(self, request_id: str, text: str) -> bool:
         """Match by ID when the log has one."""
