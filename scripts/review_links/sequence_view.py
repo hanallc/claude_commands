@@ -542,7 +542,7 @@ function keepSequenceState(item,view,typing={}){
  shownSequences.set(view,{section,session});
  if(!previous || previous.session!==session || previous.section===section) return;
  const error=previous.section.querySelector('[data-unlink-error]');
- if(!error.hidden) sequenceError(section,error.textContent);
+ if(!error.hidden && error.textContent!==savedRefreshMessage) sequenceError(section,error.textContent);
  const add=previous.section.querySelector('[data-link-add]');
  if(add.hidden) return;
  const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
@@ -816,7 +816,8 @@ async function saveStartDelay(line,hours){
  sequenceError(section,'');
  const saved=await previewSequenceEdit(line,'Starts '+label,()=>saveLinkedItem(key,signed,'start-delay',
   JSON.stringify([shown,hours]),freshListRequest(signed.request),message=>sequenceError(section,message)));
- if(!saved) reset();
+ if(saved) line.dataset.startDelay=String(hours);
+ else reset();
 }
 document.addEventListener('change',event=>{
  const control=event.target instanceof Element && event.target.closest('[data-start-delay] :is(select,input)');

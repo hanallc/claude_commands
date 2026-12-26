@@ -16726,12 +16726,9 @@ async function submitDescriptionEditor(form){
   if(result.detail_unavailable){
    saved=true;
    section.dataset.description=words;
-   // An open overlay can hold the page refresh.
-   if(listOverlayBlocksRefresh()){
-    const field=await readSavedField(key,body.get('request'),'[data-description-text]');
-    if(field) text.replaceChildren(...field.childNodes);
-    else{error.textContent=savedRefreshMessage;error.hidden=false;}
-   }
+   const field=await readSavedField(key,body.get('request'),'[data-description-text]');
+   if(field) text.replaceChildren(...field.childNodes);
+   else{error.textContent=savedRefreshMessage;error.hidden=false;}
    return;
   }
   if(typeof result.description!=='string' || typeof result.description_html!=='string')
