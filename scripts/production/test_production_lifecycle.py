@@ -33,6 +33,7 @@ from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import change_review, merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
+from scripts.production.checkpoint_run_test_support import forked_publisher
 from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
 from scripts.agents import stop_resume, unit_retirement
@@ -1026,8 +1027,9 @@ class LifecycleTests(LifecycleFixture):
         self.write(hook, f'echo review_publication_timeout_seconds=invalid > "{config}"\n')
         _ = self.git("add", str(hook))
         tip = self.merge_tip()
-        with mock.patch.object(merge_checkpoint, "publish_review_after_promotion",
-                               wraps=merge_checkpoint.publish_review_after_promotion) as publisher:
+        with (forked_publisher(),
+              mock.patch.object(merge_checkpoint, "publish_review_after_promotion",
+                                wraps=merge_checkpoint.publish_review_after_promotion) as publisher):
             failed = self.run_lifecycle("promote-main", "--no-ci")
             self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip, failed.stdout + failed.stderr)
             self.assertNotEqual(failed.returncode, 0, failed.stdout)
