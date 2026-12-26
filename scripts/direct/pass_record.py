@@ -856,9 +856,8 @@ def settle_pass_results(passed: dict[str, object]) -> None:
     worker = string(passed.get("worker_id"))
     instance = string(passed.get("instance_id"))
     if worker and instance:
-        from scripts.message import send
-
-        send.reconcile_run_results(staff.StaffId(worker), ended=instance)
+        reconcile = cast(Callable[..., None], import_module("scripts.message.send").reconcile_run_results)
+        reconcile(staff.StaffId(worker), ended=instance)
 
 
 def close_slot_pass(

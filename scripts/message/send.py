@@ -13460,14 +13460,14 @@ class FailedResume(NamedTuple):
 
 
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
-    from scripts.agents import detached_runs
+    from scripts.agents import detached_results
 
     start = time.monotonic()
     while True:
         result = _try_worker_result(member, entry, receipt)
         if isinstance(result, Result):
             return result
-        if not detached_runs.retry_pane_change(result.reason, start):
+        if not detached_results.retry_pane_change(result.reason, start):
             break
     reason = " ".join(result.reason.splitlines())
     run_id = (entry["key"] or "").removeprefix("detached-run:")
@@ -13480,7 +13480,7 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
 
 
 def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result | FailedResume:
-    from scripts.agents import detached_runs
+    from scripts.agents import detached_results
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
@@ -13505,22 +13505,22 @@ def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
         instance = passed.get("instance_id")
         if not instance or ("result_pass" in entry and instance != entry["result_pass"]):
             return FailedResume("the worker pass does not match the detached result")
-        record = detached_runs.matching_finished_result(member, run, passed, run_id)
+        record = detached_results.matching_finished_result(member, run, passed, run_id)
         if record is None:
             return FailedResume("no finished run matches the worker pass")
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
         if progress_history.parked_worker_pass(passed):
-            stage = detached_runs.result_submission_pass(passed)
-            if not isinstance(stage, detached_runs.ResultSubmissionPass):
-                return FailedResume("the parked pass changed", detached_runs.resume_details(record))
+            stage = detached_results.result_submission_pass(passed)
+            if not isinstance(stage, detached_results.ResultSubmissionPass):
+                return FailedResume("the parked pass changed", detached_results.resume_details(record))
             try:
-                failure = detached_runs.resume_result_worker(member, hold, run, stage)
+                failure = detached_results.resume_result_worker(member, hold, run, stage)
             except (Exception, SystemExit) as error:
                 failure = f"cannot restore the parked worker: {error}"
             if failure:
-                return FailedResume(failure, detached_runs.resume_details(record))
-        log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
+                return FailedResume(failure, detached_results.resume_details(record))
+        log = run / worker_lifecycle.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
             entry["text"] = entry["text"].removesuffix(record["log"]) + str(log)
