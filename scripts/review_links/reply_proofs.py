@@ -1,4 +1,4 @@
-"""Store private reply proofs and staff question request IDs."""
+"""Name reply waits. Store staff question request IDs, and the code hashes of old reply waits."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +16,7 @@ from enum import Enum, auto
 from functools import cache, cached_property
 from pathlib import Path
 from typing import BinaryIO, NewType, cast
+from uuid import uuid4
 
 from scripts.lib import atomic_file, git_files
 from scripts.lib.file_lock import exclusive
@@ -27,6 +28,25 @@ from scripts.review_links import reply_tokens
 StaffQuestionRequestKey = NewType("StaffQuestionRequestKey", str)
 ReplyWaitRevision = NewType("ReplyWaitRevision", str)
 INITIAL_REPLY_WAIT = ReplyWaitRevision("")
+
+
+@dataclass(frozen=True)
+class WriterChoosesReplyWait:
+    """The caller sends no message for the next wait, so the writer names that wait."""
+
+
+WRITER_CHOOSES_REPLY_WAIT = WriterChoosesReplyWait()
+type NextReplyWait = ReplyWaitRevision | WriterChoosesReplyWait
+
+
+def new_reply_wait() -> ReplyWaitRevision:
+    return ReplyWaitRevision(str(uuid4()))
+
+
+def wait_exchange_id(request_id: str, revision: ReplyWaitRevision) -> reply_tokens.ReplyExchangeId:
+    """Identify a wait by its request and its revision. A request ID has no colon."""
+    value = hashlib.sha256(f"review-reply-wait:{request_id}:{revision}".encode()).hexdigest()
+    return reply_tokens.ReplyExchangeId("reply-" + value)
 
 
 @dataclass(frozen=True)
@@ -86,15 +106,10 @@ def path_for(identity: NoteIdentity) -> Path:
     return folder() / f"{name}.json"
 
 
-def _proof(value: object, nonce: object) -> reply_tokens.StoredReplyProof:
+def _proof(value: object) -> reply_tokens.LegacyReplyProof:
     if not isinstance(value, str) or not reply_tokens.valid_hash(value):
         raise ValueError("Invalid saved reply hash.")
-    digest = reply_tokens.SavedReplyHash(value)
-    if nonce == "":
-        return reply_tokens.LegacyReplyProof(digest)
-    if not isinstance(nonce, str) or not reply_tokens.valid_nonce(nonce):
-        raise ValueError("Invalid saved reply nonce.")
-    return reply_tokens.ReplyTokenProof(nonce, digest)
+    return reply_tokens.LegacyReplyProof(reply_tokens.SavedReplyHash(value))
 
 
 def _request(value: object) -> StaffQuestionRequestKey:
@@ -113,8 +128,7 @@ def _read(path: Path) -> NoteProof:
         if not isinstance(value, dict):
             raise ValueError
         row = cast(dict[str, object], value)
-        reply = (_proof(row["sha256"], row.get("nonce", "")) if "sha256" in row
-                 else reply_tokens.MISSING_REPLY_PROOF)
+        reply = _proof(row["sha256"]) if "sha256" in row else reply_tokens.MISSING_REPLY_PROOF
         request = _request(row["request"]) if "request" in row else NO_STAFF_REQUEST
         return NoteProof(reply, request)
     except ValueError:
@@ -136,10 +150,8 @@ def read(identity: NoteIdentity) -> NoteProof:
 
 def _write(path: Path, proof: NoteProof) -> None:
     fields: dict[str, str] = {}
-    if isinstance(proof.reply, (reply_tokens.ReplyTokenProof, reply_tokens.LegacyReplyProof)):
+    if isinstance(proof.reply, reply_tokens.LegacyReplyProof):
         fields["sha256"] = proof.reply.sha256
-    if isinstance(proof.reply, reply_tokens.ReplyTokenProof):
-        fields["nonce"] = proof.reply.nonce
     if not isinstance(proof.request, NoStaffQuestionRequest):
         fields["request"] = proof.request
     if fields:
@@ -152,16 +164,6 @@ def _write(path: Path, proof: NoteProof) -> None:
 def _prepare_folder(path: Path) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_file.sync_folder(path.parent.parent)
-
-
-def stage_wait(identity: SubmissionIdentity, proof: reply_tokens.ReplyTokenProof) -> None:
-    """Save the next proof before the note selects its revision."""
-    if identity.revision == INITIAL_REPLY_WAIT:
-        raise ValueError("A new wait must advance the reply revision.")
-    path = path_for(identity)
-    _prepare_folder(path)
-    with exclusive(path.with_suffix(".lock")):
-        _write(path, NoteProof(reply=proof))
 
 
 @contextmanager
@@ -209,7 +211,7 @@ def extract_submission(fields: dict[str, object]
     raw = fields.get("reply_token")
     if digest is None and isinstance(raw, str) and reply_tokens.valid(raw):
         digest = reply_tokens.digest(reply_tokens.RawReplyToken(raw))
-    proof = _proof(digest, fields.get("reply_token_nonce", ""))
+    proof = _proof(digest)
     return {name: value for name, value in fields.items() if name not in SUBMISSION_FIELDS}, proof, count
 
 

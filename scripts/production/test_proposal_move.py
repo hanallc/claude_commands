@@ -5,7 +5,6 @@ import base64
 import io
 import json
 import os
-import re
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -573,14 +572,14 @@ class ProposalMoveTests(ListPageFixture):
                     self.assertIn("backlog_rank:", proposal.read_text())
                     self.assertNotIn("backlog_rank:", closed.read_text())
 
-    def moved_forms(self) -> list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]]:
+    def moved_forms(self) -> list[tuple[Path, ListItem, str, reply_tokens.LegacyReplyProof, bytes]]:
         """Move one open and one Closed proposal that each wait for a reply to an old form."""
         store = list_records.item_store(MORTY.id)
-        cases: list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]] = []
+        cases: list[tuple[Path, ListItem, str, reply_tokens.LegacyReplyProof, bytes]] = []
         for number, closed in (("P814", False), ("P808", True)):
             request = f"r1-{int(number[1:]):032x}-proposal-{OWNER.id}"
             details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), ())
-            proof = reply_tokens.mint()
+            proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(f"r{int(number[1:]):042d}")))
             with reply_proofs.publishing(details.proof_identity(number), reply_proofs.NoteProof(reply=proof)):
                 form = json.dumps(new_item_dialog.stored_submission(details))
                 path, item = self.source(number, closed=closed, extra=(
@@ -677,9 +676,8 @@ class ProposalMoveTests(ListPageFixture):
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
                     self.assertEqual(change_page.resend_submission_reply(key), item.id)
                 send.assert_called_once()
-                token = re.search(r"--question (\S+)", cast(str, send.call_args.args[2]))
-                assert token is not None
-                self.assertTrue(review_submissions.answer(key, "Both names", token[1]))
+                self.assertIn(change_page.scoped_reply_message(key).text, cast(str, send.call_args.args[2]))
+                self.assertTrue(review_submissions.answer(key, "Both names", OWNER.id))
                 self.assertTrue(change_page.answered_submission_notice(saved))
                 with self.assertRaises(change_page.ClosedQuestionSource):
                     change_page.check_review_question_source(saved, scoped.request_id, question)
@@ -700,23 +698,23 @@ class ProposalMoveTests(ListPageFixture):
                 page = change_page.ReviewMessagePage(path, self.folder, (row,), "", record)
                 delivery = change_page.MessageDelivery(page, row, (OWNER.id,), message, "saved-attempt")
                 outbound = change_page.outbound_review_message(delivery)
-                self.assertEqual(outbound.text, "Choose the names\n" + change_page.reply_command(key, reply_tokens.derive(proof)))
+                self.assertEqual(outbound.text, "Choose the names\n" + change_page.scoped_reply_message(key).text)
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
                     self.assertEqual(change_page.resend_submission_reply(item.id), item.id)
                 self.assertEqual(send.call_args.args[2], f"Reply command for {item.id}.\n\n"
-                                 + change_page.reply_command(key, outbound.token))
+                                 + change_page.scoped_reply_message(key).text)
                 self.assertTrue(review_submissions.attach_page_screenshot(key, base64.b64decode(PNG)))
                 self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)),
                               review_submissions.ScreenshotAttachment.ALREADY_ATTACHED)
                 with review_submissions.scoped_submission(scoped) as located:
                     self.assertIn(review_submissions.PAGE_SCREENSHOT, located.details.images)
                     self.assertEqual(located.saved().key, key)
-                self.assertTrue(review_submissions.answer(key, "Both names", outbound.token))
+                self.assertTrue(review_submissions.answer(key, "Both names", OWNER.id))
                 saved = list_records.load(MORTY.id, item.id)
                 reply, = saved.filed_exchanges
                 self.assertEqual((reply.asker, reply.question), (OWNER.id, "Answer: Both names"))
                 self.assertEqual((saved.state, saved.closed, saved.closing_words), (item.state, item.closed, item.closing_words))
-                self.assertFalse(review_submissions.answer(key, "Both names", outbound.token))
+                self.assertFalse(review_submissions.answer(key, "Both names", OWNER.id))
                 self.assertEqual(list_records.load(MORTY.id, item.id), saved)
                 self.assertEqual(path.read_bytes(), original)
 
@@ -850,7 +848,7 @@ class ProposalMoveTests(ListPageFixture):
                 self.assertEqual(details["waiting_why"], "Choose the names")
                 origin = proposal_issue.review_submission(proposal_issue.read_proposal(path))
                 assert isinstance(origin, new_item_dialog.ReviewSubmission)
-                self.assertTrue(new_item_dialog.matches_reply_token(origin, token))
+                self.assertTrue(new_item_dialog.matches_reply_reference(origin, token))
                 old_id = f"P{before.number}"
                 self.assertEqual(reply_proofs.read(origin.proof_identity(old_id)).reply, origin.reply_proof)
                 found = proposal_issue.find_review_proposal(self.folder, OWNER.id, new_item_dialog.ByItemId(old_id))
@@ -859,7 +857,7 @@ class ProposalMoveTests(ListPageFixture):
             case "prepare_submission_reply":
                 scope = new_item_dialog.ScopedSubmissionKey(new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id,
                                                             f"P{before.number}", "request-1")
-                save = proposal_issue.prepare_submission_reply(path, scope, "Both names", token, owner=OWNER.id)
+                save = proposal_issue.prepare_submission_reply(path, scope, "Both names", OWNER.id, owner=OWNER.id)
                 self.assertTrue(save())
                 reply = saved().filed_exchanges[-1]
                 self.assertEqual((reply.asker, reply.question), (OWNER.id, "Answer: Both names"))
@@ -917,8 +915,7 @@ class ProposalMoveTests(ListPageFixture):
             case "publish_numbered_draft":
                 _ = proposal_issue.publish_numbered_draft(self.folder / "Draft.md", draft, TODAY)
             case "file_review_proposal":
-                details = new_item_dialog.ReviewSubmission("request-2", "b" * 64, new_item_dialog.NoEvidence(), (),
-                    reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("t" * 43))))
+                details = new_item_dialog.ReviewSubmission("request-2", "b" * 64, new_item_dialog.NoEvidence(), ())
                 _ = proposal_issue.file_review_proposal(self.folder, OWNER.id, "Names", "Use separate names.",
                                                        "Choose the names", details)
             case "add_improvement":

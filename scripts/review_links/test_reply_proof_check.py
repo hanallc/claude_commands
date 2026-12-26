@@ -19,6 +19,7 @@ from scripts.production import list_records, list_settings, record_store, staff
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, list_page, new_item_dialog, reply_proofs, review_page, review_submissions, serve
+from scripts.review_links.old_reply_test_support import put_old_proof_in_note
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.test_review_submissions import request
@@ -99,7 +100,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
         self.assertTrue(review_submissions.reply_proofs_moved())
 
     def test_the_first_start_moves_the_proof_and_saves_the_fact(self) -> None:
-        _, _, clean = self.put_legacy_reply_proof_in_note(self.saved)
+        clean = put_old_proof_in_note(self.saved).clean
         self.assertFalse(review_submissions.reply_proofs_moved())
         server = self.start()
         self.assertIsNone(server.reply_proof_check)
@@ -113,7 +114,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
         self.assertFalse(review_submissions.reply_proofs_moved())
 
     def test_a_fact_that_the_server_cannot_save_does_not_refuse_the_start(self) -> None:
-        _, _, clean = self.put_legacy_reply_proof_in_note(self.saved)
+        clean = put_old_proof_in_note(self.saved).clean
         fact = review_submissions.proof_move_fact_path()
         fact.mkdir()
         with redirect_stderr(StringIO()) as errors:
@@ -140,7 +141,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
 
     def test_the_thread_moves_a_proof_that_comes_back(self) -> None:
         _ = self.start()
-        _, _, clean = self.put_legacy_reply_proof_in_note(self.saved)
+        clean = put_old_proof_in_note(self.saved).clean
         # A backup can keep the old modification time of the note, but the change time is new.
         os.utime(self.saved.path, (0, 0))
         server = self.start()
@@ -181,7 +182,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
 
     def test_a_note_that_a_moved_family_keeps_is_found_one_time(self) -> None:
         self.move()
-        proof, _, _ = self.put_legacy_reply_proof_in_note(self.saved)
+        proof = put_old_proof_in_note(self.saved).proof
         kept = self.saved.path.read_bytes()
         changed = self.saved.path.stat().st_ctime_ns
         keeper = staff.snapshot().rows[0].id
@@ -199,7 +200,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
 
     def test_a_list_stop_leaves_the_move_to_the_next_start(self) -> None:
         _ = self.start()
-        _, _, clean = self.put_legacy_reply_proof_in_note(self.saved)
+        clean = put_old_proof_in_note(self.saved).clean
         legacy = self.saved.path.read_bytes()
         with patch.object(self.server, "list_operation", return_value=nullcontext(admission.Admission.STOPPED)):
             self.server.check_reply_proofs()
@@ -229,7 +230,7 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
 
     def test_a_failed_move_in_the_thread_removes_the_fact(self) -> None:
         _ = self.start()
-        _ = self.put_legacy_reply_proof_in_note(self.saved)
+        _ = put_old_proof_in_note(self.saved)
         legacy = self.saved.path.read_bytes()
         with (redirect_stderr(StringIO()) as errors,
               patch.object(review_submissions, "move_reply_proofs", side_effect=ValueError("private words"))):
