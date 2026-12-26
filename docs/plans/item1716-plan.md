@@ -272,7 +272,7 @@ Start the pilot unit and worker from their test parent sessions.
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Record a continuation proof for each of the 6 switches. Confirm no live role changed and every test role is retired.
 
-### Phase 7 — Record the pilot switch proofs  · status: todo
+### Phase 7 — Record the pilot switch proofs  · status: done
 
 **Depends on:** Phase 6
 
@@ -285,7 +285,7 @@ Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the 
 | 1 | Done: the record of pilot run 3 covers each role in both directions. A switch between Claude and Codex starts a new conversation. The staff ID, the name and the task stay. |
 | 2 | Done: all test roles of the pilot are retired. |
 | 3 | Done: section "Proof of the program switch" in `docs/as-built/agent-registry.md`. |
-| Rollout report to nate | Not done: no report is on record. |
+| Rollout report to nate | Done for this phase: familyplan sent the report to brain on December 26, and brain gives it to nate. |
 
 #### Work Order
 

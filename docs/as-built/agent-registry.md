@@ -204,7 +204,9 @@ Each of the four roles passed in both directions.
 - All test members of the run are retired.
 
 Rollout result: eligible. Each of the four roles has a proof in both directions, and the cleanup is complete.
-The run does not prove a switch on the Mac or a full day of work after a switch.
+In the later proofs of December 26, each completed switch took less than one minute. The longest took 50 s.
+Only test members switched. No member with real work switched.
+The proofs do not cover a switch on the Mac or a full day of work after a switch.
 
 `agents resume <name>` finishes a switch that stopped after the end of the old session.
 This is proved with a test worker (List 6269, December 26): the staff ID and the open task stay.
