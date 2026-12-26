@@ -656,12 +656,11 @@ Repair later faults on the new model.
 
 ## 9. Show the changes that nate can check now
 
-Do this after row 8 is complete. nate can see four changes of the Plan and of the step only after the cutover.
+Do this after row 8 is complete. nate can see the changes of the Plan and of the step only after the cutover. He gets two changes to check.
 Run each command alone. Stop on an error.
 
 First give the old row C4993 the words and the image of its change. It now says that nate has nothing to check.
-Do this before `live`. `live` counts C4993 as one of the four changes, also after a withdrawal.
-Do not withdraw C4993: then nate would get three changes, not four.
+Do this before `live`. Do not withdraw C4993: `live` adds no new row for it, so nate would get one change, not two.
 
 ```sh
 scripts/lib/py scripts/production/change_review.py edit --production workqueue --row linus/C4993 --change "The List shows the current step of an item in work" --check "On natedev, open the console List page and look at an item with the Working pill" --see "The step shows beside the pill" --image 9de971d2ed7e
@@ -674,17 +673,18 @@ On a sealed copy on Dec 25, the two files were equal (sha256 160a809845bb…). T
 sha256sum ~/.local/share/review-links/images/9de971d2ed7e/after.png ~/.local/share/review-links/change-images/<printed ID>/image.png
 ```
 
-Then add the other three changes:
+Then add the other change. The commit is a merge into linus, so the command names linus:
 
 ```sh
-scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production workqueue > "$REPORT/live.txt"
+scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production linus > "$REPORT/live.txt"
 echo "live rc=$?"
 cat "$REPORT/live.txt"
 ```
 
-Expect `rc=0` and three lines. The first cell of each line is the key of the change.
+Expect `rc=0`, one table line and two lines `covered: image a252a32dd861 approved 2026-12-23`. The first cell of the table line is the key of the change.
+The covered lines are the two other changes of the Plan. nate approved their picture on Dec 23. Do not add them by hand.
 With no line, read the error text: `live` also exits 0 when `git fetch` fails. Then run it again.
-With another number of lines, send the output to dopey before the next command.
+With another output, send the output to dopey before the next command.
 
 Find the line “A Plan row says why an item did not start” and copy its key as `ROW`. Read the change:
 
