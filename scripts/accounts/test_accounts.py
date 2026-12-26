@@ -5149,31 +5149,34 @@ class AccountsTests(unittest.TestCase):
 
     def assert_trust_locks_free(self, paths: tuple[Path, ...]) -> None:
         for path in paths:
-            lock_path = path.with_name(path.name + ".lock")
-            if lock_path.exists():
-                with lock_path.open("a") as lock:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(os.path.lexists(path.with_name(path.name + ".lock")))
 
     def start_trust_writer(self, path: Path) -> subprocess.Popen[str]:
-        """An independent lock-respecting save, with only scratch config paths."""
+        """An independent save with the lock folder of Claude, with only scratch config paths."""
         script = '''
-import fcntl, json, os, sys
+import json, os, sys, time
 from pathlib import Path
 path = Path(sys.argv[1])
-with path.with_name(path.name + ".lock").open("a") as lock:
+lock = path.with_name(path.name + ".lock")
+blocked = False
+while True:
     try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("blocked", flush=True)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-    print("acquired", flush=True)
-    sys.stdin.readline()
-    current = json.loads(path.read_text())
-    current["other writer"] = "retained"
-    temporary = path.with_name(path.name + ".writer")
-    temporary.write_text(json.dumps(current))
-    temporary.chmod(path.stat().st_mode)
-    os.replace(temporary, path)
+        lock.mkdir()
+        break
+    except FileExistsError:
+        if not blocked:
+            print("blocked", flush=True)
+        blocked = True
+        time.sleep(0.01)
+print("acquired", flush=True)
+sys.stdin.readline()
+current = json.loads(path.read_text())
+current["other writer"] = "retained"
+temporary = path.with_name(path.name + ".writer")
+temporary.write_text(json.dumps(current))
+temporary.chmod(path.stat().st_mode)
+os.replace(temporary, path)
+lock.rmdir()
 '''
         process = subprocess.Popen([sys.executable, "-c", script, str(path)],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -5219,36 +5222,29 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         writer = self.start_trust_writer(paths[0])
         assert writer.stdout is not None and writer.stdin is not None
         self.assertEqual(writer.stdout.readline(), "acquired\n")
-        flock = fcntl.flock
-        lock_path = paths[0].with_name(paths[0].name + ".lock")
-        waits: list[int] = []
+        ended: list[tuple[str, str]] = []
 
-        def release_holder(descriptor: int, operation: int) -> None:
-            if os.fstat(descriptor).st_ino == lock_path.stat().st_ino:
-                self.assertEqual(operation, fcntl.LOCK_EX)
-                waits.append(descriptor)
-                assert writer.stdin is not None
-                _ = writer.stdin.write("save\n")
-                writer.stdin.flush()
-            flock(descriptor, operation)
+        def release_holder(_seconds: float) -> None:
+            ended.append(writer.communicate("save\n", timeout=5))
 
-        with patch.object(fcntl, "flock", side_effect=release_holder):
+        # Change the clock of file_lock only: subprocess also uses time.sleep.
+        with patch.object(file_lock, "time", SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=release_holder)):
             code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
-        self.assertEqual(len(waits), 1)
-        stdout, stderr = writer.communicate(timeout=5)
-        self.assertEqual((writer.returncode, stdout, stderr), (0, "", ""))
+        self.assertEqual((writer.returncode, ended), (0, [("", "")]))
         final = accounts.read_json_object(paths[0])
         self.assertEqual(final["other writer"], "retained")
         self.assertEqual(final["projects"], accounts.read_json_object(paths[1])["projects"])
 
-    def test_trust_acquires_the_kernel_lock_after_the_holder_dies(self) -> None:
+    def test_trust_removes_the_lock_folder_of_a_dead_holder(self) -> None:
         paths = self.write_trust_fixture()
         writer = self.start_trust_writer(paths[0])
         assert writer.stdout is not None
         self.assertEqual(writer.stdout.readline(), "acquired\n")
         writer.kill()
         _ = writer.communicate(timeout=5)
+        dead = time.time() - file_lock.CLAUDE_LOCK_DEAD_SECONDS - 1
+        os.utime(paths[0].with_name(paths[0].name + ".lock"), (dead, dead))
         code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
         self.assert_trust_locks_free(paths)
@@ -5301,9 +5297,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
         def assert_lock_held(path: Path) -> None:
             self.assertIn(path, held)
-            with path.with_name(path.name + ".lock").open("a") as contender:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(path.with_name(path.name + ".lock").is_dir())
 
         @contextmanager
         def prepare_under_lock(path: Path, content: str | bytes, *, mode: int) -> Generator[Path]:
@@ -6947,6 +6941,23 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         backups = list(config.parent.glob(".claude.json.mcp-backup-*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), before)
+
+    def test_mcp_repair_holds_the_lock_of_claude_until_the_write_ends(self) -> None:
+        self.login_directory("claude2", "fixture@notexample.com")
+        _ = self.write_mcp_configuration(self.main_dir, ("brp",), {})
+        config = self.write_mcp_configuration(self.home / ".claude2", (), {})
+        lock = config.with_name(config.name + ".lock")
+        publish = atomic_file.write_text_atomic
+        held: list[bool] = []
+
+        def publish_under_lock(path: Path, text: str) -> None:
+            held.append(lock.is_dir())
+            publish(path, text)
+
+        with patch.object(atomic_file, "write_text_atomic", side_effect=publish_under_lock):
+            self.assertEqual(self.run_cli("mcp-repair", "claude2", "brp"), (0, "", ""))
+        self.assertEqual(held, [True])
+        self.assertFalse(lock.exists())
 
     def test_printed_mcp_repair_creates_a_missing_configuration_privately(self) -> None:
         self.login_directory("claude2", "fixture@notexample.com")
