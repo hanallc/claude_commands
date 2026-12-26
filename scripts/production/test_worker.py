@@ -2169,13 +2169,16 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_claude_pastes_preserve_the_dispatch_and_detached_result_receipt(self) -> None:
         line = "End your final reply with DONE phase-28d."
-        result = "Detached run: check\nResult: PASS"
+        # The quoted assignment must stay part of the result.
+        result = ('Detached run: check\nResult: PASS\n'
+                  + 'Read the unchanged prompt file "other.md". End your final reply with DONE other.')
         reply = "assistant:\nComplete.\nDONE phase-28d"
         done = worker.DoneReply("phase-28d")
         plain = worker.transcript_receipt(
             ["user:\n" + script_prompt(line), "user:\n" + script_prompt(result), reply], line, done)
         pasted = worker.transcript_receipt(
             ["user:\n" + claude_paste(line), "user:\n" + claude_paste(result), reply], line, done)
+        self.assertIsInstance(plain.receipt, worker.DispatchComplete)
         self.assertEqual(pasted, plain)
 
     def test_claude_done_reply_after_an_api_request_blob_completes_the_receipt(self) -> None:
@@ -5669,9 +5672,15 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_answer_keeps_a_proved_box_answer_pending(self) -> None:
         # List 571: the transcript proves the box answer, so a second answer to the same question sends nothing.
+        self.check_proved_box_answer("Use JSON.")
+
+    def test_answer_keeps_a_box_answer_with_a_literal_paste_tag_pending(self) -> None:
+        self.check_proved_box_answer('<pasted_content id="x">Use JSON.</pasted_content>')
+
+    def check_proved_box_answer(self, text: str) -> None:
         opened = self.answerable_worker(status="blocked")
         self.agent.question_record(opened.pane, "format")
-        answer = ("answer", "impl", "--text", "Use JSON.")
+        answer = ("answer", "impl", "--text", text)
         self.assertEqual(self.command(*answer), (0, "done\n", ""))
         world = self.fixture.world
         world.locations[opened.pane]["agent_status"] = "blocked"
@@ -5681,7 +5690,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
         self.assertIn("an answer is pending for this input request", error)
         box.assert_not_called()
-        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+        self.assertEqual(self.agent.answers, [(opened.pane, text)])
 
     def test_answer_allows_retry_after_target_refusal_before_input(self) -> None:
         opened = self.answerable_worker()

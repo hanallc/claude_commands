@@ -2956,10 +2956,9 @@ def _answer_digest(text: str) -> str:
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def _recorded_answer_digest(entry: str) -> str:
-    body = entry.removeprefix("user:\n")
-    inner = without_paste_tag(body)
-    return _answer_digest(script_prompt(inner.strip() if inner != body else body))
+def _prompt_digest(text: str) -> str:
+    """Give a sent answer and its transcript entry one digest, with or without a paste tag."""
+    return _answer_digest(script_prompt(without_paste_tag(text).strip()))
 
 
 def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
@@ -3008,7 +3007,7 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
             continue
         entry = worker_admission.transcript_entry(fields, set())
         if entry.startswith("user:\n"):
-            accepted |= _recorded_answer_digest(entry) == saved.get("answer_digest")
+            accepted |= _prompt_digest(entry.removeprefix("user:\n")) == saved.get("answer_digest")
         elif accepted and (entry.startswith("assistant:\n") or turn_ended):
             next_request = True
     if not number or number < boundary:
@@ -3019,7 +3018,7 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
     if saved and not next_request and not lost:
         return AnswerBlocked.PENDING
     return PendingAnswer(session, number, _answer_digest(json.dumps(last, sort_keys=True)),
-                         _answer_digest(script_prompt(text)), question_call if status is herdr.AgentStatus.BLOCKED else "")
+                         _prompt_digest(text), question_call if status is herdr.AgentStatus.BLOCKED else "")
 
 
 def _box_answer_seen(row: staff.StaffRow, backend: staff.CodexBackend, request: PendingAnswer) -> bool:
@@ -3035,7 +3034,7 @@ def _box_answer_seen(row: staff.StaffRow, backend: staff.CodexBackend, request: 
         if payload.get("type") == "function_call_output" and payload.get("call_id") == request.question_call:
             return True
         entry = worker_admission.transcript_entry(fields, set())
-        if entry.startswith("user:\n") and _recorded_answer_digest(entry) == request.answer_digest:
+        if entry.startswith("user:\n") and _prompt_digest(entry.removeprefix("user:\n")) == request.answer_digest:
             return True
     return False
 
@@ -3098,7 +3097,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     submitted = text
     if ask_for_done and not use_box:
         submitted += "\n" + _done_instruction(completion_id)
-        request = replace(request, answer_digest=_answer_digest(script_prompt(submitted)))
+        request = replace(request, answer_digest=_prompt_digest(submitted))
     artifacts = CompletionArtifacts(owner, run)
     artifacts.write(path, json.dumps(asdict(request)))
     if use_box and isinstance(backend, staff.CodexBackend):
