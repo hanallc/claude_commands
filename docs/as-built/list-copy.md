@@ -230,18 +230,30 @@ A missing result does not change the exit code. Read the page to see if the run 
 3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
-The error stream has the notes. A note does not change the exit code:
+Only `scripts/list_copy/compare_rules.py` defines which differences the comparison accepts.
+The report uses test item names in plan results and found work answers.
+Each run checks the late notices against the copied List. It marks each matching line with `Copied`.
+The check excludes items that the workflow scan adds after the notices.
+If an ETA passes during the operation, the notice can include or omit that item.
+A wrong or extra line fails the operation. A failed send leaves the lines open for another attempt.
+Each retry checks the current items for producers without an accepted notice.
+The run reports missing lines when the job completes the day, a later day has a notice, or the part ends.
 
-- Each real producer that gets a late notice in only one report.
-- The distance of the item numbers in each part.
+The error stream reports each real producer who gets a late notice in only one report.
+The notes identify differences between the two copies. They do not change the exit code.
 
-Read the notes, because `compare` cannot tell if a notice is lost or if all numbers have the same error.
+- `Late notice only in approved: <producer>, part <part>.`
+- `Late notice only in new: <producer>, part <part>.`
+- `Late notices: no such producer.` means that no producer meets this condition.
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.
 Each part closes the daily workflow scan item if it is open in the copy.
 The validation clock would trigger the scan and add results that depend on the copied items.
-The parts run at the same time. Each part has its own process, producer, two units, page server and browser.
+With `--part all`, the parts run at the same time.
+Each part has its own process, producer, two units, page server and browser.
+Before the page server starts, the driver removes each copied `first-message.json` marker.
+It keeps the other files in each request folder.
 No part sees the items of another part.
 `PARTS` in `validation_list.py` holds the four parts. `validation_actions.py` holds the types of the actions.
 

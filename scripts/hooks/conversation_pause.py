@@ -48,7 +48,7 @@ from scripts.hooks.pause_record import (
     write_scheduled_task_prompts as write_scheduled_task_prompts,
 )
 from scripts.message import send_budget, send_result, session_send
-from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START, without_paste_tag
 from scripts.production import staff
 
 if TYPE_CHECKING:
@@ -92,13 +92,6 @@ USAGE_RESET = "Your claude.ai usage limit has reset."
 AUTONOMOUS_LOOP = re.compile(r"^# Autonomous loop (?:check|tick)\b")
 FROM_NAME = re.compile(r'\bfrom-name="([^"]*)"')
 CLIPPED_PROMPT_MARKER = re.compile(r"… \[\+\d+ chars\]")
-WHOLE_PASTE = re.compile(
-    r'<pasted_content id="(?P<id>[^"]+)">'
-    + rf'(?P<text>\s*{re.escape(SCRIPT_ENVELOPE_START)}'
-    + rf'(?:(?!{re.escape(SCRIPT_ENVELOPE_END)}).)*{re.escape(SCRIPT_ENVELOPE_END)}\s*'
-    + r'|(?:(?!</?pasted_content\b).)*)'
-    + r'</pasted_content(?: id="(?P=id)")?>\s*', re.DOTALL,
-)
 
 type ScheduledSenderLookup = Callable[[], frozenset[str]]
 type ScheduledPromptLookup = Callable[[], tuple[str, ...]]
@@ -304,9 +297,7 @@ def prompt_source(
     text = prompt.lstrip()
     if not text:
         return PromptSource.NOTICE
-    # A complete script envelope can contain literal paste tags.
-    paste = WHOLE_PASTE.fullmatch(text)
-    script_text = paste.group("text").lstrip() if paste is not None else text
+    script_text = without_paste_tag(text).lstrip()
     if script_text.startswith(SCRIPT_ENVELOPE_START):
         return PromptSource.SCHEDULED
     recorded_script = typed_by_script(script_text)

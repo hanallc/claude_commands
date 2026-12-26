@@ -402,6 +402,16 @@ An old staff record can hide such a ticket, and Berth can then release its claim
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
 They do not run after a failed commit or a rollback. A decision stays open when another command filed a finding to it after the lock.
+
+This order has four more limits. The first three concern these List changes.
+- Another command can file a finding between the last check and the close. The closed decision then has an unbuilt finding.
+- If the close of one decision fails, the closes after it do not run. The next refill runs them:
+  `style_proposals.complete` closes each approved decision with all findings built or waived. The selector reads the withdrawn
+  findings again and closes each open decision that has no other finding. `style_proposals.py complete` does the first part by hand.
+- Two refreshes of one decision can end in the wrong order. The decision then shows the older count and examples until its next refresh.
+- A unit can start a new run while `ticket drop` waits for the lock. The ledger then saves the old run,
+  and the cleanup can miss an open phase of the new run.
+
 `queue` takes no refill lock.
 
 **Selection order.** The Rust selector uses the unit's configured families and pilot scope.

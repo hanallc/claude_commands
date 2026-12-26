@@ -29,6 +29,7 @@ class ScreenshotFailure(StrEnum):
     FULL = "full"
     START = "start"
     OUTPUT = "output"
+    BROWSER_SENT_NO_COPY = "browser-sent-no-copy"
 
     def sentence(self, seconds: int) -> str:
         match self:
@@ -44,6 +45,8 @@ class ScreenshotFailure(StrEnum):
                 return f"The screenshot program did not start on {machines.this_machine()}."
             case ScreenshotFailure.OUTPUT:
                 return f"Firefox on {machines.this_machine()} gave no usable screenshot."
+            case ScreenshotFailure.BROWSER_SENT_NO_COPY:
+                return "Your browser did not send a copy of the page."
             case ScreenshotFailure.UNKNOWN:
                 return ""
 

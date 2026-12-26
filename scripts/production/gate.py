@@ -53,7 +53,6 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum, auto
-import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
@@ -63,7 +62,6 @@ import json
 import math
 import os
 from pathlib import Path
-import py_compile
 import re
 from secrets import token_hex
 import select
@@ -163,19 +161,21 @@ RERUN_TEST_NAME = re.compile(r"(?!_FailedTest\.)[A-Za-z_]\w*\.[A-Za-z_]\w*")
 MEMORY_SAMPLE_SECONDS = 0.25
 # Restore dispositions and the mask in every child, including types. The runner
 # defers cancellation until the child is registered for cleanup.
-SUITE_BOOTSTRAP = """import ctypes, os, signal, sys
-if sys.platform == "linux":
+_CHILD_BOOTSTRAP = """import ctypes, os, signal, sys
+def stop_with_parent(parent: int) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "cannot set the gate parent death signal")
-    if os.getppid() != int(os.environ["GATE_PARENT_PID"]):
+    if os.getppid() != parent:
         os.kill(os.getpid(), signal.SIGKILL)
+if sys.platform == "linux":
+    stop_with_parent(int(os.environ["GATE_PARENT_PID"]))
 for disposition in signal.valid_signals():
     if disposition not in (signal.SIGKILL, signal.SIGSTOP):
         signal.signal(disposition, signal.SIG_DFL)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
-os.execvp(sys.argv[1], sys.argv[1:])
 """
+SUITE_BOOTSTRAP = _CHILD_BOOTSTRAP + "os.execvp(sys.argv[1], sys.argv[1:])\n"
 
 
 class GateOrigin(Enum):
@@ -1827,8 +1827,6 @@ _MODULE_CALLER_VARIABLES = frozenset({
     "HERDR_AGENT_PANE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET_PATH",
     "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "TMUX", "TMUX_PANE", "TMP", "TEMP",
 })
-# One process imports each test module, so its bytecode file gives no gain.
-_TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 # Flags 3 mark a bytecode file that checks the hash of its source at each import.
 _CHECKED_HASH_FLAGS = 3
 
@@ -1836,7 +1834,7 @@ _CHECKED_HASH_FLAGS = 3
 def _bytecode_is_current(source: str) -> bool:
     """Return true when the bytecode file of a source checks the hash of that source and the hash matches."""
     try:
-        with open(importlib.util.cache_from_source(source), "rb") as compiled:
+        with open(importlib.util.cache_from_source(source, optimization=""), "rb") as compiled:
             header = compiled.read(16)
         source_hash = importlib.util.source_hash(Path(source).read_bytes())
     except OSError:
@@ -1844,16 +1842,21 @@ def _bytecode_is_current(source: str) -> bool:
     return header == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little") + source_hash
 
 
-class _SkipTestsAndCurrent:
-    """Tell compileall to skip a test module and a source whose bytecode file is current.
+# compile_dir(workers=0) in the gate is slower because each worker imports gate.py again.
+COMPILE_BYTECODE = _CHILD_BOOTSTRAP + r"""
+import compileall, multiprocessing, py_compile
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
-    Without force, compileall skips only a source whose file has the timestamp form.
-    A hash-checked file never has that form, so without this check each call compiles each source again.
-    The gate passes force, so this check is the only skip, and a timestamp file is compiled again.
-    """
-
-    def search(self, path: str) -> bool:
-        return _TEST_MODULE_PATH.search(path) is not None or (path.endswith(".py") and _bytecode_is_current(path))
+paths = [os.fsdecode(path) for path in sys.stdin.buffer.read().split(b"\0")]
+compile_source = partial(compileall.compile_file, force=True, quiet=2,
+                         invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+linux = sys.platform == "linux"
+with ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, (len(paths) + 7) // 8),
+                         mp_context=multiprocessing.get_context("fork" if linux else "spawn"),
+                         initializer=partial(stop_with_parent, os.getpid()) if linux else None) as pool:
+    list(pool.map(compile_source, paths, chunksize=8))
+"""
 
 
 def compile_bytecode(repo: Path) -> None:
@@ -1880,10 +1883,22 @@ def compile_bytecode(repo: Path) -> None:
     previous = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        _ = compileall.compile_dir(repo / "scripts", force=True, quiet=2, rx=_SkipTestsAndCurrent(),
-                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        paths = [os.fsencode(path) for path in (repo / "scripts").rglob("*.py")
+                 if "__pycache__" not in path.parts and path.is_file() and not _bytecode_is_current(str(path))]
     finally:
         sys.pycache_prefix = previous
+    if not paths:
+        return
+    with suppress(OSError), cancellation.deferred_stops(), ExitStack() as cleanup:
+        with cancellation.defer_cleanup_signals():
+            child = subprocess.Popen([sys.executable, "-I", "-S", "-c", COMPILE_BYTECODE],
+                                     env=dict(os.environ, GATE_PARENT_PID=str(os.getpid())), start_new_session=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _ = cleanup.callback(process_group.stop_process_group, child)
+        assert child.stdin is not None
+        _ = cancellation.interruptible(partial(child.stdin.write, b"\0".join(paths)))
+        cancellation.interruptible(child.stdin.close)
+        cancellation.interruptible(partial(process_group.wait_for_group_leader_exit, child))
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:

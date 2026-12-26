@@ -193,6 +193,28 @@ class AnswerSourceTests(unittest.TestCase):
                           answer_sources.ExchangeAnswer("Ten minutes.", SECOND_REPLY, answer_sources.AnswerRead.UNREAD)))
         self.assertEqual(original.direction, answer_sources.Direction.QUESTION_TO_NATE)
 
+    def test_question_filing_keeps_the_review_source(self) -> None:
+        list_settings.write_model(list_records.folder(KEEPER.id), list_settings.Model.NEW)
+        for number, source in enumerate((list_records.PAGE_SOURCE, "nate via New item"), 1):
+            with self.subTest(source=source):
+                submission = origin(f"r6-{str(number) * 32}-question-{OWNER.id}")
+                if source != list_records.PAGE_SOURCE:
+                    folder = review_submissions.image_folder(submission).parent
+                    folder.mkdir(parents=True)
+                    _ = (folder / "list-filing.json").write_text(json.dumps({
+                        "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": source,
+                    }))
+                path = the_list.allocate_question(OWNER.id, MEMBERS)
+                record = update_registration.QuestionRecord(path, OWNER.id, OWNER.id, {
+                    "since": FILED, "text": "Choose a plan", "question": "Which plan?", "review_id": f"Q{number}",
+                    "asked_by": OWNER.id, "review_submission": new_item_dialog.stored_submission(submission),
+                    "followup": {"text": "Which plan?", "sent": FILED},
+                }, "open")
+                answer_sources.create_question(record, MEMBERS)
+                item = list_records.load_question_item(path)
+                self.assertEqual([entry.source for entry in item.log if isinstance(entry.what, list_records.FieldChange)],
+                                 [source, list_records.PAGE_SOURCE])
+
     def test_sent_question_keeps_all_replies_even_while_a_followup_waits(self) -> None:
         log = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: The first answer."),
                ReviewLog(READ, "nate", "Marked read"),
@@ -1991,6 +2013,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(update_registration.read_question_record(saved.path, OWNER.id).status, "closed")
 
     def test_queue_answer_saves_the_words_on_the_list(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf")
         saved = self.registered_staff_question()
         question = change_browser.WaitingQuestion(review_items.question_record_key(saved), OWNER.name,
                                                    saved, OWNER, OWNER.id, OWNER.name)
@@ -1998,6 +2021,28 @@ class AnswerSourceTests(unittest.TestCase):
         row = list_records.load(KEEPER.id, saved.path.stem)
         assert row.conversation is not None
         self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
+
+        subject = list_records.FoundWork("Fix the runner", "The runner skips tests.", "The runner runs all tests.",
+                                         list_records.ItemType.BUG, list_records.FoundWorkAnswer.QUEUE,
+                                         "The release needs all tests.")
+        folder = list_records.folder(KEEPER.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        record = self.cut_native_question("ordinary")
+        answer_sources.file_saved_question(record, MEMBERS)
+        target = answer_sources.filed_question_row(record)
+        assert target is not None
+        parent = target.item
+        _ = the_list.found_work(KEEPER.id, parent.id, ASKER, subject, request="found")
+        question = change_browser.WaitingQuestion(review_items.question_record_key(record), OWNER.name,
+                                                  record, OWNER, OWNER.id, ASKER.name)
+        route = change_browser.question_route(record, MEMBERS)
+        with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
+            _ = change_browser.submit_question(question, "answer", "Plan A.", change_page.DeliveryStatus(self.review),
+                                               route=route)
+        closed = list_records.load(KEEPER.id, parent.id)
+        self.assertIs(closed.state, list_records.ItemState.CLOSED)
+        agent_question, = closed.agent_questions
+        self.assertIsInstance(agent_question.status, list_records.AgentQuestionWithdrawal)
 
     def test_staff_question_starts_on_the_list_and_keeps_the_reply_number(self) -> None:
         entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",

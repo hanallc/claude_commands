@@ -23,6 +23,7 @@ from http.client import HTTPResponse
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from scripts.direct import plan_sequence
@@ -33,6 +34,7 @@ from scripts.list_copy import manifest
 from scripts.list_copy.box import (
     CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, same_start, set_clock,
 )
+from scripts.list_copy.compare_rules import late_recipient
 from scripts.list_copy.inside import (
     OutboxLine, PageServer, ScriptedRole, ToolStart, box_browser, sends_with, start_together, start_tool,
 )
@@ -51,7 +53,9 @@ from scripts.production import (
     the_list, workflow_scan_job,
 )
 from scripts.production.work_read import WorkRow, prepare
-from scripts.review_links import image_store, list_page, page_frame, review_link, staff_names, workflow_page
+from scripts.review_links import (
+    change_page, image_store, list_page, page_frame, review_link, review_submissions, staff_names, workflow_page,
+)
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
 ALL_PARTS = "all"
@@ -437,6 +441,8 @@ class PageWords(TypedDict):
     badges: list[str]
     steps: list[str]
     plan_count: list[str]
+    readiness: list[str]
+    description: str
     buttons: list[str]
 
 
@@ -448,6 +454,8 @@ const visible = selector => [...item.querySelectorAll(selector)]
 return {
   badges: visible('.list-row [data-label="State"] > :is(.list-state, [data-new-answer])'),
   steps: visible('.list-row [data-label="State"] > [data-item-step]'),
+  readiness: visible('.list-row [data-list-readiness]'),
+  description: arguments[1] ? visible('[data-description-text]').join('\\n') : '',
   plan_count: visible('.list-row [data-plan-count]'),
   buttons: visible('button:is([name="action"], [data-work-item-toggle], [data-task-choice], [data-later-toggle])')
 };
@@ -673,8 +681,15 @@ class Pages:
             self.finish()
             return result
 
-    def open_item(self, item: Item) -> str:
-        self.navigate(item)
+    def open_item(self, item: Item, *, timed: bool = False) -> str:
+        if timed:
+            # Studio can reuse a page when only the clock changes. Each timed row has a different item or owner.
+            self.finish()
+            query = urlencode({"key": item.key, "owner": item.record.owner})
+            self.open_tab("?" + query + page_frame.list_item_fragment(item.keeper, item.record.number))
+            self.current = item.key
+        else:
+            self.navigate(item)
         record = item.record
         index = last_shown_entry(item.keeper, record)
         stamp = record.log[index].time.isoformat()
@@ -687,10 +702,12 @@ class Pages:
         self.versions[item.key] = (record, str(version))
         return selector
 
-    def read(self, item: Item) -> dict[str, object]:
+    def read(self, item: Item, *, operation: str = "") -> dict[str, object]:
         with self.active():
-            selector = self.open_item(item)
-            words = cast(PageWords, self.page.script(PAGE_WORDS, selector))
+            timed = operation in ("readiness.not_before.passed", "wake.3", "wake.10.failed")
+            selector = self.open_item(item, timed=timed)
+            description = operation == "workflow.description"
+            words = cast(PageWords, self.page.script(PAGE_WORDS, selector, description))
         state = ""
         marks: list[str] = []
         for word in words["badges"]:
@@ -702,6 +719,11 @@ class Pages:
         steps = [self.words["steps"].get(word, f"shown: {word}") for word in words["steps"]]
         shown: dict[str, object] = {"state": state, "marks": marks, "step": ", ".join(steps) or "no step",
                                     "buttons": buttons}
+        if words["readiness"]:
+            # The work row holds the full time. Keep the reason independent of the local clock.
+            shown["readiness"] = re.sub(r"Not before [^,]+", "Not before", ", ".join(words["readiness"]))
+        if description:
+            shown["description"] = words["description"]
         if words["plan_count"]:
             shown["plan_count"] = words["plan_count"]
         return shown
@@ -835,9 +857,7 @@ def await_approval(item: Item, revision: str) -> None:
 
 def notice_waits(item: Item) -> bool:
     """Find a notice that the page server sends again on its timer. It repeats an assignment only at its start."""
-    return any(notice.can_deliver() and not notice.assignment_notice
-               and (notice.state == "pending" or notice.action_words_unconfirmed
-                    or notice.state == "alerted" and notice.retry_after_alert)
+    return any(not notice.assignment_notice and list_page.feedback_waits(notice)
                for notice in the_list.feedback_requests(item.record).values())
 
 
@@ -867,6 +887,18 @@ def question_reply(lines: list[OutboxLine]) -> tuple[str, ...]:
             if command := REPLY_COMMAND.search(word):
                 return tuple(shlex.split(command["words"]))
     return ()
+
+
+def wait_for_question_delivery(item: Item, request: str) -> None:
+    """Check the delivery that Studio saves after the reply command reaches the outbox."""
+    page = change_page.ReviewPage(item.path, item.path.parent, (request,), "")
+    status = change_page.DeliveryStatus(review_link.review_root())
+
+    def delivered() -> bool:
+        saved = status.metadata_page(page)
+        return isinstance(saved, change_page.ReviewMessagePage) and saved.delivery_confirmed()
+
+    wait_for("Studio did not save the Question delivery.", delivered)
 
 
 def failed_send(line: OutboxLine) -> bool:
@@ -963,6 +995,9 @@ class Validation:
         # The store and the outbox position that the last operation read.
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
         self.outbox_read: int = 0
+        self.late_day: str = ""
+        self.open_lines: set[tuple[str, str]] = set()
+        self.accepted: set[str] = set()
 
     def placeholders(self, operation: Operation, at: datetime) -> Placeholders:
         return Placeholders(self.items, self.roles, at, f"run-{operation.name}", self.runs)
@@ -1160,7 +1195,7 @@ class Validation:
 
         return sorted(number for number in numbers if number not in self.names.items and not copied(number))
 
-    def name_additions(self, operation: Operation, after: StoreSnapshot) -> None:
+    def record_additions(self, operation: Operation, after: StoreSnapshot, pages: dict[str, object]) -> None:
         action = operation.action.action if isinstance(operation.action, (FailedSend, BrokenWrite)) else operation.action
         adds = isinstance(action, FileQuestion) or (
             isinstance(action, Tool) and not isinstance(action, Refusal) and action.arguments[0] == "add")
@@ -1174,8 +1209,12 @@ class Validation:
             if isinstance(action, FileQuestion):
                 registration = cast(list[object], json.loads(str(
                     record_fields(item.path, item.path.read_bytes())["question_registration"])))
-                details = cast(dict[str, str], registration[2])
-                self.names.questions[details["review_id"]] = name
+                details = cast(dict[str, object], registration[2])
+                self.names.questions[str(details["review_id"])] = name
+                if operation.name == "workflow.question":
+                    submission = cast(dict[str, str], details["review_submission"])
+                    wait_for_question_delivery(item, submission["request_id"])
+                    pages["delivery"] = "delivered"
         if len(numbers) != len(expected):
             raise Failed(f"The operation made {len(numbers)} items. Its row names {len(expected)}.")
 
@@ -1183,6 +1222,64 @@ class Validation:
         """Name each write after the last operation."""
         for name, fields in without_projections(self.baseline.diff(now, self.names)).items():
             yield f"{when} this operation: {name} changed: {', '.join(fields)}."
+
+    def finish_late_day(self, failures: list[str]) -> None:
+        failures.extend(f"Missing late line for {producer}. {text}" for producer, text in sorted(self.open_lines))
+        self.open_lines.clear()
+
+    def check_late_notices(self, lines: Sequence[OutboxLine], at: datetime, before: StoreSnapshot, failures: list[str]) -> None:
+        """Recheck each producer without an accepted notice at the time of this attempt."""
+        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
+        if not notices:
+            return
+        zone = user_zone()
+        day = at.astimezone(zone).date().isoformat()
+        if day != self.late_day:
+            self.finish_late_day(failures)
+            self.late_day = day
+            self.accepted.clear()
+        self.open_lines = {pair for pair in self.open_lines if pair[0] in self.accepted}
+        optional_lines: set[tuple[str, str]] = set()
+        members, end = staff.local_snapshot(), the_list.now()
+        for row in the_list.display_list_records(include_closed=False):
+            item = row.item
+            if item.producer in self.accepted or item.number in self.names.items or members.by_id(item.producer) is None:
+                continue
+            # The workflow scan can add items after the job sends the notices.
+            if Path(row.keeper, "list", f"{item.id}.md") not in before.stamps:
+                continue
+            model = list_settings.Model.OLD
+            if item.question_kind is list_records.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
+                model = list_settings.read_model(list_records.folder(row.keeper))
+            reason = the_list.late_reason(item, at, zone=zone, model=model)
+            target = self.open_lines if reason else optional_lines
+            if reason or (reason := the_list.late_reason(item, end, zone=zone, model=model)):
+                target.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
+        for producer, notice in notices:
+            heading, *items = notice["text"].split("\n")
+            arguments = notice["arguments"]
+            if (producer in self.accepted or arguments[:2] != ["--to", producer] or f"list-late:{day}:{producer}" not in arguments
+                    or heading != f"Late Working items for {day} ({len(items)})" or not items):
+                failures.append(f"Wrong late notice for {producer} on {day}. {notice['text']}")
+            matched: set[tuple[str, str]] = set()
+            for index, text in enumerate(items):
+                number = re.match(r"L(\d+) ", text)
+                if number and int(number[1]) in self.names.items:
+                    continue
+                pair = producer, text
+                if pair in matched or pair not in self.open_lines and pair not in optional_lines:
+                    failures.append(f"Unexpected late line for {producer}. {text}")
+                else:
+                    matched.add(pair)
+                    items[index] = f"Copied {text}"
+            if not failed_send(notice):
+                self.accepted.add(producer)
+                self.open_lines.difference_update(matched)
+            notice["text"] = "\n".join((heading, *items))
+        if self.open_lines:
+            complete = list_records.folder(staff.list_keeper_id()) / ".late-working/complete"
+            if complete.is_file() and complete.read_text().strip() == day:
+                self.finish_late_day(failures)
 
     def late_sends(self, end: int, when: str) -> Generator[str]:
         """Name each message after the last operation. Leave out the fault messages of the copied List."""
@@ -1231,10 +1328,14 @@ class Validation:
             with collect("records", failures):
                 after = StoreSnapshot.capture(record_store.state_root())
                 with collect("items", failures):
-                    self.name_additions(operation, after)
+                    self.record_additions(operation, after, pages)
                 changed = self.baseline.diff(after, self.names)
                 if isinstance(action, Refusal) and refusal and without_projections(changed):
                     failures.append("The refused action changed a record.")
+                if isinstance(action, Tool) and action.arguments[0] == "set-hold":
+                    role = action.arguments[1]
+                    row = staff.local_snapshot().rows_by_id[self.roles[role].row.id]
+                    changed["staff"] = {role: "paused" if isinstance(row.paused, staff.Paused) else "active"}
                 records = self.names.normalize(changed)
                 self.baseline.preserve(after)
         # The operation can name its new items now.
@@ -1248,6 +1349,8 @@ class Validation:
                 self.outbox_read = end
                 if isinstance(action, FileQuestion):
                     self.reply_command = question_reply(lines)
+                if ready:
+                    self.check_late_notices(lines, at, before, failures)
                 sent = self.names.normalize(one_failure_each(lines) if isinstance(action, FailedSend) else lines)
         with collect("work", failures):
             work = self.names.normalize(work_read(self.items, self.roles, self.owners))
@@ -1259,7 +1362,7 @@ class Validation:
             # A plan save can reserve the number before the item has a file.
             if (name in operation.items or name in changed) and item.path.exists():
                 with collect(f"pages.{name}", failures):
-                    pages[name] = self.names.normalize(self.pages.read(item))
+                    pages[name] = self.names.normalize(self.pages.read(item, operation=operation.name))
         if renamed:
             with collect("pages.workflow", failures):
                 pages["workflow"] = self.names.normalize(self.pages.workflow())
@@ -1279,6 +1382,7 @@ class Validation:
         if not self.baseline.root.exists():
             return result
         failures: list[str] = []
+        self.finish_late_day(failures)
         with collect("pages", failures):
             self.pages.finish()
         with collect("records", failures):
@@ -1319,6 +1423,30 @@ def close_copied_scan(keeper: staff.StaffId) -> None:
                            schedule_scope=the_list.ScheduleScope.ALL if repeated else the_list.ScheduleScope.UNSPECIFIED)
 
 
+def settle_copied_notices() -> None:
+    """Keep server recovery of copied notices out of the first operation."""
+    def sent(item: list_records.ListItem, notice: list_records.PageFeedback) -> list_records.PageFeedback:
+        del item
+        return replace(notice, state="sent", alerted_to="", failed_recipients=(), action_words_unconfirmed=False)
+
+    for pending in review_submissions.pending_initial_deliveries(
+            review_link.review_root(), failed=lambda path, error: path.unlink(missing_ok=True)):
+        review_submissions.initial_marker(pending.address).unlink(missing_ok=True)
+
+    for row in the_list.display_list_records(include_closed=True):
+        for notice in the_list.feedback_requests(row.item).values():
+            priority = notice.priority
+            if isinstance(priority, list_records.PriorityWordsRequest) and priority.save is list_records.PriorityWordsSave.PREPARED:
+                request = notice.request.removesuffix("-words")
+                recovered = the_list.recover_priority_words(row.keeper, row.item.id, request, wait=True)
+                if not isinstance(recovered, list_records.PageFeedback):
+                    continue
+                notice = recovered
+            if list_page.feedback_waits(notice):
+                the_list.deliver_feedback(row.keeper, row.item.id, notice.request, sent,
+                                          retry_words=notice.action_words_unconfirmed)
+
+
 def main(revision: str, part: Part, first: int) -> int:
     """Run the first operations of one part in the box."""
     operations = first_operations(part, first)
@@ -1329,6 +1457,7 @@ def main(revision: str, part: Part, first: int) -> int:
     keeper = staff.list_keeper_id()
     list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
     close_copied_scan(keeper)
+    settle_copied_notices()
     _ = the_list.refresh_list_projections()
     with PageServer() as server, ExitStack() as resources:
         pages = Pages(server)

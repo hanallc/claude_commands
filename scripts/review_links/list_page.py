@@ -376,7 +376,10 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
     membership = conversation_membership(item)
-    if membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
+    if item.state is list_records.ItemState.WORKING and membership is list_exchange.ConversationMembership.CLOSED:
+        question_state = list_records.NoQuestionItem.ORDINARY
+        agent_question = False
+    elif membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
         # nate read the answer, so the item shows its own state.
         question_state = list_records.NoQuestionItem.ORDINARY
     elif membership is not None:
@@ -3493,6 +3496,9 @@ def change_verdict_cell(state: review_items.ReviewState,
     for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down'),
                                 ('validate', 'Showrunner checks', 'clapperboard')):
         command = ('data-change-open="validate"' if action == 'validate' else f'data-change-verdict="{action}"')
+        if action != 'validate':
+            badge = review_items.ReviewState.DONE if action == 'works' else review_items.ReviewState.OPEN
+            command += f' data-change-badge="{badge}"'
         pending = ' class="change-check-pending"' if action == selected == 'validate' else ''
         route = fault_route if action == 'not works' else ''
         disabled = ' aria-disabled="true"' if action not in actions else ''
@@ -7402,7 +7408,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
-def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
+def feedback_waits(feedback: list_records.PageFeedback) -> bool:
     return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
                                        or feedback.state == "alerted" and feedback.retry_after_alert)
 
@@ -7427,7 +7433,7 @@ def clear_closed_alerts(ledger: Path) -> None:
             item, keeper = entry.item, entry.keeper
             source = list_records.folder(keeper) / f"{item.id}.md"
             for note in the_list.feedback_requests(item).values():
-                if not _retry_feedback(note) or the_list.notice_replaced(item, note):
+                if not feedback_waits(note) or the_list.notice_replaced(item, note):
                     continue
                 key = feedback_key(source, item, note)
                 for person in note.remaining_recipients(keeper):
@@ -7516,7 +7522,7 @@ def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
         if stopping():
             return
         try:
-            if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
+            if not startup and not any(feedback_waits(note) for note in the_list.feedback_requests(entry.item).values()):
                 continue
             with admit():
                 current = ListRecord(entry.keeper, list_records.load(entry.keeper, entry.item.id))
@@ -7553,7 +7559,7 @@ def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.Deliver
                 if not isinstance(notice, list_records.PageFeedback):
                     continue
                 feedback = notice
-            if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
+            if feedback_waits(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
                 if feedback.action_words_unconfirmed:
                     _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
                 else:
@@ -7918,7 +7924,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_read_updates": question_read_updates,
         "replies": replies,
         "search_words": search_words_for_item(item),
-        "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
+        "feedback_recovery": any(_feedback_needs_preparation(notice) or feedback_waits(notice)
                                  for notice in notices) or bool(the_list.open_questions_back(item)),
     }
     if item.state is not list_records.ItemState.CLOSED:
@@ -8748,9 +8754,9 @@ font-weight:700}
 .list-panel .list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
 .list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
-:is(.list-changes,.list-investigations) .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
+:is(.list-changes,.list-investigations) .link-table{display:grid;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
-.list-changes .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 112px}
+.list-changes .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 160px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
 border-top:1px solid var(--line);overflow-wrap:anywhere}
 .link-table>li[hidden]{display:none}
@@ -8780,15 +8786,16 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .list-changes .change-closed{color:var(--ink-3)}
 :is(.list-changes,.list-investigations) summary::-webkit-details-marker{display:none}
 :is(.list-changes,.list-investigations) details[open]>summary .list-chevron{transform:rotate(90deg)}
+.list-changes summary{flex-wrap:wrap}
+.list-changes summary .list-chevron+span{flex:1 1 min(10em,80%)}
 .list-changes summary [data-new-answer]{white-space:nowrap;font-weight:400;margin-inline-start:auto}
 .list-changes summary [data-new-answer]::before{content:'';display:inline-block;width:8px;height:8px;
  border-radius:50%;background:currentColor;margin-inline-end:5px}
-.list-changes .link-table>li>:is([data-change-card],.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
+.list-changes .link-table>li>:is([data-change-card],.change-notice,section){grid-column:1/-1;justify-self:stretch}
 .list-changes .link-table>li:has(>details:not([open]))>[data-change-card]{display:none}
 .list-changes .link-head>:last-child{justify-self:start}
-.change-verdicts{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
-.change-verdict-text{flex:0 0 100%;min-inline-size:0;max-inline-size:112px;
- overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.change-verdicts{display:flex;flex-wrap:wrap;align-items:center;justify-self:start;gap:5px}
+.change-verdict-text{flex:0 0 100%;min-inline-size:0}
 .change-verdict-choice{position:relative;display:inline-flex}
 .change-verdicts button{display:grid;place-items:center;width:30px;min-height:28px;margin:0;padding:0;
  border:1px solid transparent;border-radius:5px;background:none;color:var(--ink-3);cursor:pointer}
@@ -8806,8 +8813,10 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .list-changes li:last-child .change-verdict-tip{top:calc(100% + 4px);bottom:auto}
 .change-verdict-choice:is(:hover,:focus-within)>.change-verdict-tip{display:block}
 @media(pointer:coarse){.change-verdicts button{min-height:44px}}
-@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto}
- .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
+@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr)}
+ .list-changes .link-table>li.link-head,.link-table>li>:is(.link-main,.link-eta){display:none}
+ .change-verdicts{padding-inline-start:14px}
+ .change-verdict-text{flex:0 1 auto;padding-inline-start:6px}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
 .studio-change-card .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--ink-3);font-size:13px}
 .studio-change-card .change-open{color:var(--warning);border-color:currentColor}
@@ -8861,7 +8870,6 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
-.list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}.list-ask [data-save-wait]{width:100%}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
@@ -8911,7 +8919,7 @@ overflow-wrap:anywhere}
  overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem]:where(:enabled):is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -8920,7 +8928,7 @@ overflow-wrap:anywhere}
 [data-task-assignment] .page-state-box{padding:10px;margin:0}
 .work-item-menu :is(#review-new-item,[data-task-assignment]) button[type=submit]{display:block;margin:10px 0 0 auto;padding:7px 14px;border-radius:6px;font-weight:600}
 [data-task-assignment] .route-assignees:has([data-assignee-personnel]:not([hidden])){max-width:calc(100% + 32px)}
-.list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
+.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
 [data-words-retry]>div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
@@ -10761,9 +10769,24 @@ addEventListener('pagehide',()=>{
  try{sessionStorage.setItem(studioDraftKey,JSON.stringify({sent:sentWords,words:fields(drafts),agents:fields(agentDrafts),
   review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
 });
-function studioCopies(key){
+function drawItemDraft(item){
+ const detail=recordDetails(item);
+ if(!detail?.querySelector('[data-list-item-content]')) return;
+ const words=drafts.get(item.dataset.key)?.words;
+ const copy=detail.querySelector(':scope>label>[data-review-draft]');
+ if(!words || detail.querySelector('[data-feedback-form] textarea[name="words"]')){
+  copy?.parentElement.remove();
+  return;
+ }
+ if(copy){copy.value=words;return;}
+ const label=document.createElement('label'),field=document.createElement('textarea');
+ label.textContent='Your unsaved words';
+ field.value=words;field.readOnly=true;field.dataset.reviewDraft='';
+ label.append(field);detail.append(label);
+}
+function studioCopies(key,...extra){
  return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item,
-  activeDialogCard?.previousList?.card.item])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
+  activeDialogCard?.previousList?.card.item,...extra])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
 }
 // A request can outlive the window that sent it. A row and a window can also send at the same time.
 const waitingForWords=new Set();
@@ -10781,6 +10804,14 @@ function startWordsWait(key,form,question=''){
  waitingForWords.add(send);
  drawWordsWait(key,form,question);
  return ()=>{waitingForWords.delete(send);drawWordsWait(key,form,question);};
+}
+function showDraftInCopies(copies,draft,source){
+ for(const item of copies){
+  const form=recordDetails(item).querySelector('[data-feedback-form]');
+  if(form===source) continue;
+  form?.restoreWords?.(draft);
+  drawItemDraft(item);
+ }
 }
 function returnStudioWords([id,sent,kind],message){
  const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
@@ -10813,7 +10844,7 @@ function returnStudioWords([id,sent,kind],message){
    delete draft.requestId;
   }
   drafts.set(key,draft);
-  for(const item of copies) recordDetails(item).querySelector('[data-feedback-form]')?.restoreWords?.(draft);
+  showDraftInCopies(copies,draft);
  }
  if(kind==='review' || kind==='agents') restoreMissingAnswers(copies[0]);
 }
@@ -11359,7 +11390,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   }
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
-  view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  drawItemDraft(item);
   restoreEditors(item);
   if(view!==tableView && studioCardHost) returnRefusals();
   markSavedAnswers([item]);
@@ -11369,28 +11400,40 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 // A verdict shows at the press. A card that loads during the save shows the same verdict.
-const pendingChangeVerdicts=new Map(),changeVerdictUndo=new WeakMap();
+const pendingChangeVerdicts=new Map();
 const changeVerdictAction=button=>button.dataset.changeVerdict ?? button.dataset.changeOpen;
-function showChangeVerdict(card,action){
+function changeVerdictBeforePress(card){
+ const pressed=card.querySelector('.change-verdicts [aria-pressed=true]');
+ return {pressed:pressed && changeVerdictAction(pressed),closed:!!card.querySelector('summary .change-closed'),
+         checking:!!card.querySelector('.change-check-pending')};
+}
+function showPendingVerdict(card,action){
+ setChangeSaving(card,true);
+ if(action.stored) showChangeVerdict(card,action);
+}
+function showChangeVerdict(card,{outcome,before},restoring=false){
  const buttons=[...card.querySelectorAll('.change-verdicts button')];
- if(!buttons.some(button=>changeVerdictAction(button)===action)) return;
- const title=card.querySelector('summary .list-chevron+span'),section=card.closest('.list-changes');
- const before=buttons.find(button=>button.getAttribute('aria-pressed')==='true'),wasClosed=title.classList.contains('change-closed');
- const check=card.querySelector('.change-check-pending');
- const show=(pressed,closed)=>{
-  // A verdict ends the check. Undo shows the check again.
-  check?.classList.toggle('change-check-pending',pressed===check);
-  for(const button of buttons) button.setAttribute('aria-pressed',String(button===pressed));
-  title.classList.toggle('change-closed',closed);
-  const total=section.querySelectorAll('[data-studio-change]').length;
-  section.querySelector(':scope>h3').textContent='Changes · '+section.querySelectorAll('.change-closed').length+' of '+total+' closed';
- };
- show(buttons.find(button=>changeVerdictAction(button)===action),action==='works');
- changeVerdictUndo.set(card,()=>{show(before,wasClosed);changeVerdictUndo.delete(card);});
+ const selected=buttons.find(button=>changeVerdictAction(button)===outcome);
+ if(!selected) return;
+ const pressed=restoring ? before.pressed : outcome;
+ for(const button of buttons) button.setAttribute('aria-pressed',String(changeVerdictAction(button)===pressed));
+ card.querySelector('[data-change-open=validate]')?.classList.toggle('change-check-pending',restoring && before.checking);
+ card.querySelector('summary .list-chevron+span').classList.toggle('change-closed',restoring ? before.closed : outcome==='works');
+ const section=card.closest('.list-changes'),total=section.querySelectorAll('[data-studio-change]').length;
+ section.querySelector(':scope>h3').textContent='Changes · '+section.querySelectorAll('.change-closed').length+' of '+total+' closed';
+ const badge=card.querySelector('.studio-change-card .review-box-meta .list-state');
+ if(!badge || !selected.dataset.changeBadge) return;
+ // A collapsed change gets its first badge when a card opens. A dialog can copy that badge later.
+ before.badge ??= {words:badge.textContent,open:badge.classList.contains('change-open')};
+ badge.textContent=restoring ? before.badge.words : selected.dataset.changeBadge;
+ badge.classList.toggle('change-open',restoring ? before.badge.open : outcome==='not works');
 }
 function setChangeSaving(card,saving){
  if(saving) card.dataset.changeSaving='true';else delete card.dataset.changeSaving;
  for(const button of card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])')) button.disabled=saving;
+ const form=card.querySelector('[data-review-form]') ?? card.querySelector('[data-change-quick]');
+ setCardSubmitting(form,saving);
+ return form;
 }
 const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.escape(key)+'"]');
 ''' + page_frame.DETAIL_END_SCRIPT + r'''
@@ -11445,6 +11488,10 @@ function bindLinkedChange(card,view){
   bindReviewForm(form,{zone:()=>content.dataset.zone,settings:()=>JSON.parse(content.dataset.parking),
                        send:(_action,data,_label,button)=>send(form,data,button)});
  };
+ const showPending=()=>{
+  const pending=pendingChangeVerdicts.get(card.dataset.studioChange);
+  if(pending) showPendingVerdict(card,pending);
+ };
  const load=async()=>{
   if(!active() || !details.open) return;
   if(slot.firstElementChild?.matches('.studio-change-card')){bindForm();return;}
@@ -11458,6 +11505,7 @@ function bindLinkedChange(card,view){
    const body=await readUntilLoaded(()=>readLinkedChange(item,card),wanted);
    if(body===null || !wanted()) return;
    view.preserveRecordRowTop(()=>{slot.innerHTML=body;});
+   showPending();
    if(view!==tableView) nameOverlayFields(item);
    bindForm();
   }catch(error){
@@ -11471,10 +11519,7 @@ function bindLinkedChange(card,view){
  const notice=card.querySelector('[data-change-notice]');
  const showNotice=text=>showActionFailure(notice,text);
  const quick=card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])');
- if(pendingChangeVerdicts.has(card.dataset.studioChange)){
-  showChangeVerdict(card,pendingChangeVerdicts.get(card.dataset.studioChange));
-  setChangeSaving(card,true);
- }
+ showPending();
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
@@ -11483,46 +11528,53 @@ function bindLinkedChange(card,view){
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
-  const action=data.get('outcome');
+  const action={outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const itemKey=item.dataset.key;
   const shownReplies=answerRequest(itemKey,item);
-  const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
-  const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
+  let refresh=false,saved=false;
+  const showAll=(stored=true)=>{
+   action.stored=stored;
+   pendingChangeVerdicts.set(key,action);
+   for(const shown of changeCards(key)) showPendingVerdict(shown,action);
+  };
+  const restoreVerdict=()=>{
+   if(!action.stored) return;
+   for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
+   action.stored=false;
+  };
+  const endPending=()=>{
+   if(pendingChangeVerdicts.get(key)!==action) return;
+   pendingChangeVerdicts.delete(key);
+   if(!saved) restoreVerdict();
+  };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
-   answer.undo();undoAll();
+   answer.undo();restoreVerdict();
    return ()=>{answer.repeat();showAll();};
   }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
-  const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
-  let refresh=false,saved=false;
   startListSave();
   const answer=startAnswerRead(data,itemKey,shownReplies);
   showNotice('');
   const refused=async reason=>{
    refresh=true;
-   // A card that loads after the refusal shows the saved verdict and accepts a new one.
-   pendingChangeVerdicts.delete(key);undoAll();
+   endPending();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
-   sending:stored=>{
-    if(stored){pendingChangeVerdicts.set(key,action);showAll();}
-    setChangeSaving(card,true);
-    setCardSubmitting(form,true);
-   },
+   sending:showAll,
    confirmedSave:result=>{
     refresh=true;
     saved=true;
+    endPending();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    kept:()=>{
     refresh=true;
-    // A fresh card shows the saved verdict and accepts a new one.
-    pendingChangeVerdicts.delete(key);undoAll();
+    endPending();
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -11533,13 +11585,11 @@ function bindLinkedChange(card,view){
    finished:(_conflict,result)=>{
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
-    pendingChangeVerdicts.delete(key);
-    if(!saved) undoAll();
-    for(const shown of changeCards(key)) if(shown!==card) setChangeSaving(shown,false);
-    // After a new verdict, only a fresh card can submit. The same verdict again gives no fresh card.
-    if(!saved || unchanged){
-     setChangeSaving(card,false);
-     setCardSubmitting(form,false);
+    endPending();
+    // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
+    const newVerdict=saved && action.before.pressed!==action.outcome;
+    if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){
+     const form=setChangeSaving(shown,false);
      form.syncSendLabels?.();
     }
     refreshAfterListSave(refresh);
@@ -13284,18 +13334,11 @@ function bindFeedbackForm(form,view=tableView){
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
-  // A card and its dialog show the same draft.
-  const showDraftInCopies=()=>{
-   for(const copy of studioCopies(key)){
-    const other=recordDetails(copy).querySelector('[data-feedback-form]');
-    if(other!==form) other?.restoreWords?.(drafts.get(key));
-   }
-  };
   const edit=()=>{
    words.removeAttribute('data-send-pending');
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
-   showDraftInCopies();
+   showDraftInCopies(studioCopies(key),drafts.get(key),form);
    if(!words.value.trim()) queueMicrotask(releaseDraftRows);
   };
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
@@ -13377,12 +13420,10 @@ function bindFeedbackForm(form,view=tableView){
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
-   for(const row of new Set([item,view.openItem,tableView.openItem,activeListCard()?.item])){
-    if(row?.dataset.key!==key) continue;
-    const detail=recordDetails(row);
-    const current=detail?.querySelector('[data-feedback-form]');
+   for(const row of studioCopies(key,item,view.openItem,tableView.openItem)){
+    const current=recordDetails(row).querySelector('[data-feedback-form]');
     if(current!==form) current?.clearSentWords?.(stamp,sent);
-    detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+    drawItemDraft(row);
    }
   };
   const clearSavedDraft=(stamp,sent)=>{
@@ -13597,7 +13638,7 @@ function bindFeedbackForm(form,view=tableView){
      schedule:clearSchedule ? undefined : latest.schedule});
     // The form can stay on the page or get the path of a picture, so it shows the draft without the sent fields.
     form.restoreWords(drafts.get(key));
-    showDraftInCopies();
+    showDraftInCopies(studioCopies(key),drafts.get(key),form);
     if(clearWords) persistDraft();
    };
    startListSave();
@@ -14356,8 +14397,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
-      if(currentRequest())
-       view.showDraftCopy(drafts.get(key)?.words,nextForm.elements.words?.type==='textarea');
+      if(currentRequest()) drawItemDraft(item);
      }
     });
     if(!stale && focusUnpark && listOwnsFocus() &&
@@ -14635,16 +14675,14 @@ function clearSavedWords(key,record){
  const draft=drafts.get(key);
  const clear=draft?.words?.trim()===sent.trim();
  let notice;
- for(const item of new Set([rowIn(content,key),tableView.openItem,activeListCard()?.item])){
-  if(item?.dataset.key!==key) continue;
-  const detail=recordDetails(item);
-  const form=detail?.querySelector('[data-feedback-form]');
+ if(clear) drafts.set(key,{...draft,words:'',requestId:undefined});
+ for(const item of studioCopies(key,tableView.openItem)){
+  const form=recordDetails(item).querySelector('[data-feedback-form]');
   form?.clearSentWords?.(undefined,sent);
   notice ??= form?.querySelector('[data-send-status]');
-  if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+  if(clear) drawItemDraft(item);
  }
  if(!clear) return;
- drafts.set(key,{...draft,words:'',requestId:undefined});
  // The unsent words kept this row on the page.
  queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  try{repairRequests.rememberDraft(key,drafts.get(key));}
@@ -16161,6 +16199,7 @@ function finishDialogCard(card){
   reviewClose.disabled=false;
   listOverlay.hidden=false;
   markSavedAnswers([previous.card.item]);
+  drawItemDraft(previous.card.item);
   listOverlay.scrollTop=previous.scroll;
   placeListNotices();
   return;
@@ -16202,6 +16241,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  listOverlay.hidden=false;
  listOverlay.replaceChildren(...nodes);
  markSavedAnswers([card.item]);
+ drawItemDraft(card.item);
  listOverlay.scrollTop=scrollTop;
  reviewTitle.textContent=title;
  reviewClose.disabled=false;
@@ -16277,7 +16317,6 @@ function listOverlayView(item,source){
   deliveryRequest:()=>null,
   settled:()=>Promise.resolve(),
   rowSettled:()=>Promise.resolve(),
-  showDraftCopy:()=>{},
  };
 }
 

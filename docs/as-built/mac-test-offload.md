@@ -998,7 +998,7 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 
 `holds.py` reads current coordination records separately from the `holds` view. Both reports show `Now: Mac blocked by ...`, `Now: natedev held by ...`, a natedev `releasing` line, or state unreadable. The Mac report unions recorded intervals into `Blocked` and `natedev held` for each user's-zone day. `open` requires this machine's matching coordination key and no later row; a releasing holder file still counts until removed. Missing ends read `end not recorded`, bounded by the key's next event when present; missing beginnings read `began not recorded`, affecting every possible day since the key's prior event or target's first event. Unrecorded time adds nothing, and affected days say `at least`. Earlier Mac days use decline lower bounds; earlier natedev days say `not recorded`. Each target closes with its recording start and interval counts, or `holds: no event recorded yet`.
 
-`offload.py` reads the tree key immediately before and after a successful copy. `treekey.read_source_key` reads it a second time when the first read fails, for example when `git status` passes its time limit on a busy disk. The build queue uses the same function. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. A `source_changed` decline names the assignment key and the copy key, or why the copy key is unavailable: a read failure before or after the copy, or a key change during the copy. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
+`offload.py` reads the tree key immediately before and after a successful copy. `treekey.read_source_key` reads it a second time when the first read fails, for example when `git status` passes its time limit on a busy disk. The build queue uses the same function. In `config/waits.conf`, `size.standard.seconds` sets the shared Git deadline for each tree key read. `offload.py` sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. A `source_changed` decline names the assignment key and the copy key, or why the copy key is unavailable: a read failure before or after the copy, or a key change during the copy. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
 
 ## Config — `config/mac_test.conf`
 
@@ -1078,13 +1078,26 @@ It also carries the repository scope.
 Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
-The holder keeps the fixed build folder until the coordinator sends the clear order on its open input.
-A lost network does not close that input.
-So the coordinator sends one byte at each SSH keepalive interval, and its command names `unreachable_wait_seconds`.
-A holder that gets no byte for that time ends, as it does for a closed input.
-Its record and its dispatch fence stay, so the next step first proves that the remote work ended.
-The holder confirms with `build_folder_confirmed caller_wait` when it reads these bytes.
-A caller or a holder of an older version works without them.
+The coordinator sends one byte at each SSH keepalive interval when the holder confirms `caller_wait`.
+The holder releases the fixed lease on a clear order, closed input or `unreachable_wait_seconds` without a byte.
+
+The native Mac coordinator requests a private temporary folder with `MAC_HOLD_RUN_TEMP`.
+The holder removes any previous folder under the new dispatch fence and the fixed lease.
+It creates the folder and adds `temp=<path>` to its confirmation.
+If either end lacks this protocol, the command uses the inherited environment.
+The command sets `TMPDIR`, `TMP` and `TEMP` to the same folder after the caller's assignments.
+Hand-made Mac runs include these variables in the clean program environment.
+If preparation fails, the runner reports the cause before any test or hand-made program starts.
+
+Clearance removes the temporary folder after a pass, a failure or a stop from Builds.
+If a child still holds the fence, the holder refuses the clear order.
+Recovery or the next run then removes the folder.
+After a lost connection, the holder waits for the last program to close descriptor 8.
+It then removes the temporary folder and leaves the dispatch fence and saved result for recovery.
+If the holder dies or the Mac loses power, the next run checks the fence and checkout for live work.
+It removes the previous temporary folder only after both checks pass.
+If removal fails, the holder logs one `mac_trim=` line and keeps the verdict. The next run retries removal.
+
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.

@@ -240,7 +240,7 @@ def _check_pictures(holds: send_hold.Holds) -> None:
             if not _late(since):
                 continue
             batch = holds.waiting_pictures(key)
-            if batch is None:
+            if batch is None or "sent" in batch.get("alert", {}):
                 continue
             owner, item = find_owner(holds.root, batch["target"])
             text = "\n".join((

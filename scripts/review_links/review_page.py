@@ -1232,8 +1232,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
     reason = ""
-    intent = origin.capture_intent
-    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+    if screenshot not in origin.images:
         reason = failure.cause.sentence(failure.seconds)
     if images or reason:
         links: list[str] = []
@@ -3468,6 +3467,15 @@ def linked_change_state(item: ReviewItem) -> ReviewState:
     return item.state
 
 
+def _linked_change_badge_state(item: ReviewItem) -> ReviewState:
+    """Show a backfill closure as Done without changing the buttons."""
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    if change_review.current_verdict(source.row).kind is change_review.ChangeVerdictKind.BACKFILL_CLOSED:
+        return ReviewState.DONE
+    return linked_change_state(item)
+
+
 def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.ReviewLog]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
@@ -3870,7 +3878,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             age = max(0, int((the_list.now() - filed_at).total_seconds() // 60))
             age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
             age_html = f'<time datetime="{filed_at.isoformat()}">{age_label}</time>'
-        state = linked_change_state(item)
+        state = _linked_change_badge_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
         waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = ('<div class="review-box-meta"><span>Change</span>'
@@ -4513,6 +4521,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 
 QUESTION_COLOR_RULE = '.question{--type-color:#b99aff}'
 REVIEW_FORM_STYLE = REFUSAL_STYLE + '''
+:is([data-feedback-form],[data-review-form],.list-ask) button:disabled{opacity:.45;cursor:default}
 [data-review-form] label,label.review-words-label{display:block;font-weight:600;margin-bottom:6px}
 label.review-words-label{font-size:inherit;color:var(--ink)}
 [data-review-form] textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);

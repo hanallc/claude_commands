@@ -208,22 +208,18 @@ def _ask(store: record_store.NumberedRecords, state: ScanState, owner: staff.Sta
     from scripts.review_links import answer_sources
 
     members = staff.snapshot()
-    folder = record_store.default_question_folder(owner)
-    with (update_registration.wrap_question_locks(owner, wait=False),
-          update_registration.question_numbers(wait=False) as numbers):
+    with update_registration.wrap_question_locks(owner, wait=False):
         # A stop can leave the exchange key reserved without its List item.
         operation_deadline.check()
         path = the_list.allocate_question(owner, members)
         state.question = int(path.stem[1:])
         state.save(store.folder())
-        identity = numbers.next_id(folder)
         elapsed = (state.days[-1].day - state.started).days
         item = update_registration.OutstandingItem(since=moment.astimezone(UTC).isoformat(timespec="minutes"),
-            text=_QUESTION, question=_CONTEXT.format(elapsed=elapsed, limit=limit), asked_by=owner, review_id=identity)
+            text=_QUESTION, question=_CONTEXT.format(elapsed=elapsed, limit=limit), asked_by=owner, review_id=path.stem)
         record = update_registration.QuestionRecord(path, owner, owner, item, "open")
         operation_deadline.check()
-        with numbers.write(path, identity, owner, folder=folder, new_record=True):
-            answer_sources.create_question(record, members)
+        answer_sources.create_question(record, members)
 
 
 def _settle(store: record_store.NumberedRecords, state: ScanState, moment: datetime) -> None:

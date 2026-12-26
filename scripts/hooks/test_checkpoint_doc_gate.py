@@ -604,9 +604,14 @@ runpy.run_path(sys.argv[1], run_name="__main__")
         _ = self.record(tree=self.git("rev-parse", "HEAD^{tree}"))
         _ = self.assert_denied(CHECKPOINT)
 
-    def test_matching_tree_record_from_another_repository_is_denied(self) -> None:
-        _ = self.record(repo=str(self.root / "another-repo"))
-        _ = self.assert_denied(CHECKPOINT)
+    def test_pass_from_a_copy_allows_a_checkpoint_for_the_same_tree(self) -> None:
+        _ = self.record(repo=str(self.root / "worktree-copy"))
+        self.assert_allowed(CHECKPOINT)
+
+    def test_record_with_a_tree_id_that_differs_from_its_filename_is_denied(self) -> None:
+        path = self.record(tree=self.git("rev-parse", "HEAD^{tree}"))
+        _ = path.rename(self.records / f"{self.git('write-tree')}.json")
+        self.assertIn("does not match the committed tree", self.assert_denied(CHECKPOINT))
 
     def test_commit_all_requires_the_tracked_working_tree_without_mutating_the_index(self) -> None:
         _ = self.record()

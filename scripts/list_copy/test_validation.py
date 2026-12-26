@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Item, Page
 from scripts.list_copy.validation_actions import (
     KEEPER, PRODUCER, AnswerQuestion, BrokenWrite, FailedSend, FileQuestion, MoveUp, OldStep, Operation, Part, Press,
-    Refusal, RestoreFile, Together, Tool, WriteFile,
+    Refusal, RestartPages, RestoreFile, Together, Tool, WriteFile,
 )
 from scripts.list_copy.validation_list import BASE, PARTS
 from scripts.list_copy.validation_plans import Line, approve, stopped
@@ -39,11 +40,11 @@ from scripts.list_copy.validation_result import (
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
-    list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list,
+    list_exchange, list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list,
     test_workflow_scan_job, the_list, workflow_scan_job,
 )
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
-from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
+from scripts.review_links import change_page, image_store, item_links, list_page, review_link, review_submissions, staff_names
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 
@@ -293,6 +294,14 @@ class ResultTests(unittest.TestCase):
         expected = {"review_id": "review:scan", "draft": "draft:scan", "sha256": "proof:scan"}
         self.assertEqual(actual, {"question_registration": json.dumps(["north", "open", expected])})
 
+    def test_the_evidence_of_a_question_tells_only_if_each_table_has_rows(self) -> None:
+        names = Names({}, {}, validation.START)
+        names.questions["Q12"] = "scan"
+        details: dict[str, object] = {"review_submission": {"evidence": {"rows": [1], "sections": [{"rows": []}]}}}
+        actual = names.normalize({"question_registration": json.dumps(["north", "open", details])})
+        expected = {"review_submission": {"evidence": {"sections": [{"has_rows": False}], "has_rows": True}}}
+        self.assertEqual(actual, {"question_registration": json.dumps(["north", "open", expected])})
+
     def test_outbox_preserves_the_request_without_the_session_or_style_text(self) -> None:
         names = Names({}, {}, validation.START)
         names.operation("add", validation.START)
@@ -424,9 +433,9 @@ def save_item(number: int, title: str, owner: str) -> None:
     list_records.item_store(RUNNER.id).write(identity, fields, body)
 
 
-def add_outbox_line(root: Path, arguments: Sequence[str], answer: str) -> None:
+def add_outbox_line(root: Path, arguments: Sequence[str], answer: str, *, text: str = "") -> None:
     """Add one send to the outbox of `temporary_run`."""
-    line: inside.OutboxLine = {"time": 0.0, "program": "send", "arguments": list(arguments), "text": "", "answer": answer}
+    line: inside.OutboxLine = {"time": 0.0, "program": "send", "arguments": list(arguments), "text": text, "answer": answer}
     with (root / "work/outbox.jsonl").open("a", encoding="utf-8") as stream:
         _ = stream.write(json.dumps(line) + "\n")
 
@@ -464,6 +473,24 @@ class WorkReadTests(unittest.TestCase):
         self.assertEqual(shown[OTHER.name], [(question.id, "new", False, "no place")])
         _ = queue_order.path(RUNNER.id).write_text("{}", encoding="utf-8")
         self.assertIn((queued.id, "queued", True, "no place"), read()[RUNNER.name])
+
+
+def operation_named(name: str) -> Operation:
+    return next(row for part in PARTS for row in part.operations if row.name == name)
+
+
+@contextmanager
+def item_page(root: Path, body: str) -> Generator[validation.Pages]:
+    browser = shared_firefox()
+    document = root / "item.html"
+    _ = document.write_text(f'<!doctype html><section id="item">{body}</section>', encoding="utf-8")
+    with browser.page(document.as_uri(), 1024, 768):
+        browser.wait_for_load(document.as_uri())
+        with patch.dict(os.environ, {"CONF_DIR": str(conf.repository_root() / "config")}):
+            pages = validation.Pages(Mock(spec=inside.PageServer))
+        pages.tab_page = Page(browser, pages.server)
+        with patch.object(pages, "open_item", return_value="#item"):
+            yield pages
 
 
 class RunTests(unittest.TestCase):
@@ -510,6 +537,164 @@ class RunTests(unittest.TestCase):
         reserved.save(folder)
         validation.close_copied_scan(keeper)
         self.assertEqual(workflow_scan_job.read_state(folder), reserved)
+
+    def test_the_page_shows_when_the_wait_ends(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        body = '<div class="list-row"><small data-list-readiness></small></div>'
+        with (temporary_run(root) as run, item_page(root, body) as pages,
+              patch.object(run, "act", return_value=("", {})), patch.object(validation, "work_read", return_value={})):
+            run.pages = pages
+            list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
+            save_item(41, "Waiting", OTHER.id)
+            for name, ready in (("readiness.not_before.passed", "Ready"), ("wake.3", "No owner"),
+                                ("wake.10.failed", "Ready")):
+                with self.subTest(name=name):
+                    operation = operation_named(name)
+                    key, = operation.items
+                    run.items = {key: Item(RUNNER.id, "L41")}
+                    waiting = ("No owner, " if ready == "No owner" else "") + "Not before 12:00 EST"
+                    results: list[object] = []
+                    for line in (waiting, ready):
+                        _ = pages.page.script("document.querySelector('small').textContent = arguments[0];", line)
+                        result = run.run(operation, validation.START)
+                        self.assertEqual(result.failures, ())
+                        results.append(result.pages)
+                    self.assertNotEqual(*results)
+                    self.assertIn("Not before", str(results[0]))
+                    self.assertNotIn("Not before", str(results[1]))
+                    self.assertIn(ready, str(results[1]))
+
+    def test_the_staff_record_shows_a_pause_and_a_resume(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "staff.json"
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok", stderr="")
+        with (temporary_run(root) as run, patch.dict(os.environ, {"STAFF_FILE": str(path)}),
+              patch.object(ScriptedRole, "tool", return_value=done), patch.object(validation, "work_read", return_value={})):
+            run.roles.update({PRODUCER: ScriptedRole(OTHER), "flow-west": ScriptedRole(RUNNER)})
+            pause = staff.Paused(validation.START.isoformat(), OTHER.name, "Check the pause.")
+            for name in ("rules.6", "rules.6.resume"):
+                with self.subTest(name=name):
+                    results: list[object] = []
+                    for hold in (staff.Active(), pause):
+                        row = replace(RUNNER, paused=hold)
+                        _ = path.write_text(json.dumps({"schema": 1, "rows": [row.to_json(), OTHER.to_json()]}))
+                        result = run.run(operation_named(name), validation.START)
+                        self.assertEqual(result.failures, ())
+                        results.append(result.records)
+                    self.assertNotEqual(*results)
+                    self.assertIn("active", str(results[0]))
+                    self.assertIn("paused", str(results[1]))
+
+    def test_a_reply_command_does_not_prove_question_delivery(self) -> None:
+        for delivered in (False, True):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            with (self.subTest(delivered=delivered), temporary_run(root) as run,
+                  patch.object(review_link, "review_root", return_value=root),
+                  patch.object(manifest, "wait_seconds", return_value=0),
+                  patch.object(validation, "work_read", return_value={})):
+                run.roles[PRODUCER] = ScriptedRole(OTHER)
+                store = list_records.item_store(RUNNER.id)
+                store.folder().mkdir(parents=True)
+                request = "a" * 32
+
+                def file_question(recipient: staff.StaffId, words: str) -> dict[str, object]:
+                    save_item(41, words, recipient)
+                    fields, body = store.read("L41")
+                    submission: dict[str, object] = {"request_id": request, "evidence": {}}
+                    fields["question_registration"] = json.dumps([recipient, "open", {
+                        "since": validation.START.isoformat(), "review_id": "Q1", "review_submission": submission}])
+                    store.write("L41", fields, body)
+                    path = store.path("L41")
+                    page = change_page.ReviewMessagePage(path, path.parent, (request,), "", {
+                        "source": str(path), "owner": recipient, "message": words, "saved": True,
+                        "submission_request": request, "submission_delivered": delivered})
+                    status = change_page.DeliveryStatus(root)
+                    status.write_slots(page, request, status.slots(page, request))
+                    command = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L41"
+                    add_outbox_line(root, ("--to", recipient, f"Answer with this command: {command} --text 'blue'"), "SENT")
+                    return {"later": "applied"}
+
+                with patch.object(run.pages, "file_question", file_question):
+                    result = run.run(operation_named("workflow.question"), validation.START)
+                if delivered:
+                    self.assertEqual(result.failures, ())
+                    self.assertIn("delivered", str(result.pages))
+                else:
+                    self.assertIn("delivery", str(result.failures))
+
+    def test_the_description_changes_in_the_record_and_on_the_page(self) -> None:
+        operation = operation_named("workflow.description")
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper = test_the_list.MORTY.id
+        key, = operation.items
+        body = '<div data-description-text>Old description</div>'
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              item_page(root, body) as pages, patch.object(validation, "work_read", return_value={})):
+            run.roles[PRODUCER] = ScriptedRole(OTHER)
+            run.pages = pages
+            task = fixture.add(changes={"item_type": list_records.ItemType.TASK})
+            run.items[key] = Item(keeper, task.id)
+            run.names.items[task.number] = key
+
+            def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                description = arguments[arguments.index("--description") + 1]
+                _ = the_list.update(keeper, arguments[arguments.index("--id") + 1], {"description": description},
+                                    source=role.row.name)
+                return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
+
+            with patch.object(ScriptedRole, "tool", tool):
+                result = run.run(operation, validation.START)
+            self.assertEqual(result.failures, ())
+            saved = cast(validation.Records, result.records)[key]["description"]
+            self.assertEqual(cast(validation.Records, result.pages)[key]["description"], "Old description")
+            _ = pages.page.script("document.querySelector('[data-description-text]').textContent = arguments[0];", saved)
+            self.assertEqual(pages.read(run.items[key], operation=operation.name)["description"], saved)
+
+    def test_tell_saves_the_words_and_sends_one_message(self) -> None:
+        operation = operation_named("buttons.tell")
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper = test_the_list.MORTY.id
+        key, = operation.items
+        body = ('<form data-feedback-form><textarea name="words"></textarea>'
+                '<button type="button" name="action" value="tell" onclick="window.told=this.form.words.value">Tell</button></form>')
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              item_page(root, body) as pages, patch.object(validation, "work_read", return_value={}),
+              patch.object(manifest, "wait_seconds", return_value=0)):
+            run.pages = pages
+            press = pages.press_controls
+
+            def submit(selector: str, action: Press) -> None:
+                press(selector, action)
+                words = str(pages.page.script("return window.told;"))
+                notice = list_records.PageFeedback("b" * 32, words, recipient=list_page.feedback_recipient(item))
+                _ = the_list.save_feedback(keeper, item.id, notice)
+                if sent:
+                    add_outbox_line(root, ("--to", notice.recipient_id(keeper), "--text", words), "SENT")
+                    the_list.deliver_feedback(keeper, item.id, notice.request, lambda record, note: replace(note, state="sent"))
+
+            for sent in (True, False):
+                with self.subTest(sent=sent), patch.object(pages, "press_controls", submit):
+                    item = the_list.add(keeper, "Open item", owner=OTHER.id, source="nate",
+                                        changes={"item_type": list_records.ItemType.TASK, "producer": OTHER.id})
+                    run.items[key] = Item(keeper, item.id)
+                    run.names.items[item.number] = key
+                    result = run.run(operation, validation.START)
+                    words = pages.page.script("return window.told;")
+                    self.assertTrue(words)
+                    self.assertIn(str(words), str(cast(validation.Records, result.records)[key]["log"]))
+                    if sent:
+                        self.assertEqual(result.failures, ())
+                        line, = cast(list[inside.OutboxLine], result.outbox)
+                        self.assertEqual(line["arguments"], ["--to", OTHER.name, "--text", words])
+                    else:
+                        self.assertTrue(result.failures)
+                        self.assertEqual(result.outbox, [])
 
     def test_placeholders_give_the_values_of_the_operation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -669,6 +854,163 @@ class RunTests(unittest.TestCase):
                     result = run.run(Operation("take", (), action), validation.START)
                     self.assertEqual(bool(result.failures), failed, result.failures)
                     self.assertEqual(result.refusal, reason if not failed else "")
+
+    def test_the_run_checks_each_copied_late_notice(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper, first, second = test_the_list.MORTY.id, test_the_list.BOB.id, OTHER.id
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              patch.object(validation, "work_read", return_value={})):
+            run.roles = {KEEPER: ScriptedRole(test_the_list.MORTY)}
+            run.names = Names({4: "timer"}, {keeper: KEEPER}, validation.START)
+            for title, producer in (("One", first), ("Two", first), ("Three", second), ("Check the timer", keeper)):
+                _ = fixture.add(title, changes={"state": list_records.ItemState.WORKING, "producer": producer,
+                                                "item_type": list_records.ItemType.BUG})
+            one, two, three = ("L1 One — Late: no ETA", "L2 Two — Late: no ETA", "L3 Three — Late: no ETA")
+            timer = "L4 Check the timer — Late: no ETA"
+            complete = list_records.folder(keeper) / ".late-working/complete"
+            complete.parent.mkdir(exist_ok=True)
+            list_settings.write_model(list_records.folder(keeper), list_settings.Model.OLD)
+            due = validation.START + timedelta(days=8)
+            _ = fixture.add("Clock", changes={"state": list_records.ItemState.WORKING, "producer": first, "eta": due,
+                                              "item_type": list_records.ItemType.BUG})
+            clock = "L5 Clock — Late: the ETA passed"
+            question = "L6 Question — Late: no ETA"
+            early = "L7 Early — Late: the ETA passed"
+            late = "L8 Late — Late: the ETA passed"
+
+            def fire(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                day = at.date().isoformat()
+                for recipient, lines in ((role.row.id, () if case == "retry" else (timer,)), (first, north), (second, south)):
+                    if lines:
+                        words = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
+                        answer = "FAILED" if case in ("failed", "unfinished") and recipient == first else "SENT"
+                        add_outbox_line(root, ("--to", recipient, "--key", f"list-late:{day}:{recipient}"), answer, text=words)
+                if case not in ("failed", "unfinished"):
+                    _ = complete.write_text(day)
+                if case == "scan":
+                    item = fixture.add("Question", changes={"state": list_records.ItemState.WORKING, "producer": first,
+                                                            "item_type": list_records.ItemType.BUG})
+                    exchange = list_exchange.FiledExchange(
+                        list_exchange.Source.STAFF_QUESTION, f"question/{first}/Q1.md", "initial",
+                        list_exchange.Direction.QUESTION_TO_NATE, "Which page?", at, first, list_exchange.Nate.USER,
+                        list_exchange.QuestionWithoutAnswer.OPEN)
+                    store = list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, item_type=list_records.NoItemType.ABSENT,
+                                                          native_question=list_records.NativeQuestionItem(
+                                                              list_records.QuestionItemKind.TO_NATE, exchange.source_key),
+                                                          filed_exchanges=(exchange,)))
+                    for title, days in (("Early", 2), ("Late", 4)):
+                        _ = fixture.add(title, changes={"state": list_records.ItemState.WORKING, "producer": first,
+                                                        "eta": at + timedelta(days=days, minutes=30),
+                                                        "item_type": list_records.ItemType.BUG})
+                return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
+
+            cases = (("correct", (two, one), (three,), ""),
+                     ("one notice lost", (one, two), (), "L3"),
+                     ("all real notices lost", (), (), "L3"),
+                     ("one line lost", (one,), (three,), "L2"),
+                     ("extra line", (one, two, two), (three,), "L2"),
+                     ("wrong reason", (one, two.replace("no ETA", "the ETA passed")), (three,), "L2"),
+                     ("failed", (one, two), (), ""),
+                     ("retry", (one, two), (three,), ""),
+                     ("scan", (one, two, clock), (three,), ""),
+                     ("old model", (one, two, clock, question), (three,), ""),
+                     ("failed", (one, two, clock, question), (), ""),
+                     ("retry", (one, two, clock, question, early), (three,), ""),
+                     ("failed", (one, two, clock, question, early), (), ""),
+                     ("retry", (one, two, clock, question, early), (three,), "L8"),
+                     ("unfinished", (one, two, clock, question, early, late), (three,), "L2"))
+            for day_offset, (case, north, south, problem) in enumerate(cases):
+                with self.subTest(case=case), patch.object(ScriptedRole, "tool", fire):
+                    at = validation.START + (timedelta(days=day_offset - 1, hours=1) if case == "retry"
+                                             else timedelta(days=day_offset))
+                    wake = run.run_last if case == "unfinished" else run.run
+                    with patch.object(the_list, "now", return_value=at + timedelta(seconds=2)):
+                        result = wake(Operation("wake", (), Tool(KEEPER, ("fire-scheduled",))), at)
+                    if problem:
+                        self.assertIn(problem, str(result.failures))
+                        self.assertIn(second if problem == "L3" else first, str(result.failures))
+                    else:
+                        self.assertEqual(result.failures, ())
+                        if case != "retry":
+                            self.assertIn("timer Check the timer", str(result.outbox))
+                        self.assertIn("Copied L1 One", str(result.outbox))
+
+    def test_a_waiting_notice_of_a_copied_item_is_not_in_the_first_operation(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        _ = shutil.copyfile(conf.repository_root() / "config/list_copy.conf", conf.path(manifest.CONFIG))
+
+        def add(title: str) -> list_records.ListItem:
+            notice = list_records.PageFeedback("a" * 32, title, recipient=RUNNER.id, action="owner-assignment")
+            return the_list.add(keeper, title, owner=RUNNER.id, source="nate", assignment_notices=lambda item: (notice,),
+                                changes={"item_type": list_records.ItemType.ENHANCEMENT, "producer": OTHER.id})
+
+        def send(recipient: staff.StaffRow, text: str) -> the_list.AssignmentDelivery:
+            add_outbox_line(root, ("--to", recipient.id, "--text", text), "SENT")
+            return the_list.AssignmentDelivery.ACCEPTED
+
+        class RecoveryServer(inside.PageServer):
+            @override
+            def start(self) -> None:
+                list_page.recover_pending(root / "ledger")
+                if lost:
+                    added.append(add("Test item"))
+
+        @contextmanager
+        def server() -> Generator[RecoveryServer]:
+            # Defer startup recovery until the operation restarts the server.
+            yield RecoveryServer()
+
+        for lost in (False, True):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            added: list[list_records.ListItem] = []
+            operation = Operation("restart", (), RestartPages(), makes=("task",) if lost else ())
+            with (self.subTest(lost=lost), temporary_run(root) as run,
+                  patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(review_link, "review_root", return_value=root / "reviews"),
+                  patch.object(validation, "make_roles", return_value=run.roles),
+                  patch.object(validation, "PageServer", server),
+                  patch.object(validation.Pages, "read", return_value={}),
+                  patch.object(validation, "work_read", return_value={}),
+                  patch.object(the_list, "_send_assignment_notice", send)):
+                if not lost:
+                    copied = add("Copied item")
+                    settle = staff.settle_priority_request
+
+                    def lost_reply(key: staff.PriorityRequestKey, command: staff.ApplyPriorityRequest) -> None:
+                        _ = settle(key, command)
+                        raise OSError("Lost priority reply")
+
+                    with patch.object(staff, "settle_priority_request", lost_reply), self.assertRaisesRegex(OSError, "Lost priority"):
+                        _ = the_list.save_priority_words(keeper, copied.id, "b" * 32, "Check the page.")
+                request = f"r6-{'c' * 32}-bug-{keeper}"
+                marker = review_submissions.first_message_marker(request)
+                marker.parent.mkdir(parents=True)
+                receipt = marker.with_name("receipt.json")
+                _ = receipt.write_text("saved")
+                _ = marker.write_text("{" if lost else json.dumps({"kind": "bug", "request_id": request, "evidence_origin": ""}))
+                status = validation.main("revision", Part("notice", (), (operation,)), 1)
+                self.assertEqual(list(marker.parent.iterdir()), [receipt])
+                self.assertEqual(receipt.read_text(), "saved")
+                report = read_report(root / "work/report")
+                self.assertEqual(status, 0, report["failures"])
+                result, = report["operations"]
+                if lost:
+                    item, = added
+                    notices = the_list.feedback_requests(list_records.load(keeper, item.id))
+                    self.assertEqual([(note.action, note.state) for note in notices.values()], [("owner-assignment", "pending")])
+                    self.assertEqual(result["outbox"], [])
+                else:
+                    self.assertEqual((result["records"], result["outbox"]), ({}, []))
+                self.assertEqual(validation.outbox_path().read_text(), "")
 
     def test_a_change_between_two_operations_is_a_failure_of_the_next_one(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1174,7 +1516,9 @@ class RunTests(unittest.TestCase):
                     self.assertEqual(browser.connection.gettimeout(), 90)
                     pages.tab.enter_context(pages.page.tab(document.as_uri(), 1440))
 
-                    def read_page(_item: Item, name: str = name, browser: MarionetteFirefox = browser) -> str:
+                    def read_page(_item: Item, *, timed: bool = False, name: str = name,
+                                  browser: MarionetteFirefox = browser) -> str:
+                        del timed
                         if name == "operation limit":
                             with patch.object(browser, "read", side_effect=validation.OperationTimeout):
                                 return str(pages.page.script("return 'late';"))

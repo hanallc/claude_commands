@@ -212,6 +212,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             members = staff.snapshot()
             routed = assignment.owner
             if kind is list_records.ReportKind.VALIDATION:
+                title = f'Check the change "{title}"'
                 owner, = routed.showrunner_recipients
             elif isinstance(routed, change_routing.StaffRoutedChange):
                 owner = routed.unit_id
@@ -260,8 +261,8 @@ def read_linked_change_target(address: str, change: review_items.ReviewItem) -> 
     except (FileNotFoundError, list_records.ListError) as error:
         raise OSError('The List item is unavailable.') from error
     target = linked_change_target(keeper, item, change)
-    if target is None or item.state is list_records.ItemState.CLOSED:
-        raise ReviewActionChanged('The change is no longer on this open List item.')
+    if target is None:
+        raise ReviewActionChanged('The change is no longer on this List item.')
     return target
 
 
@@ -685,9 +686,11 @@ def sent_question_action(item: review_items.ReviewItem, record: update_registrat
         with update_registration.outstanding_lock(update_registration.outstanding_path(scope)):
             if verify_revision is not None:
                 _ = verify_revision()
-            if item.state == review_items.ReviewState.WAITING:
-                record_superseded(item, action, scope=scope)
-            update_registration.review_sent_question(record, scope, action, words, scoped.next_wait)
+            superseded = superseded_words(action) if item.state == review_items.ReviewState.WAITING else ""
+            update_registration.review_sent_question(record, scope, action, words, scoped.next_wait, superseded=superseded)
+        if superseded:
+            with review_items.after_store_write(item.key):
+                log_superseded(item, superseded, scope=scope)
 
     delivery = save_delivery(page, record.owner, lambda _key: save(), status, change_page.NoQuestion())
     return delivery, {'answer': words, 'question': 'question sent', 'feedback': 'feedback sent'}[action]

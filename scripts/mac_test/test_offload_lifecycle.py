@@ -659,6 +659,8 @@ class OffloadCommandTests(OffloadCommandFixture):
                 process = self.start_command("--workspace")
                 try:
                     _ = self.read_until_output(process, "fixture acknowledgement\n")
+                    temp = Path(self.environment["HOME"]) / ".local/state/mac-test/t/hana"
+                    _ = (temp / "running").write_text("work")
                     process.send_signal(signal_number)
                     output, _ = self.command_output(process, "the interrupted command to clean up the remote run")
                 finally:
@@ -668,8 +670,10 @@ class OffloadCommandTests(OffloadCommandFixture):
                     (self.stub_directory / "cleanup-called").exists()
                 )
                 self.assertFalse(self.claim_file.exists())
+                self.assertEqual(list(temp.parent.iterdir()), [])
                 probe_event, run_event, cleanup_event, settlement_event = self.events_for("ssh")
                 self.assertNotIn("select_leftovers()", probe_event["args"][-1])
+                self.assertIn(f"TMPDIR={shlex.quote(str(temp))}", run_event["args"][-1])
                 self.assertIn("lint nextest", run_event["args"][-1])
                 self.assertIn("dispatch_start_settled=", settlement_event["args"][-1])
                 self.assertIn("claim", probe_event)
