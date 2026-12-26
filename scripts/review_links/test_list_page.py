@@ -299,6 +299,19 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(record.unit, "last-team")
         self.assertEqual(record.log, saved.log)
 
+    def test_item_log_omits_design_only_updates(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        keys = MORTY.id, the_list.add(MORTY.id, "Improve the page", owner=OWNER.id, source="nate",
+                                      changes={"item_type": list_records.ItemType.PLAN}, has_plan_document=True).id
+        _ = the_list.save_feedback(*keys, list_records.PageFeedback("comment", "Change the color."))
+        saved = the_list.update(*keys, {"next_step": "Read the comment."}, source=OWNER.name)
+        self.assertIn("design", [field for entry in saved.log if isinstance(entry.what, list_records.FieldChange)
+                                 and entry.what.action == "Updated" for field in entry.what.fields])
+        detail = self.render_sequence_detail(saved)
+        log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+        self.assertEqual(re.findall(r'data-log-index="([0-9]+)"', log), ["3", "2", "0"])
+        self.assertIn("Log <b>3</b>", detail)
+
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
         bug = self.add("Check the page", item_type=list_records.ItemType.BUG)
