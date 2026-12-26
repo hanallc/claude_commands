@@ -387,6 +387,12 @@ This order has two known limits. List 1684 Part 5 closes them in Rust.
 `ticket refuse` asks under the lock only if its last attempt is the first attempt that needs the answer.
 This is always so with `write.lock_attempts=1`. The value is 3.
 
+`ticket widen` has no attempt that reads under the lock, because its approval read can wait for natedev.
+If the ledger changes during each attempt, it stops with "the ticket changed before widening" and writes nothing. Run it again.
+
+The staff id migration on the Mac reads the staff record before the lock and does not read it again under the lock.
+If an owner changes during the command, the ledger can get the old owner.
+
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
 They do not run after a failed commit or a rollback. A decision stays open when another command filed a finding to it after the lock.
