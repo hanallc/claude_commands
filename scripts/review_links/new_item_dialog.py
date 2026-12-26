@@ -2768,6 +2768,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function capturePreview() {
+  if (pendingPayload()?.defer_capture === null) return {status: 'unavailable'};
   if (captureSession) return captureSession.preview;
   return {status: pageCapture.status === 'unavailable' && !pendingPayload()?.defer_capture ? 'unavailable' : 'pending'};
  }
@@ -2775,7 +2776,8 @@ function bindDraft(dialog, fresh = false) {
  function showSentDetails() {
   const choosing = submittedDraft?.mode === 'screenshot-expired';
   replaceCapture.hidden = !choosing;
-  const key = submittedDraft?.payload.capture_key;
+  const payload = submittedDraft?.payload;
+  const key = payload?.defer_capture === null ? undefined : payload?.capture_key;
   const hasOriginalPreview = key && (captureSession?.requestKey === key || captureSession?.preview.key === key);
   if (isRecovering() && (choosing || !hasOriginalPreview || captureSession?.preview.status === 'unavailable')) {
    slot.hidden = true;
@@ -3128,7 +3130,7 @@ function bindDraft(dialog, fresh = false) {
    scheduleEditor().restore(original.start ? {...original, repeatState: draft.repeatState} :
     {unfinished: {day: '', time: ''}});
   }
-  includePage.checked = draft.includeScreenshot ?? Boolean(original.capture_key);
+  includePage.checked = draft.includeScreenshot ?? Boolean(original.capture_key && original.defer_capture !== null);
   const url = original.page_state?.url ? new URL(original.page_state.url) : null;
   pageContext = draft.pageContext || {
    state: original.page_state, data: original.evidence,
@@ -3530,6 +3532,8 @@ function bindDraft(dialog, fresh = false) {
   if (deferredCaptureKey && captureSession?.requestKey === deferredCaptureKey) captureSession.sent = true;
   const item = {...payload, evidence: data, images: [],
                 ...(deferredCaptureKey && {capture_key: deferredCaptureKey, defer_capture: pageCapture.request}),
+                ...(include && pageCapture.status === 'unavailable' &&
+                    {capture_key: payload.request_id + randomNonce(), defer_capture: null}),
                 ...(key && {capture_key: key}), ...(state && {page_state: state})};
   return item;
  }
@@ -3603,7 +3607,7 @@ function bindDraft(dialog, fresh = false) {
    awaitingEarlierSend = true;
    liveSends.add(item.request_id);
    storeListDraft();
-   usedPreview = Boolean(item.capture_key && !item.defer_capture);
+   usedPreview = Boolean(item.capture_key && item.defer_capture === undefined);
    const sendItem = () => {
     posted = true;
     if (usedPreview && captureSession?.preview.key === item.capture_key) captureSession.sent = true;

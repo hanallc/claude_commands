@@ -101,6 +101,9 @@ class SaveOutboxTests(unittest.TestCase):
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
         self.image_reads = 0
+        self.fail_image = False
+        self.capture_key = ""
+        self.no_copy: list[str] = []
 
     def apply(self, request: str, body: bytes) -> None:
         with self.lock:
@@ -156,7 +159,7 @@ class SaveOutboxTests(unittest.TestCase):
                         self.reply('{"saved":true}', outcome="result")
                 elif "capture_key=" in self.path:
                     case.image_reads += 1
-                    self.reply("snapshot", (202, 404, 200)[min(case.image_reads, 3) - 1])
+                    self.reply("snapshot", 404 if case.fail_image else (202, 404, 200)[min(case.image_reads, 3) - 1])
                 elif self.path.startswith("/console/review/new-item"):
                     self.reply('{"token":"fresh","page_owner":"owner","recipients":[{"id":"owner","name":"sdlc","proposal":true}]}')
                 else:
@@ -176,6 +179,7 @@ class SaveOutboxTests(unittest.TestCase):
                         return
                     request = self.headers["X-Undo-Request"]
                     case.posts.append((request, self.headers["Content-Type"], body, "New item"))
+                    case.capture_key = self.headers.get("X-Save-Page-Copy", "")
                     case.first.set()
                     _ = case.release.wait(10)
                     case.apply(request, body)
@@ -220,6 +224,8 @@ class SaveOutboxTests(unittest.TestCase):
                 elif self.path.startswith("/console/save-picture?"):
                     query = parse_qs(urlsplit(self.path).query)
                     identity, name = query["number"][0], query["name"][0]
+                    if self.headers.get("X-No-Page-Copy") == "1":
+                        case.no_copy.append(name)
                     attempts = case.uploads.setdefault(name, [])
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
@@ -900,6 +906,7 @@ addEventListener('console-save-changed',()=>{window.waitingPresses=saveOutbox.wa
         self.until("window.saveOutbox && !saveOutbox.active.size && !localStorage.length")
         self.assertEqual(self.uploads, {"absent.png": [(hold, "1", b"", "")], "copy.png": [(hold, "2", b"", "")]})
         self.assertEqual(self.page_copies, [])
+        self.assertEqual(self.no_copy, ["copy.png"])
 
     def test_the_tries_for_a_page_image_stop_after_the_limit(self) -> None:
         self.refuse_pictures = True
@@ -987,15 +994,19 @@ choose('Dark');choose('Blue');choose('Light');
 const stream=Blob.prototype.stream,gate=new Promise(done=>{window.finishCopy=done;});
 Blob.prototype.stream=function(){
  return stream.call(this).pipeThrough(new TransformStream({async transform(chunk,controller){
-  await gate;
+  if(await gate) throw new Error("The copy failed.");
   controller.enqueue(chunk);
  }}));
 };
 </script>""" + dialog
         self.pages["/frame"] = "<script>" + OUTAGE + "</script>" + self.pages["/console"] + '<iframe src="/new" width="900" height="700"></iframe>'
         self.release.set()
-        for finished in (True, False):
-            with self.subTest(finished=finished), self.browser.page(self.origin + "/frame", 1000, 760):
+        for outcome in ("ready", "closed", "copy failed", "image failed"):
+            finished = outcome in ("ready", "image failed")
+            self.fail_image = outcome == "image failed"
+            self.no_copy.clear()
+            self.copy_sent.clear()
+            with self.subTest(outcome=outcome), self.browser.page(self.origin + "/frame", 1000, 760):
                 self.first.clear()
                 self.confirmed.clear()
                 self.uploads.clear()
@@ -1012,14 +1023,27 @@ dialog.querySelector('[type=submit]').click();
                 self.assertTrue(self.confirmed.wait(20))
                 self.assertEqual(self.uploads, {})
                 copies = len(self.page_copies)
+                reads = self.image_reads
                 if finished:
                     _ = self.browser.script("document.querySelector('iframe').contentWindow.finishCopy();", [])
                     self.assertTrue(self.copy_sent.wait(20))
+                elif outcome == "copy failed":
+                    _ = self.browser.script("document.querySelector('iframe').contentWindow.finishCopy(true);", [])
+                    self.until("!saveOutbox.active.size")
                 _ = self.browser.script("document.querySelector('iframe').remove();", [])
                 self.until("!saveOutbox.active.size && !localStorage.length")
                 (hold, number, picture, _), = self.uploads["Screenshot.png"]
-                self.assertEqual((hold, number, picture), (self.posts[-1][0], "1", b"snapshot" if finished else b""))
-                if finished:
+                self.assertEqual((hold, number, picture), (self.posts[-1][0], "1", b"snapshot" if outcome == "ready" else b""))
+                with self.subTest(check="copy marker"):
+                    self.assertEqual(self.no_copy, [] if finished else ["Screenshot.png"])
+                with self.subTest(check="draft key"):
+                    self.assertTrue(new_item_dialog.capture_key_matches_draft(
+                        self.capture_key, cast(dict[str, str], json.loads(self.posts[-1][2]))["request_id"]))
+                    if finished:
+                        self.assertEqual(self.page_copies[-1]["capture_key"], self.capture_key)
+                if self.fail_image:
+                    self.assertEqual(self.image_reads - reads, 2)
+                elif finished:
                     # The server was busy one time, and its first image failed.
                     self.assertEqual((len(self.page_copies), self.image_reads), (3, 3))
                     self.assertEqual({copy["token"] for copy in self.page_copies}, {"fresh"})

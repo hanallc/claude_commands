@@ -96,8 +96,16 @@ def batch(root: Path, count: str, saved: send_hold.PendingFile, response: send_h
         target = _destination(root, path, fields, reply)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, RuntimeError) as error:
         print(f"Studio picture destination fault for {path}: {error}", file=sys.stderr)
-        target = send_hold.UnknownDestination(kind="unknown", path=path)
-    return send_hold.PictureBatch(count=number, target=target, results={})
+        return send_hold.PictureBatch(count=number, target=send_hold.UnknownDestination(kind="unknown", path=path), results={})
+    pictures = send_hold.PictureBatch(count=number, target=target, results={})
+    if target["kind"] == "submission" and number > 0:
+        key = send_hold.replay_header(saved, send_hold.PAGE_COPY_HEADER)
+        if key and body.lstrip().startswith(b"{"):
+            request = cast(dict[str, object], json.loads(body))
+            draft = request.get("request_id")
+            if isinstance(draft, str) and new_item_dialog.capture_key_matches_draft(key, draft):
+                pictures["page_copy_key"] = key
+    return pictures
 
 
 def _send(recipient: staff.StaffId, label: str, key: str, line: str) -> None:
@@ -228,7 +236,8 @@ def _list_notice(owner: staff.StaffId, label: str, key: str, line: str, *, quest
 
 
 def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: str,
-            media_type: str, data: bytes, *, too_large: bool = False) -> dict[str, str]:
+            media_type: str, data: bytes, *, missing_copy: send_hold.MissingPageCopy,
+            picture_arrived: Callable[[str], None], no_copy: bool, too_large: bool = False) -> dict[str, str]:
     if not send_hold.valid_hold_id(hold) or not re.fullmatch("[1-9][0-9]*", number):
         raise InvalidPicture("Invalid picture address.")
     with _locks[int(hold, 16) % len(_locks)]:
@@ -244,6 +253,12 @@ def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: st
         else:
             result = dict(result)
             del result["notice"]
+        target = saved["target"]
+        if index == saved["count"] and "page_copy_key" in saved and target["kind"] == "submission":
+            if result["result"] == "stored":
+                picture_arrived(saved["page_copy_key"])
+            elif no_copy and not data and not too_large:
+                missing_copy(saved["page_copy_key"], target["submission"])
         detail = result["path"] if result["result"] == "stored" else result["reason"]
         line = f"Picture {number} ({result['name']}) {detail}"
         key = hashlib.sha256(f"{hold}/{number}".encode()).hexdigest()[:32]

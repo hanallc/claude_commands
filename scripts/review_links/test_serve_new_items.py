@@ -5250,6 +5250,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(capture_profile, "remove_left_profiles")):
             for failure, reason in (
                     ("off", ""), ("before Send", ""),
+                    ("no copy", "Your browser did not send a copy of the page."),
                     ("before bind", f"Firefox on {machine} stopped with an error."),
                     ("timeout", f"{machine} did not finish it in 7 seconds."),
                     ("error", f"Firefox on {machine} stopped with an error."),
@@ -5269,7 +5270,7 @@ addEventListener('DOMContentLoaded', async () => {
                         for number in range(FIXTURE_CAPTURE_LIMIT):
                             self.assertTrue(server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT), number)
                     if failure != "off":
-                        fields.update(capture_key=key, defer_capture=capture_fields())
+                        fields.update(capture_key=key, defer_capture=None if failure == "no copy" else capture_fields())
                     if failure == "before Send":
                         _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
                         with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
@@ -5325,6 +5326,66 @@ addEventListener('DOMContentLoaded', async () => {
                         with patch.object(server, "page_captures", serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)):
                             server.recover_page_captures()
                             self.assertIn(line, detail(identity))
+
+    def test_missing_page_copy_in_picture_batch(self) -> None:
+        from scripts.review_links import receipt_alert
+        from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
+
+        _, cache, request = self.page_bug_fixture()
+        keeper = self.map_list_recipient(request.recipient_id)
+        server = self.server
+        folder = self.root / serve.PAGE_CAPTURE_FOLDER
+        line = "There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page."
+
+        def detail(identity: str) -> str:
+            answer = server.kept_item_detail(identity) or server.item_details.read(identity, time.monotonic())
+            assert isinstance(answer, item_details.ItemDetail)
+            return answer.body().decode()
+
+        with (patch.object(change_page, "send_to_staff"),
+              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+            for case in ("empty", "image failed", "late"):
+                with self.subTest(case=case):
+                    hold = send_hold.new_hold_id()
+                    draft = replace(request, request_id="r6-" + uuid4().hex)
+                    headers = {send_hold.REQUEST_HEADER: hold, send_hold.PICTURES_HEADER: "1",
+                               "X-Save-Page-Copy": draft.request_id + uuid4().hex}
+                    status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, self.new_item_body(draft), headers=headers)
+                    self.assertEqual(status, 200, reply)
+                    _ = cache.get()
+                    row = next(item for item in the_list.records(keeper.id)
+                               if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == reply["key"])
+                    identity = list_page.ListRecord(keeper.id, row).key
+                    self.assertNotIn(line, detail(identity))
+                    path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
+                    options = {"Content-Type": "image/png"}
+                    if case == "late":
+                        _ = server.send_holds.update_picture_alert(hold, send_hold.StoredAlert(since=0, sent="prior"))
+                        receipt_alert.check_saves(server.send_holds, stopped=False, missing_copy=server.page_captures.missing_copy)
+                        self.assertNotIn(hold, server.send_holds.picture_waits())
+                    else:
+                        if case == "empty":
+                            options["X-No-Page-Copy"] = "1"
+                        self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                    if case == "image failed":
+                        self.assertNotIn(line, detail(identity))
+                        continue
+                    self.assertIn(line, detail(identity))
+                    with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                        restored = server.item_detail_build(identity)
+                        assert isinstance(restored, item_details.ItemDetail)
+                        self.assertIn(line, restored.body().decode())
+                        if case == "late":
+                            status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            self.assertNotIn(line, detail(identity))
+                    if case == "late":
+                        with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                            restored = server.item_detail_build(identity)
+                            assert isinstance(restored, item_details.ItemDetail)
+                            content = restored.body().decode()
+                            self.assertNotIn(line, content)
+                            self.assertIn('alt="Attachment 1"', content)
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096

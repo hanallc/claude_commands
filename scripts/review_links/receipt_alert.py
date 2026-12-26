@@ -231,7 +231,7 @@ def _check_damaged(holds: send_hold.Holds) -> None:
             print(f"review-links damaged send hold {path.name}: {error}", file=sys.stderr)
 
 
-def _check_pictures(holds: send_hold.Holds) -> None:
+def _check_pictures(holds: send_hold.Holds, missing_copy: send_hold.MissingPageCopy | None) -> None:
     """Give one alert for each applied save that still waits for a picture."""
     find_owner = cast(Callable[[Path, send_hold.PictureDestination], tuple[_AlertOwner, str]],
                       import_module("scripts.review_links.picture_saves").alert_owner)
@@ -239,8 +239,8 @@ def _check_pictures(holds: send_hold.Holds) -> None:
         try:
             if not _late(since):
                 continue
-            batch = holds.waiting_pictures(key)
-            if batch is None:
+            batch = holds.waiting_pictures(key, missing_copy)
+            if batch is None or "sent" in batch.get("alert", {}):
                 continue
             owner, item = find_owner(holds.root, batch["target"])
             text = "\n".join((
@@ -254,7 +254,7 @@ def _check_pictures(holds: send_hold.Holds) -> None:
             print(f"review-links pictures of send hold {key}: {error}", file=sys.stderr)
 
 
-def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
+def check_saves(holds: send_hold.Holds, *, stopped: bool, missing_copy: send_hold.MissingPageCopy | None = None) -> None:
     """Give one alert for the oldest open save of each order group.
 
     Each applied save without its pictures and each stored press that the server cannot read also gives one alert.
@@ -284,7 +284,7 @@ def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
                     print(f"review-links damaged send hold {path.name}: {error}", file=sys.stderr)
             holds.list_stopped = False
         _check_damaged(holds)
-        _check_pictures(holds)
+        _check_pictures(holds, missing_copy)
         for key, first in holds.first_saves().items():
             saved, failed_since = first.saved, first.failed_since
             try:

@@ -1231,8 +1231,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
     reason = ""
-    intent = origin.capture_intent
-    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+    if screenshot not in origin.images:
         reason = failure.cause.sentence(failure.seconds)
     if images or reason:
         links: list[str] = []

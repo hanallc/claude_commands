@@ -1446,7 +1446,8 @@ The console address supplies the base for relative asset paths.
 The server restores scroll positions and focus after layout.
 The browser compresses the copy with gzip.
 The screenshot uses a maximum of 5 MiB of compressed data and 32 MiB of decompressed HTML.
-If the snapshot exceeds either limit, Send uses page data and visible text.
+If the copy exceeds a limit or fails, Send keeps the page data and visible text.
+In this case, Send includes the draft capture key and `defer_capture: null` if you selected a screenshot and it has space.
 The draft keeps one copy of the snapshot while editing or sending.
 Closing the draft or confirming a filing releases the browser snapshot and its page context.
 If a filing leaves edits in the dialog, the next draft captures fresh page data and a fresh snapshot.
@@ -1456,11 +1457,22 @@ A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
 Send uses page data if the preview is still pending.
 If you press Send while the browser still compresses the copy of the page, the words go first.
-The words name the screenshot as a later picture. The outbox keeps the compressed copy in IndexedDB.
+The words give the capture key in `X-Save-Page-Copy`. The last picture in the batch is the screenshot.
+The outbox keeps the compressed copy in IndexedDB.
 It sends the copy to the server and reads the image. It repeats both steps after a lost connection, a 5xx reply or a change of page.
 A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
-Send saves the capture intent with the native item and links the List draft to it.
+The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
+At the picture alert time, the server checks for a missing last picture and a missing page copy.
+The alert stays the same.
+If the browser sent no copy, the item shows this text under **Attachments**.
+
+> There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page.
+
+A late picture removes the message. The server keeps the result after a restart.
+Questions do not show the message.
+When Send includes the capture key in the request body, the server saves the capture intent with the native item.
+It links the List draft to that item.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.

@@ -1627,7 +1627,8 @@ const open = async () => {
   const settled = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
   for (let step = 0; step < 120 && wire.length < 2; step++) await new Promise(requestAnimationFrame);
-  check(wire[1]?.evidence.kind === 'page-data' && !wire[1]?.capture_key, 'Send uses the page data.');
+  check(wire[1]?.evidence.kind === 'page-data' && wire[1].capture_key?.startsWith(wire[1].request_id) &&
+        wire[1].defer_capture === null, 'Send keeps the page data and reports no copy for this draft.');
   await settled;
   while (saveOutbox.active.size) await new Promise(requestAnimationFrame);
   large.remove();
