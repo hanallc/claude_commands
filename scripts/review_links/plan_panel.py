@@ -111,6 +111,7 @@ class PlanDetail:
     press: plan_press.Press
     view: PlanView
     ordered_titles: Mapping[int, str]
+    document: plan_sequence.SequencedPlan | plan_document.NoDocument
 
 
 class NoPanel(Enum):
@@ -128,34 +129,33 @@ def load(keeper: staff.StaffId, item: ListItem, model: list_settings.Model) -> P
     titles = {row.number: row.summary.title for row in members}
     if isinstance(press, plan_press.CompletePress):
         titles.update((line.number, line.title) for line in press.lines)
-    text = _document_text(item)
-    numbers = plan_sequence.read(text).numbers if isinstance(text, str) else ()
+    document = _read_document(item)
+    numbers = document.numbers if isinstance(document, plan_sequence.SequencedPlan) else ()
     ordered = {number: titles[number] for number in numbers if number in titles}
     ordered.update((number, titles[number]) for number in sorted(titles.keys() - ordered.keys()))
     return PlanDetail({row.number: row for row in rows}, press,
-                      PlanView(count, plan_state.approved(item), ()), ordered)
+                      PlanView(count, plan_state.approved(item), ()), ordered, document)
 
 
-def _document_text(item: ListItem) -> str | plan_document.NoDocument:
+def _read_document(item: ListItem) -> plan_sequence.SequencedPlan | plan_document.NoDocument:
     path = plan_document.document(item)
     if not isinstance(path, Path):
         return path
     try:
-        return path.read_bytes().decode("utf-8")
+        return plan_sequence.read(path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeError):
         return plan_document.NoDocument.ABSENT
 
 
-def _revision(keeper: staff.StaffId, item: ListItem) -> str:
-    text = _document_text(item)
-    if not isinstance(text, str):
+def _revision(keeper: staff.StaffId, item: ListItem, document: plan_sequence.SequencedPlan | plan_document.NoDocument) -> str:
+    if isinstance(document, plan_document.NoDocument):
         return ""
-    revision = plan_sequence.read(text).revision
+    revision = document.revision
     if not plan_document.awaits_press(item, revision):
         return ""
     saved = plan_press.approved_text(keeper, revision)
     if not saved.exists():
-        atomic_file.write_text_atomic(saved, text)
+        atomic_file.write_text_atomic(saved, document.text)
     return revision
 
 
@@ -165,8 +165,9 @@ def running(press: plan_press.Press, definition: workflow.Definition) -> str:
     return ""
 
 
-def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition, press: plan_press.Press) -> str:
-    revision = press.revision if isinstance(press, plan_press.OpenPress) else _revision(keeper, item)
+def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition, detail: PlanDetail) -> str:
+    press = detail.press
+    revision = press.revision if isinstance(press, plan_press.OpenPress) else _revision(keeper, item, detail.document)
     if not revision:
         return ""
     disabled = "disabled " if isinstance(press, plan_press.OpenPress) else ""

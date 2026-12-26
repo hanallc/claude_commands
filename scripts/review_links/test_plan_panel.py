@@ -21,7 +21,7 @@ from scripts.production import list_records, list_settings, plan_approval, plan_
 from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
 from scripts.production.test_plan_approval import BUTTONS, busy_item, line
 from scripts.production.test_workflow import with_words
-from scripts.review_links import change_page, list_page, send_hold
+from scripts.review_links import change_page, list_page, plan_panel, send_hold
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, load_tests as load_tests
 from scripts.review_links.test_list_page_plan_approval import deliveries
 from scripts.review_links.test_list_page_step import row_html, state_cell
@@ -151,6 +151,27 @@ class PlanPanelTests(ListPageFixture):
         plan_press.write(MORTY.id, plan.id, done)
         results = re.findall(r'<tr data-plan-number="(\d+)">.*?<td>([^<]*)</td></tr>', self.detail(plan))
         self.assertEqual(results, [("8", "Delivered"), ("3", "No change"), ("5", "Started"), ("4", "")])
+
+    def test_buttons_use_the_document_that_orders_the_table(self) -> None:
+        plan = self.add("Release", ItemState.NEW, item_type=ItemType.PLAN)
+        first = line(self.member(plan, ItemState.NEW).number, "Build")
+        second = line(self.member(plan, ItemState.QUEUED).number, "Publish")
+        text = second + first
+        path = self.document(plan, text)
+        load = plan_panel.load
+
+        def edit_after_load(keeper: staff.StaffId, item: ListItem,
+                            model: list_settings.Model) -> plan_panel.PlanDetail | plan_panel.NoPanel:
+            panel = load(keeper, item, model)
+            _ = path.write_text(first + second, encoding="utf-8")
+            return panel
+
+        with patch.object(plan_panel, "load", edit_after_load):
+            detail = self.detail(plan)
+        self.assertEqual(re.findall(r'data-plan-number="(\d+)"', detail), ["3", "2"])
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        self.assertEqual(re.findall(r'value="approve-plan" data-revision="([^"]+)"', detail), [revision, revision])
+        self.assertEqual(plan_press.approved_text(MORTY.id, revision).read_text(encoding="utf-8"), text)
 
     def test_count_keeps_saved_marks_and_replaces_only_needs_me(self) -> None:
         for mark, state, action in ((ItemMark.NEW_ANSWER, ItemState.DELIVERED, "read"),
