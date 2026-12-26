@@ -125,6 +125,8 @@ DELEGATE_REFUSAL = (
 # The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
 PROMPT_ALERT = 37
 IDLE_ALERT = 38
+STRETCH_EXPIRY_SECONDS = 3600
+IDLE_BUMPS_PER_PASS = 5
 # The prompt alert's sender, which its retire names too.
 SENDER = PROMPT_ALERT_SOURCE
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
@@ -2288,6 +2290,9 @@ def saved_stretch(path: Path) -> Stretch:
 
 def read_stretch(path: Path, pane_hash: str, now: float) -> Stretch:
     try:
+        # The unit can work while the watch misses it.
+        if now - path.stat().st_mtime > STRETCH_EXPIRY_SECONDS:
+            return Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False, reported_status="")
         old = saved_stretch(path)
         if (old["pane_hash"] == pane_hash or old["bump_sent"] or old["tell_sent"]
                 or old.get("reported_status") or "login_since" in old):
@@ -3163,6 +3168,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
         work.extend(registered_prompt_work(record, observed, pending, inspection_deadline,
                                            scan_started=scan_started,
                                            inspected_units={row.id for row in pane_worker_parents}))
+    idle_bumps = 0
     runs = unit_lookup.HeldRunLookup(record=record)
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
     inspection_started = False
@@ -3362,6 +3368,10 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                 report.decision = "idle alert switched off"
                 continue
             if not holding and unit_route and not stretch["bump_sent"]:
+                if idle_bumps >= IDLE_BUMPS_PER_PASS:
+                    report.decision = "idle bump waits for the next pass"
+                    continue
+                idle_bumps += 1
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "
                         + "Continue your run. If you wait for someone, name that person in your status line. "

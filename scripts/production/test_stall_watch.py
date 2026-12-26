@@ -294,6 +294,44 @@ class StallWatchTests(StallWatchFixture):
         self.assertEqual(len(self.sent()), 2)
         self.assertEqual({path: path.read_bytes() for path in self.state.glob("*.json")}, saved)
 
+    def test_only_the_idle_unit_in_shared_folder_names_gets_a_bump(self) -> None:
+        pid, _ = self.unit("unit-two")
+        self.configure({"showrunner": ["unit-one", "unit-two"]})
+        self.process_rows.append(f"900001 {pid} bash compile")
+        _ = self.tick(START)
+        for name in ("unit-one", "unit-two"):
+            row = staff.local_snapshot().by_current_session(unit_session(name))
+            assert row is not None
+            folder = self.root / "held" / name / "unit"
+            folder.mkdir()
+            _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": row.id, "run_id": name}))
+            _ = staff.set_run(row.id, staff.OpenRun(folder))
+        result = self.run_tick(START + 300, real_ps=False, subprocess_cli=False)
+        self.assertIn("inspected showrunner/unit-two: running", result.stdout)
+        self.assertCountEqual([item["key"] for item in self.sent()],
+                              [f"stall-watch:{unit_session('unit-one')}:{START}:{kind}" for kind in ("bump", "tell")])
+
+    def test_idle_time_restarts_after_a_gap_in_observation(self) -> None:
+        _ = self.tick(START)
+        os.utime(self.watches["unit-one"].stretch_path, (START, START))
+        now = START + 7200
+        _ = self.tick(now)
+        self.assertEqual(self.sent(), [])
+        _ = self.tick(now + 300)
+        self.assertIn(f"stall-watch:{unit_session('unit-one')}:{now}:bump", [item["key"] for item in self.sent()])
+
+    def test_seven_idle_units_receive_bumps_over_two_passes(self) -> None:
+        names = ["unit-one", *(f"unit-{i}" for i in range(2, 8))]
+        for name in names[1:]:
+            _ = self.unit(name)
+        self.configure({"showrunner": names})
+        _ = self.tick(START)
+        _ = self.tick(START + 300)
+        self.assertCountEqual([item["key"].rsplit(":", 1)[-1] for item in self.sent()], ["bump", "tell"] * 5)
+        _ = self.tick(START + 360)
+        self.assertCountEqual([item["key"] for item in self.sent()],
+                              [f"stall-watch:{unit_session(name)}:{START}:{kind}" for name in names for kind in ("bump", "tell")])
+
     def test_running_work_of_the_staff_director_resets_the_stretch(self) -> None:
         _ = self.moved_director_run()
         pid = int(self.panes["unit-one"]["pid"])
