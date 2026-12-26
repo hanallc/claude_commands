@@ -1191,23 +1191,60 @@ class RoleMoveProgress(TypedDict):
     members: list[ProfileMemberResult]
 
 
-def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> moves.ProfileSubmission | None:
-    """Find the same Move of this role, if it saved the default and some sessions still wait for it."""
-    preview = prepared.preview
+def _role_submissions(role: Role) -> list[moves.ProfileSubmission]:
     registry = str(models_registry.registry_path().absolute())
-    for saved in reversed(tuple(moves.profile_submissions())):
-        scope, saved_target = saved.request_target()
-        if (scope.member or saved.registry != registry or saved_target != target
-                or _profile_role(scope.role)[0] != prepared.role):
+    records: list[moves.ProfileSubmission] = []
+    for saved in moves.profile_submissions():
+        if saved.registry != registry:
             continue
-        if saved.result or not saved.progress or preview["actual_profile"] != preview["profile"]:
-            return None
-        progress = cast(RoleMoveProgress, json.loads(saved.progress))
-        account = cast(ModelPreview, json.loads(saved.preview))["account"]
-        role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
-        replaced = role_account and progress["account_selected"] and prepared.current_account != account
-        return None if replaced else saved
-    return None
+        try:
+            scope, _ = saved.request_target()
+            if not scope.member and _profile_role(scope.role)[0] == role:
+                records.append(saved)
+        except ValueError as error:
+            print(f"Cannot read role move {saved.request_id}: {error}", file=sys.stderr)
+    return records
+
+
+def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget,
+                    records: list[moves.ProfileSubmission]) -> moves.ProfileSubmission | None:
+    """Only the newest move of this role can continue."""
+    preview = prepared.preview
+    if not records or preview["actual_profile"] != preview["profile"]:
+        return None
+    saved = records[-1]
+    if saved.result or not saved.progress or saved.request_target()[1] != target:
+        return None
+    progress = cast(RoleMoveProgress, json.loads(saved.progress))
+    account = cast(ModelPreview, json.loads(saved.preview))["account"]
+    role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
+    replaced = role_account and progress["account_selected"] and prepared.current_account != account
+    return None if replaced else saved
+
+
+def _end_older_role_moves(records: list[moves.ProfileSubmission]) -> None:
+    for saved in records:
+        try:
+            if saved.result or moves.profile_submission_is_running(saved):
+                continue
+            progress = cast(RoleMoveProgress, json.loads(saved.progress or "{}"))
+            ended = {member["owner"]: member for member in progress.get("members", [])}
+            if progress.get("rollback_rows", {}).keys() - ended.keys():
+                # Resume needs the old setting until the program change ends.
+                continue
+            with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview) as old:
+                if old.result:
+                    continue
+                if old.progress != saved.progress:
+                    raise ValueError("The move changed before the claim.")
+                preview = cast(ModelPreview, json.loads(old.preview))
+                for member in preview.get("members", []):
+                    if member["owner"] not in ended:
+                        member.update(status="scheduled", reason="", operation_id=old.operation_id)
+                        ended[member["owner"]] = member
+                _ = _role_report(old, preview, ended, progress)
+        except (OSError, ValueError) as error:
+            print(f"Cannot end role move {saved.request_id}: {error}", file=sys.stderr)
 
 
 def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget, *,
@@ -1226,13 +1263,15 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
     prepared = _prepare_role_move(scope, target, request_id)
     if family and prepared.preview["profile"]["family"] != family:
         raise ValueError("The selected model belongs to a different family.")
+    older: list[moves.ProfileSubmission] = []
     if saved is None:
         prepared_id = prepared.preview["preview_id"]
         if (moves.profile_preview_digest(prepared_id) if digest else prepared_id) != preview_id:
             raise moves.StaleProfilePreview()
         if not prepared.preview["eligible"]:
             raise ValueError(prepared.preview["reason"])
-        started = _open_role_move(prepared, requested)
+        older = _role_submissions(prepared.role)
+        started = _open_role_move(prepared, requested, older)
         if started is not None:
             saved, digest = started, False
             request_id, inputs, preview_id = saved.request_id, saved.inputs, saved.preview_id
@@ -1250,6 +1289,7 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
         waiting = [member for member in preview.get("members", []) if member["owner"] not in ended]
         if not progress["default_saved"]:
             _save_role_default(prepared, target)
+            _end_older_role_moves(older)
             progress["default_saved"] = True
             progress["rollback_rows"] = _role_rollback_rows(prepared, waiting)
             submission = moves.record_profile_submission_progress(submission, json.dumps(progress))
@@ -1260,21 +1300,26 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
         outcomes = _restart_role_members(prepared, waiting, submission.operation_id, progress, resumed=saved is not None)
         progress["members"].extend(member for member in outcomes if member["status"] != "pending")
         ended.update((member["owner"], member) for member in outcomes)
-        report = preview.copy()
-        report["operation_id"] = submission.operation_id
-        report["members"] = [ended[member["owner"]] for member in preview.get("members", [])]
-        statuses = {member["status"] for member in report["members"]}
-        report["status"] = next((status for status in ("pending", "rolled back", "confirmed") if status in statuses),
-                                "scheduled")
-        report["reason"] = "; ".join(f"{member['member']}: {member['reason']}" for member in report["members"]
-                                     if member["status"] == report["status"] and member["reason"])
-        code = int(bool(statuses & {"pending", "rolled back"}))
-        report["exit_code"] = code
-        if "pending" in statuses:
-            _ = moves.record_profile_submission_progress(submission, json.dumps(progress))
-        else:
-            moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
-        return ProfileMoveResult(report, code)
+        return _role_report(submission, preview, ended, progress)
+
+
+def _role_report(submission: moves.ProfileSubmission, preview: ModelPreview,
+                 ended: dict[str, ProfileMemberResult], progress: RoleMoveProgress) -> ProfileMoveResult:
+    report = preview.copy()
+    report["operation_id"] = submission.operation_id
+    report["members"] = [ended[member["owner"]] for member in preview.get("members", [])]
+    statuses = {member["status"] for member in report["members"]}
+    report["status"] = next((status for status in ("pending", "rolled back", "confirmed") if status in statuses),
+                            "scheduled")
+    report["reason"] = "; ".join(f"{member['member']}: {member['reason']}" for member in report["members"]
+                                 if member["status"] == report["status"] and member["reason"])
+    code = int(bool(statuses & {"pending", "rolled back"}))
+    report["exit_code"] = code
+    if "pending" in statuses:
+        _ = moves.record_profile_submission_progress(submission, json.dumps(progress))
+    else:
+        moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
+    return ProfileMoveResult(report, code)
 
 
 def _save_role_default(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> None:
@@ -1418,9 +1463,54 @@ def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> 
             _ = moves.pin_member(row.id, group, current, test_member=False)
 
 
+def _local_member(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    machine = staff.member_machine(row)
+    if not machine and base_kind(row.kind) == "worker":
+        parent = record.parent_of(row)
+        if parent is not None:
+            machine = staff.member_machine(parent)
+    return bool(machine) and staff.same_worktree_host(machine, remote.local_machine())
+
+
+def _prove_worker_pass(row: staff.StaffRow, record: staff.StaffSnapshot, result: ProfileMemberResult) -> bool:
+    from scripts.accounts import pane_moves
+    from scripts.direct import progress_history, recorder_state
+    from scripts.herdr import worker_panes
+
+    try:
+        run = pane_moves.run_for_worker(row, record)
+        passed = worker_panes.worker_pass(row, run, record=record) if run != Path() else {}
+        if passed.get("status") not in ("active", "refused"):
+            result["status"], result["reason"] = "scheduled", ""
+            return True
+        launch = progress_history.parked_worker_launch(passed)
+        if isinstance(launch, progress_history.ParkedLaunchUnavailable):
+            result["status"], result["reason"] = "pending", launch.value
+            return False
+        account = _profile_member_account(row, launch.family)
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        result["status"], result["reason"] = "pending", f"Cannot read the worker pass: {error}"
+        return False
+    profile = result["profile"]
+    for field, actual, expected in (("conversation", launch.thread, row.current_session),
+                                    ("family", launch.family, profile["family"]), ("model", launch.model, profile["model"]),
+                                    ("effort", launch.effort, profile["effort"]), ("account", account, result["account"])):
+        if actual != expected:
+            result["status"], result["reason"] = "pending", f"The worker {field} is {actual!r}. Expected {expected!r}."
+            return False
+    result.update(status="confirmed", reason="", observed_account=account,
+                  observed_profile=PreviewProfile(family=launch.family, model=launch.model, effort=launch.effort))
+    return True
+
+
 def _prove_role_member(row: staff.StaffRow, result: ProfileMemberResult) -> bool:
     """Record the native settings of a restarted session."""
     proof = _profile_account_proof(row, settings_from_profile(result["profile"]))
+    if proof.state is SessionState.ABSENT and row.kind == "worker":
+        record = staff.initial_snapshot()
+        current = record.by_id(row.id) or row
+        if _local_member(current, record):
+            return _prove_worker_pass(current, record, result)
     if proof.state is SessionState.CONFIRMED and proof.account == result["account"]:
         result["status"], result["reason"] = "confirmed", ""
         result["observed_profile"], result["observed_account"] = result["profile"], proof.account
@@ -1655,10 +1745,13 @@ def _prove_profile_pane(row: staff.StaffRow, owner: unit_lookup.LabeledSession |
 
 
 def _profile_account_proof(row: staff.StaffRow, settings: models_registry.LaunchSettings) -> SessionResult:
-    current = staff.initial_snapshot().by_id(row.id) or row
+    record = staff.initial_snapshot()
+    current = record.by_id(row.id) or row
     local = _observe([current])[current.id]
     if isinstance(local, unit_lookup.LabeledSession):
         return _prove_profile_pane(current, local, settings)
+    if _local_member(current, record):
+        return local
     peer = _peer_results([current], ["prove-profile", settings.kind, settings.model, settings.effort],
                          (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
                           SessionState.ABSENT, SessionState.NO_PANE, SessionState.MOVING))[current.id]

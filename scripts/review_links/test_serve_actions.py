@@ -1240,7 +1240,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
             with (self.busy_review_repository(listing),
                   patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
-                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",), "bob")
                 self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
             self.verdict_tick()
             saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])

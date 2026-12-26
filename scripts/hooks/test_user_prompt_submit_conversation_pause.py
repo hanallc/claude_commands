@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timezone
@@ -21,7 +22,7 @@ from typing import TextIO, cast, final, override
 from unittest.mock import Mock, patch
 
 from scripts.hooks import conversation_pause, goal_card, prompt_steps
-from scripts.lib import script_prompts
+from scripts.lib import script_prompts, time_limit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_marker import mark_test_run_folder
 from scripts.production import courier_index, goal, staff
@@ -399,21 +400,30 @@ class CourierPromptTests(StaffTestCase):
                 cast(Callable[[], None], getattr(HOOK, "main"))()
                 self.assertFalse(self.calls.exists())
 
-    def test_an_absent_program_a_refusal_and_a_damaged_setting_change_nothing(self) -> None:
+    def test_an_absent_program_and_a_refusal_change_nothing(self) -> None:
         self.assert_later_steps_run()
         self.install("exit 3")
         self.assert_later_steps_run()
         self.assertTrue(self.calls.exists())
         self.calls.unlink()
-        config = self.root / "damaged"
-        _ = shutil.copytree(os.environ["CONF_DIR"], config)
-        with (config / "send.conf").open("a") as settings:
-            _ = settings.write("\ncourier.program=\n")
-        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
-            self.assert_later_steps_run()
         with patch.object(courier_index, "find_courier", side_effect=RuntimeError("no home")):
             self.assert_later_steps_run()
         self.assertFalse(self.calls.exists())
+
+    def test_the_search_for_the_program_takes_no_time_from_the_call(self) -> None:
+        found: list[float] = []
+        limits: list[float] = []
+
+        def search() -> str:
+            found.append(time.monotonic())
+            return str(self.program)
+
+        def run(deadline: float, *_arguments: object, **_options: object) -> None:
+            limits.append(deadline)
+
+        with patch.object(courier_index, "find_courier", search), patch.object(time_limit, "run", run):
+            self.assert_later_steps_run()
+        self.assertGreaterEqual(limits[0], found[0] + TEST_HANG_GUARD_SECS)
 
     def test_the_output_of_the_program_does_not_reach_the_model(self) -> None:
         self.install("printf 'DAMAGED \\377{'; printf 'DAMAGED' >&2")

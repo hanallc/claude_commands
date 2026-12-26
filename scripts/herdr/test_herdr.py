@@ -9752,6 +9752,19 @@ class HerdrTests(unittest.TestCase):
                          {"theme": "dark", "projects": {str(main): {"history": ["kept"], "hasTrustDialogAccepted": True}}})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
+    def test_a_refused_settings_lock_names_the_lock_and_the_next_step(self) -> None:
+        folder = self.root / "worktree"
+        self.trust_git(folder, folder, self.root / "main")
+        target = self.root / "target.json"
+        _ = target.write_text("{}")
+        lock = self.root / "target.json.lock"
+        _ = lock.write_text("not empty")
+        with self.assertRaises(herdr_types.HerdrFailure) as refused:
+            herdr.trust_claude_launch(folder, herdr.ClaudeTrustFile(target))
+        self.assertIn(f"{lock}: the lock path of {target} is a file with content. "
+                      + "Look at the content, remove the file, then start again.", str(refused.exception))
+        self.assertEqual((target.read_text(), lock.read_text()), ("{}", "not empty"))
+
     def test_failed_first_trust_publication_leaves_no_target_and_a_rerun_recovers(self) -> None:
         folder = self.root / "worktree"
         main = self.root / "main"

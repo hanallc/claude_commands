@@ -71,11 +71,13 @@ class CourierUnreadTests(CourierGuardFixture):
         self.assertEqual(len(self.pushes()), 1)
         claim = courier_index.delivery_folder(f"staff-{self.holder}") / "one.json"
         claim.parent.mkdir(parents=True)
-        # The next try can still come, so the condition stays.
-        _ = claim.write_text(json.dumps({"state": "rejected", "retry_at": "2026-12-26T00:00:00Z", "messages": [first]}))
-        remove_second = self.save("The second alert.", 30)
-        self.assertEqual(self.pushes(), [])
-        remove_second()
+        # A direct message has its own claim and no pending file.
+        for state, retry, message in (("rejected", "2026-12-26T00:00:00Z", first), ("direct", None, str(uuid.uuid4()))):
+            with self.subTest(state=state):
+                _ = claim.write_text(json.dumps({"state": state, "retry_at": retry, "messages": [message]}))
+                remove_second = self.save("The second alert.", 30)
+                self.assertEqual(self.pushes(), [])
+                remove_second()
         ended = [json.dumps({"state": state, "retry_at": None, "messages": [first]}) for state in ("rejected", "uncertain")]
         damaged = [json.dumps({"state": state, "retry_at": retry, "messages": [first]}) for state, retry in (("", None), ("rejected", ""))]
         for number, content in enumerate([*ended, *damaged, '{"state":', '{}']):
