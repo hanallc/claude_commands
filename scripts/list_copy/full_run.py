@@ -408,7 +408,7 @@ def queue_view(owner: staff.StaffId) -> View:
             page.press('[data-studio-view-button="org-chart"]')
             page.press(f'[data-org-person="{owner}"]')
             selector = f'[data-org-owner="{owner}"]'
-            page.wait("The queue does not show.", "return !!document.querySelector(arguments[0]);", selector + " [data-org-row]")
+            page.wait("The queue does not show.", "return !!document.querySelector(arguments[0]);", selector)
             yield selector
     return view
 

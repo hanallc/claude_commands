@@ -472,12 +472,13 @@ class Page:
                     if (target && header) {
                         if (target === document.body) {
                             scrollTo({top: 0, behavior: 'instant'});
-                            scrollBy({top: header.getBoundingClientRect().top, behavior: 'instant'});
                         } else {
                             target.scrollIntoView({block: 'start', behavior: 'instant'});
                             const gap = target.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
                             if (gap < 0) scrollBy({top: Math.floor(gap), behavior: 'instant'});
                         }
+                        const offset = Math.ceil(header.getBoundingClientRect().top);
+                        if (offset > 0) scrollBy({top: offset, behavior: 'instant'});
                     }
                     requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
                 """})
@@ -503,8 +504,10 @@ class Page:
             if (!target?.checkVisibility(visible)) return 'The subject is not visible.';
             const box = target.getBoundingClientRect();
             const bottom = header.getBoundingClientRect().bottom;
+            const height = Math.min(box.bottom, innerHeight) - Math.max(box.top, bottom);
+            const required = Math.min(box.height, innerHeight - bottom);
             if (Math.max(box.left, 0) >= Math.min(box.right, innerWidth)
-                || Math.max(box.top, bottom) >= Math.min(box.bottom, innerHeight)
+                || height <= 0 || height < required - 1
                 || (target !== document.body && box.top < bottom - 1))
                 return 'The subject is not in view below the header.';
             return '';

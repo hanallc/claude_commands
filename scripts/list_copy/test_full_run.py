@@ -142,8 +142,8 @@ body {{margin:0; height:3500px}}
 </style>
 <div class="page-top"><button data-studio-view-button="org-chart">Org</button>
 <button data-org-person="{RUNNER.id}">Owner</button></div>
-<div style="height:1200px"></div>
-<section data-org-owner="{RUNNER.id}"><div data-org-row>Work</div></section>""", encoding="utf-8")
+<div id="space" style="height:1200px"></div>
+<section style="border-top:1px solid" data-org-owner="{RUNNER.id}"><div data-org-row>Work</div></section>""", encoding="utf-8")
 
         class DocumentServer(IndependentServer):
             @override
@@ -157,17 +157,27 @@ body {{margin:0; height:3500px}}
         page = Page(browser, server)
         camera = full_run.Camera(server, deepcopy(EMPTY_FULL_RUN))
         self.addCleanup(camera.close)
-        for case in ("queue", "header", "moves twice"):
+        for case in ("queue", "border", "header", "moves twice"):
             with self.subTest(case=case):
                 shots: list[object] = []
 
                 def capture(path: Path) -> None:
-                    if case == "moves twice" or (case == "header" and not shots):
+                    if case == "border" and not shots:
+                        _ = page.script("""
+                            const queue = document.querySelector('[data-org-owner]');
+                            scrollBy(0, queue.getBoundingClientRect().top - innerHeight + 1);
+                        """)
+                    if case == "header" and not shots:
+                        _ = page.script("""
+                            document.body.prepend(document.querySelector('#space'));
+                            scrollTo(0, 800);
+                        """)
+                    if case == "moves twice":
                         _ = page.script("document.body.style.paddingTop = '400px'; scrollTo(0, 0);")
                     screenshot(path)
                     shots.append(page.script("""
-                        return [document.querySelector('.page-top').getBoundingClientRect().top,
-                                document.elementFromPoint(10, 70)?.textContent];
+                        const header = document.querySelector('.page-top').getBoundingClientRect();
+                        return [header.top, document.elementFromPoint(10, header.bottom + 10)?.textContent];
                     """))
 
                 camera.page = page
