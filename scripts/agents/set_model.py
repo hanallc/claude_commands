@@ -1594,7 +1594,8 @@ def _account_member_state(row: staff.StaffRow, record: staff.StaffSnapshot,
             if saved_family == settings.kind:
                 settings = worker_panes.kept_settings(settings, arguments)
                 variable = "CODEX_HOME" if saved_family == "codex" else "CLAUDE_CONFIG_DIR"
-                if value := environment.get(variable):
+                # The homes share one transcript folder, so a launch from a transcript can name a different home.
+                if not isinstance(home, staff.SessionHome) and (value := environment.get(variable)):
                     home = staff.SessionHome(Path(value))
     if not isinstance(home, staff.SessionHome):
         return settings, ""

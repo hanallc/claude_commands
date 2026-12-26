@@ -31,7 +31,9 @@ from uuid import uuid4
 from scripts.production import fake_unit_host
 from scripts.copies import copies
 from scripts.production import investigation
-from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
+from scripts.production import change_review, merge_checkpoint, production_lifecycle, promotion as publication
+from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
+from scripts.production.checkpoint_run_test_support import forked_publisher
 from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
 from scripts.agents import stop_resume, unit_retirement
@@ -1003,6 +1005,43 @@ class LifecycleTests(LifecycleFixture):
         section = text.split("<PromoteMain>", 1)[-1].split("</PromoteMain>", 1)[0]
         for phrase in ("smoke_launch.sh", "gh run view", "--ci-green <sha>", "--smoke-passed <sha>"):
             self.assertIn(phrase, section)
+
+    def test_promote_main_retries_a_failed_review_after_the_push(self) -> None:
+        self.running()
+        listing = self.root / "change-review - example.md"
+        links = self.root / "links"
+        self.env.update(CHANGE_REVIEW_DIR=str(self.root), REVIEW_LINKS_ROOT=str(links),
+                        UNIT_HISTORY_DIR=str(self.root / "history"), NEXT_STATE_DIR=str(self.root / "next"))
+        fixture_list_items(self.env, 1)
+        image = registered_fixture_image(links)
+        self.write(self.doc, self.doc.read_text() + f"\n- **Change review:** `{listing}`\n")
+        _ = self.git("add", str(self.doc))
+        _ = self.git("commit", "-m", "Declare the review list")
+        _ = self.git("commit", "--allow-empty", "-m", "Panel\n\nChange-Review-Item: L1\n"
+                     + f"Change-Review: Panel | Read | Ready | image {image}", cwd=self.alpha)
+        _, first = self.side_commit(self.alpha, "alpha-branch", "alpha", "one")
+        _, second = self.side_commit(self.beta, "beta-branch", "beta", "two")
+        config = self.root / "config/merge_checkpoint.conf"
+        original = config.read_text()
+        hook = self.checkout / ".claude/config/post_push.sh"
+        self.write(hook, f'echo review_publication_timeout_seconds=invalid > "{config}"\n')
+        _ = self.git("add", str(hook))
+        tip = self.merge_tip()
+        with (forked_publisher(),
+              mock.patch.object(merge_checkpoint, "publish_review_after_promotion",
+                                wraps=merge_checkpoint.publish_review_after_promotion) as publisher):
+            failed = self.run_lifecycle("promote-main", "--no-ci")
+            self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip, failed.stdout + failed.stderr)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout)
+            self.assertIn(f"change review: failed — main moved to {tip}", failed.stdout)
+            self.assertIn("Run the same command again to repeat the scan", failed.stdout)
+            self.assertEqual(change_review.pending(listing), [])
+            self.write(config, original)
+            retry = self.run_lifecycle("promote-main", "--no-ci")
+            self.assert_step(retry, "ok")
+            self.assertIn("change review: ok", retry.stdout)
+            self.assertEqual([row["Change"] for row in change_review.pending(listing)], ["Panel"], retry.stdout)
+            self.assertEqual([call.kwargs["published"] for call in publisher.call_args_list], [[first, second], []])
 
     def test_promote_main_pushes_local_tip_when_only_origin_is_behind(self) -> None:
         self.running()

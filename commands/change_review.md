@@ -244,14 +244,32 @@ Keep the lock and remove only pictures that still have no name.
 
 ## list-ready and live
 
-All merge callers use `list_ready` after the final promotion step succeeds, including the Mac pull.
-It fetches `origin main` and scans merge commits from 2026-11-06.
-It adds each uncovered checkpoint line, including after an interrupted call.
-A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
+The checkpoint command runs `list_ready` after the final promotion step.
+The Mac runs its own `claude-sync` job.
+`promote-main` runs the scan after it releases the main push lock, even when main already has the tip.
+If the scan fails, correct the cause and repeat the same command.
+The scan fetches `origin main` and reads first-parent merges from 2026-11-06.
+A root production reads `origin/main` when its first-parent chain contains the tip of `origin/<merge branch>`.
+Otherwise the scan reads `origin/<merge branch>`. A child production always reads its own branch.
+Only merges on main qualify for rows.
+The scan adds each uncovered checkpoint line, including after an interrupted call.
+
+A manual row on the same list covers a change in either case.
+
+- Both use the same nonempty picture ID. One manual row can cover several changes across items and merges.
+- Both name the same List item and merge and have the same change text. The scan ignores case, outer spaces and one final period.
+
+A manual row keeps its status when `join-lists` combines request IDs.
+A manual row that a person withdrew covers only its own merge, even after removal from the item.
+A picture alone cannot match a row that the scan wrote.
+A text match counts when the row's merge contains the checkpoint or the scan cannot identify the merge.
+The scan prefers an unused matching row. Among those rows, it prefers the same picture.
+It reuses a table row only when no unused row matches.
+A text match reserves the row before producer pairing, even when a manual row also covers the change.
 An edited row covers a change from the same merge only when its Producer matches the checkpoint unit's fixed staff id.
 Within each producer, pair ready changes first, in commit order.
 Pair held changes next only when all uncovered held changes for that producer wait on one step.
-An empty Producer cell or an unknown checkpoint producer permits only text matching.
+An empty Producer cell or an unknown checkpoint producer prevents pairing by producer.
 A later fix can add a new row with the same words.
 A failed fetch prints one error line and adds nothing.
 The `append` and `drift` actions are removed.
