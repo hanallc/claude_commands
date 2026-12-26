@@ -3492,8 +3492,8 @@ def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
     from scripts.production import courier_index
 
     rows = list(rows)
-    waiting = courier_index.find_waiting(name for row in rows if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
-                                         for name in courier_mailboxes(row))
+    waiting = courier_index.find_waiting(record_path(), (name for row in rows if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                                        for name in courier_mailboxes(row)))
     members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER
                or waiting and not waiting.isdisjoint(courier_mailboxes(row))]
     if not members:
