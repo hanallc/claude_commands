@@ -812,7 +812,9 @@ window.fetch=async(url,options={})=>{
      if(!frame.hasAttribute('data-saving')) reject(new Error('The change card did not save: '+card.textContent));
     });
    });
-   form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));await saved;
+   form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
+   if(!frame.hasAttribute('data-saving')) throw new Error('The change card did not start a save: '+card.textContent);
+   await saved;
    frame.remove();
   };
   const changesStayOut=async expected=>{
@@ -880,6 +882,8 @@ window.fetch=async(url,options={})=>{
             self.assertIn(snapshot.records[key].title.encode(), snapshot.studio_report(self.case.root, key))
         _ = self.case.question()
         self.assert_investigation_on_studio(self.case.legacy_investigation())
+        # The other open Bug of the same owner stays in the counts.
+        _ = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         completed = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         steps = r'''
   check(count('Done')===0,'Done has no rows for these records.');

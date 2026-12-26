@@ -1116,7 +1116,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         environment = {**os.environ, **fixture_git_environment(self.root)}
 
         def git(*arguments: str) -> None:
-            result = subprocess.run(("git", "-C", str(self.issues), *arguments), env=environment,
+            result = subprocess.run(("git", "-C", str(self.issues), "-c", "core.fsync=none", *arguments), env=environment,
                                     capture_output=True, check=False)
             self.assertEqual(result.returncode, 0)
 
@@ -2545,7 +2545,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *arguments), check=True)
         active = self.root / 'new-issues'
         active.mkdir()
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(active)))
@@ -2778,7 +2778,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                            'style_rule: rule\nstyle_crate: crate\nstyle_rule_blob: blob\n---\n')
         for args in (('add', self.doc.name),
                      ('-c', 'user.name=Review', '-c', 'user.email=review@example.invalid', 'commit', '-qm', 'Record the folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *args), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *args), check=True)
         current = self.root / 'new-issues'
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(current)))
         locations: list[Path] = []
@@ -2820,7 +2820,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), '-c', 'core.fsync=none', *arguments), check=True)
         unrelated = self.root / 'unrelated'
         unrelated.mkdir()
         _ = (unrelated / path.name).write_text(path.read_text().replace('Q1', 'Q99'))
