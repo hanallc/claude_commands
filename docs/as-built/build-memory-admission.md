@@ -2837,6 +2837,10 @@ The guard also judges these places:
 
 For a caller with no private `TMPDIR`, both refusals name `scratch.py new` in place of `$TMPDIR/<name>`.
 A folder or file that one of our programs makes does not pass the hook.
+Two rare forms of a command can get a wrong refusal:
+
+- A redirect after a group that changes the folder, for example `{ cd /tmp; } > file`. The guard uses the folder after the group for the file.
+- A background list with `${x}` or `$( )` in it. The guard loses the start of the list, so a `cd` before the `&` can count for the next command.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
