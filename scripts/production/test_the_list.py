@@ -5368,6 +5368,28 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         _ = the_list.update(keeper, item.id, {"producer": BOB.id}, source="morty")
                     self.assertEqual(self.command("top-priority"), (0, expected, ""))
 
+            plan = self.add("Prepare the release", changes={"producer": OTHER.id, "item_type": ItemType.PLAN,
+                "state": ItemState.QUEUED, "eta": date(2026, 11, 20)})
+            member = self.add("Check the release", changes={"producer": OTHER.id, "part_of": plan.number,
+                "state": ItemState.WORKING})
+            for model, arguments, state in (
+                (list_settings.Model.NEW, ("--id", plan.id, *words), "Working"),
+                (list_settings.Model.NEW, (), "Working"),
+                (list_settings.Model.OLD, (), "Queued"),
+            ):
+                with self.subTest(model=model, arguments=arguments):
+                    list_settings.write_model(list_records.folder(MORTY.id), model)
+                    summary = (f"{plan.id} Prepare the release\nState: {state}\nETA: 2026-11-20\n"
+                               "Owner: show\nLatest status: —\n")
+                    self.assertEqual(self.command("top-priority", *arguments), (0, summary, ""))
+
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            _ = the_list.update(MORTY.id, plan.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
+            facts = the_list.DeliveryFacts("Read the release notes", "The release page", "I opened the release notes")
+            _ = the_list.deliver(MORTY.id, member.id, facts, source="morty")
+            summary = f"{plan.id} Prepare the release\nState: Delivered\nETA: —\nOwner: show\nLatest status: —\n"
+            self.assertEqual(self.command("top-priority"), (0, summary, ""))
+
     def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
         second = self.add("Second item", changes={"producer": OTHER.id})
@@ -7019,6 +7041,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 the_list.withdraw_ask(*keys, "The step can wait.", caller=MORTY)
             saved = list_records.load(MORTY.id, item.id)
             self.assertIs(saved.asks[0].state, final)
+
+            def press_no() -> list_records.Ask:
+                return the_list.close_go_no(*keys, source="nate")
+
             actions: tuple[tuple[list_records.GoState, Callable[[], object]], ...] = (
                 (state.OPEN, lambda: the_list.give_go(*keys, go_id, source="nate")),
                 (state.GIVEN, lambda: the_list.undo_go(*keys, go_id, source="nate")),
@@ -7026,13 +7052,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 (state.RUNNING, lambda: the_list.save_go_result(*keys, state=the_list.GoResultState.DONE,
                                                                result="Saved.", caller=OWNER)),
                 (state.OPEN, lambda: the_list.close_go_in_tab(*keys, caller=OWNER)),
-                (state.OPEN, lambda: the_list.close_go_no(*keys, source="nate")),
+                (state.OPEN, press_no),
                 (state.OPEN, lambda: the_list.withdraw_ask(*keys, "The step can wait.", caller=MORTY)),
             )
             for required, action in actions:
                 if required is not final:
-                    with self.subTest(state=final, required=required), self.assertRaises(list_records.ListError):
+                    with self.subTest(state=final, required=required), self.assertRaises(list_records.ListError) as error:
                         _ = action()
+                    if final is state.WITHDRAWN and action is press_no:
+                        self.assertEqual(str(error.exception), "This request is withdrawn. Your press needs an open request.")
             self.assertEqual(list_records.load(MORTY.id, item.id), saved)
 
     def test_go_notice_observes_each_saved_state_once_with_the_item_and_ask_key(self) -> None:

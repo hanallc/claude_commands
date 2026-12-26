@@ -6,12 +6,13 @@ from contextlib import redirect_stderr, redirect_stdout
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from typing import cast, final
 from zoneinfo import ZoneInfo
 from scripts.production import staff
@@ -162,6 +163,32 @@ class StallWatchTests(StallWatchFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": old_key}])
         self.assertFalse(self.prompt_state().exists())
+
+    def test_late_prompt_stop_leaves_the_removed_home_absent(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            home = Path(directory)
+            state = home / ".local/state/stall-watch"
+            state.mkdir(parents=True)
+            with mock.patch.object(stall_watch, "STATE_DIR", state):
+                stall_watch.retire_session_prompt("unit")
+                request, = state.glob("*.prompt.cancel.json")
+                self.assertEqual(json.loads(request.read_text())["session_id"], "unit")
+        with mock.patch.object(stall_watch, "STATE_DIR", state):
+            stall_watch.retire_session_prompt("unit")
+        self.assertFalse(home.exists())
+
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            state = Path(directory) / "stall-watch"
+            state.mkdir()
+
+            def remove_state_before_write() -> UUID:
+                state.rmdir()
+                return uuid4()
+
+            with (mock.patch.object(stall_watch, "STATE_DIR", state),
+                  mock.patch.object(stall_watch, "uuid4", remove_state_before_write)):
+                stall_watch.retire_session_prompt("unit")
+            self.assertFalse(state.exists())
 
     def test_failed_atomic_prompt_or_cancel_replace_leaves_no_temporary_file(self) -> None:
         self.state.mkdir(exist_ok=True)

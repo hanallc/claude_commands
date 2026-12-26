@@ -38,7 +38,7 @@ from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.lib import urgency
-from scripts.review_links import family_routes
+from scripts.review_links import family_routes, item_details
 from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.nightly_review import candidates
@@ -1102,7 +1102,8 @@ def filed_item_target(destination: ListDestination,
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
-def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
+def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem],
+                         failure: item_details.UnavailableScreenshot) -> str:
     """Render the answer and attachments from the selected Investigation."""
     if not report.evidence_key.startswith('investigation/'):
         return ''
@@ -1114,7 +1115,7 @@ def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, 
     if original.answer:
         content += answer_section(original.answer)
     if isinstance(original.submission, new_item_dialog.ReviewSubmission):
-        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item))
+        content += submission_assets(item.key, original.submission, list_copy=list_review_copy(item), failure=failure)
     return content
 
 
@@ -1200,6 +1201,7 @@ SUBMISSION_EVIDENCE_STYLE = """
 
 
 def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
+                      failure: item_details.UnavailableScreenshot = item_details.NO_SCREENSHOT_FAILURE,
                       list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> str:
     """Render the saved evidence and references for one lazy card."""
     evidence = origin.evidence
@@ -1228,8 +1230,15 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         title = origin.page_state.title or (page_data.title if page_data else '') or 'the page'
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
-    if images:
+    reason = ""
+    intent = origin.capture_intent
+    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+        reason = failure.cause.sentence(failure.seconds)
+    if images or reason:
         links: list[str] = []
+        if reason:
+            links.append('<p class="description-empty">There is no screenshot of the page that you sent this from. '
+                         + html.escape(reason) + '</p>')
         for at, image in enumerate(images, 1):
             url = attachment_url(key, image, list_copy=list_copy)
             links.append(f'<a href="{url}" target="_blank" rel="noopener"><img loading="lazy" '
@@ -3149,6 +3158,8 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
+        if inline and studio_answer:
+            words += page_frame.SAVE_WAIT
     showrunner = (names.showrunner_kind(source.assignment.owner.showrunner_recipients)
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
@@ -3265,6 +3276,8 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
         if index in filed_copies:
             continue
         words = entry.words
+        if isinstance(item.source, review_items.ChangeSource) and entry.who == 'nate' and words.startswith('Marked read: '):
+            words = 'Marked read'
         if isinstance(handoff, review_items.FiledReviewExchange) and index in handoff.answer_events:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
@@ -5097,7 +5110,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5145,6 +5158,7 @@ async function saveReviewAction(data,{
   try{
    response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   }finally{
+   postFinished?.();
    if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
    itemDraft?.returned();
   }

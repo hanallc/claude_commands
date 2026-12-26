@@ -13,7 +13,7 @@ def question(item: r.ListItem, identity: str) -> r.AgentQuestion:
     for q in item.agent_questions:
         if q.question_id == identity:
             return q
-    raise r.ActionChanged(f"{item.id} has no question {identity}.")
+    raise r.ActionChanged(f"{item.id} does not have this question.")
 
 
 def apply_mark(item: r.ListItem) -> r.ListItem:
@@ -43,7 +43,7 @@ def _resolve(item: r.ListItem, identity: str, status: r.AgentQuestionAnswer | r.
     if not isinstance(current.status, r.AgentQuestionOpen):
         number = current.status.number if isinstance(current.status, r.AgentQuestionAnswer) else r.NoNewItem.ABSENT
         detail = f" See L{number}." if isinstance(number, int) else ""
-        raise r.ActionChanged(f"{identity} on {item.id} is no longer open.{detail}")
+        raise r.ActionChanged(f"This question on {item.id} is no longer open.{detail}")
     changed = replace(current, status=status)
     r.validate_agent_question(changed)
     return apply_mark(replace(item, agent_questions=tuple(changed if q is current else q for q in item.agent_questions)))

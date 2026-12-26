@@ -573,6 +573,11 @@ class HandMadeTests(AttemptCase):
         self.assertIn("hand made: the log was not kept: disk full", errors)
         row = self.only_row()
         self.assertEqual((row["status"], row["refusal"], row["log"]), (0, None, None))
+        self.line.answers = [local_grant()]
+        with mock.patch("scripts.buildlog.parse.stress_failed", side_effect=OSError("read failed")):
+            status, errors = self.attempt((sys.executable, "-c", "print('out')"))
+        self.assertIn("hand made: after the run: read failed", errors)
+        self.assertEqual((status, self.rows()[-1]["status"], self.rows()[-1]["refusal"]), (0, 0, None))
 
     def test_an_error_at_the_end_of_the_place_after_the_status_is_not_a_refusal(self) -> None:
         cases = ((OSError("finish failed"), "after the run: finish failed"),
@@ -695,6 +700,20 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(self.output.getvalue(), f"{sys.executable} check.py\n".encode())
         row = self.only_row()
         self.assertEqual((row["machine"], row["status"]), ("mac-linux", 0))
+
+    def test_stress_summary_sets_the_attempt_status(self) -> None:
+        for counts, expected in (("20 passed", 0), ("17 passed, 3 failed", 100)):
+            with self.subTest(counts=counts):
+                summary = f"     Summary [ 159.173s] 20/20 stress run iterations: {counts}"
+                self.line.answers = [local_grant()]
+                status, errors = self.attempt((sys.executable, "-c", f"print({summary!r})"))
+                self.assertEqual(status, expected, errors)
+                row = self.rows()[-1]
+                self.assertEqual(row["status"], expected)
+                self.assertIn(summary.encode(), self.output.getvalue())
+                log = self.root / "buildlog" / str(row["log"])
+                self.assertIn(summary.encode(), gzip.decompress(log.read_bytes()))
+                self.assertEqual("nextest stress summary" in errors, expected == 100)
 
     def test_failed_program_status_is_the_attempt_status(self) -> None:
         status, _ = self.attempt((sys.executable, "-c", "import sys; print('out'); sys.exit(3)"))
