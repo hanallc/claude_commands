@@ -25,7 +25,8 @@ A worker with the role `astra-reviewer` keeps its conversation for each assignme
 An assignment with another run or another phase is new work. It starts an empty native conversation.
 New work uses the family switch path without an extract, so it sends no `/compact` and no text of the old conversation.
 The old conversation file stays on disk. The old pane closes and a new pane opens in the director's tab.
-A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
+A retry of the same pass, a restore, an account move, an answer and a run result keep the conversation.
+The exception is an open change of program. A restore or an account move that finishes it can start a new session (`shutdown-and-restart.md`).
 A worker with no earlier pass keeps its conversation.
 A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
 The next assignment starts a new session for that worker, because Claude cannot resume such a session.
@@ -1276,7 +1277,9 @@ A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign in the same run and phase resumes that thread in a new pane. New work starts an empty thread.
-An account move resumes an open or stopped worker in its same pane and closes no pane.
+An account move closes the pane of an idle worker after the close check.
+A move resumes any other open worker, and a stopped worker with an active dispatch, in the same pane.
+A paused or exited worker stays stopped, and the move saves its account.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
 The pane shell keeps its working directory.

@@ -6,6 +6,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,13 +21,20 @@ from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_STA
 from scripts.message import session_records
 from scripts.production import development_roles, session_staff, staff, worker_admission
 from scripts.whoami import note_file
-from scripts.agents import detached_runs, restart, stop_resume, stop_results
+from scripts.agents import detached_runs, restart, stop_resume, stop_results, worker_switch
 
 WorkerStartFailure = (worker_panes.IncompleteStart | worker_panes.AdmissionRefused | worker_panes.UnpublishedWorker
                       | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker | worker_panes.StartRefused)
 
 
 STOP_NOT_PROVED = "anomaly: stop did not prove the worker stopped"
+
+
+class IdlePin(StrEnum):
+    LEAVE = "keep the current selection"
+    HAND = "save the account for a hand move"
+    SAVE = "save the account for a page request"
+    SAVED = "check the worker after the save"
 
 
 @dataclass(frozen=True)
@@ -40,7 +48,7 @@ class WorkerMove:
     client: herdr.Herdr
     operation: str = ""
     restart: bool = False
-    save_idle_account: bool = False
+    idle_pin: IdlePin = IdlePin.LEAVE
 
     @property
     def account_role(self) -> role_map.Role:
@@ -401,7 +409,6 @@ def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot
             if any(isinstance(task, progress_history.ActiveDispatch) for task in tasks):
                 (busy if worker_panes.worker_state(state) == "busy" else active).append(row)
                 continue
-            # The move of a paused or exited worker saves the account for its next resume.
             if (isinstance(state, worker_panes.ClosedWorker) and not staff.must_stay_stopped(row)
                     and _is_idle(state, tasks, detached=row.id in detached.staff_ids or row.id in detached.unreadable_workers)
                     and not isinstance(worker_panes.check_worker_lock(row, include_name=True), worker_panes.Kept)):
@@ -451,8 +458,16 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     held = staff.is_paused_or_exited(move.row)
     without_work = _is_idle(state, (active,), detached=bool(detached))
     idle = without_work and not held
-    if idle and isinstance(state, worker_panes.ClosedWorker):
-        return WorkerMoveNeedsPin(move) if move.save_idle_account else _nothing_to_move(move.row)
+    held_save = held and move.idle_pin is not IdlePin.LEAVE and not isinstance(state, worker_panes.OpenWorker)
+    if without_work and (held_save or not held and isinstance(state, worker_panes.ClosedWorker)):
+        if held:
+            try:
+                _ = _source_account(move.row)
+            except restart.NoConversationToResume:
+                return _nothing_to_move(move.row)
+        if move.idle_pin is IdlePin.LEAVE:
+            return _nothing_to_move(move.row)
+        return WorkerMoveNeedsPin(move)
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
         if not isinstance(running, stop_results.ClaudeUp):
@@ -465,10 +480,11 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         try:
             source = _source_account(move.row)
         except restart.NoConversationToResume:
-            if without_work and isinstance(state, worker_panes.ClosedWorker):
+            if held:
                 return _nothing_to_move(move.row)
             raise
-        if idle and source == move.target:
+        page_save = move.idle_pin is IdlePin.SAVE or move.idle_pin is IdlePin.SAVED and bool(move.operation)
+        if idle and source == move.target and not page_save:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
     if held:
         return accounts.KeepWorkerStopped(source, isinstance(state, worker_panes.OpenWorker))
@@ -501,14 +517,17 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
                  prepared: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE
                  ) -> SessionMoveOutcome | WorkerMoveNeedsPin | WorkerMoveNeedsAdmission | WorkerMoveNeedsRollback:
     decision = _move_decision(move, lock=hold)
+    if isinstance(decision, WorkerMoveNeedsPin) and move.idle_pin is IdlePin.SAVED:
+        if staff.is_paused_or_exited(move.row):
+            return stop_results.WorkerKeptStopped(move.row.id, staff.stay_stopped_reason(move.row, live=False), move.target)
+        return accounts.SessionIdlePaneClosed(move.row.id) if move.operation else _nothing_to_move(move.row)
     if isinstance(decision, accounts.IdleWorkerPaneClose):
-        if move.save_idle_account:
+        if move.idle_pin in (IdlePin.HAND, IdlePin.SAVE):
             return WorkerMoveNeedsPin(move)
-        if move.operation:
-            if isinstance(prepared, moves.NoAdmittedMemberMove):
-                return WorkerMoveNeedsAdmission(move, decision.source)
-            if moves.read_member_move_claims(move.row.id).admitted != prepared:
-                return accounts.SessionMoveRefused(move.row.id, moves.MoveSuperseded(move.row.id).reason)
+        if move.operation and move.idle_pin is IdlePin.LEAVE and isinstance(prepared, moves.NoAdmittedMemberMove):
+            return WorkerMoveNeedsAdmission(move, decision.source)
+        if isinstance(prepared, moves.MemberMoveClaim) and moves.read_member_move_claims(move.row.id).admitted != prepared:
+            return accounts.SessionMoveRefused(move.row.id, moves.MoveSuperseded(move.row.id).reason)
         closed = worker_panes.close(move.parent, staff.WorkerName.parse(move.row.name), lock=hold)
         if isinstance(closed, worker_panes.Closed):
             if isinstance(prepared, moves.MemberMoveClaim) and not prepared.authority_generation:
@@ -671,8 +690,55 @@ def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                       herdr.Herdr(herdr.shared_session()), restart=restart)
 
 
+def open_move_blocks(row: staff.StaffRow, *, program_change: bool) -> bool:
+    """An open move blocks a program change. An open program change also blocks an account change."""
+    claim = moves.read_member_move_claims(row.id).admitted
+    return isinstance(claim, moves.MemberMoveClaim) and (program_change or claim.request.driver is moves.ProfileFamilyMove.SWITCH)
+
+
+def program_changes_at_next_task(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    """A worker with no open task and no open move changes its program at its next task."""
+    return not open_move_blocks(row, program_change=True) and worker_switch.saves_setting_only(row, record)
+
+
+class ChangeStart(StrEnum):
+    """When a saved change starts on a session."""
+
+    NOW = "now"
+    NEXT_TASK = "next task"
+    NOT_KNOWN = "not known"
+
+
+def change_start(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> ChangeStart:
+    """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait.
+
+    No task and no account move starts a paused or exited worker, so the preview promises no start."""
+    if staff.must_stay_stopped(row):
+        return ChangeStart.NOT_KNOWN
+    program_change = member["actual_profile"]["family"] != member["profile"]["family"]
+    account_change = bool(account) and account != member.get("actual_account")
+    if (program_change or account_change) and open_move_blocks(row, program_change=program_change):
+        return ChangeStart.NOT_KNOWN
+    if not worker_switch.saves_setting_only(row, record):
+        return ChangeStart.NOW
+    if program_change:
+        return ChangeStart.NEXT_TASK
+    run = run_for_worker(row, record)
+    if account_change:
+        decision = preview_worker(row, record, account, "account move by hand", run, idle_account=accounts.IdleWorkerAccount.SAVE)
+        if isinstance(decision, accounts.SessionMoveRefused):
+            return ChangeStart.NOT_KNOWN
+        waits = isinstance(decision, accounts.IdleWorkerPaneClose)
+    else:
+        move = _worker_move(row, record, account, "model change by hand", run)
+        waits = (isinstance(move, WorkerMove)
+                 and isinstance(_observe(move), (worker_panes.ClosedWorker, worker_panes.StoppedWorker)))
+    return ChangeStart.NEXT_TASK if waits else ChangeStart.NOW
+
+
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                   why: str, run: Path, *, restart: bool = False
+                   why: str, run: Path, *, restart: bool = False,
+                   idle_account: accounts.IdleWorkerAccount = accounts.IdleWorkerAccount.LEAVE
                    ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.KeepWorkerStopped | accounts.SessionMoveRefused
                          | stop_results.ClaudeUp):
     """Read a worker's move decision without stopping or resuming it."""
@@ -684,14 +750,18 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
             _ = moves.test_member_account(move.account_role, requested=target)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return accounts.SessionMoveRefused(row.id, str(error))
+    if idle_account is accounts.IdleWorkerAccount.SAVE and not restart:
+        move = replace(move, idle_pin=IdlePin.SAVE)
     decision = _move_decision(move)
-    assert not isinstance(decision, WorkerMoveNeedsPin)
+    if isinstance(decision, WorkerMoveNeedsPin):
+        return accounts.IdleWorkerPaneClose()
     return decision
 
 
 def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, why: str, run: Path, *,
                 operation: str = "", restart: bool = False,
-                intent: moves.ExplicitMoveTarget = moves.ExplicitMoveTarget.REQUESTED_ACCOUNT) -> SessionMoveOutcome:
+                intent: moves.ExplicitMoveTarget = moves.ExplicitMoveTarget.REQUESTED_ACCOUNT,
+                idle_account: accounts.IdleWorkerAccount = accounts.IdleWorkerAccount.SAVE) -> SessionMoveOutcome:
     """Move a worker. With restart, a worker in work on the target account starts again with its role settings."""
     if row.is_document_worker:
         active = staff.resolve_document_job(record, row.current_session)
@@ -711,8 +781,12 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
     move = _worker_move(row, record, target, why, run, restart=restart)
     if isinstance(move, accounts.SessionMoveRefused):
         return move
-    move = replace(move, operation=operation,
-                   save_idle_account=not operation and intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT)
+    save = (idle_account is accounts.IdleWorkerAccount.SAVE and not restart
+            and intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT)
+    idle_pin = IdlePin.LEAVE
+    if save:
+        idle_pin = IdlePin.SAVE if operation else IdlePin.HAND
+    move = replace(move, operation=operation, idle_pin=idle_pin)
     with ExitStack() as claim_renewals:
         return _move_worker(move, claim_renewals)
 
@@ -801,9 +875,9 @@ def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutc
                     run = run_for_worker(current, record)
                 except (OSError, ValueError, accounts.AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
                     return accounts.SessionMoveRefused(row.id, str(error).replace("\n", " "))
-                move = replace(move, row=current, run=run, save_idle_account=False)
+                move = replace(move, row=current, run=run, idle_pin=IdlePin.SAVED)
             else:
-                move = _with_current_hold(replace(move, save_idle_account=False))
+                move = _with_current_hold(replace(move, idle_pin=IdlePin.LEAVE))
             result = _move_locked(move, hold, claim_renewals, prepared=prepared)
     if isinstance(result, WorkerMoveNeedsRollback):
         return _recover_claim_source(result)

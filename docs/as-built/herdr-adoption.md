@@ -496,9 +496,11 @@ A failed family change closes a new destination pane after it stops the agent.
 Restore resumes only workers with active dispatches.
 Idle workers remain closed until their next assign.
 Shutdown restart uses the shared worker restore.
-Account moves stop and resume open workers in the same pane, including workers without active dispatches.
-An account move closes no worker pane and runs no close check.
-A closed worker without an active dispatch has nothing to move.
+An account move closes the pane of an idle worker after the close check.
+A move stops and resumes any other open worker in the same pane.
+The next assign opens a closed worker on the current role account, or on the account saved for that worker.
+A group move has nothing to do for a closed worker without an active dispatch.
+A move of one such worker from Accounts saves the account for its next assignment.
 A busy worker receives one prompt to continue the same pass.
 An idle worker receives no prompt.
 The resume message builder retains the launcher prompt path for restored workers.

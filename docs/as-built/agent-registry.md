@@ -185,8 +185,6 @@ The start fills `profile_commit` in the launch intent from the publication recei
 `add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
 Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
 
-The default editors refuse Codex for the `unit` and `showrunner` roles (`set_model._refuse_codex_production`, `models_config.sh`).
-
 ### Codex start of a unit or showrunner
 
 A Codex conversation has no session ID until its first turn.
@@ -462,7 +460,7 @@ Use `/default_models unit opus:high` for the unit director.
 Use `/default_models worker.review sol:high` for the review worker.
 Use `/default_models worker.test flex` for the test worker tier.
 A change for all roles excludes the producer.
-A family change reports each role that lacks an entry for the new family or must stay on Claude.
+A family change reports each role that lacks an entry for the new family.
 The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
@@ -472,7 +470,6 @@ An active job keeps its launch profile.
 
 `agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
 A live producer, showrunner, unit director or worker can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
-Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
 A worker keeps its open task. A worker with no open task changes at its next task.
 Only a role or a test member can schedule a move.
 Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
@@ -481,7 +478,6 @@ Without `--account`, the member uses the account of its role. For Codex, this is
 `--dry-run` prints a preview without changes.
 With `--remove-override`, it also says when a new conversation starts.
 Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
-Until the Codex pilot ends, this form refuses a Codex model for units and showrunners.
 Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.

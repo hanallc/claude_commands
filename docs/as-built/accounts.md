@@ -1028,21 +1028,22 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-A group move leaves an idle worker on its existing account selection.
+A page save or a hand move of one idle worker saves the account without a claim, even without a pane.
+A group move leaves the account selection unchanged unless the worker has a pause or exit.
+A role restart with an operation ID takes a claim before it closes an idle pane.
+Without a pane, the role restart saves no account for an idle worker that can run.
 A worker without a saved account follows its group.
-A move of one idle worker saves the target account for its next assignment without a move claim.
-This also applies when the worker has no pane.
-The move checks the worker again after it saves the account.
-If a new task already runs on the target account, the move sends no prompt.
 A Codex worker uses the selected workers account.
-A profile edit or role restart with an operation ID takes a claim before it closes an idle pane.
-If the idle worker has no pane, that operation saves no account.
+After the save, the move checks the worker again.
+If a new task runs on the target account, the move sends no prompt and stops nothing.
 The next assignment resumes the conversation only for the same run and phase.
+A paused or exited worker stays stopped.
+Without a live session, it needs a conversation to resume before the move can save its account.
+A group move of a paused or exited worker takes a claim and saves the account even without a task or pane.
+A live session or an open task on a paused or exited worker requires a claim.
+The move stops the live session.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A worker without a pane reports `nothing to move` if it has no active dispatch or live detached run.
-A move of a paused or exited worker saves its account if the worker has a conversation to resume.
-Otherwise, the move reports `nothing to move`.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -1934,11 +1935,30 @@ At zero, the browser removes the entry and removes the card if no entries remain
 
 Accounts and `?view=move-form` show the same Role profiles table.
 Select **Move** beside a member to change its account, model or effort.
-A live member stays in its current family and moves immediately.
-The move does not wait for the running step.
-You can select any account in that family with capacity for the model.
-A live Codex worker can move only to the configured workers account.
-**Keep current account** allows a model change if the current account has capacity for that model.
+A live member moves immediately. The move does not wait for the running step.
+**Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
+A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
+A live worker with no open task changes its account or its program at its next assignment.
+Its open pane takes a new model or effort of the same program at once.
+An account change alone is also saved for a worker that has no open pane.
+For a change that waits, the window does not show **When**.
+Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
+For a live worker, the window does not show **When** and does not say "now" in these cases:
+
+- The selection has no change or is not ready.
+- The preview fails, or the worker cannot move.
+- The server cannot read the worker.
+- The worker is paused or exited.
+- The selection changes the program while a different move of the worker is open.
+- The selection changes the account while a program change of the worker is open.
+
+For a live worker, the window keeps **When** or the line of the last preview while the next preview loads.
+
+The window shows only the accounts of the selected program.
+When you select the other program, the window selects the account that the role uses for that program.
+You can select any account in the selected program with capacity for the model.
+With a Codex model, a live worker can move only to the configured workers account.
+**Keep current account** allows a model change in the same program if the current account has capacity for that model.
 This also applies when the workers account has no capacity.
 Keep saves no account pin. A paused worker saves only the profile.
 Use `accounts.py move workers <label>` to move all live workers.
@@ -1947,6 +1967,7 @@ For a live member, Accounts uses the recorded family, then the account home, the
 For a test member, Accounts reads the assigned profile and shows the recorded family or, if absent, the profile family.
 The preview checks capacity for the current model on an account-only move.
 The machine that runs a unit moves it and checks its new account and model.
+A program change runs only on the machine of the member. On a different machine, the row shows the command to run there.
 A refused move keeps the previous account pin.
 If the group changes before resume, resume publishes the profile and discards the pending pin.
 The member then follows the group.
@@ -1959,7 +1980,8 @@ A later group move replaces the account pin unless it skips the member.
 A move of all Claude workers leaves an idle worker’s saved account unchanged.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
-**Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
+**Remove** deletes the named profile and restores the role default.
+If the role default uses the other program, a live member changes its program.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
@@ -2002,7 +2024,6 @@ A worker of the role with an open task on the other program changes its program 
 It uses the [program change of a worker](shutdown-and-restart.md#program-change-of-a-worker). The window names it.
 A worker with no open task changes at its next task.
 A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
-Units and showrunners accept only Claude models.
 
 If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
 If a change of program fails, the session returns to its old profile and keeps it as its own profile.

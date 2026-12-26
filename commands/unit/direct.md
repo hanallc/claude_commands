@@ -136,9 +136,10 @@ An assign in the same run and phase continues the conversation, for each role. A
 Assign without `--to`. The selector sees only workers of the assigned role, and it skips a held worker.
 It also skips a paused or exited worker. An assign with `--to` to that worker exits 2 and prints the `agents resume` command.
 It first takes a free worker of this phase, then a free worker whose last phase is not open, then the first free worker.
-It makes a new worker only when every worker of the role that it counts is in work.
+If no worker is free and a worker that it counts is busy, the assign refuses with `workers unavailable`.
+It makes a new worker only when it counts no worker, or when each worker is idle and an open pass or a run holds it.
 It does not count a paused or exited worker, so it can make a new worker when only such workers remain.
-`worker.py add` without a name selects the same way.
+`worker.py add` without a name takes the first free worker in role-number order. It makes a new worker when no worker is free.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 A repair with `--role fix` is such work: use `--to` with the name of the worker that wrote the code.
 Keep every busy or unknown worker unchanged.
@@ -169,9 +170,12 @@ The completion hook closes a worker pane after DONE. Shutdown retains the worker
 Restore resumes only conversations with active dispatches through `worker.py restore`. Idle workers stay closed until their next assign.
 Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
-An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
-An idle worker's next assign starts it on the current role account.
-A closed worker with no active dispatch has nothing to move.
+An account move closes the pane of an idle worker after the close check.
+A move resumes any other open worker, and a stopped worker with an active dispatch, on the new account in the same pane.
+A paused or exited worker stays stopped, and the move saves its account.
+The next assign starts the worker on the current role account, or on the account saved for that worker.
+A group move has nothing to do for a closed worker without an active dispatch.
+A move of one such worker from Accounts saves the account for its next assignment.
 `agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
 The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
 A worker with no open pass changes its program at its next assign.
