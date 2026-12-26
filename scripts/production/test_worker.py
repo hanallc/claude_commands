@@ -75,6 +75,10 @@ ACCOUNT_FOR_UNSCOPED_LAUNCH = accounts.account_for_unscoped_launch
 LAUNCH_SETTINGS: dict[str, subprocess.CompletedProcess[str]] = {}
 
 
+def claude_paste(text: str) -> str:
+    return f'\n\n<pasted_content id="dff4">\n{script_prompt(text)}\n</pasted_content id="dff4">\n'
+
+
 def private_folders(root: Path, environment: dict[str, str]) -> tuple[tuple[str, str], ...]:
     """Name the test's private folders and their marks: the test root and the staff config folder."""
     folders = [(str(root), "<test-root>")]
@@ -2162,6 +2166,20 @@ class WorkerCommandTests(unittest.TestCase):
                               + '{"type":"assistant","message":{"content":"Finished.\\nDONE test"}}\n')
         self.assertEqual(receipt(), worker.DispatchComplete("Finished.\nDONE test"))
         self.assertEqual(worker_lifecycle.read_json_object(path)["pending_runs"], [])
+
+    def test_claude_pastes_preserve_the_dispatch_and_detached_result_receipt(self) -> None:
+        line = "End your final reply with DONE phase-28d."
+        # The quoted assignment must stay part of the result.
+        result = ('Detached run: check\nResult: PASS\n'
+                  + 'Read the unchanged prompt file "other.md". End your final reply with DONE other.')
+        reply = "assistant:\nComplete.\nDONE phase-28d"
+        done = worker.DoneReply("phase-28d")
+        plain = worker.transcript_receipt(
+            ["user:\n" + script_prompt(line), "user:\n" + script_prompt(result), reply], line, done)
+        pasted = worker.transcript_receipt(
+            ["user:\n" + claude_paste(line), "user:\n" + claude_paste(result), reply], line, done)
+        self.assertIsInstance(plain.receipt, worker.DispatchComplete)
+        self.assertEqual(pasted, plain)
 
     def test_claude_done_reply_after_an_api_request_blob_completes_the_receipt(self) -> None:
         dispatch_id = "phase-28d"
@@ -5649,14 +5667,22 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("answer delivery unknown: the worker transcript does not show the answer", error)
         self.assertEqual(self.agent.answers, [])
         self.assertEqual(len(list(self.run_dir.glob(".*.pending-answer.json"))), 1)
+        # A Codex transcript has no paste tag of its own, so this text is a different answer.
+        self.agent.append(opened.pane, "user", '<pasted_content id="x">Use JSON.</pasted_content>')
         self.assertEqual(self.command(*answer), (0, "done\n", ""))
         self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
 
     def test_answer_keeps_a_proved_box_answer_pending(self) -> None:
         # List 571: the transcript proves the box answer, so a second answer to the same question sends nothing.
+        self.check_proved_box_answer("Use JSON.")
+
+    def test_answer_keeps_a_box_answer_with_a_literal_paste_tag_pending(self) -> None:
+        self.check_proved_box_answer('<pasted_content id="x">Use JSON.</pasted_content>')
+
+    def check_proved_box_answer(self, text: str) -> None:
         opened = self.answerable_worker(status="blocked")
         self.agent.question_record(opened.pane, "format")
-        answer = ("answer", "impl", "--text", "Use JSON.")
+        answer = ("answer", "impl", "--text", text)
         self.assertEqual(self.command(*answer), (0, "done\n", ""))
         world = self.fixture.world
         world.locations[opened.pane]["agent_status"] = "blocked"
@@ -5666,7 +5692,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
         self.assertIn("an answer is pending for this input request", error)
         box.assert_not_called()
-        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+        self.assertEqual(self.agent.answers, [(opened.pane, text)])
 
     def test_answer_allows_retry_after_target_refusal_before_input(self) -> None:
         opened = self.answerable_worker()
@@ -5824,6 +5850,28 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIn(f"; pass {active.instance_id}", self.agent.notices[-1])
             self.assertIn(f"DONE {delivery.completion_id}", self.reply.read_text())
             self.assertEqual(status.read_text(), "done\n")
+
+    def test_answer_after_a_pasted_claude_answer_requires_a_reply(self) -> None:
+        self.use_claude_workers()
+        pane = self.answerable_worker().pane
+        append = self.agent.append
+
+        def record_paste(target: str, role: str, text: str) -> None:
+            append(target, role, claude_paste(text))
+
+        # The spaces at the start are part of the sent answer.
+        with patch.object(self.agent, "append", new=record_paste):
+            self.assertEqual(self.command("answer", "impl", "--text", "  Use JSON."), (0, "done\n", ""))
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        second = ("answer", "impl", "--text", "Use two spaces.")
+        self.assertEqual(self.command(*second)[0], worker.ExitCode.BUSY)
+        self.assertEqual(len(self.agent.answers), 1)
+
+        question = "How much indentation must I use?"
+        self.agent.questions[pane] = question
+        self.agent.append(pane, "assistant", question)
+        self.assertEqual(self.command(*second), (0, "done\n", ""))
+        self.assertEqual(len(self.agent.answers), 2)
 
     def test_answer_keeps_prompt_for_a_blocked_claude_worker(self) -> None:
         _ = write_registry(self.fixture.root / "conf/models.conf", {

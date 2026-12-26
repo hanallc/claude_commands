@@ -82,6 +82,7 @@ or `===`. The reader ignores case and recognizes the first word, `in progress`, 
 `PHASE_STATUS_DONE` in `scripts/direct/plan_history.py` lists the recognized values.
 An unknown status keeps the phase pending and produces a diagnostic.
 With no status, a dash heading is complete and a colon heading is pending.
+The owner move reads every phase with no status as open.
 
 <!-- PHASE NUMBERING — binds every command that edits this doc.
      N is a bare integer, numbered from 1, contiguous, in execution order.

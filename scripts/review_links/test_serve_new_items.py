@@ -53,7 +53,8 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links import (
-    capture_profile, console_tune, for_you_page, item_details, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
+    capture_profile, console_tune, for_you_page, item_details, new_item_dialog, page_frame, reply_proofs, reply_tokens,
+    review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
     serve, settings_page, studio_page, workflow_page,
@@ -254,6 +255,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual((repeated.status, json.loads(repeated.body)), (400, {"error": "Pick a producer."}))
                 send.assert_not_called()
             self.assertEqual(cache.get().records, {})
+            unavailable = encoded({**asdict(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)),
+                                   'token': token})
+            with patch.object(review_submissions, 'submit',
+                              side_effect=reply_tokens.UnavailableReplyWait("Cannot find the note for this item.")):
+                refused = self.failed_new_item(unavailable)
+            self.assertEqual((refused.status, json.loads(refused.body)),
+                             (503, {"error": "Cannot find the note for this item. Try Send again."}))
+            self.assertEqual(self.repeat_new_item(unavailable).status, 400)
             with self.subTest(limit="new_item.max_bug_page_state_bytes"):
                 configuration = conf.path("review_links")
                 self.addCleanup(configuration.write_bytes, configuration.read_bytes())
@@ -376,6 +385,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 owner_writes = nate_filed and assignee == unit.id
                 asked = [not owner_writes, owner_writes] if assignee else [True]
                 self.assertEqual([command in message for message in messages], asked)
+                # The assignee answers first, so its copy has the command. The guide of a report is on the line before it.
+                if assignee:
+                    *guide, answer = messages[1].rpartition("\n\n")[2].splitlines()
+                    self.assertTrue(answer.startswith(
+                        f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {row.id} "), messages[1])
+                    guides = int(kind in tuple(new_item_dialog.SubmissionKind) and kind != new_item_dialog.SubmissionKind.QUESTION)
+                    self.assertEqual((len(guide), messages[1].count("Answer with the result or a decision.")), (guides, guides))
                 fix = kind in (new_item_dialog.SubmissionKind.BUG, "enhancement")
                 self.assertEqual(['Start with "Fix:"' in message for message in messages], [fix and ask for ask in asked])
 
@@ -489,8 +505,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(copy.args[0], f"staff:{assignee.id}")
                         message = cast(str, copy.args[2])
                         self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
-                        self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
-                        self.assertNotIn("Answer with", message)
+                        list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+                        assert list_reply is not None and list_reply.guide
+                        self.assertTrue(message.endswith(
+                            "\n\nNate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
+                            + the_list.question_answer_command(morty.id, row.id, saved["id"])), message)
+                        self.assertEqual(message.count("Answer with"), 1)
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
         case = self.review_fixture()
@@ -2630,6 +2650,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(len(investigation.records(other.id)), 1)
 
     def test_changed_words_keep_distinct_action_receipts(self) -> None:
+        from scripts.review_links import receipt_alert
+        from scripts.review_links.test_review_submissions import PNG
+
         case, question, row = self.filed_studio_team_question()
         other = fixture_member("producer", name="another-recipient")
         request_item = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, other.id),
@@ -2642,11 +2665,47 @@ addEventListener('DOMContentLoaded', async () => {
         shown = cache.get().body(question, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
         revision = shown.split(b'name="revision" value="', 1)[1].split(b'"', 1)[0].decode()
         later = urlencode({"revision": revision, "later": until.isoformat(), "request": send_hold.new_hold_id()})
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.receipt_alert_minutes=60\n")
         item = the_list.add(row.keeper, "Two requests", owner=other.id, source="nate", changes={})
         request, token = list_page.signed_item_request(list_page.ListRecord(row.keeper, item), list_page.form_secret(self.root))
         fields = {"keeper": row.keeper, "id": item.id, "request": request, "token": token, "action": "tell", "until": ""}
+        browser_key = request_item.request_id + uuid4().hex
         draft = cast(dict[str, object], json.loads(body))
+
+        def check_changed_copy(hold: str, target: str) -> None:
+            submission = new_item_dialog.read_submission_key(target)
+            self.assertFalse(submission.request_id.startswith(request_item.request_id))
+            server = self.server
+            server.page_captures.missing_copy(browser_key, target)
+            restored = serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)
+            self.assertEqual(restored.target(browser_key), submission)
+            evidence = serve.capture_evidence_key(submission)
+            with review_submissions.scoped_submission(submission) as located:
+                details = located.details
+
+            def attachments() -> str:
+                failure = restored.failures().get(evidence, item_details.NO_SCREENSHOT_FAILURE)
+                return review_page.submission_assets(evidence, details, failure=failure)
+
+            reason = "Your browser did not send a copy of the page."
+            self.assertIn(reason, attachments())
+            copy = {"token": server.new_item_token, "capture_key": browser_key, "page_capture": capture_fields()}
+            start = time.time()
+            with (patch.object(server, "page_captures", restored),
+                  patch.object(shutil, "which", side_effect=fake_firefox),
+                  patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)),
+                  patch.object(time, "time", return_value=start) as clock,
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                self.assertEqual(self.new_item_http(json.dumps(copy).encode()).status, 202)
+                self.assertEqual(self.page_capture_preview(browser_key).status, 200)
+                clock.return_value = start + 601
+                restored.expire()
+                self.assertEqual(self.page_capture_preview(browser_key).status, 404)
+                clock.return_value = start + 3601
+                receipt_alert.check_saves(server.send_holds, stopped=False)
+                self.assertNotIn(hold, server.send_holds.picture_waits())
+                self.assertNotIn(reason, attachments())
+
         with capture_sender("send_message"), capture_sender("send_to_staff"):
             for path, bodies in (
                 (review_page.NEW_ITEM_PATH, [body, json.dumps({**draft, "words": "Investigate the second layout."}).encode()]),
@@ -2655,7 +2714,10 @@ addEventListener('DOMContentLoaded', async () => {
             ):
                 key = send_hold.new_hold_id()
                 headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
-                if path != review_page.NEW_ITEM_PATH:
+                if path == review_page.NEW_ITEM_PATH:
+                    headers[send_hold.PICTURES_HEADER] = "1"
+                    headers[send_hold.PAGE_COPY_HEADER] = browser_key
+                else:
                     headers["Content-Type"] = "application/x-www-form-urlencoded"
                 if path == review_page.PAGE_PATH:
                     headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
@@ -2678,6 +2740,12 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                     status, _, reply = self.held_result(endpoint)
                     self.assertEqual(status, 200, reply)
+                    if path == review_page.NEW_ITEM_PATH:
+                        batch = self.server.send_holds.pictures(hold)
+                        with self.subTest(hold=hold):
+                            self.assertEqual(batch.get("page_copy_key"), browser_key)
+                        if hold != key:
+                            check_changed_copy(hold, str(reply["picture_submission"]))
                     if path == review_page.PAGE_PATH:
                         self.assertEqual(reply["words_saved"], True)
                         self.assertTrue(self.review_posts.wait_until_none_run())
@@ -3683,7 +3751,14 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once_with(f"staff:{assignee.id}", change_page.SENDER, ANY)
             message = cast(str, send.call_args.args[2])
             self.assertEqual(message.count("the_list.py update"), 1)
-            self.assertTrue(message.endswith("Nate's words:\n" + request.words))
+            row, = the_list.records(morty.id)
+            saved_id = cast(dict[str, str], json.loads(filed.body))["id"]
+            assert isinstance(row.report, list_records.ListReport)
+            list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+            assert list_reply is not None and list_reply.guide
+            self.assertTrue(message.endswith("Nate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
+                                             + the_list.question_answer_command(morty.id, row.id, saved_id)), message)
+            self.assertEqual(message.count(list_reply.guide), 1)
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()
@@ -3740,12 +3815,12 @@ addEventListener('DOMContentLoaded', async () => {
             assert reply is not None
             prefix, separator, command = delivery.message.rpartition("\n")
             self.assertEqual(command, change_page.reply_command(reply["key"]))
-            proof = review_submissions.current_reply_proof(reply["key"])
-            token = reply_tokens.derive(proof)
-            self.assertNotIn(token, delivery.message)
+            exchange = review_submissions.current_reply_details(reply["key"]).reply_exchange
+            self.assertEqual(change_page.scoped_reply_exchange(reply), exchange)
+            self.assertNotIn(exchange, delivery.message)
             record = status.path(delivery.page, delivery.row).read_text(encoding="utf-8")
-            self.assertNotIn(token, record)
-            return prefix + separator + change_page.reply_command(reply["key"], token)
+            self.assertFalse(any(name in record for name in ("token_sha256", *reply_proofs.SUBMISSION_FIELDS)))
+            return change_page.scoped_reply_message(reply["key"], prefix + separator).text
 
         def capture_body(request: new_item_dialog.NewItemRequest, *, stage_legacy: bool = False) -> tuple[str, bytes]:
             capture_key = self.server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
@@ -4275,9 +4350,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
-        """An old message has the command with a reply code. The command still saves the answer."""
-        with patch.object(review_submissions, "list_question_reply", return_value=None):
-            self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
+        self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
 
     def test_f026_remote_owner_replies_to_bug_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.BUG)
@@ -4288,8 +4361,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
-        # A question that is not on the List keeps the reply code, as each other item type does.
-        _ = self.enterContext(patch.object(review_submissions, "list_question_reply", return_value=None))
+        # A New item with no List item has the full key command.
+        _ = self.enterContext(patch.object(review_submissions, "list_reply", return_value=None))
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -4330,12 +4403,6 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(record_store, "local_machine", return_value="mac"),
               patch.object(handler, "json_response", lose_response),
               patch.object(change_page, "deliver_with_outcome", side_effect=record_delivery)):
-            state = self.root / "state"
-            with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
-                overlap = self.failed_new_item(body)
-                self.assertEqual((overlap.status, json.loads(overlap.body)),
-                                 (503, {"error": "The reply key must be outside the served Review Links root. Try Send again."}))
-                self.assertFalse(state.exists())
             with self.assertRaises(RemoteDisconnected):
                 _ = self.new_item_http(body, finished=True)
             self.assertEqual(len(actual_deliveries), 1)
@@ -4350,30 +4417,12 @@ addEventListener('DOMContentLoaded', async () => {
 
             actual_deliveries.clear()
             _ = staff.record_path().write_text(replace(members, pending_retire=(owner.id,)).encode())
-            key_file = reply_tokens.path()
-            self.assertEqual(key_file, Path(os.environ["XDG_STATE_HOME"]) / "review-links" / "reply-token.key")
-            self.assertFalse(key_file.is_relative_to(self.root))
-            self.assertFalse(key_file.is_relative_to(case.root))
-            self.assertEqual(key_file.parent.stat().st_mode & 0o777, 0o700)
-            _ = (self.root / key_file.name).write_bytes(b"fixture key")
-            self.assertEqual(self.request("/" + key_file.name).status, 404)
-            original = key_file.read_bytes()
+            # A machine can still have the key of an old version. The server never sends that file.
+            _ = (self.root / reply_tokens.KEY_NAME).write_bytes(b"fixture key")
+            self.assertEqual(self.request("/" + reply_tokens.KEY_NAME).status, 404)
             outbound = change_page.outbound_review_message(first)
-            token = outbound.token
-            key_file.unlink()
-            failure = {"error": "The local reply key is missing. Try Send again."}
-            unavailable = self.repeat_new_item(body)
-            self.assertEqual((unavailable.status, json.loads(unavailable.body)), (503, failure))
-            for invalid, reason in ((b"short", "The local reply key must contain 32 bytes."),
-                                    (bytes(byte ^ 1 for byte in original), "The local reply key does not match the saved proof.")):
-                _ = key_file.write_bytes(invalid)
-                key_file.chmod(0o600)
-                unavailable = self.repeat_new_item(body)
-                self.assertEqual((unavailable.status, json.loads(unavailable.body)),
-                                 (503, {"error": f"{reason} Try Send again."}))
-                self.assertEqual(key_file.read_bytes(), invalid)
-            self.assertEqual(actual_deliveries, [])
-            _ = key_file.write_bytes(original)
+            check_receipt(self.new_item_http(body, finished=True))
+            self.assertEqual([delivery.attempt for delivery in actual_deliveries], [first.attempt])
 
             deliver_result = real_delivery
             transport_error = "Transport refused."
@@ -4402,23 +4451,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn("Tries: 1", alert)
             self.assertIn(f"Last error: {transport_error}", alert)
 
-            def lose_key_before_delivery(pending: change_page.MessageDelivery,
-                                         status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
-                key_file.unlink()
-                return real_delivery(pending, status)
-
-            deliver_result = lose_key_before_delivery
+            actual_deliveries.clear()
             with patch.object(change_page, "send_to_staff") as send:
-                check_receipt(self.new_item_http(body, finished=True))
-                send.assert_not_called()
-                recorded = case.status.failed_delivery(first.page, first.row)
-                assert isinstance(recorded, change_page.FailedDelivery)
-                self.assertEqual((recorded.attempt, recorded.last_error),
-                                 (first.attempt, "The local reply key is missing."))
-                _ = key_file.write_bytes(original)
-                key_file.chmod(0o600)
-                actual_deliveries.clear()
-                deliver_result = real_delivery
                 response = self.new_item_http(body, finished=True)
                 send.assert_called_once()
             self.assertIsInstance(case.status.failed_delivery(first.page, first.row), change_page.NoFailedDelivery)
@@ -4430,11 +4464,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(lost, [saved["key"]])
             record, = update_registration.question_records_for_owner(owner.id, strict=True)
             self.assertEqual(record.item.get("review_id"), saved["id"])
-            key_file.unlink()
             assert isinstance(first.page, change_page.ReviewMessagePage)
             command = first.page.saved.get("scoped_reply")
             assert command is not None
-            self.assertTrue(review_submissions.answer(command["key"], "The owner replied.", token))
+            self.assertTrue(review_submissions.answer(command["key"], "The owner replied.", owner.id))
 
             prepare = review_actions.prepare_submission_deliveries
             plans: list[review_actions.SubmissionDeliveries] = []
@@ -4455,7 +4488,7 @@ addEventListener('DOMContentLoaded', async () => {
             plan, = plans
             self.assertEqual(plan, review_actions.SubmissionDeliveries())
             self.assertEqual(actual_deliveries, [])
-            self.assertFalse(key_file.exists())
+            self.assertEqual(list(self.outside.parent.rglob(reply_tokens.KEY_NAME)), [self.root / reply_tokens.KEY_NAME])
 
     def test_f027_mac_question_send_uses_authoritative_retirement(self) -> None:
         case = self.review_fixture()
@@ -4489,7 +4522,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
-            # Each send reads the staff one time. With no active List producer the question keeps its reply code,
+            # Each send reads the staff one time. With no active List producer the question has its full key command,
             # so its delivery does not read the staff.
             self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
@@ -4522,9 +4555,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(item.state, review_items.ReviewState.WAITING)
             original = review_items.submission_origin(item)
             assert isinstance(original, new_item_dialog.ReviewSubmission)
-            assert isinstance(original.reply_proof, reply_tokens.ReplyTokenProof)
-            original_token = reply_tokens.derive(original.reply_proof)
-            self.assertTrue(original_token)
+            self.assertIs(original.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
             words = "Can you check the second case?"
             status, body = self.post(review_page.PAGE_PATH, case.card_body(snapshot, item.key, "question", words))
             self.assertEqual(status, 200, body)
@@ -4535,14 +4566,14 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn("question: " + words, [event.words for event in updated.log])
             details = review_items.submission_origin(updated)
             assert isinstance(details, new_item_dialog.ReviewSubmission)
-            assert isinstance(details.reply_proof, reply_tokens.ReplyTokenProof)
-            token = reply_tokens.derive(details.reply_proof)
-            self.assertTrue(token)
-            self.assertNotEqual(original_token, token)
-            self.assertNotEqual(original.reply_token_nonce, details.reply_token_nonce)
+            self.assertIs(details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+            self.assertNotEqual(original.reply_exchange, details.reply_exchange)
             delivery = cast(change_page.MessageDelivery, deliver.call_args.args[0])
-            self.assertNotIn(token, delivery.message)
-            self.assertIn("--question " + token + " --machine mac", change_page.outbound_review_message(delivery).text)
+            self.assertNotIn(details.reply_exchange, delivery.message)
+            text = change_page.outbound_review_message(delivery).text
+            self.assertNotIn(details.reply_exchange, text)
+            self.assertIn(f" answer-question --item submission/question/{owner.id}/", text)
+            self.assertTrue(text.endswith(" --machine mac --text '<your answer>'"), text)
 
     def test_page_capture_rejects_non_page_addresses_before_launch(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"
@@ -5250,6 +5281,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(capture_profile, "remove_left_profiles")):
             for failure, reason in (
                     ("off", ""), ("before Send", ""),
+                    ("no copy", "Your browser did not send a copy of the page."),
                     ("before bind", f"Firefox on {machine} stopped with an error."),
                     ("timeout", f"{machine} did not finish it in 7 seconds."),
                     ("error", f"Firefox on {machine} stopped with an error."),
@@ -5269,7 +5301,7 @@ addEventListener('DOMContentLoaded', async () => {
                         for number in range(FIXTURE_CAPTURE_LIMIT):
                             self.assertTrue(server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT), number)
                     if failure != "off":
-                        fields.update(capture_key=key, defer_capture=capture_fields())
+                        fields.update(capture_key=key, defer_capture=None if failure == "no copy" else capture_fields())
                     if failure == "before Send":
                         _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
                         with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
@@ -5325,6 +5357,185 @@ addEventListener('DOMContentLoaded', async () => {
                         with patch.object(server, "page_captures", serve.PageCaptures(self.root / serve.PAGE_CAPTURE_FOLDER)):
                             server.recover_page_captures()
                             self.assertIn(line, detail(identity))
+
+    def test_missing_page_copy_in_picture_batch(self) -> None:
+        from scripts.review_links import receipt_alert
+        from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
+
+        _, cache, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "save.receipt_alert_minutes=60\n")
+        keeper = self.map_list_recipient(request.recipient_id)
+        server = self.server
+        folder = self.root / serve.PAGE_CAPTURE_FOLDER
+        line = "There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page."
+
+        def detail(identity: str) -> str:
+            answer = server.kept_item_detail(identity) or server.item_details.read(identity, time.monotonic())
+            assert isinstance(answer, item_details.ItemDetail)
+            return answer.body().decode()
+
+        def check_alerts(stopped: bool = False) -> None:
+            receipt_alert.check_saves(server.send_holds, stopped=stopped)
+
+        def post_copy(key: str, *, failed: bool = False, retry: bool = False) -> None:
+            body = {"token": server.new_item_token, "page_capture": capture_fields(), "capture_key": key}
+            with (patch.object(shutil, "which", side_effect=fake_firefox),
+                  patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG),
+                               side_effect=OSError("Firefox failed") if failed else None)):
+                payload = json.dumps(body).encode()
+                if retry:
+                    with patch.object(server.send_holds, "_write", side_effect=OSError("disk full")):
+                        self.assertEqual(self.new_item_http(payload).status, 503)
+                self.assertEqual(self.new_item_http(payload).status, 202)
+                self.assertEqual(self.page_capture_preview(key).status, 404 if failed else 200)
+
+        with (patch.object(change_page, "send_to_staff"),
+              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+            for case in ("empty", "image failed", "expired", "prior reason", "interrupted", "stop", "late"):
+                with self.subTest(case=case):
+                    hold = send_hold.new_hold_id()
+                    draft = replace(request, request_id="r6-" + uuid4().hex)
+                    headers = {send_hold.REQUEST_HEADER: hold, send_hold.PICTURES_HEADER: "1",
+                               "X-Save-Page-Copy": draft.request_id + uuid4().hex}
+                    status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, self.new_item_body(draft), headers=headers)
+                    self.assertEqual(status, 200, reply)
+                    _ = cache.get()
+                    row = next(item for item in the_list.records(keeper.id)
+                               if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == reply["key"])
+                    identity = list_page.ListRecord(keeper.id, row).key
+                    self.assertNotIn(line, detail(identity))
+                    path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
+                    options = {"Content-Type": "image/png"}
+                    key = headers["X-Save-Page-Copy"]
+                    if case == "image failed":
+                        post_copy(key, failed=True)
+                    if case == "expired":
+                        start = time.time()
+                        with patch.object(time, "time", return_value=start) as clock:
+                            post_copy(key, retry=True)
+                            clock.return_value = start + 601
+                            server.page_captures.expire()
+                            self.assertEqual(self.page_capture_preview(key).status, 404)
+                            clock.return_value = start + 3601
+                            with (patch.object(server, "page_captures", serve.PageCaptures(folder)),
+                                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                                check_alerts()
+                                self.assertNotIn(hold, server.send_holds.picture_waits())
+                                self.assertNotIn(line, detail(identity))
+                        continue
+                    if case in ("late", "stop", "prior reason"):
+                        if case == "prior reason":
+                            target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                            server.page_captures.unavailable(
+                                draft.request_id + uuid4().hex, target, item_details.ScreenshotFailure.FULL)
+                        alert = send_hold.StoredAlert(since=0, sent="prior")
+                        _ = server.send_holds.update_picture_alert(hold, alert)
+                        if case == "stop":
+                            check_alerts(stopped=True)
+                        check_alerts()
+                        if case == "stop":
+                            self.assertEqual(server.send_holds.pictures(hold).get("alert"), alert)
+                        if case == "prior reason":
+                            reason = "Too many screenshots were open at that time."
+                            with self.subTest(step="alert"):
+                                self.assertIn(reason, detail(identity))
+                            post_copy(key)
+                            self.assertIn(reason, detail(identity))
+                            continue
+                        self.assertNotIn(hold, server.send_holds.picture_waits())
+                    else:
+                        if case in ("empty", "interrupted"):
+                            options["X-No-Page-Copy"] = "1"
+                        if case == "interrupted":
+                            with patch.object(server.send_holds, "record_picture", side_effect=OSError("disk full")):
+                                self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 503)
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                self.assertIn(line, detail(identity))
+                                self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                        else:
+                            self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                    if case == "image failed":
+                        self.assertNotIn(line, detail(identity))
+                        continue
+                    self.assertIn(line, detail(identity))
+                    with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                        restored = server.item_detail_build(identity)
+                        assert isinstance(restored, item_details.ItemDetail)
+                        self.assertIn(line, restored.body().decode())
+                        if case == "late":
+                            status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            self.assertNotIn(line, detail(identity))
+                    if case == "late":
+                        with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                            restored = server.item_detail_build(identity)
+                            assert isinstance(restored, item_details.ItemDetail)
+                            content = restored.body().decode()
+                            self.assertNotIn(line, content)
+                            self.assertIn('alt="Attachment 1"', content)
+
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.receipt_alert_minutes=60\n")
+            for method, order in (("alert", (0, 1)), ("alert", (1, 0)), ("empty", (0, 1)), ("empty", (1, 0)),
+                                  ("null", (0, 1))):
+                with self.subTest(method=method, order=order):
+                    state = request.page_state
+                    assert state is not None
+                    draft = replace(request, request_id="r6-" + uuid4().hex,
+                                    page_state=replace(state, include_screenshot=method == "null"))
+                    key = draft.request_id + uuid4().hex
+                    headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                    if method != "null":
+                        headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: key})
+                    holds: list[str] = []
+                    identities: list[str] = []
+                    for words in ("First layout.", "Second layout."):
+                        body = self.new_item_body(replace(draft, words=words))
+                        if method == "null":
+                            fields = cast(dict[str, object], json.loads(body))
+                            body = json.dumps({**fields, "capture_key": key, "defer_capture": None}).encode()
+                        status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
+                        self.assertEqual(status, 202, reply)
+                        hold = str(reply["hold"])
+                        holds.append(hold)
+                        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                        self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                        status, _, reply = self.held_result(endpoint)
+                        self.assertEqual(status, 200, reply)
+                        _ = cache.get()
+                        row = next(item for item in the_list.records(keeper.id)
+                                   if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == reply["key"])
+                        identities.append(list_page.ListRecord(keeper.id, row).key)
+                    self.assertNotEqual(identities[0], identities[1])
+                    paths = [f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png" for hold in holds]
+                    for index in order:
+                        if method == "alert":
+                            _ = server.send_holds.update_picture_alert(holds[index], send_hold.StoredAlert(since=0, sent="prior"))
+                            check_alerts()
+                        elif method == "empty":
+                            options = {"Content-Type": "image/png", "X-No-Page-Copy": "1"}
+                            self.assertEqual(self.held_http("POST", paths[index], b"", headers=options)[0], 200)
+                    for identity in identities:
+                        with self.subTest(item=identity):
+                            self.assertIn(line, detail(identity))
+                    check_alerts(stopped=True)
+                    with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                        server.page_captures.expire()
+                        for identity in identities:
+                            restored = server.item_detail_build(identity)
+                            assert isinstance(restored, item_details.ItemDetail)
+                            with self.subTest(restart=identity):
+                                self.assertIn(line, restored.body().decode())
+                        if method == "null":
+                            continue
+                        if method == "alert":
+                            status, _, result = self.held_http("POST", paths[order[0]], base64.b64decode(PNG),
+                                                              headers={"Content-Type": "image/png"})
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            self.assertNotIn(line, detail(identities[order[0]]))
+                            self.assertIn(line, detail(identities[order[1]]))
+                        post_copy(key)
+                        for identity in identities:
+                            self.assertNotIn(line, detail(identity))
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096
@@ -8034,7 +8245,7 @@ addEventListener('DOMContentLoaded', async () => {
                     origin = review_items.submission_origin(snapshot.records[str(saved['key'])])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     self.assertEqual(origin.evidence, evidence)
-                    self.assertNotIn(origin.reply_token.encode(), replies[0].body + snapshot.index_response() + snapshot.page)
+                    self.assertNotIn(origin.reply_exchange.encode(), replies[0].body + snapshot.index_response() + snapshot.page)
                     if kind == new_item_dialog.SubmissionKind.BUG:
                         self.assertNotIn(EVIDENCE.title.encode(), snapshot.index_response())
                         card = self.request(review_page.PAGE_PATH+'?'+urlencode({'body': saved['key']}))

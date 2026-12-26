@@ -554,6 +554,13 @@ class SessionTempMoveTests(unittest.TestCase):
         self.assertEqual(transcript.read_text(), "conversation")
 
 
+def use_test_production(path: Path) -> None:
+    snapshot = staff.StaffSnapshot.decode(path.read_text())
+    rows = tuple(replace(row, kind="test_showrunner") if row.kind == "showrunner"
+                 else replace(row, kind="test_unit") if row.kind == "unit" else row for row in snapshot.rows)
+    _ = path.write_text(replace(snapshot, rows=rows).encode())
+
+
 class WorktreeLayoutFixture(WorktreeLifecycleFixture):
     def layout_fixture(self, mode: str = "enforce", *, source: Path | None = None) -> None:
         config = Path(self.environment["CONF_DIR"])
@@ -621,7 +628,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         berth.assert_called_once_with(path, "release", "r1", session_key="fixture-key")
         self.assertTrue(report.called)
 
-    def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
+    def enroll_merge_checkout(self) -> Path:
         _ = self.git(self.repository, "switch", "main")
         doc = self.repository / "docs/fixture-production-live.md"
         enrolled_document(doc, self.merge_tree)
@@ -631,6 +638,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         cast(dict[str, object], runner["doc"])["path"] = str(doc)
         runner["showrunner_log"] = "docs/fixture-log.md"
         _ = staff_file.write_text(json.dumps(fields))
+        return staff_file
+
+    def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
+        staff_file = self.enroll_merge_checkout()
         _ = self.commit(self.merge_tree, "landed.txt", "landed\n")
         self.publish(self.merge_tree, "integration")
         record = self.record_path(self.merge_tree)
@@ -642,16 +653,35 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         }))
         refs = self.git(self.repository, "for-each-ref", "--format=%(refname) %(objectname)")
         remote = self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)")
-        cleanup = self.cleanup_result(self.merge_tree)
-        self.assertEqual(cleanup.returncode, 1)
-        self.assertIn("protected production", cleanup.stdout)
-        kept, = self.finish_landed()
-        self.assertEqual(kept["kind"], "Kept")
-        self.assertIn("protected production", kept["detail"])
-        self.assertTrue(record.is_file())
-        self.assertEqual((self.merge_tree / "landed.txt").read_text(), "landed\n")
-        self.assertEqual(self.git(self.repository, "for-each-ref", "--format=%(refname) %(objectname)"), refs)
-        self.assertEqual(self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)"), remote)
+        for kind in ("showrunner", "test_showrunner"):
+            with self.subTest(kind=kind):
+                if kind == "test_showrunner":
+                    use_test_production(staff_file)
+                cleanup = self.cleanup_result(self.merge_tree)
+                self.assertEqual(cleanup.returncode, 1)
+                self.assertIn("protected production", cleanup.stdout)
+                kept, = self.finish_landed()
+                self.assertEqual(kept["kind"], "Kept")
+                self.assertIn("protected production", kept["detail"])
+                for discard in (False, True):
+                    result = self.finish_worktree(self.merge_tree, discard=discard)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"protected production checkout {self.merge_tree}", result.stdout)
+                self.assertTrue(record.is_file())
+                self.assertEqual((self.merge_tree / "landed.txt").read_text(), "landed\n")
+                self.assertEqual(self.git(self.repository, "for-each-ref", "--format=%(refname) %(objectname)"), refs)
+                self.assertEqual(self.git(self.origin, "for-each-ref", "--format=%(refname) %(objectname)"), remote)
+
+    def test_finish_ends_a_landed_test_unit_worktree_outside_the_merge_checkout(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        use_test_production(self.enroll_merge_checkout())
+        tree = self.trees / "landed"
+        self.make(tree, "landed")
+        _ = self.on_main(tree, "landed")
+        result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_ended(tree, "landed")
 
     def test_cargo_liner_record_update_reverses_only_the_original_main_targets(self) -> None:
         state = self.state / "made"
@@ -2863,7 +2893,11 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         document.parent.mkdir()
         _ = document.write_text("# Fixture production\n- **Merge branch:** old\n")
         _ = self.bind_showrunner_document(document)
-        self.check_named_refusal("production merge branch")
+        for kind in ("showrunner", "test_showrunner"):
+            with self.subTest(kind=kind):
+                if kind == "test_showrunner":
+                    use_test_production(path)
+                self.check_named_refusal("production merge branch")
 
     def test_both_discard_routes_refuse_a_present_unit_branch(self) -> None:
         from scripts.agents import remote

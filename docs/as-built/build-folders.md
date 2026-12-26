@@ -19,7 +19,9 @@ Verify sets both the target directory and Cargo's intermediate build directory t
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
 `lint/invoke.sh` keeps each log, peak file and wait file of a run in the `lint-run` tool folder (`LINT_RUN_DIR`).
-The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folder of the Git checkout. Without a checkout, it is `target` in the start folder. The Mac runs have no `TMPDIR`, so their folder is `target/lint-run`.
+The script uses `TMPDIR` first, then `CARGO_TARGET_DIR`.
+If both are empty, it uses `target` in the Git root or the start folder outside a checkout.
+A native Mac offload uses `$TMPDIR/lint-run` in the private folder of the run.
 `lint` and `pre_release_checks.sh` remove the folder at their end. After a stop, the next claim in the same parent removes it.
 If the claim fails, the step prints one line and ends with exit 2.
 Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
@@ -58,6 +60,13 @@ The probe, source receiver, test, fetch, and cleanup use the same start fence.
 The holder retires the start fence when it clears the folder.
 A busy start fence prevents folder clearance.
 A retained keep file prevents allocation until cleanup confirms clearance.
+
+Each native Mac run uses `~/.local/state/mac-test/t/<build repository name>` with mode `0700`.
+Other Mac targets use `~/.local/state/build-targets/<target>/t/<build repository name>`.
+The fixed lease reserves that name for one run at a time.
+The folder stays outside the build inventory and the checkout.
+The holder checks the parent and refuses a symbolic link at the folder name.
+
 The smoke runner preserves the Cargo output when it prepares the requested commit.
 An offload run replaces the content of the fixed folder with the sent source, as it does with the mirror on main. A file that a sender copied there is kept only if a smoke or guest run rescues it first; a KILL in that rescue can lose it.
 
@@ -437,7 +446,8 @@ It checks the copy lease before it asks Git about unsaved work.
 The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
 A build folder or a numbered copy that holds a lint copy stays.
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
-Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
+The sweep removes a copy of an active unit only if its commits pass the check in `copies.md`.
+If HEAD fails that check for a retired unit, the sweep can still remove the copy after it saves HEAD.
 The list and the dry run show the commit count and the proposed ref.
 Before the first removal, the sweep saves each tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
 It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
@@ -565,7 +575,7 @@ The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person for uncommitted work or ignored files that no tool makes again.
-It also needs a person for HEAD outside `origin/main` or an unshared reflog commit without proof of equal changes.
+It also needs a person if a commit fails the check in `copies.md`.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
@@ -773,15 +783,9 @@ Its numbered copy test in bubblewrap uses the real process check.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals. It needs nate's approval of `idle-copy` and the proof record `idle-copy-removal-proof.json` (`sweep.IDLE_COPY_RULE`). Without one of them, the sweep only lists the copies.
 Numbered copies use the Git and process checks of `checkout_safety` before listing and under the removal claim.
-The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
-It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
-The sweep also keeps a copy if it cannot complete the Git or process check.
-Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-For each existing HEAD reflog commit that no shared ref holds, the sweep checks for equal changes on `origin/main`. The proof covers the ancestors of the commit too.
-The copy stays if one proof fails.
-A merge passes only if Git reproduces the same tree without a conflict.
-The sweep checks the new commit in each entry, including the first entry and each checkout. The line names the commits and the owner. See `copies.md`.
-The hand commands and the unit release make the same check.
+The sweep keeps a copy with changes, a process in the checkout or an incomplete Git or process check.
+The sweep, hand commands and unit release use the same commit check for HEAD and the reflog. See `copies.md`.
+Each kept copy gets a line `kept '<copy>': <reason>`. The line identifies the process or lists the commits and their owner when applicable.
 A checkout can change after its removal was saved. So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
@@ -798,7 +802,9 @@ A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
    It is not a merge checkpoint's gate checkout: its Git directory has no `checkpoint-gate-owner` file.
-   No production registers it or its branch, for example as its `Merge checkout`. A production check that fails keeps the worktree.
+   No production, including a test production, registers the worktree or its branch.
+   For example, the sweep keeps each worktree that a production names as its `Merge checkout`.
+   The sweep also keeps the worktree if the production check fails.
    No ref under `refs/checkpoint-groups` points at its HEAD: such a checkout is on a merge tip. A ref check that fails keeps the worktree.
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.

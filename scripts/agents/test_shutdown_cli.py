@@ -529,7 +529,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             observed_home = destination.dir
             result = fixture.profile_preview(*submit, members=(row,))
             self.assertEqual((result.get("observed_account"), result.get("observed_profile")),
-                             ("claude2", {"family": "claude", "model": "opus-5-5", "effort": "high"}))
+                             ("claude2", {"family": "claude", "model": "claude-opus-5-5", "effort": "high"}))
             with (mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("read local staff")),
                   mock.patch.object(staff, "initial_snapshot", side_effect=AssertionError("read initial staff")),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read staff authority"))):

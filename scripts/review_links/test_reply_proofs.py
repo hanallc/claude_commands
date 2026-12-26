@@ -27,6 +27,7 @@ from scripts.production.production_doc import production_backup_checkout
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY
 from scripts.production.record_store import configured_review_vaults
 from scripts.review_links import reply_proofs, reply_tokens, review_link, review_page, review_submissions, test_review_submissions
+from scripts.review_links.old_reply_test_support import old_proof, put_old_proof_in_note
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ class ReplyProofTests(unittest.TestCase):
         saved = review_submissions.submit(test_review_submissions.request(
             review_submissions.SubmissionKind.QUESTION, recipient=owner.id))
         clean = saved.path.read_bytes()
-        _ = case.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         archive = case.issues / "archive"
         archive.mkdir()
         note = saved.path.rename(archive / saved.path.name)
@@ -109,7 +110,7 @@ class ReplyProofTests(unittest.TestCase):
     def test_server_with_private_state_leaves_the_external_vault_unchanged(self) -> None:
         case = set_up_fixture(self.addCleanup, test_review_submissions.ReviewSubmissionTests())
         question = review_submissions.submit(test_review_submissions.request(review_submissions.SubmissionKind.QUESTION))
-        _ = case.put_proof_in_old_note(question)
+        _ = put_old_proof_in_note(question)
         original = question.path.read_bytes()
         _ = write_config_fixture(conf.path("staff"), f"producer_folder_root={case.issues}\n")
         _ = write_config_fixture(conf.path("issue_score"))
@@ -419,9 +420,7 @@ class ReplyProofTests(unittest.TestCase):
 
     def _assert_startup_moves_archived_question(self, question: ArchivedLegacyQuestion, legacy: bytes) -> None:
         saved, note = question.submission, question.path
-        proof = saved.details.reply_proof
-        token = saved.reply_token
-        self.assertTrue(bool(token))
+        proof = old_proof(saved)
         identity = saved.details.proof_identity(saved.id)
         proof_path = reply_proofs.path_for(identity)
         move = review_submissions.LocalProofMove(review_link.review_root())
@@ -437,7 +436,7 @@ class ReplyProofTests(unittest.TestCase):
         self.assertTrue(backup_copy.read_bytes() == legacy)
         self.assertEqual(reply_proofs.read_move_report(), {note: ("reply_token_sha256", "reply_token_nonce")})
         self.assertEqual(review_submissions.move_reply_proofs(move, dry_run=False), (0, 0))
-        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", token, members=staff.local_snapshot()))
+        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", saved.owner, members=staff.local_snapshot()))
 
     def test_startup_moves_a_question_from_a_store_in_production_backup_history(self) -> None:
         question = self._archive_legacy_question_in_former_store()

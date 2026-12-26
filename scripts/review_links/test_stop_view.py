@@ -20,6 +20,7 @@ from scripts.list_stop import admission, backup, list_stop
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, list_records, list_settings, obsolete_records, record_store, staff, the_list, update_registration
 from scripts.review_links import change_page, for_you_page, list_page, question_record, review_actions, review_items, review_page, review_submissions, send_hold, serve, studio_page
+from scripts.review_links.old_reply_test_support import put_old_proof_in_note
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
@@ -157,7 +158,7 @@ class StopViewTests(ReviewLinksServerFixture):
 
         self.prepare_item()
         saved = review_submissions.submit(request(review_submissions.SubmissionKind.INVESTIGATION, recipient=self.keeper))
-        _ = self.put_legacy_reply_proof_in_note(saved)
+        _ = put_old_proof_in_note(saved)
         alias = self.live.parent.parent / "alias"
         alias.mkdir()
         (alias / "list").symlink_to(self.live)

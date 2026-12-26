@@ -89,6 +89,8 @@ class HookFixture(unittest.TestCase):
 
 
 class NotCheckedTests(HookFixture):
+    edited: Path
+
     def assert_not_checked(self, reason: str, *, time_limit: float = 600) -> None:
         response = self.run_hook(time_limit=time_limit)
         message = f"🐍 not checked: {reason}"

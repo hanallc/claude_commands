@@ -682,8 +682,9 @@ class ReviewSnapshot:
 
     def body(self, key: str, *, view: ReviewBodyView = ReviewBodyView.TABLE,
              studio_item: str = '',
-             list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> bytes:
-        """Render one retained record without a store read."""
+             list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
+             waiting_why: str | None = None) -> bytes:
+        """Render one retained record without a store read. A linked card supplies its present waiting reason."""
         # Inline Studio Questions use the current Review card.
         item = self.records.get(key)
         if item is None:
@@ -708,7 +709,7 @@ class ReviewSnapshot:
         entry = next((entry for entry in self.entries if entry['key'] == key), None)
         if entry is None:
             entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why if waiting_why is None else waiting_why)
 
     def with_summary(self, item: ReviewItem, body: bytes) -> bytes:
         summary = index_json([card_entry(item, self.members, self.names, self.zone)])
@@ -878,7 +879,7 @@ class ReviewSnapshot:
         if view is ReviewBodyView.STUDIO_QUESTION and list_copy is ListReviewCopySelection.BY_KEY:
             list_copy = list_review_copy(item)
         if item is card and not list_action and surface is CardSurface.REVIEW:
-            return self.body(key, view=view, list_copy=list_copy)
+            return self.body(key, view=view, list_copy=list_copy, waiting_why=linked_card_reason(item, self.members))
         if card is not None or list_action:
             sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
@@ -887,7 +888,7 @@ class ReviewSnapshot:
         if view is ReviewBodyView.TABLE:
             return page_frame.complete_detail(body)
         entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why, surface=surface)
+        return render_card(self, entry, body.decode(), waiting_why=linked_card_reason(item, self.members), surface=surface)
 
     def studio_report(self, root: Path, key: str, *, view: StudioReportView = StudioReportView.PAGE) -> bytes:
         """Show the native report on Studio before a List item exists."""
@@ -999,7 +1000,7 @@ class ReviewSnapshot:
         retain_asset(item, assets)
         body = self.render_body(item, assets, view=ReviewBodyView.LIST_HISTORY, list_copy=list_copy)
         entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+        return render_card(self, entry, body.decode(), waiting_why=linked_card_reason(item, self.members))
 
     @property
     def body_sources(self) -> ReviewSourceStamps:
@@ -1231,8 +1232,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
     reason = ""
-    intent = origin.capture_intent
-    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+    if screenshot not in origin.images:
         reason = failure.cause.sentence(failure.seconds)
     if images or reason:
         links: list[str] = []
@@ -3467,6 +3467,15 @@ def linked_change_state(item: ReviewItem) -> ReviewState:
     return item.state
 
 
+def _linked_change_badge_state(item: ReviewItem) -> ReviewState:
+    """Show a backfill closure as Done without changing the buttons."""
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    if change_review.current_verdict(source.row).kind is change_review.ChangeVerdictKind.BACKFILL_CLOSED:
+        return ReviewState.DONE
+    return linked_change_state(item)
+
+
 def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.ReviewLog]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
@@ -3869,7 +3878,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             age = max(0, int((the_list.now() - filed_at).total_seconds() // 60))
             age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
             age_html = f'<time datetime="{filed_at.isoformat()}">{age_label}</time>'
-        state = linked_change_state(item)
+        state = _linked_change_badge_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
         waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = ('<div class="review-box-meta"><span>Change</span>'
@@ -3898,6 +3907,12 @@ def render(root: Path, *, show: str = 'open') -> bytes:
     """Build a standalone page; the HTTP server uses its retained snapshot."""
     _ = change_page.console_folder(root)
     return build_snapshot(root).render(show=show)
+
+
+def linked_card_reason(item: ReviewItem, members: staff.StaffSnapshot) -> str:
+    """Read the waiting reason from the source of the List card, because the List page imports this page."""
+    return cast(Callable[[ReviewItem, staff.StaffSnapshot], str],
+                import_module("scripts.review_links.list_page").linked_card_reason)(item, members)
 
 
 def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str,

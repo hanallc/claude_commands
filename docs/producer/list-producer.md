@@ -40,7 +40,7 @@ Do not write `current.md`, the `items` or `removed_items` parts of `checkins.jso
 Each item has a stable number, owner (a showrunner, unit or producer), state, next action, ETA, latest report, source time, and unread flag.
 Retain unit names as supporting detail. Display only the showrunner in Owner.
 Resolve ownership from staff records when unclear. Never infer the owner from a unit name.
-Treat repeated requests as one item. Acknowledge briefly; do not ask nate to reconcile them.
+Treat repeated requests as one item. Acknowledge briefly; do not ask nate to reconcile them. Never use the answer command for an acknowledgement.
 Close items when nate ends tracking. Keep their closing words and logs. Never reuse their numbers.
 
 ## Operating cycle

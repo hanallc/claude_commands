@@ -1684,6 +1684,17 @@ class FinishedWorktreeTests(unittest.TestCase):
         landed = write_worktree_record(records, units / "landed", self.source, output_folder / "landed")
         landed.unlink()
         landed.symlink_to("missing")
+        staff_file = Path(os.environ["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
+        runner_id, owner_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        runner = staff.StaffRow(runner_id, "test_showrunner", "trial", staff.StaffRoot(), current_session=runner_id)
+        owner = staff.StaffRow(
+            owner_id, "test_unit", "trial-unit", staff.ReportsTo(runner_id),
+            unit_type=staff.UnitDetails("direct"), current_session=owner_id)
+        _ = staff_file.write_text(replace(snapshot, rows=(*snapshot.rows, runner, owner)).encode())
+        trial = units / "trial"
+        self.git(self.source, "worktree", "add", "-q", "-b", "trial", str(trial), "origin/main")
+        worktrees.write_record(worktrees.new_record(trial, "trial", self.source, "", owner.name, "main"))
         printed = self.sweep("report")
         for path, reason in (
                 (self.workspace / "other", f"{self.base / 'rust/other'}: no main checkout for 'other'"),
@@ -1691,6 +1702,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                 (units / "fresh", "cannot read the Git data of the worktree: "),
                 (units / "ahead", f"the folder belongs to a different repository: {units / 'ahead/.git'}"),
                 (units / "synced", f"the worktree record names 'departed', and no unit with this name has a folder in {units.parent}"),
+                (trial, f"the worktree record names 'trial-unit', and no unit with this name has a folder in {units.parent}"),
                 (units / "changed", "cannot read the worktree record: "),
                 (units / "landed", "the worktree record is a link that names no file\n")):
             with self.subTest(path=path):
@@ -3364,13 +3376,19 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(str(path), records)
 
     def test_expired_copy_with_uncommitted_work_stays(self) -> None:
-        cases = ("tracked", "untracked", "--assume-unchanged", "--skip-worktree",
+        cases = ("tracked", "untracked", "ignored", "--assume-unchanged", "--skip-worktree",
                  "MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash")
         for number, case in enumerate(cases, 1):
             with self.subTest(case=case):
-                path = self.idle_copy(number)
-                name = "untracked.txt" if case == "untracked" else "source.txt"
                 git = worktree_records.git
+                if case in ("tracked", "untracked", "ignored"):
+                    path, head = self.unpublished_copy(number)
+                    _ = git(self.source, "branch", case, head)
+                else:
+                    path = self.idle_copy(number)
+                name = f"{case}.txt" if case in ("untracked", "ignored") else "source.txt"
+                if case == "ignored":
+                    _ = (self.source / ".git/info/exclude").write_text("ignored.txt\n")
                 if case.startswith("--"):
                     _ = git(path, "update-index", case, name)
                 _ = (path / name).write_text("unsaved work\n")
@@ -3386,12 +3404,14 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 with mock.patch.object(sweep, "send_sweep_keep") as send:
                     status, printed = self.run_sweep("remove")
                 self.assertEqual(status, 0, printed)
-                self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
+                reason = ("the worktree has ignored files that no build or tool makes again" if case == "ignored"
+                          else "the worktree has tracked or untracked changes")
+                self.assertIn(f"kept {str(path)!r}: {reason}", printed)
                 self.assertNotIn(f"listed for removal: {path}", printed)
                 if autostash:
                     _ = git(path, "stash", "apply", marker.read_text().strip())
                 self.assertEqual((path / name).read_text(), "unsaved work\n")
-                send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
+                send.assert_called_once_with(((path, reason),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_a_lint_copy_stays(self) -> None:
@@ -3422,16 +3442,19 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
-        path = self.idle_copy(1)
-        _ = (path / "source.txt").write_text("unpublished work\n")
-        head = commit_repository(path, "Save unpublished work")
-        with mock.patch.object(sweep, "send_sweep_keep") as send:
-            status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
-        self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
-        send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value),), mock.ANY)
-        self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
-        self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
+        for number, ref in enumerate(("", "refs/mac-linux/run/target"), 1):
+            with self.subTest(ref=ref):
+                path, head = self.unpublished_copy(number)
+                if ref:
+                    _ = worktree_records.git(self.source, "update-ref", ref, head)
+                with mock.patch.object(sweep, "send_sweep_keep") as send:
+                    status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 0, printed)
+                reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
+                self.assertIn(f"kept {str(path)!r}: {reason}: {head[:12]}; owner: unit; ", printed)
+                send.assert_called_once_with(((path, reason),), mock.ANY)
+                self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
+                self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_whose_checkout_alone_names_a_commit_stays(self) -> None:
@@ -3451,7 +3474,9 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     def test_expired_copy_whose_reflog_alone_names_a_commit_stays(self) -> None:
         path, commit = self.unpublished_copy(1)
-        self.assertEqual(worktrees.git(path, "checkout", "--detach", self.commit).returncode, 0)
+        _ = (self.source / "source.txt").write_text("branch work")
+        head = commit_repository(self.source, "Save other work on a branch")
+        self.assertEqual(worktrees.git(path, "checkout", "--detach", head).returncode, 0)
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
@@ -3461,8 +3486,25 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
         _ = worktrees.git(self.source, "branch", "saved", commit)
-        _, printed = self.run_sweep("remove")
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
         self.assertNotIn(f"kept {str(path)!r}", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+
+    def test_expired_copy_with_a_shared_commit_goes(self) -> None:
+        cases = (("HEAD", "refs/heads/local"), ("HEAD", "refs/remotes/origin/topic"),
+                 ("reflog", "refs/remotes/origin/other"))
+        for number, (location, ref) in enumerate(cases, 1):
+            with self.subTest(location=location, ref=ref):
+                path, commit = self.unpublished_copy(number)
+                _ = worktree_records.git(self.source, "update-ref", ref, commit)
+                if location == "reflog":
+                    _ = worktree_records.git(path, "checkout", "--detach", self.commit)
+                status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 0, printed)
+                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+                self.assertFalse(path.exists())
+                self.assertEqual(worktree_records.git(self.source, "rev-parse", ref + "^{commit}").stdout.strip(), commit)
 
     def test_expired_copy_with_only_equal_reflog_changes_goes(self) -> None:
         path, tip = self.unpublished_copy(1)
@@ -3477,7 +3519,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         self.assertFalse(path.exists())
 
-    def test_expired_copy_with_equal_changes_on_main_stays(self) -> None:
+    def test_expired_copy_with_equal_changes_on_main_goes(self) -> None:
         path, head = self.unpublished_copy(1)
         _ = (self.source / "other.txt").write_text("other work")
         _ = commit_repository(self.source, "Other work")
@@ -3487,8 +3529,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertTrue(equal_changes.on_main(path, head, "refs/remotes/origin/main"))
         status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
-        self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
-        self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertFalse(path.exists())
 
     def unpublished_copy(self, number: int) -> tuple[Path, str]:
         path = self.idle_copy(number)

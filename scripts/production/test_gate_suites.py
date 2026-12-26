@@ -213,28 +213,53 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
     def test_affected_gate_can_send_a_time_limit_notice(self) -> None:
         from scripts.lib.python_startup.sitecustomize import startup_environment
 
-        inbox = self.root / "owner"
         sender = self.root / "sender.py"
-        self.write(sender, """import os, sys
+        self.write(sender, """import json, os, sys
 from pathlib import Path
-(Path(os.environ["XDG_STATE_HOME"]) / sys.argv[2]).write_text(sys.stdin.read())
+inbox = Path(os.environ["XDG_STATE_HOME"])
+with (inbox / sys.argv[2]).open("a") as notices:
+    notices.write(sys.stdin.read())
+keys = ("HERDR_BIN", "DEVTOOLS_TEST_RUN_FOLDER")
+(inbox / "environment").write_text(json.dumps({key: os.environ[key] for key in keys if key in os.environ}))
 """)
-        inbox.mkdir()
-        environment = startup_environment({"HOME": str(self.root), "XDG_STATE_HOME": str(inbox),
-                                           "DEVTOOLS_TEST_MESSAGE_ROOT": str(inbox)}, inherit=False)
-        result = subprocess.run([sys.executable, "-c", """import os, sys
+        command = """import os, sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
+from scripts.lib import build_folders, testing_folders
 from scripts.message import session_send
 from scripts.production import gate
-os.environ["DEVTOOLS_TEST_RUN_FOLDER"] = os.environ["HOME"]
+if sys.argv[2] == "test":
+    os.environ["DEVTOOLS_TEST_RUN_FOLDER"] = os.environ["HOME"]
 session_send.SEND_SCRIPT = Path(sys.argv[1])
-with patch.object(gate.switch, "allowed", return_value=True), patch.object(gate, "gate_output_path", return_value="output"):
-    gate.tell_time_limit("owner", Path.cwd(), gate.GateRun((), 11, 0, time_limit_report="limit exceeded"))
-""", str(sender)], env=environment, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Gate time limit notice:", result.stdout)
-        self.assertIn("limit exceeded", (inbox / "owner").read_text())
+parent = testing_folders.PreparedTestRunsParent(Path(os.environ["HOME"]))
+with (patch.object(gate.switch, "allowed", return_value=True),
+      patch.object(gate, "gate_output_path", return_value="output"),
+      patch.object(build_folders, "temporary_build_folder", return_value=nullcontext(parent / "run")),
+      gate._affected_gate_folder(parent)):
+    for report in ("first limit exceeded", "second limit exceeded"):
+        gate.tell_time_limit("owner", Path.cwd(), gate.GateRun((), 11, 0, time_limit_report=report))
+"""
+        for caller in ("test", "live"):
+            with self.subTest(caller=caller):
+                inbox = self.root / caller
+                inbox.mkdir()
+                environment = startup_environment({"HOME": str(self.root), "XDG_STATE_HOME": str(inbox),
+                                                   "DEVTOOLS_TEST_MESSAGE_ROOT": str(inbox)}, inherit=False)
+                result = subprocess.run([sys.executable, "-c", command, str(sender), caller], env=environment,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Gate time limit notice:", result.stdout)
+                self.assertIn("limit exceeded", (inbox / "owner").read_text())
+                notices = (inbox / "owner").read_text()
+                self.assertLess(notices.index("first limit exceeded"), notices.index("second limit exceeded"))
+                sent = cast(dict[str, str], json.loads((inbox / "environment").read_text()))
+                if caller == "test":
+                    self.assertEqual(sent["HERDR_BIN"], MISSING_HERDR_BIN)
+                    self.assertEqual(sent[build_folders.TEST_RUN_FOLDER_ENV], str(self.root))
+                else:
+                    self.assertNotIn("HERDR_BIN", sent)
+                    self.assertNotIn(build_folders.TEST_RUN_FOLDER_ENV, sent)
 
     def test_gate_notices_preserve_test_isolation_and_configured_binaries(self) -> None:
         for marker in (build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV,

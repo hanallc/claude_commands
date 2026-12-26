@@ -27,10 +27,10 @@ from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.list_stop import admission, list_stop
 from scripts.production import (
-    list_records, list_settings, owner_mapping, owner_transfer, owner_work, plan_document, queue_order, staff,
+    list_records, list_settings, owner_mapping, owner_transfer, owner_work, plan_document, plan_state, queue_order, staff,
     the_list, unit_queue, unit_queue_map,
 )
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, NoListReport, PlanApproved, ReportKind
 from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, NateApproval, Review, Source
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
@@ -309,6 +309,54 @@ class OwnerTransferTests(unittest.TestCase):
         _ = self.review(plans=(plan,), marks={name: Keep(item=container, approved=approved)})
         return self.move()
 
+    def test_owner_move_turns_a_working_feature_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.FEATURE, "Question: Mail")
+
+    def test_owner_move_turns_a_working_task_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.TASK, "Mail project")
+
+    def test_owner_move_turns_a_reported_feature_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.FEATURE, "Mail project", report=ReportKind.FEATURE)
+
+    def test_owner_move_turns_a_reported_task_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.TASK, "Mail project", report=ReportKind.TASK)
+
+    def check_working_plan(self, kind: ItemType, title: str, *,
+                           report: ReportKind | NoListReport = NoListReport.ABSENT) -> None:
+        if isinstance(report, ReportKind):
+            filing = list_records.ListReport(report, "sdlc/C1", "Send a message.")
+            destination = the_list.file_report(self.keeper, filing, "Mail", owner=self.parent.id, producer=self.keeper,
+                                               unit="", source="nate", state=ItemState.WORKING)
+            item = self.item(destination.number)
+        else:
+            item = the_list.add(self.keeper, "Mail", owner=self.parent.id, source="nate",
+                                changes={"item_type": kind, "state": ItemState.WORKING,
+                                         "eta": list_records.EtaStatus.NO_ETA_YET})
+        _ = the_list.update(self.keeper, item.id, {"title": title}, source="nate")
+        before = self.item(item.number)
+        self.assertIs(before.item_type, list_records.NoItemType.ABSENT if isinstance(report, ReportKind) else kind)
+        self.assertIs(list_records.item_type(before), kind)
+        self.assertEqual(before.title, title)
+        self.assertIs(before.state, ItemState.WORKING)
+        self.assertNotIn(ItemType.PLAN, the_list.turn_targets(before))
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.turn_into(self.keeper, before.id, ItemType.PLAN, "page-plan")
+        self.assertEqual(self.item(before.number), before)
+
+        path = self.plans / "mail.md"
+        _ = path.write_text("# Mail\n\n### Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
+        _ = self.review(plans=(path,), marks={"Mail": Keep(item=before.number), "Send mail": Keep(working=True)})
+        _ = self.move()
+        self.end("release")
+        plan = self.item(before.number)
+        self.assertEqual((plan.number, plan.title), (before.number, before.title))
+        self.assertEqual((plan.owner, plan.unit), (plan.producer, ""))
+        self.assertIs(plan.item_type, ItemType.PLAN)
+        self.assertIs(plan.state, ItemState.QUEUED)
+        self.assertIs(plan_state.counted(plan, the_list.records(self.keeper)).state, before.state)
+        self.assertEqual(plan.log[:len(before.log)], before.log)
+        self.assertEqual(plan_document.document(plan), self.plans / "mail-list.md")
+
     def test_units_share_one_plan(self) -> None:
         self.enterContext(patch.dict(os.environ, USER_ZONE="Asia/Bangkok"))
         project = the_list.add(self.keeper, "Mail project", owner=self.parent.id, source="nate",
@@ -500,7 +548,7 @@ class OwnerTransferTests(unittest.TestCase):
 
     def transfer_sources(self, phase: Keep | None = None) -> None:
         plan = self.plans / "mail.md"
-        _ = plan.write_text("# Mail\n\n### Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
+        _ = plan.write_text("# Mail\n\n## Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
         additions = self.plans / "notes.md"
         _ = additions.write_text("- Save a copy\n")
         _ = self.queue.write_text('["Check delivery"]\n')
@@ -650,10 +698,25 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         _ = self.review(marks={"Repeat delivery": AddOnKeep(same_as=queue_key),
                                "Repeat phase": AddOnKeep(same_as="L1")})
         with (self.plans / "mail.md").open("a") as stream:
-            _ = stream.write("\n### Phase 2 — Archive  · status: todo\n")
+            _ = stream.write("\n## Phase 2 — Archive\n    ### Item example\n\n**Goal:** Store the receipt.\n\n"
+                             + "### Item format\nInclude the date.\n\n```\n### Example\n```\n\n"
+                             + "#### Work Order\nSave the receipt.\n")
         report = self.move()
         self.end("release")
         rows = {row.entry.words: row for row in report.entries}
+        document = plan_sequence.read((self.plans / "mail-list.md").read_text())
+        with self.subTest(source="items"):
+            self.assertEqual([self.item(number).title for number in document.numbers], ["Send mail", "Archive"])
+        with self.subTest(source="plan"):
+            self.assertIn("\n    ### Item example\n", document.lines[-1].body)
+            self.assertIn("\n#### Work Order\n", document.lines[-1].body)
+            self.assertIn("Store the receipt.", document.lines[-1].body)
+            self.assertIn("#### Item format\nInclude the date.", document.lines[-1].body)
+            self.assertIn("```\n### Example\n```", document.lines[-1].body)
+        with self.subTest(source="move report"):
+            text = owner_transfer.report_path(self.unit.id).read_text()
+            section = text.partition("## Phases with no status")[2].split("## ")[0]
+            self.assertIn(f"- L{document.numbers[-1]} Archive", section)
         question = rows["Save a copy"]
         plain = rows["Check delivery"]
         before = {item.id: item.state for item in the_list.records(self.keeper, include_closed=True)}
