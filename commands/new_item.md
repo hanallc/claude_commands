@@ -71,4 +71,4 @@ If nate chose a showrunner or a unit as the assignee, that assignee writes a sho
    Otherwise, return to the open point in plain words only if nate is present.
    While nate waits, let the List carry the result.
 
-The owner receives the private reply command through Review delivery. Keep it in the owner session.
+Review delivery sends the answer command to the owner of the record, or to the first agent of the route if the owner is not on it. Each agent of the route can run it.

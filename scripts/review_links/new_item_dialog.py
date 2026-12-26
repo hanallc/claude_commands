@@ -18,7 +18,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import ClassVar, Literal, cast
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
@@ -570,6 +570,11 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
     return assignment.id if isinstance(assignment, ChosenAssignee) else None
 
 
+def asked_agent(assignment: Assignment, record_owner: staff.StaffId) -> staff.StaffId:
+    """Return the agent that nate asked: the chosen assignee, or else the owner of the native record."""
+    return assignment_id(assignment) or record_owner
+
+
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
@@ -608,16 +613,16 @@ class ReviewSubmission:
     reply_wait_revision: reply_proofs.ReplyWaitRevision = field(default=reply_proofs.INITIAL_REPLY_WAIT, kw_only=True)
 
     @property
-    def reply_token(self) -> str:
-        return reply_tokens.derive(self.reply_proof) if isinstance(self.reply_proof, reply_tokens.ReplyTokenProof) else ""
-
-    @property
     def reply_token_sha256(self) -> str:
-        return self.reply_proof.sha256 if not isinstance(self.reply_proof, reply_tokens.MissingReplyProof) else ""
+        """Return the code hash of an old wait. A new wait has none."""
+        return self.reply_proof.sha256 if isinstance(self.reply_proof, reply_tokens.LegacyReplyProof) else ""
 
     @property
-    def reply_token_nonce(self) -> str:
-        return self.reply_proof.nonce if isinstance(self.reply_proof, reply_tokens.ReplyTokenProof) else ""
+    def reply_exchange(self) -> reply_tokens.ReplyExchangeId:
+        """Identify the current wait. An old wait keeps the ID of its saved code hash."""
+        if isinstance(self.reply_proof, reply_tokens.LegacyReplyProof):
+            return reply_tokens.exchange_id(self.reply_proof.sha256)
+        return reply_proofs.wait_exchange_id(self.request_id, self.reply_wait_revision)
 
     def with_reply_proof(self, proof: reply_tokens.ReplyProof) -> ReviewSubmission:
         return replace(self, reply_proof=proof)
@@ -625,11 +630,9 @@ class ReviewSubmission:
     def proof_identity(self, number: str) -> reply_proofs.SubmissionIdentity:
         return reply_proofs.SubmissionIdentity(number, self.request_id, self.reply_wait_revision)
 
-    def next_reply_wait(self, number: str, proof: reply_tokens.ReplyTokenProof) -> ReviewSubmission:
-        """Save the next proof before the caller writes the next wait."""
-        next_wait = replace(self, reply_proof=proof, reply_wait_revision=reply_proofs.ReplyWaitRevision(str(uuid4())))
-        reply_proofs.stage_wait(next_wait.proof_identity(number), proof)
-        return next_wait
+    def next_reply_wait(self, chosen: reply_proofs.NextReplyWait) -> ReviewSubmission:
+        revision = reply_proofs.new_reply_wait() if isinstance(chosen, reply_proofs.WriterChoosesReplyWait) else chosen
+        return replace(self, reply_proof=reply_tokens.MISSING_REPLY_PROOF, reply_wait_revision=revision)
 
     @property
     def bug_page_data(self) -> PageDataEvidence | None:
@@ -682,7 +685,7 @@ def check_recipient_id(recipient: staff.StaffId) -> None:
         raise SubmissionError("Invalid recipient ID.")
 
 
-def _read_assignment(value: object) -> Assignment:
+def read_assignment(value: object) -> Assignment:
     if value is None:
         return ProducerAssigns()
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value):
@@ -1006,7 +1009,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
         raise SubmissionError("Select a recipient from the New item dialog.") from error
     if not page and page_recipient != PageRecipient.PAGE_OWNER:
         raise SubmissionError("Select a recipient from the New item dialog.")
-    assignment = _read_assignment(data.get("assignee_id"))
+    assignment = read_assignment(data.get("assignee_id"))
     if isinstance(assignment, ChosenAssignee) and page_recipient != PageRecipient.PRODUCER:
         raise SubmissionError("Select a producer for the assignee.")
     mockup_first = data.get("mockup_first", True)
@@ -1143,7 +1146,7 @@ def read_submission(value: object) -> ReviewSubmission:
         capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
         reply_wait_revision=revision,
         image_digests=tuple(image_digests),
-        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+        notice=_read_notice(row.get("notice")), assignment=read_assignment(row.get("assignee_id")))
 
 
 def read_reply_wait_revision(row: Mapping[str, object]) -> reply_proofs.ReplyWaitRevision:
@@ -1171,21 +1174,12 @@ def decode_submission(value: str) -> SubmissionOrigin:
     return read_submission(cast(object, json.loads(value))) if value else NoReviewSubmission()
 
 
-def matches_reply_token(details: ReviewSubmission, token: str) -> bool:
-    proof = details.reply_proof
-    return (not isinstance(proof, reply_tokens.MissingReplyProof)
-            and reply_tokens.matches(proof.sha256, reply_tokens.RawReplyToken(token)))
-
-
 def matches_reply_reference(details: ReviewSubmission, reference: str) -> bool:
+    """Tell whether a saved delivery is for the current wait. An old delivery can hold a code or its hash."""
     proof = details.reply_proof
-    return (not isinstance(proof, reply_tokens.MissingReplyProof)
-            and reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(reference)))
-
-
-def require_reply_token(details: SubmissionOrigin, token: str) -> None:
-    if not isinstance(details, ReviewSubmission) or not matches_reply_token(details, token):
-        raise SubmissionError("The reply token does not match this item.")
+    if isinstance(proof, reply_tokens.LegacyReplyProof):
+        return reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(reference))
+    return reference == details.reply_exchange
 
 
 def read_request_id(value: object) -> str:
@@ -1337,7 +1331,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
     check_recipient_id(recipient)
     return ScheduledSubmission(read_scheduled_draft_id(fields.get("request_id")), recipient,
                                read_words(fields.get("words"), "Your words"), page, producer_route,
-                               _read_assignment(fields.get("assignee_id")), schedule)
+                               read_assignment(fields.get("assignee_id")), schedule)
 
 
 KINDS = ((SubmissionKind.BUG, ItemType.BUG, "bug"),

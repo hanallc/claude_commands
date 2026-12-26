@@ -2,7 +2,6 @@
 from collections.abc import Callable, Generator
 from dataclasses import replace
 from pathlib import Path
-from scripts.review_links import reply_tokens
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -25,13 +24,12 @@ def legacy_question_store() -> Generator[None]:
     file_question = update_registration._file_question  # pyright: ignore[reportPrivateUsage]
 
     def file_note(record: update_registration.QuestionRecord,
-                  before_write: Callable[[str, Path], None] = lambda _id, _path: None, *,
-                  reply_proof: reply_tokens.ReplyProof = reply_tokens.MISSING_REPLY_PROOF
+                  before_write: Callable[[str, Path], None] = lambda _id, _path: None
                   ) -> update_registration.QuestionRecord:
         # Old clients kept the reserved Q number when a peer used the filename.
         selected = replace(record, path=record_store.free_record_path(record.path))
         try:
-            return file_question(selected, before_write, reply_proof=reply_proof)
+            return file_question(selected, before_write)
         except record_store.OccupiedRecordPath:
             number = update_registration.question_number_at(selected.path)
             with update_registration.question_numbers() as numbers:
@@ -39,8 +37,7 @@ def legacy_question_store() -> Generator[None]:
             if number == identity:
                 raise
             with patch.object(record_store.LockedRecordNumbers, "next_id", return_value=identity):
-                return file_question(replace(record, path=record_store.free_record_path(record.path)),
-                                     before_write, reply_proof=reply_proof)
+                return file_question(replace(record, path=record_store.free_record_path(record.path)), before_write)
 
     with (patch.object(update_registration, "_file_question", new=file_note),
           patch.object(update_registration, "_allocate_question", side_effect=original_path),

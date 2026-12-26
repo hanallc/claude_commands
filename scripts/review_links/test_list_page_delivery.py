@@ -36,7 +36,7 @@ from scripts.message import review_hold, send as message_send, send_result, sess
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
-    change_review, change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
+    change_move, change_review, change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
@@ -3309,6 +3309,35 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if read is not None:
                         read.assert_called()
                     self.assertEqual(bool(list_page.signed_tag_request(root, MORTY.id, item.id)["change_read"]), failure is not None)
+
+    def test_an_action_reads_the_answer_of_a_withdrawn_change(self) -> None:
+        for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+            with (self.subTest(route=route), patch.object(change_review, "_commit"),
+                  patch.object(change_review, "end_row_scratch", return_value=[]),
+                  patch.object(change_review, "_caller_name", return_value="sdlc")):
+                item, page, status = self.linked_change_records()
+                _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+                if route is list_settings.Route.MOVED:
+                    for number in range(1, 6):
+                        history = change_move.read(f"sdlc/C{number}", page.review_list, item, staff.snapshot())
+                        change_move.save(MORTY.id, item.id, history, NOW)
+                    list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: route})
+                change_review.record_review_log(page.review_list, "C1", "Answer: The window stays open.", page.production,
+                                                OWNER.id, event_time=NOW + timedelta(minutes=1))
+                signed = list_page.signed_tag_request(status.root, MORTY.id, item.id)
+                _ = change_review.withdraw_row(page.review_list, "C1", "Obsolete.", NOW + timedelta(minutes=2), page.production)
+
+                def chips() -> set[str]:
+                    pages = (without_scripts(list_page.render(status.root, rows_from=rows).decode()) for rows in list_page.StudioRows)
+                    return {part.split('data-reply-chip="', 1)[1].split('"', 1)[0]
+                            for page in pages for part in page.split("data-list-item")[1:]
+                            if f' data-number="{item.number}"' in part.split(">", 1)[0]}
+
+                self.assertEqual(chips(), {"answered"})
+                _ = list_page.save_action(status.root, urlencode({**signed, "keeper": MORTY.id, "id": item.id,
+                                                                  "action": "add-tag", "words": "menu", "until": ""}), status)
+                self.assertNotIn("answered", chips())
+                self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=status)["change_answer_time"], 0)
 
     def test_an_answer_line_after_the_close_counts_by_its_time(self) -> None:
         item = self.answered_item("Check the menu")

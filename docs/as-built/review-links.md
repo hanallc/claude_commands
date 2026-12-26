@@ -1769,47 +1769,51 @@ Legacy Questions in Review offer Answer and Send feedback in the closing group.
 A Response shows the original Question, the owner's latest answer, its time and the log.
 **Got it** sends Your words to the owner as feedback and closes the native Question.
 With an empty field, **Got it** marks the Question read and closes it.
-**Ask a follow-up** sends Your words to the same owner with a new reply token for the same key.
+**Ask a follow-up** sends Your words to the same owner with a new wait for the same key.
 The Your words placeholder explains what each button does.
 When Undo is enabled, the Response stays visible until the follow-up Undo toast appears.
 The Question waits for that reply, then returns as a Response with the same key.
 Both actions retain the current filters.
 
-#### Reply tokens for New item
+#### Reply waits for New item
 
-The native Question, Proposal, Investigation or Bug stores `review_submission.reply_token_nonce` and
-`review_submission.reply_token_sha256`.
-Each new item or wait gets a random nonce.
-Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
-The note stores only the nonce and the SHA-256 hash for this token.
-The reply command hashes its token and compares the hashes in constant time.
-Either machine can verify a reply from the note alone.
+A native Question, Proposal, Investigation or Bug has no answer password.
+`review_submission` stores the request ID and the revision of the current wait. A follow-up starts a new revision.
+Review makes an exchange ID from the request ID and the revision (`reply_proofs.wait_exchange_id`).
+The exchange ID names one wait, so a late delivery record cannot change a newer wait.
+New delivery records store the submission key and the exchange ID.
 
-Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
-The default path is `~/.local/state/review-links/reply-token.key`.
-The server creates the key folder with mode `0700`.
-The server compares the resolved paths and the file identities of existing folders.
-It rejects a key path inside the served root.
-natedev creates the key once when it needs to mint a token.
-On first use, the Mac copies the key from natedev over SSH and checks its size before saving it.
-If another process saves the key first, the Mac reads that file.
-Both servers keep the existing key if they cannot read it or if it has an invalid size.
-New delivery records store the submission key and hash.
-The sender reads the nonce from the note and checks the derived token against the hash before sending it.
-If token derivation fails during delivery, the server records a delivery failure and returns HTTP 503.
+An old wait has the SHA-256 hash of its reply code in `review-reply-proofs/` in the showrunner state folder.
+Its exchange ID comes from this hash, so an old delivery record and an old command still find the wait.
+An answer command with a reply code uses the hash only to find the wait that it names.
+An old `reply-token.key` file has no use. The server does not serve a file with that name.
+
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
-Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
-The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
-A Question on the List has the `the_list.py answer` command, which needs no reply token.
-A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
+Both `/new_item` and the New item window send the reply command to the owner of the record through Review delivery. If the owner has no place on the route of the New item, the first agent of the route gets it. The assignee gets a copy, also with the command.
+The CLI and browser return the filing receipt. The answer command is not private: each agent of the route can run it.
+A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
+A New item with no List item has the `change_page.py answer-question` command with its full key.
+An answer command of another record type refuses a New item. The refusal names the command that can answer it.
+The two commands use one check: an agent on the route of the New item can answer, and the first answer stays.
+The saved author is the agent that ran the command, not the owner of the item. No command needs a token.
+The command finds its agent from the session ID in its environment (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`) and the staff row of that session.
+Nothing proves that this session ID is true. An agent can set the session ID of an agent on the route. The answer then has that agent as its author. The `the_list.py answer` command for a List question has the same limit.
+The answer command cannot save an answer in the name of nate. nate sends a New item on the page or with `/new_item`. An agent can also file one for nate with `--for-nate`.
+After a follow-up, that command also has `--question <id>-2`, with the number of the wait.
+A reply code or no `--question` value in an earlier command only tells which wait the command names. The code gives no permission.
+A command that names an answered wait saves nothing.
+The command reaches the machine of the item over SSH with the session of its caller.
+The Mac uses its staff copy first. When the caller cannot answer with that copy, the Mac reads the staff record of natedev one time.
+A refusal prints the reason, the words of the answer and the command that works, with the machine of the request.
+When a Bug, a Proposal or an Investigation has its answer but the write to its List item fails, the command prints that and exits 1. The same command again finishes the write and saves no second answer.
+When the result of a forward is not known, the output also has the words and the command. This applies to each item.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
-Use the native item ID or the full submission key. The command sends to the current owner session.
-The command reads the reply proof from the native item and renews a legacy proof if necessary.
+Use the native item ID or the full submission key. For a List item, the command sends to the first agent of the route. For an item without a List item, it sends to the owner of the record, or to the first agent of the route if the owner has no place on it.
+The command makes no change to the item or its wait.
 The command refuses unknown items and items that no longer wait for a reply.
 
 Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.
@@ -1916,7 +1920,7 @@ A restart reuses entries for notes that still need the rewrite.
 The proof store keeps a verifier for each legacy raw token.
 A failed move before the socket stops the server before it can serve requests.
 Run the move before serving notes that still hold proof fields.
-Each server that handles scoped replies needs the proof store for the records it serves.
+Each server that handles old reply waits or staff question requests needs the proof store for the records it serves.
 
 #### Other Review actions
 
@@ -2018,6 +2022,7 @@ An answer without a filed List item returns the Review item to Open.
 An answer with a filed List item returns to that item.
 For linked cards, owners use `the_list.py answer L<number> --keeper <keeper> --question <id> --text "<answer>"`.
 For earlier requests and unlinked cards, owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"`.
+For a change, this command and its `--production` form refuse an agent that has no part in the change. The refusal gives the words back. The saved author is the agent that ran the command. See "These agents can answer a question on a change" in `docs/as-built/the-list.md`.
 The Console text check runs before the answer is saved.
 
 For native replies, the model reads the draft outside the delivery lock.
@@ -3530,6 +3535,10 @@ Focus stays on the user's selection if they move it during the request, includin
 On refresh, the List restores focus to an available action button with the same item key and action.
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
+For an open question from New item, the row note and the card note name the agent that has the order to answer now.
+This is the assignee of the item first, then each next agent of the route. The row version changes with this agent.
+If this agent leaves the route, the notes name the agent that gets the next order.
+With an open follow-up, the notes also name its recipient. Each agent shows one time.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
 The panel shows each open question with its asked time.
 The panel also shows item links and linked Review cards.
@@ -4603,6 +4612,11 @@ An inline Question read also supplies the key of its List item.
 The shared card save checks the token and revision before it writes the native record.
 Studio shows the saved replies in the exchange.
 Studio and Review use the same Waiting reason label and style.
+New item saves the reason `<producer> answers this`.
+While a Bug, an Investigation or a Proposal can get orders for a first answer, its card names the present agent of the orders in this reason. After the order goes to the next agent, the reason names that agent. Each report of an item has its own agent. If the order receipt of a report is unreadable, its card shows the saved reason.
+The linked card of a report shows the reason with the same agent. It has no line `<name> will answer.`, so it also shows the reason while the List card hides it. When nate asks a List question on the report, the question replaces the report. The reason then names the recipient of the newest open List question. A Proposal shows the words of that question as its reason.
+A card of a Question, a Bug, an Investigation or a Proposal hides this reason while it shows the line `<name> will answer.`
+Each other reason stays. The List row and the Needs me row show no Waiting reason.
 Staff commands still read and write the native records.
 
 The Studio dialog and the New item command use `/console/studio/new-item`.
@@ -5853,7 +5867,7 @@ The **Answered** filter and **New answer** mark use the same unread replies as t
 Replies with a later time stay unread.
 If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
 Giving a Go reads the answers of the item that the page showed.
-**Mark read** saves a receipt for each linked Change. The receipt has the time of the newest reply that the block showed.
+**Mark read** saves a receipt for each linked Change with a shown unread reply. The receipt has the time of the newest shown reply of that Change.
 The item holds the receipt of a moved Change and saves it with the same List write. If the write fails, the replies stay unread.
 The review list holds the receipt of a Change that is not moved. That receipt saves before the List write and stays if the List write fails.
 
@@ -6066,11 +6080,11 @@ The user receives no delivery alert.
 
 At startup, the server delivers pending records with the same retry and alert rules.
 New item saves a first-message marker before it writes the native record.
-A separately selected assignee receives a copy of the saved words.
+A separately selected assignee receives a copy of the saved words. For a New item on the List, the copy has the answer command while the assignee has a place on the route, first or later. For a Bug, an Investigation or a Proposal, the answer guide is before the command.
 The server saves the copy before it claims the first message.
 For a Scheduled draft, the List saves the copy with the item before the server sends the assignment notices.
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.
-The copy omits the main recipient's reply command.
+For a New item with no List item, the copy omits the reply command of the main recipient.
 Retry sends only copies whose delivery is unconfirmed and not held.
 An answered item never sends its new-item notice or assignee copy again (List 2985).
 A retry or startup recovery of an already sent notice first reads the item.
@@ -6940,7 +6954,7 @@ The server keeps the old question file intact.
 | --- | --- | --- |
 | Review or the old browser | Save one message for the owner. | File one task with the List owner. |
 | Screenshot | Attach the image to the registered submission. For history alone, send the saved image path. | File a task with the saved image path. |
-| Reply proof | Save the missing proof under the original identity. | Use the same proof store. |
+| Reply proof | Keep the saved hash of an old wait under the original identity. A new wait has no proof. | Use the same proof store. |
 | For you **Close item** | Save the button and link. Keep the open or closed state. | File a task with the button and link. |
 | `close_questions` | Close eligible open registrations. Skip old files. | The old record reads as closed. |
 | `close_refusal_questions` | Close open registrations. Skip old files. | The old record reads as closed. |

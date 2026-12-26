@@ -2511,8 +2511,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                                else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (environment_lock, patch.dict(os.environ, fixture.environment()),
-                      patch.object(Path, "home", return_value=fixture.root),
-                      patch.object(reply_tokens, "platform", "linux")):
+                      patch.object(Path, "home", return_value=fixture.root)):
                     item = review_submissions.submit(
                         request, screenshot=image, capture_intent=intent,
                         capture_requested=request.page == "list" and "capture_key" in fields and "defer_capture" not in fields)
@@ -3350,9 +3349,8 @@ window.fetch = (path, options) => {
         fields["reply_token"] = token
         fields["reply_token_sha256"] = proof.sha256
         restored = new_item_dialog.read_submission(fields)
-        with self.assertRaises(record_store.SubmissionError):
-            new_item_dialog.require_reply_token(restored, token)
-        new_item_dialog.require_reply_token(restored.with_reply_proof(proof), token)
+        self.assertFalse(new_item_dialog.matches_reply_reference(restored, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(restored.with_reply_proof(proof), token))
 
     def test_legacy_reply_token_has_the_same_digest_as_the_stored_proof(self) -> None:
         token = reply_tokens.RawReplyToken("a" * 43)
@@ -3367,9 +3365,8 @@ window.fetch = (path, options) => {
                 self.assertEqual((remaining, moved, count), (fields, proof, 1))
                 restored = new_item_dialog.read_submission(remaining).with_reply_proof(moved)
                 self.assertEqual(restored, details)
-                new_item_dialog.require_reply_token(restored, token)
-                with self.assertRaises(record_store.SubmissionError):
-                    new_item_dialog.require_reply_token(restored, "b" * 43)
+                self.assertTrue(new_item_dialog.matches_reply_reference(restored, token))
+                self.assertFalse(new_item_dialog.matches_reply_reference(restored, "b" * 43))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
@@ -3466,15 +3463,16 @@ window.fetch = (path, options) => {
                 self.assertEqual(fixture.results, [])
                 self.assertEqual(len(fixture.posts), 1)
 
-    def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
+    def test_a_submission_with_no_proof_reads_and_matches_no_code(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
                                      "evidence": {"kind": "none"}, "images": []}
         details = new_item_dialog.read_submission(fields)
         self.assertIs(details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
-        self.assertEqual((details.reply_token_sha256, details.reply_token), ("", ""))
+        self.assertEqual(details.reply_token_sha256, "")
         for token in ("a" * 43, ""):
-            with self.subTest(token=token), self.assertRaises(record_store.SubmissionError):
-                new_item_dialog.require_reply_token(details, token)
+            with self.subTest(token=token):
+                self.assertFalse(new_item_dialog.matches_reply_reference(details, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(details, details.reply_exchange))
 
     def test_a_present_but_bad_reply_token_hash_still_refuses(self) -> None:
         # The join moves submission proofs into the reply proof store; the move refuses a bad hash.
@@ -3484,7 +3482,7 @@ window.fetch = (path, options) => {
             with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "Invalid saved reply hash"):
                 _ = reply_proofs.extract_submission(fields)
 
-    def test_a_lost_proof_is_written_back_without_a_hash(self) -> None:
+    def test_a_submission_with_no_proof_is_written_back_without_a_hash(self) -> None:
         details = new_item_dialog.read_submission({"request_id": "fixture", "request_digest": "b" * 64,
                                                    "evidence": {"kind": "none"}, "images": []})
         fields = new_item_dialog.stored_submission(details)
