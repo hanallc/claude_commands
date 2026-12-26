@@ -125,8 +125,6 @@ DELEGATE_REFUSAL = (
 # The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
 PROMPT_ALERT = 37
 IDLE_ALERT = 38
-STRETCH_EXPIRY_SECONDS = 3600
-IDLE_BUMPS_PER_PASS = 5
 # The prompt alert's sender, which its retire names too.
 SENDER = PROMPT_ALERT_SOURCE
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
@@ -2288,10 +2286,10 @@ def saved_stretch(path: Path) -> Stretch:
     return old
 
 
-def read_stretch(path: Path, pane_hash: str, now: float) -> Stretch:
+def read_stretch(path: Path, pane_hash: str, now: float, restart_age_seconds: float | None) -> Stretch:
     try:
         # The unit can work while the watch misses it.
-        if now - path.stat().st_mtime > STRETCH_EXPIRY_SECONDS:
+        if restart_age_seconds is not None and now - path.stat().st_mtime > restart_age_seconds:
             return Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False, reported_status="")
         old = saved_stretch(path)
         if (old["pane_hash"] == pane_hash or old["bump_sent"] or old["tell_sent"]
@@ -3168,6 +3166,12 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
         work.extend(registered_prompt_work(record, observed, pending, inspection_deadline,
                                            scan_started=scan_started,
                                            inspected_units={row.id for row in pane_worker_parents}))
+    idle_settings = tunables.read("stall_watch")
+    age = idle_settings.origin("idle.restart_age_seconds", nonnegative_seconds)
+    bumps = idle_settings.origin("idle.bumps_per_pass", tunables.positive_whole)
+    faults = [item.reason for item in (age, bumps) if not isinstance(item, tunables.UsableLiveValue)]
+    if faults:
+        print(f"stall-watch: invalid idle settings: {', '.join(faults)}", file=sys.stderr)
     idle_bumps = 0
     runs = unit_lookup.HeldRunLookup(record=record)
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
@@ -3284,7 +3288,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
             if state != herdr.AgentStatus.UNKNOWN and (retire := end_prompt(watch)) is not None:
                 pending.append(retire)
             pane_hash = hashlib.sha256(pane.encode()).hexdigest()
-            stretch = read_stretch(path, pane_hash, now)
+            stretch = read_stretch(path, pane_hash, now, age.value if isinstance(age, tunables.UsableLiveValue) else None)
             turns = list(TURN_END.finditer(pane))
             try:
                 login_limit = (login_limited(pid, session_id, re.compile(
@@ -3308,6 +3312,9 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                     login_since = stretch.get("login_since", now)
                     key = f"stall-watch:{path.stem}:login:{int(login_since)}:tell"
                     pending.append(delivery(path, "tell", showrunner_route, key, text))
+                continue
+            if not isinstance(age, tunables.UsableLiveValue) or not isinstance(bumps, tunables.UsableLiveValue):
+                report.decision = "invalid idle settings"
                 continue
             if "login_since" in stretch:
                 stretch = Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False,
@@ -3368,7 +3375,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                 report.decision = "idle alert switched off"
                 continue
             if not holding and unit_route and not stretch["bump_sent"]:
-                if idle_bumps >= IDLE_BUMPS_PER_PASS:
+                if idle_bumps >= bumps.value:
                     report.decision = "idle bump waits for the next pass"
                     continue
                 idle_bumps += 1

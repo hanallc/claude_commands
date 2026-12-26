@@ -232,7 +232,7 @@ class StallWatchTests(StallWatchFixture):
             successor = staff.publish_owner(row, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
                                             "codex", local_machine(), started_at=before)
             next_watch = stall_watch.watched_staff_unit(parent.name, row.name, successor)
-            stretch = stall_watch.read_stretch(next_watch.stretch_path, "unchanged", START + 30)
+            stretch = stall_watch.read_stretch(next_watch.stretch_path, "unchanged", START + 30, 1800)
             stall_watch.save_stretch(next_watch.stretch_path, stretch)
             self.assertFalse(watch.stretch_path.exists())
         self.assertEqual(stretch["since"], START + 30)
@@ -314,11 +314,23 @@ class StallWatchTests(StallWatchFixture):
     def test_idle_time_restarts_after_a_gap_in_observation(self) -> None:
         _ = self.tick(START)
         os.utime(self.watches["unit-one"].stretch_path, (START, START))
-        now = START + 7200
+        _ = self.watch_settings(**{"idle.restart_age_seconds": "1800"})
+        now = START + 2400
         _ = self.tick(now)
         self.assertEqual(self.sent(), [])
         _ = self.tick(now + 300)
         self.assertIn(f"stall-watch:{unit_session('unit-one')}:{now}:bump", [item["key"] for item in self.sent()])
+
+    def test_invalid_idle_setting_preserves_idle_state(self) -> None:
+        _ = self.tick(START)
+        path = self.watches["unit-one"].stretch_path
+        saved = path.read_bytes()
+        _ = self.watch_settings(**{"idle.bumps_per_pass": "0"})
+        result = self.tick(START + 300)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stall-watch: invalid idle settings", result.stderr)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(path.read_bytes(), saved)
 
     def test_seven_idle_units_receive_bumps_over_two_passes(self) -> None:
         names = ["unit-one", *(f"unit-{i}" for i in range(2, 8))]
@@ -326,8 +338,9 @@ class StallWatchTests(StallWatchFixture):
             _ = self.unit(name)
         self.configure({"showrunner": names})
         _ = self.tick(START)
+        _ = self.watch_settings(**{"idle.bumps_per_pass": "4"})
         _ = self.tick(START + 300)
-        self.assertCountEqual([item["key"].rsplit(":", 1)[-1] for item in self.sent()], ["bump", "tell"] * 5)
+        self.assertCountEqual([item["key"].rsplit(":", 1)[-1] for item in self.sent()], ["bump", "tell"] * 4)
         _ = self.tick(START + 360)
         self.assertCountEqual([item["key"] for item in self.sent()],
                               [f"stall-watch:{unit_session(name)}:{START}:{kind}" for name in names for kind in ("bump", "tell")])
