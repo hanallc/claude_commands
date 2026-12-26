@@ -19,7 +19,7 @@ from scripts.agents import remote
 from scripts.lib import conf, git_files, peer_reach
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import staff
+from scripts.production import development_roles, staff
 from scripts.production.production_names import (
     BACKUP_CHECKOUT, BACKUP_ROOT, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
 )
@@ -488,10 +488,15 @@ def require_no_live_file_conflicts(checkout: Path, incoming: str) -> None:
         raise OSError("\n".join(str(conflict) for conflict in conflicts))
 
 
+def showrunners_with_production_documents(snapshot: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    return tuple(row for row in snapshot.find()
+                 if development_roles.base_kind(row.kind) == "showrunner"
+                 and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)))
+
+
 def _registered_production_documents() -> tuple[staff.StaffRow, ...]:
     try:
-        rows = staff.authority_snapshot().find(kind="showrunner")
-        return tuple(row for row in rows if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)))
+        return showrunners_with_production_documents(staff.authority_snapshot())
     except (OSError, ValueError, staff.StaffRefused) as error:
         raise ProductionPathsError(f"cannot read the staff record: {error}") from error
 
