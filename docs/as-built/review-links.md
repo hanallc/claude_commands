@@ -4319,10 +4319,11 @@ Words that the action does not send also keep the row. A row that stays keeps it
   Undo or a failed save restores the previous feedback line for that change.
   Each copy shows Working while feedback remains active.
   If no press saves, the last Undo or failure restores the original item state, next step and panel section.
-  After Undo or a failed feedback save, the item window reads the saved item and shows the notice.
+  Undo shows its notice without another item read in the window.
+  The window keeps the forms and failure notices of other changes.
   If the server saved **Does not work** on another change, Undo keeps “The team repairs the change.” even if delivery failed.
   The table reads the saved state after the last press ends.
-  After **Does not work**, a Queued item with **Needs me** stays Queued and loses the mark.
+  For Queued or New items with **Needs me**, **Does not work** then Undo of another change’s feedback shows Working until Studio reads the item again.
   Active feedback shows “The team answers your feedback.” until the save or Undo.
   After both actions save, the last reply sets the next step until Studio reads the item again.
   If delivery fails after a save, the item stays Working and the feedback line stays visible.
