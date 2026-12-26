@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NamedTuple, cast
 
+from scripts.accounts import accounts
+
 
 class MoveRunState(StrEnum):
     MOVING = "moving"
@@ -22,12 +24,16 @@ class MoveReply(NamedTuple):
     status: int
     payload: dict[str, object]
 
-    def _member_reasons(self, state: MoveRunState) -> str:
+    def _member_reasons(self, state: MoveRunState, field_name: str = "reason") -> list[str]:
         """Give the reason of each member in this state. Several members need their names."""
         members = cast(list[dict[str, object]], self.payload.get("members", []))
-        reasons = [(member.get("name"), member["reason"]) for member in members
+        reasons = [(member.get("name"), member.get(field_name) or member["reason"]) for member in members
                    if member.get("state") == state and member.get("reason")]
-        return "; ".join(f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons)
+        return [f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons]
+
+    def _full_reason(self, state: MoveRunState) -> str:
+        reasons = self._member_reasons(state)
+        return "; ".join(reason.removesuffix(".") for reason in reasons) if len(reasons) > 1 else "".join(reasons)
 
     def failure(self) -> str:
         """Give the reason of a failed move. A pending move is no failure."""
@@ -35,13 +41,20 @@ class MoveReply(NamedTuple):
         if (self.status == 200 and any(member.get("operation_id") for member in members)
                 and all(member.get("state") != MoveRunState.FAILED for member in members)):
             return ""
-        return self._member_reasons(MoveRunState.FAILED) or self._reason()
+        return self._full_reason(MoveRunState.FAILED) or self._reason()
 
     def pending(self) -> str:
         """Give the reason of a move that some members still wait for."""
         if self.payload.get("state") != MoveRunState.PENDING:
             return ""
-        return self._member_reasons(MoveRunState.PENDING) or self._reason()
+        return self._full_reason(MoveRunState.PENDING) or self._reason()
+
+    def short_reason(self, state: MoveRunState, reason: str) -> str:
+        """Give the text that the row shows for this reason. Several reasons give the number of sessions."""
+        reasons = self._member_reasons(state, "short_reason")
+        if len(reasons) > 1:
+            return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
+        return "".join(reasons) or accounts.move_reason_sentence(reason)
 
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")
@@ -57,16 +70,18 @@ class MoveRun:
 
     def entry(self) -> dict[str, object]:
         """Describe this move in the page's own scope and target."""
-        state, reason = MoveRunState.MOVING, ""
+        state, reason, short = MoveRunState.MOVING, "", ""
         if self.reply.done():
             reply = self.reply.result()
             state = MoveRunState.ENDED
             if reason := reply.failure():
                 state = MoveRunState.FAILED
-            # A member row shows its own pending receipt. A role row has no receipt.
-            elif "role" in cast(dict[str, str], self.scope) and (reason := reply.pending()):
+            elif reason := reply.pending():
                 state = MoveRunState.PENDING
-        return {"scope": self.scope, "target": self.target, "request_id": self.request_id, "state": state, "reason": reason}
+            short = reply.short_reason(state, reason)
+        entry: dict[str, object] = {"scope": self.scope, "target": self.target, "request_id": self.request_id,
+                                    "state": state, "reason": reason}
+        return entry if short == reason else {**entry, "short_reason": short}
 
 
 def _row_values(scope: object, members: list[dict[str, object]], roles: list[dict[str, object]]) -> dict[str, str]:
@@ -90,6 +105,27 @@ def _row_values(scope: object, members: list[dict[str, object]], roles: list[dic
             rows = [row for row in (*roles, *members) if row.get("role") == role and moves_with_role(row)]
     return {str(row.get("id") or row["role"]): json.dumps([row.get(name) for name in ("profile", "account", "override")])
             for row in rows}
+
+
+def _waits_for_result(entry: dict[str, object], receipts: list[dict[str, object]],
+                      first: dict[str, str], values: dict[str, str]) -> bool:
+    """Tell if this pending move is the newest move of its session and has no final result.
+
+    A different move can leave no receipt. The row then has a value that is not in the target.
+    It is also not the value at the first page read after the move became pending.
+    """
+    fields = cast(dict[str, str], entry["scope"])
+    member = fields.get("member") or fields.get("profile_key") or ""
+    newest = next((receipt for receipt in reversed(receipts) if receipt["member_id"] == member), None)
+    if (newest is None or newest["request_id"] != entry["request_id"] or newest["state"] != MoveRunState.PENDING
+            or member not in first or member not in values):
+        return False
+    first_profile, first_account, _ = cast(list[object], json.loads(first[member]))
+    profile, account, _ = cast(list[object], json.loads(values[member]))
+    target = cast(dict[str, object], entry["target"])
+    # A removal has no profile in its target. The row gets the role default.
+    return (account in (first_account, newest["desired_account"])
+            and ("remove_override" in target or profile in (first_profile, target.get("profile"))))
 
 
 class ProfileMoveRuns:
@@ -123,6 +159,8 @@ class ProfileMoveRuns:
 
             if not start_worker("Accounts profile move", work):
                 return None
+            # A retry has the same request ID. Remove the row values of the first try.
+            _ = self._failed_rows.pop(request_id, None)
             self._runs[key] = run
             return run
 
@@ -132,8 +170,13 @@ class ProfileMoveRuns:
         return [run.entry() for run in runs]
 
     def current(self, entries: list[dict[str, object]], members: list[dict[str, object]],
-                roles: list[dict[str, object]]) -> list[dict[str, object]]:
-        """Drop each failed or pending move whose row has other values now: a different move changed it."""
+                roles: list[dict[str, object]], receipts: list[dict[str, object]]) -> list[dict[str, object]]:
+        """Drop each failed or pending move that its row does not show now.
+
+        A pending move of one session ends with its saved receipt, or when a different move changed the row.
+        The session can have its new values before the receipt has a result.
+        Each other move ends when its row has other values: a different move changed it.
+        """
         shown: list[dict[str, object]] = []
         with self._lock:
             for entry in entries:
@@ -141,6 +184,10 @@ class ProfileMoveRuns:
                     request, key = str(entry["request_id"]), json.dumps(entry["scope"], sort_keys=True)
                     values = _row_values(entry["scope"], members, roles)
                     first = self._failed_rows.setdefault(request, values)
+                    if entry["state"] == MoveRunState.PENDING and "role" not in cast(dict[str, str], entry["scope"]):
+                        if _waits_for_result(entry, receipts, first, values):
+                            shown.append(entry)
+                        continue
                     if any(values.get(row, value) != value for row, value in first.items()):
                         del self._failed_rows[request]
                         if (run := self._runs.get(key)) is not None and run.request_id == request:

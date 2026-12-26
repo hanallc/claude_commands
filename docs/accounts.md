@@ -773,7 +773,8 @@ A busy worker or a kept worker stops at the shell before its conversation resume
 A stopped worker with a held dispatch keeps its terminal.
 A closed worker with an active dispatch resumes its conversation in a new pane.
 An active or refused pass receives one resume message.
-A closed worker without an active dispatch has nothing to move.
+A group move has nothing to do for a closed worker without an active dispatch.
+A move of one such worker from Accounts saves the account for its next assignment.
 The last dispatch supplies the role; a missing role prints its reason and starts no replacement.
 A held worker lock or unknown evidence leaves that worker unchanged; unrelated proved moves continue.
 The preview and the move both refuse a held worker lock with `dispatch lock is held`.
@@ -795,7 +796,7 @@ For Codex, both preview and move require the target to match the workers role.
 A different target refuses with `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
 The swap preview can show a new target without changing the role.
 Claude worker moves keep the requested Claude label.
-A closed worker without an active dispatch and a worker without a current session have nothing to move.
+In a group move, a closed worker without an active dispatch and a worker without a current session have nothing to move.
 A worker already on the target also needs no move.
 Moves and previews omit workers of the other family.
 An assignment reuses an open worker only when its process uses the selected account home.

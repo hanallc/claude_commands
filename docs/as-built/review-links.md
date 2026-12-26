@@ -2067,13 +2067,13 @@ If two members have the same display name, the page shows their full staff paths
 Document jobs keep their saved profiles.
 
 1. Select **Move** beside a member.
-2. Select a model and effort within the current family.
-3. Select an account with capacity or **Keep current account**.
+2. Select a model and effort of Claude or Codex.
+3. Select an account with capacity. In the current program, you can also select **Keep current account**.
 4. Select **Save** to move the live member immediately.
 
-A live Codex worker can move to the workers account or keep its current account for a profile change.
-The window shows each choice only if that account has capacity for the selected model.
-The page shows **Move** if any Codex model has at least one choice.
+With a Codex model, a live worker can use only the workers account.
+A worker that runs on Codex can also keep its current account.
+The window shows each of these choices only if that account has capacity for the selected model.
 **Remove** stays available for a worker with its own profile.
 With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
 The server answers `200` and does the move on its own thread (`profile_move_runs.py`).
@@ -2086,8 +2086,23 @@ If the move fails, the row shows **Not moved:** and the reason.
 For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
 The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
-The row shows **Pending** while the controller has no final result.
-During this time the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
+After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
+**Pending:** has the warning color. **Not moved:** and **Not removed:** have the error color.
+The row shows the short reason of the result if the result has one. If not, it shows the full reason without the prefix `accounts:` or `next:`.
+The reason in the row starts with a capital and ends with a period. An account name or a command keeps its small letters.
+For a session on the other machine, the reply has the short reason in a separate field.
+The row shows a maximum of three lines. A longer text ends with "…".
+If two or more sessions of a move have a reason, the row shows their number, for example **Pending: 2 sessions wait.**
+Point to the reason to see the full text. The command line output always has the full text.
+Click the reason to repeat the same move. A timed move that is pending shows only **Pending**.
+For one session, the reason goes away in each of these cases:
+
+- The saved receipt has a final result.
+- The session has a newer receipt.
+- The row shows a profile or an account that is not the target.
+  It is also not the value at the first page read after the move became pending. For **Remove**, only the account counts.
+
+While the browser repeats the press, the row shows **Moving**. A server that stops answers 503, and the next server gets the request.
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
@@ -2105,6 +2120,10 @@ Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
 **Move** on a role row changes the role default, names each session that restarts and offers the three times.
+The account block of the **Move** window has the height of the longest account list across the available models.
+The worker window reserves space for the taller of the **When** field and the next task note.
+The window and its buttons stay in place when a choice or the preview changes.
+The text that explains **Save** is directly above **Save**.
 The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
 It shows **Pending:** and the reason while a session of the role did not confirm its restart.
 On the pilot registry, a role move changes only test members.

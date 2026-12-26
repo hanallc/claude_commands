@@ -264,14 +264,14 @@ done
         sections = registry_rows.parse_registry(self.committed("config/models.conf"))
         self.assertEqual(sections["service_tiers"]["worker"], "flex")
 
-    def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
+    def test_default_models_model_sweep_changes_the_director_profiles(self) -> None:
         result = self.default_models("gpt-b")
         self.assert_ok(result)
-        self.assertIn("task=unit family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=unit family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertIn("task=showrunner family=codex agent=gpt-b effort=high", result.stdout)
         self.assertIn("task=worker.implement family=codex agent=gpt-b effort=high", result.stdout)
-        self.assertEqual(self.value("roles", "unit"), "claude:opus:high")
-        self.assertEqual(self.value("roles", "showrunner"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "unit"), "codex:gpt-b:high, claude:opus:high")
+        self.assertEqual(self.value("roles", "showrunner"), "codex:gpt-b:high, claude:opus:high")
         self.assertEqual(self.value("roles", "designer"), "codex:gpt-b:high")
         self.assertEqual(self.value("roles", "design_reviewer"), "codex:gpt-b:high")
 
@@ -313,20 +313,15 @@ done
                 self.assertIn("worker.implement", result.stderr.splitlines())
                 self.assertEqual(self.approved_defaults(), before)
 
-    def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
-        candidate = self.approved_defaults()
-        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high")):
-            with self.subTest(arguments=arguments):
-                result = self.default_models(*arguments)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertEqual(result.stderr, "ERROR: units and showrunners start only on Claude until the pilot ends\n")
-                self.assertEqual(self.registry.read_text(), candidate.models)
+    def test_default_models_changes_the_unit_default_to_codex(self) -> None:
+        self.assert_ok(self.default_models("unit", "gpt-b:high"))
+        self.assertEqual(self.value("roles", "unit"), "codex:gpt-b:high, claude:opus:high")
 
-    def test_default_models_family_sweep_reports_retained_directors(self) -> None:
+    def test_default_models_family_sweep_keeps_a_role_without_a_pair_of_that_family(self) -> None:
         result = self.default_models("codex")
         self.assert_ok(result)
         for key in ("unit", "showrunner"):
-            self.assertIn(f"# kept [roles] {key} on claude:", result.stdout)
+            self.assertIn(f"# kept [roles] {key} on claude: no codex pair for {key}\n", result.stdout)
             self.assertEqual(self.value("roles", key), "claude:opus:high")
 
 

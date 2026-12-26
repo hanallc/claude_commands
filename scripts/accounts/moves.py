@@ -1196,6 +1196,7 @@ class ProfileMemberResult(TypedDict):
     owner_generation: NotRequired[int]
     eligible: bool
     reason: str
+    short_reason: NotRequired[str]  # The reason for the row of the member, without its name or a command.
     revision: str
     operation_id: str
     status: str
