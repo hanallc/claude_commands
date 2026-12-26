@@ -5702,7 +5702,9 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                              ("reverse draft", status.replace("  i1716", "\x1b[7m  i1716")),
                              ("no color above", top + "\n" + uncolored + "\n" + last),
                              ("reverse above", top + "\n" + uncolored.replace("›", "\x1b[7m›") + "\n" + last),
-                             ("unknown color", status.replace("  i1716", "\x1b[48;3;7m  i1716")),
+                             ("draft in the box", status.replace(" \x1b[0mzsh:", " x\x1b[0mzsh:").replace("xhigh", "high")),
+                             ("draft of two lines", status.replace(" \x1b[0mzsh:", " x\n  y\x1b[0mzsh:")),
+                             ("unknown color", status.replace("  i1716", "\x1b[38;5;256m  i1716")),
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
@@ -5736,8 +5738,10 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
         colors = "\x1b[0m\x1b[38;2;16;16;16m\x1b[48;2;240;240;240m"
         mark = colors + " " * 96 + "\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
         shorter = " " * 60 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 82
-        for prompt in (self.stopped_codex_status(), "%", "natedev .claude%", "mac .claude%", mark + "natedev worktree%",
-                       shorter + "natedev worktree%", mark + "natedev " + "long-folder-" * 18 + "%"):
+        status = self.stopped_codex_status()
+        for prompt in (status, status.replace("  i1716", "\x1b[44m  \x1b[0mi1716"), "%", "natedev .claude%",
+                       "mac .claude%", mark + "natedev worktree%", shorter + "natedev worktree%",
+                       mark + "natedev " + "long-folder-" * 18 + "%"):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
                 listing = self.listing()
                 def close(*arguments: str) -> str:

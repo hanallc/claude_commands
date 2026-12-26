@@ -798,10 +798,12 @@ def _faint_after(parameters: str, faint: bool) -> bool:
 
 
 def _safe_zsh_prefix(lines: list[str], mark_start: int) -> bool:
-    """Accept spaces, or text with no background below a line that shows one. A color can span lines."""
+    """Accept spaces, or text with no background below an empty Codex input box. A color can span lines."""
     if not _SGR.sub("", lines[-1][:mark_start]).strip(" "):
         return True
+    box = max((row for row, line in enumerate(lines) if plain_screen(line).startswith("›")), default=len(lines))
     background = reverse = colored_above = False
+    box_text = ""
     for row, line in enumerate(lines):
         position = 0
         # The final reset lets the same loop check the last cells of each row.
@@ -811,6 +813,8 @@ def _safe_zsh_prefix(lines: list[str], mark_start: int) -> bool:
                 return False
             if row == len(lines) - 2 and cells and background:
                 colored_above = True
+            if row >= box and background:
+                box_text += cells.strip(" ")
             if row == len(lines) - 1 and position < mark_start and cells.strip(" ") and (background or reverse):
                 return False
             if match.start() == len(line):
@@ -825,7 +829,8 @@ def _safe_zsh_prefix(lines: list[str], mark_start: int) -> bool:
                 elif not re.fullmatch(r"[1-689]|2[1-59]|3[0-9]|5[89]|9[0-7]", value):
                     return False
             position = match.end()
-    return colored_above
+    # The box text is the prompt marker of Codex. More text is a draft.
+    return colored_above and box_text == "›"
 
 
 def screen_without_faint(screen: str) -> str:
@@ -2973,7 +2978,7 @@ class Herdr(pane_reader.HerdrReader):
         if empty.fullmatch(plain_screen(screen).rstrip().split("\n")[-1]):
             return
         # Before the bold reverse zsh mark, accept spaces or status text without a background.
-        # Status text also needs a visible background on the row above it.
+        # Status text also needs an empty Codex input box, with a background on the row above.
         lines = screen.rstrip("\r\n ").split("\n")
         mark = re.search(r"\x1b\[1m\x1b\[7m%\x1b\[0m +", lines[-1])
         if (mark and empty.fullmatch(plain_screen(lines[-1][mark.end():]))
