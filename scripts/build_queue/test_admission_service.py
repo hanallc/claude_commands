@@ -18854,6 +18854,18 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         assert isinstance(worker, memory_trace.TraceWorker)
         return worker
 
+    @staticmethod
+    def dispatch(worker: memory_trace.TraceWorker) -> None:
+        class Idle(Exception):
+            pass
+
+        with mock.patch.object(worker._ready, "wait", side_effect=Idle):  # pyright: ignore[reportPrivateUsage]
+            try:
+                while worker._step():  # pyright: ignore[reportPrivateUsage]
+                    pass
+            except Idle:
+                pass
+
     def drive(self, fixture: AdmissionFixture, run: ScopedMemoryTrace, finish_at: float,
               events: tuple[tuple[float, Callable[[], None]], ...]) -> None:
         reader = run.reader
@@ -18863,17 +18875,6 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         scheduled = iter((start + elapsed, action) for elapsed, action in events)
         next_event = next(scheduled, None)
         waits = 0
-
-        class Idle(Exception):
-            pass
-
-        def dispatch() -> None:
-            with mock.patch.object(worker._ready, "wait", side_effect=Idle):  # pyright: ignore[reportPrivateUsage]
-                try:
-                    while worker._step():  # pyright: ignore[reportPrivateUsage]
-                        pass
-                except Idle:
-                    pass
 
         def delay(seconds: float) -> bool:
             nonlocal next_event, waits
@@ -18893,7 +18894,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     return True
                 if now >= full_at:
                     return False
-                dispatch()
+                self.dispatch(worker)
                 destination = min(full_at, worker.capture.deadline,
                                   next_event[0] if next_event is not None else end_at, end_at)
                 fixture.clock.advance(max(0, destination - fixture.clock.monotonic()))
@@ -18902,7 +18903,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         try:
             with mock.patch.object(reader.requested, "wait", side_effect=delay):
                 reader.thread.run()
-            dispatch()
+            self.dispatch(worker)
         finally:
             worker.capture.close()
 
@@ -18964,18 +18965,217 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             trace = self.sealed(run)
             self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [2 * GIB + 3 * GIB // 2] * 2)
 
+    def test_aws_gate_trace_ends_at_the_report_before_settlement(self) -> None:
+        from scripts.build_queue import remote_use
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, assignment_for, confirm_scaler_absent, consume_permission,
+            publish_candidate, scaler_gate_request, scaler_launch,
+        )
+
+        for mode in ("complete", "last", "late", "size", "spot"):
+            with (self.subTest(mode=mode), PlacementFixture(private_child_starts=True) as fixture,
+                  mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+                request = scaler_gate_request(fixture)
+                assert isinstance(request.local, wire.LocalAdmissionContext)
+                sidecar = Path(request.local.sidecar)
+                request = replace(request, profile=replace(request.profile, step="gate"),
+                                  identity=replace(request.identity, step="gate", job=StepJob("test-modules", modules=1)),
+                                  constraints=replace(request.constraints, command=("gate.py", "--module", "a.py")))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                binding, folder = scaler_launch(fixture, request, assignment)
+                worker = self.start_trace_reader(fixture, TRACE_POLICY).traces
+                assert isinstance(worker, memory_trace.TraceWorker)
+                started = fixture.clock.now()
+                launch = consume_permission("launch", assignment, binding.claim)
+                self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.FirstAuthorization)
+                for at, used in ((-1, 88), (3, 12), (3, 99), (8, remote_use.UnknownUse()), (9, 22), (15, 18)):
+                    retry = at == 15 and mode == "spot"
+                    spot = (remote_use.SpotRetry((remote_use.LostMachine(started, started + 12, True),), started + 13)
+                            if retry else remote_use.NoSpotRetry())
+                    cpus = 32 if at == 15 and mode == "size" else 16
+                    remote_use.publish(sidecar, remote_use.RemoteUse(cpus, used, 44, started + at, spot=spot))
+                    fixture.clock.advance(3)
+                    self.dispatch(worker)
+                report = wire.ExecutionReport("report", assignment, binding.claim, execution_identity.ExecutionNotStarted(),
+                                              placement.AttemptCompleted(0), placement.DispatchPathPending("pending"))
+                ended = fixture.clock.now()
+                expected = [(3000, 12), (9000, 22), (15000, 18)]
+                coverage: memory_trace.WholeRun | memory_trace.IncompleteRun = memory_trace.WholeRun()
+                if mode == "last":
+                    remote_use.publish(sidecar, remote_use.RemoteUse(16, 31, 44, ended))
+                    expected.append((18000, 31))
+                elif mode in ("size", "spot"):
+                    live = worker.capture.store.read_live(assignment.attempt)
+                    assert isinstance(live, memory_trace.MemoryTrace)
+                    self.assertEqual(live.compile_samples[-1].program_bytes, 18)
+                    coverage = memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART)
+                _ = fixture.server.handle_request(report)
+                fixture.clock.advance(60)
+                if mode == "late":
+                    remote_use.publish(sidecar, remote_use.RemoteUse(16, 72, 44, fixture.clock.now()))
+                self.dispatch(worker)
+                self.assertIn(request.episode, fixture.server.current_assignments)
+                path, = worker.capture.store.root.glob("finished/*/*.jsonl")
+                confirm_scaler_absent(binding, folder, fixture.clock.now())
+                _ = fixture.server.handle_request(replace(report, path=placement.DispatchPathSettled()))
+                self.dispatch(worker)
+                trace = memory_trace.read_trace(path, TRACE_POLICY)
+                assert isinstance(trace, memory_trace.MemoryTrace)
+                shape = memory_trace.GeneralTraceShape(f"{assignment.destination.target}/16", "fixture", "test-modules", ("a.py",))
+                self.assertEqual(trace.header, memory_trace.TraceHeader(assignment.attempt, memory_trace.shape_key(shape),
+                                 round(started * 1000), 7000, 0, shape))
+                self.assertEqual([(sample.elapsed_ms, sample.program_bytes) for sample in trace.compile_samples],
+                                 expected)
+                self.assertEqual(trace.state, memory_trace.TraceEnd(round(ended * 1000), 18000, 0, coverage))
+
+    def test_hana_gpu_trace_follows_the_permission_and_test_counter(self) -> None:
+        from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
+        from scripts.aws_target.aws_cli import AwsCli
+        from scripts.build_queue import remote_use
+        from scripts.build_queue.placement_test_support import (
+            HANA_REPOSITORY, PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request,
+            publish_candidate,
+        )
+        from scripts.mac_test.claim_state import RepositoryScope
+
+        for mode in ("cancel before permission", "complete", "restart", "retry read"):
+            with self.subTest(mode=mode), PlacementFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "cloud_gate.conf",
+                    "gpu_size_trial.progress_seconds=60\ngpu_size_trial_result_poll_s=10\n")
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                                                              RepositoryScope("hana", HANA_REPOSITORY))
+                sidecar = fixture.root / "gpu.cgroup"
+                request = placement_request(fixture)
+                assert isinstance(request.local, wire.LocalAdmissionContext)
+                request = replace(request, local=replace(request.local, sidecar=str(sidecar)),
+                    constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(destination),)))
+                _ = publish_candidate(fixture, request)
+                assignment = assignment_for(fixture, request)
+                reader = self.start_trace_reader(fixture, TRACE_POLICY)
+                worker = reader.traces
+                assert isinstance(worker, memory_trace.TraceWorker)
+                store = worker.capture.store
+                if mode == "cancel before permission":
+                    cancel = wire.CancelPlacement("cancel", request.episode, request.owner, "caller cancelled")
+                    _ = fixture.server.handle_request(cancel)
+                    self.dispatch(worker)
+                    self.assertNotIn(request.episode, fixture.server.current_assignments)
+                    self.assertEqual(list(store.root.rglob("*.jsonl")), [])
+                    continue
+                claim = adopt_assignment(fixture, request, assignment)
+                launch = consume_permission("launch", assignment, claim)
+                self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.FirstAuthorization)
+                started = fixture.clock.now()
+                fixture.clock.advance(60)
+                remote_use.publish(sidecar, remote_use.RemoteUse(8, 40, 44, fixture.clock.now()))
+                self.dispatch(worker)
+                resumed = mode in ("restart", "retry read")
+                if resumed:
+                    with mock.patch.object(reader.thread, "join"):
+                        fixture.restart()
+                    worker = self.start_trace_reader(fixture, TRACE_POLICY).traces
+                    assert isinstance(worker, memory_trace.TraceWorker)
+                    worker.capture.recover()
+                    # The old memory record must not become a test sample after the restart.
+                    progress.publish_counter(sidecar, progress.ProgressCounter("test:nextest", 0, 10))
+                    self.dispatch(worker)
+                    self.assertEqual(worker.remote_id(assignment.attempt), "")
+                fixture.clock.advance(60)
+                api = AwsCli("fixture", "us-east-1", 10)
+                gates = cloud_gate.GateWorker(api, ledger.CostLedger(fixture.root), fixture.root / "cloud_gate.conf",
+                                               sidecar, clock=fixture.clock.now)
+                gates.size_vcpus = 8
+                publisher = gpu_size_trial.GpuTrialWorker(gates, gpu_size_trial.GpuLaunchTimeRecorder(),
+                                                          progress_sidecar=sidecar)
+                sample = gpu_size_trial.GpuProgressRecord("nextest", int(fixture.clock.now()), "", 90,
+                                                         progress.ProgressCounter("test:nextest", 1, 10))
+                publish = remote_use.publish
+
+                def publish_and_read(path: Path, use: remote_use.RemoteUse, active: memory_trace.TraceWorker = worker) -> None:
+                    publish(path, use)
+                    self.dispatch(active)
+
+                if mode == "retry read":
+                    old = store.root / "live" / f"{assignment.attempt}.jsonl"
+                    original: Callable[..., object] = Path.open
+
+                    def read_fault(path: Path, *args: object, **kwargs: object) -> object:
+                        if path == old:
+                            raise OSError("temporary trace read failure")
+                        return original(path, *args, **kwargs)
+
+                    errors = io.StringIO()
+                    with mock.patch.object(Path, "open", read_fault), redirect_stderr(errors):
+                        self.assertTrue(publisher.publish_nextest_progress(sample, api.region))
+                        self.dispatch(worker)
+                        fixture.clock.advance(TRACE_POLICY.sample_seconds)
+                        self.dispatch(worker)
+                        self.assertEqual(worker.remote_id(assignment.attempt), "")
+                    self.assertEqual(errors.getvalue().count("temporary trace read failure"), 1)
+                    fixture.clock.advance(TRACE_POLICY.sample_seconds)
+                    self.dispatch(worker)
+                else:
+                    with mock.patch.object(remote_use, "publish", publish_and_read):
+                        self.assertTrue(publisher.publish_nextest_progress(sample, api.region))
+                if resumed:
+                    _ = fixture.run_pass()
+                    reply, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(reply, wire.ViewReply)
+                    self.assertEqual([row.trace_id for row in reply.reading.view.running if row.assignment_target == "hana-gpu"],
+                                     [assignment.attempt])
+                fixture.clock.advance(2)
+                report = wire.ExecutionReport("report", assignment, claim, execution_identity.ExecutionNotStarted(),
+                                              placement.AttemptCompleted(0), placement.DispatchPathSettled())
+                _ = fixture.server.handle_request(report)
+                self.dispatch(worker)
+                paths = sorted(store.root.glob("finished/*/*.jsonl"))
+                self.assertEqual(len(paths), 2 if resumed else 1)
+                trace = memory_trace.read_trace(paths[-1], TRACE_POLICY)
+                assert isinstance(trace, memory_trace.MemoryTrace)
+                self.assertEqual((trace.header.scope_started_at_ms, trace.header.sample_interval_ms),
+                                 (round(started * 1000), 70000))
+                self.assertEqual(trace.test_start, memory_trace.TestStarted(120000, memory_trace.TestReserveUnavailable()))
+                self.assertEqual(trace.test_samples, (memory_trace.TestSample(120000, 90),))
+                assert isinstance(trace.state, memory_trace.TraceEnd)
+                if resumed:
+                    for path in paths:
+                        segment = memory_trace.read_trace(path, TRACE_POLICY)
+                        assert isinstance(segment, memory_trace.MemoryTrace) and isinstance(segment.state, memory_trace.TraceEnd)
+                        self.assertEqual(segment.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART))
+                else:
+                    self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [40])
+                    self.assertEqual(trace.state.coverage, memory_trace.WholeRun())
+
     def test_placed_gate_records_one_trace_for_modules_in_separate_scopes(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
 
-        for step in ("gate", "test-affected"):
-            with self.subTest(step=step), PlacementFixture() as fixture:
+        gate = ("./scripts/lib/py", "scripts/production/gate.py", "--tests-only")
+        copied = ("copies.py", "run", "--repo", "/fixture", "--", *gate)
+        fast = ("fast_track.py", "check-gate", "/fixture", "head", "owner", "60", "--", *gate)
+        modules = StepJob("test-modules", modules=2)
+        cases = (
+            ("gate", GateJobNotRecorded(), ("gate",), "gate", ("gate",)),
+            ("test-affected", GateJobNotRecorded(), ("test-affected",), "test-affected", ("test-affected",)),
+            ("gate", modules, (*copied, "--module", "b.py", "--module=a.py"), "test-modules", ("a.py", "b.py")),
+            ("gate", modules, (*fast, "--module=a.py", "--module", "b.py"), "test-modules", ("a.py", "b.py")),
+            ("gate", modules, (*copied, "--module", "c.py", "--module=a.py"), "test-modules", ("a.py", "c.py")),
+            ("gate", StepJob("test-modules", modules=1), (*copied, "--module=-suite/test_a.py"),
+             "test-modules", ("-suite/test_a.py",)),
+            ("gate", modules, ("gate",), "test-modules", ("--module-count=2",)),
+            ("test-affected", StepJob("test-affected"), (*gate, "--affected"), "test-affected", ()),
+        )
+        for step, job, command, trace_step, selection in cases:
+            with self.subTest(step=step, command=command), PlacementFixture() as fixture:
                 request = placement_request(fixture)
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 sidecar = fixture.root / "placement.cgroup"
                 argv = (step,)
                 repo = "/fixture/.claude"
-                request = replace(request, profile=replace(request.profile, repo=repo, step=step),
-                                  constraints=replace(request.constraints, command=argv,
+                worktree = str(fixture.root / "copy")
+                request = replace(request, profile=replace(request.profile, repo=repo, step=step, worktree=worktree),
+                                  identity=replace(request.identity, job=job),
+                                  constraints=replace(request.constraints, command=command,
                                                       candidates=(local_candidate(fixture),)),
                                   local=replace(request.local, argv=argv, sidecar=str(sidecar),
                                                 trace_sampling=wire.ProcessTreeTraceSampling()))
@@ -19004,7 +19204,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 self.assertFalse(sidecar.exists())
                 trace = self.sealed(run)
                 self.assertEqual(trace.header.general, memory_trace.GeneralTraceShape(
-                    fixture.server.host, request.profile.worktree, step, argv))
+                    fixture.server.host, repo, trace_step, selection))
                 self.assertEqual([sample.elapsed_ms for sample in trace.compile_samples], [0, 2000, 4000])
                 self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [GIB, 6 * GIB, 6 * GIB])
                 self.assertEqual(trace.test_samples, ())
