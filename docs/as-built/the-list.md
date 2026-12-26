@@ -335,6 +335,8 @@ An unchecked or failed change keeps the item open when nate finishes another rep
 The item keeps questions and replies in filed exchanges and the conversation.
 The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
 Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+**Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
+If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
@@ -349,7 +351,6 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
-If no open item holds the change or its check request, Review files a new item and the Closed item keeps the change.
 On the source route, a close records a decline for an open Efficiency or Proposal report.
 A new owner records an approval. A failed record write leaves the saved item intact and prints a warning.
 On the moved proposal route, a close and an owner change affect only the List item.
