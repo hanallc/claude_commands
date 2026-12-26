@@ -881,6 +881,16 @@ If the browser cannot store the press, a reload loses it. The last sentences are
 | The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
 | Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
 
+After a restart, the Studio checks the receipt of an interrupted save.
+If the check fails, the Studio sends `check_failed` and checks again.
+The page shows one of these texts.
+
+- "The Studio could not check if your words are saved. It tries again. They stay here until they are saved. You do nothing."
+- "The Studio could not check if your answer is saved. It tries again. It stays here until it is saved. You do nothing."
+- "The Studio could not check if your action is saved. It tries again. It stays here until it is saved. You do nothing."
+
+Without a browser copy, the same "Keep this page open" endings apply.
+
 After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
 Tabs that share browser storage can read the press before the server has it.

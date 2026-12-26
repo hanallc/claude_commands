@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lib import atomic_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1126,6 +1126,35 @@ holds.result("f"*24, wait=10)
                 # The handler sent its reply and still delivers the message.
                 self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
                 self.assertIs(holds.save_applied(key), applied)
+
+    def test_a_restart_retries_the_receipt_check_without_repeating_the_action(self) -> None:
+        for error, applied in ((OSError(errno.EIO, "Read failed"), False), (send_hold.MessagePending(), True)):
+            with self.subTest(error=type(error).__name__):
+                folder = self.folder / type(error).__name__
+                replay = Replays()
+                holds = Holds(folder, replay)
+                self.addCleanup(holds.stop_if_idle)
+                check = Mock(side_effect=[error, send_hold.Done({"saved": True})])
+                after = Holds(folder, replay, check=check)
+                self.addCleanup(after.stop_if_idle)
+                # Run each timer only when the test needs its result.
+                timers: list[threading.Timer] = []
+                with patch.object(threading.Timer, "start", autospec=True, side_effect=timers.append):
+                    key = holds.hold("/review", {}, b"words", 0)["hold"]
+                    self.assertTrue(holds.update_approval(key, {**holds.open_saves()[key], "state": "applying", "request_id": key}))
+                    self.assertTrue(holds.stop_if_idle())
+                    after.recover()
+                    timers[-1].run()
+                    self.assertIs(after.result(key, wait=0), HoldState.PENDING)
+                    self.assertEqual(replay.sent, [])
+                    self.assertIs(after.save_applied(key), applied)
+                    if not applied:
+                        self.assertEqual(after.fault(key), "check_failed")
+                    self.assertIs(after.fault(key), None if applied else SaveFault.CHECK_FAILED)
+                    timers[-1].run()
+                    self.assertEqual(after.result(key, wait=0), replace(OK, body=b'{"saved": true}'))
+                    self.assertIsNone(after.fault(key))
+                    self.assertEqual(replay.sent, [])
 
     def test_a_failed_save_still_fails_after_a_restart(self) -> None:
         holds = Holds(self.folder, Replays())

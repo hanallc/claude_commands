@@ -1,18 +1,19 @@
 """Test the answers of nate that the server or the browser still holds."""
 from __future__ import annotations
 
+import errno
 import json
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from scripts.production import list_records, list_settings, plan_document, staff, the_list
 from scripts.review_links import (
-    change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
+    change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, send_hold, serve, studio_page,
     waiting_presses,
 )
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
@@ -373,10 +374,19 @@ class SavedAnswerTests(ListPageFixture):
                             "body": urlencode({**place, "action": "remove", "words": "It is done."})}
         close = {**actions["remove"], "button": "Close"}
         clear = {"path": for_you_page.CLEAR_PATH, "body": urlencode({"card": "one"}), "button": "Clear"}
-        with self.studio_review_server() as origin:
+        # Restart the server with an interrupted save. Use its pending reply for the page text.
+        holds = send_hold.Holds(self.root / "reviews" / send_hold.HOLD_FOLDER, Mock())
+        with patch.object(holds, "_start_timer"):
+            key = holds.hold(works["path"], {}, works["body"].encode(), 0)["hold"]
+            self.assertTrue(holds.update_approval(key, {**holds.open_saves()[key], "state": "applying", "request_id": key}))
+        with (patch("scripts.review_links.save_receipts.check", side_effect=OSError(errno.EIO, "Read failed")),
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "#show=all")
             # A new page object reads each save, as a page does after a reload.
-            shown = self.studio_evaluate("""(()=>{
+            shown = self.studio_evaluate("""(async()=>{
+ const hold=""" + json.dumps(key) + """;
+ const reply=await fetch('/send-hold/'+hold,{headers:{'X-Undo-Request':hold}});
+ const fault=reply.headers.get('X-Save-Fault');
  const [go,works,tell,question,later]=""" + json.dumps([go, works, tell, question, later]) + """,actions=""" + json.dumps(actions) + """,
   withWords=""" + json.dumps(with_words) + """,noPress=""" + json.dumps(no_press) + """,key=""" + json.dumps(f"{MORTY.id}/{item.id}") + """;
  function opened(save){
@@ -400,6 +410,12 @@ class SavedAnswerTests(ListPageFixture):
   };
  }
  const result={};
+ result.pending=[reply.status,(await reply.json()).save_failed,fault];
+ result.check=[works,tell,{...works,stored:false}].map(save=>{
+  const page=opened(save);
+  page.scan({hold,unsavedReason:'save_failed',fault});
+  return page.text('');
+ });
  const unreadable=[{path:works.path,body:'id=L7&action=top'},{path:go.path,body:'ask=A1'},
   {path:'http://[',body:''},...['{','null','[1,2]'].map(words=>({path:works.path,
     body:new URLSearchParams({...Object.fromEntries(new URLSearchParams(works.body)),action:'edit-title',words}).toString()}))];
@@ -452,6 +468,12 @@ class SavedAnswerTests(ListPageFixture):
                for name, button, text, failed in (
                    ("go", "Go", words, words_not_saved("disk_full")), ("works", "Works", ON_ITS_WAY, not_saved("disk_full")),
                    ("tell", "Tell", words, words_not_saved("disk_full")))},
+            "pending": [202, True, "check_failed"],
+            "check": [
+                "The Studio could not check if your answer is saved. It tries again. It stays here until it is saved. You do nothing.",
+                "The Studio could not check if your words are saved. It tries again. They stay here until they are saved. You do nothing.",
+                "The Studio could not check if your answer is saved. It tries again. Keep this page open until it is saved.",
+            ],
             "olderPage": NO_ANSWER,
             "later": not_saved("no_network"),
             "actions": dict.fromkeys(actions, not_saved("no_network", "action")),

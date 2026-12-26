@@ -11,6 +11,8 @@ HEADER = "X-Save-Fault"
 class SaveFault(StrEnum):
     DISK_FULL = "disk_full"
     WRITE_FAILED = "write_failed"
+    # The receipt check failed. The save can already be on disk.
+    CHECK_FAILED = "check_failed"
     # The Mac gives this name when natedev does not answer. The browser gives it when no reply comes.
     NO_ANSWER = "no_answer"
     OTHER = "other"
@@ -51,12 +53,15 @@ SCRIPT = f"""const saveFaultReasons=new Map(Object.entries({json.dumps(_REASONS)
 function becauseOf(fault){
  return ', because '+(saveFaultReasons.get(fault) ?? 'of a fault in the Studio');
 }
-/** Say why the words, the answer, the action or the picture is not saved. Without a fault, the save is on its way. */
+/** Show the status of the save and tell the user what to do. */
 function notSavedText(kind,fault,stored){
  const many=kind==='words',saved='until '+(many ? 'they are' : 'it is')+' saved.';
  const stays=stored ? (many ? 'They stay' : 'It stays')+' here '+saved : 'Keep this page open '+saved;
- if(!fault) return 'The Studio is saving '+(kind==='picture' ? 'the ' : 'your ')+kind+'. '+stays;
- return (kind==='picture' ? 'The ' : 'Your ')+kind+(many ? ' are' : ' is')+' not saved yet'+becauseOf(fault)+'. '+stays+
-  (stored ? ' You do nothing.' : '');
+ const what=(kind==='picture' ? 'the ' : 'your ')+kind;
+ if(!fault) return 'The Studio is saving '+what+'. '+stays;
+ const end=stays+(stored ? ' You do nothing.' : '');
+ const verb=many ? ' are' : ' is';
+ if(fault==='check_failed') return 'The Studio could not check if '+what+verb+' saved. It tries again. '+end;
+ return (kind==='picture' ? 'The ' : 'Your ')+kind+verb+' not saved yet'+becauseOf(fault)+'. '+end;
 }
 """

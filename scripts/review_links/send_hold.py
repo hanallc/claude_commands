@@ -1514,8 +1514,12 @@ class Holds:
                     raise OSError("Recovery needs a receipt check.")
                 try:
                     receipt = self._check(path, headers, body, hold_id)
-                except (OSError, conf.Unusable):
+                except MessagePending:
                     raise
+                except (OSError, conf.Unusable) as error:
+                    print(f"review-links receipt {hold_id}: {error}", file=sys.stderr)
+                    self._retry_later(hold_id, save_fault.SaveFault.CHECK_FAILED)
+                    return False
                 except Exception as error:
                     # The handler can answer a form that the receipt reader cannot interpret.
                     print(f"review-links receipt {hold_id}: {error}", file=sys.stderr)
