@@ -3147,6 +3147,8 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
+        if inline and studio_answer:
+            words += page_frame.SAVE_WAIT
     showrunner = (names.showrunner_kind(source.assignment.owner.showrunner_recipients)
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
@@ -5101,7 +5103,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5149,6 +5151,7 @@ async function saveReviewAction(data,{
   try{
    response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   }finally{
+   postFinished?.();
    if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
    itemDraft?.returned();
   }
