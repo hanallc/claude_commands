@@ -47,7 +47,7 @@ def standard_configuration() -> str:
             "min_repair_budget=3\nrepair_rounds_per_finding=0.5\nrunaway_rounds=5\n"
             + "max_fix_attempts=2\nmax_reopens=2\nstalled_rounds=2\n"
             + "max_consecutive_same_kind_passes=3\nmax_review_cancellations=1\n"
-            + "routing_from_round=4\nastra_after_failed_fixes=2\n")
+            + "routing_from_round=4\nreview_after_failed_fixes=2\n")
         return path.read_text(encoding="utf-8")
 
 

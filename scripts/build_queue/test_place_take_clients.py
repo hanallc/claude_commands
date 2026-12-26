@@ -76,6 +76,31 @@ class ReplacedClientTests(unittest.TestCase):
                 # The gate records this line as the reason the step did not run.
                 self.assertIn(f"BUILDLOG_MEM_REPLACED={gate_reason}\n", shell_state.read_text())
 
+    def test_a_withdrawn_cargo_step_ends_with_one_line_and_no_second_request(self) -> None:
+        for shell in (False, True):
+            with self.subTest(shell=shell), AdmissionFixture() as fixture, redirect_stderr(io.StringIO()) as errors:
+                answer_with(fixture, Exchange(reply_bytes(wire.Refused(WITHDRAWN_REASON))))
+                request = queue_request(fixture)
+                if shell:
+                    template = placement_request(fixture)
+                    placed = replace(template, identity=request.identity, run=wire.NO_RUN,
+                                     constraints=replace(template.constraints, candidates=(local_candidate(fixture),)),
+                                     local=replace(queue_place.local_context(request), admit_only=True))
+                    files = queue_place.admit_wait_files(fixture.root)
+                    _ = queue_place.placement_wait_command(files, placed, "the step left", "finish")
+                    status = queue_place.place_once(files, "the step left")
+                    self.assertEqual(status, 2)
+                    with self.assertRaises(wire.AdmissionUnavailable) as ended:
+                        _ = queue_place.read_placement_end(files, f"step {status}")
+                    status = queue_place.refused_status(ended.exception)
+                else:
+                    with self.assertRaises(queue_place.QueuePlaceRefused) as refused:
+                        with queue_place.held_reservation(queue_place.RefreshedRequest(lambda: request)):
+                            self.fail("the withdrawn step started")
+                    status = queue_place.refused_status(refused.exception)
+                self.assertEqual(status, 2)
+                self.assertEqual(errors.getvalue(), WITHDRAWN_LINE + "\n")
+
     def test_gate_copy_client_refuses_with_the_replaced_line_and_makes_no_copy(self) -> None:
         for reason, shown, printed in ((REPLACED_REASON, UNIT_LINE, ""), (OTHER_REASON, OTHER_REASON, OTHER_REASON + "\n")):
             with self.subTest(reason=reason), AdmissionFixture() as fixture:

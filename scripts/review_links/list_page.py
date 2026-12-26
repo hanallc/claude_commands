@@ -15453,6 +15453,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
  if(unchanged){
+  // The server confirms that the first page is current.
+  delete studioStatus.dataset.studioOld;
   if(readPresses()){
    tableView.apply(false);
    markSavedAnswers();
@@ -15506,7 +15508,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
  markSavedAnswers();
- if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
+ delete studioStatus.dataset.studioOld;
  refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);

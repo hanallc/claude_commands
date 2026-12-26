@@ -16,11 +16,13 @@ import time
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import atomic_file, boot_identity, conf
+from scripts.lib import atomic_file, boot_identity
 
+COURIER_PROGRAM = "cargo-courier"
 # cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
 COURIER_INDEX = "staff.index.json"
 COURIER_INDEX_SECONDS = 5
@@ -50,9 +52,13 @@ DUE_SCRIPT = 'due=$1 reason=$2; shift 2; "$@" && [ "$(cat "$due")" = "$reason" ]
 # The boot whose restore was due last.
 BOOT_STATE = "staff.courier.boot"
 COURIER_LOG = "staff.courier.log"
+# Each file in this folder names a mailbox that `mailbox_transfer.py rollback --take-mail` stops, and holds a `MailboxStop`
+# and the staff ID of the member.
+COURIER_STOPPED = "staff.courier.stopped"
 # The names in the state root of cargo-courier. Its source has them in src/mailbox/constants.rs.
 MAILBOXES_FOLDER = "mailboxes"
 PENDING_FOLDER = "pending"
+DELIVERY_FOLDER = "delivery"
 
 
 @dataclass(frozen=True)
@@ -69,12 +75,17 @@ class IndexFault:
     stopped_at: float = 0.0
 
 
+class MailboxStop(StrEnum):
+    """How far `rollback --take-mail` is with one mailbox. The next start of the mailbox needs `TAKEN`, because it removes the
+    waiting messages from cargo-courier."""
+
+    STOPPING = "stopping"
+    # send.py has the waiting messages.
+    TAKEN = "taken"
+
+
 class CourierAbsent(OSError):
     """This machine has no cargo-courier."""
-
-
-def courier_program() -> str:
-    return conf.read("send").value("courier.program", str, default="cargo-courier")
 
 
 def find_courier() -> str:
@@ -82,7 +93,7 @@ def find_courier() -> str:
 
     The copy to the Mac uses the same folders after the PATH of the Mac.
     """
-    name, home = courier_program(), Path.home()
+    name, home = COURIER_PROGRAM, Path.home()
     program = shutil.which(name, path=os.pathsep.join(
         (*os.get_exec_path(), str(home / ".local/bin"), str(home / ".cargo/bin"))))
     if program is None:
@@ -96,7 +107,7 @@ def start_wake(record: Path, mailboxes: Sequence[str]) -> None:
     """Tell cargo-courier about mail in each mailbox. A failed start gives one line, and stops no other start and no caller."""
     try:
         program = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         print(f"cargo-courier has no wake for {', '.join(mailboxes)}: {_one_line(error)}", file=sys.stderr)
         return
     for name in mailboxes:
@@ -129,7 +140,7 @@ def refresh_with_notice(record: Path) -> subprocess.Popen[bytes] | None:
                                timeout=COURIER_INDEX_SECONDS, check=False)
         if built.returncode:
             raise OSError(built.stderr or f"exit {built.returncode}")
-    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError) as error:
         if isinstance(error, CourierAbsent) and not record.with_name(COURIER_INDEX).exists():
             # A saved failure would keep the scan at work for a machine that does not use cargo-courier.
             _forget_failures(state)
@@ -158,29 +169,94 @@ def _mailboxes_folder() -> Path:
 
 
 def pending_folder(mailbox: str) -> Path:
-    """The folder with one complete file for each message that waits. cargo-courier writes its temporary files in another folder.
+    """The folder with one complete file for each message without a confirmed delivery.
 
-    It removes the file after the receipt of the delivery. The file of a damaged message can stay.
+    A message that failed or has an uncertain delivery also stays there. The file of a damaged message can stay.
+    cargo-courier removes the file after the receipt of the delivery. It writes its temporary files in another folder.
     """
     return _mailboxes_folder() / mailbox / PENDING_FOLDER
 
 
-def find_waiting(mailboxes: Iterable[str]) -> set[str]:
+def delivery_folder(mailbox: str) -> Path:
+    """The folder with claims for direct messages and incomplete deliveries."""
+    return _mailboxes_folder() / mailbox / DELIVERY_FOLDER
+
+
+def has_mailbox(mailbox: str) -> bool:
+    """True if cargo-courier made this mailbox. An unreadable folder raises an error."""
+    return mailbox in _names_in(_mailboxes_folder())
+
+
+def save_stop(record: Path, mailbox: str, stop: MailboxStop, member: str) -> None:
+    """Save the stop with the staff ID of the member. A later run finds the mailbox when the member has a new conversation."""
+    atomic_file.write_text_atomic(record.with_name(COURIER_STOPPED) / mailbox, f"{stop} {member}")
+
+
+def read_stop(record: Path, mailbox: str) -> MailboxStop | None:
+    """Return the saved stop, or None for a mailbox that takes mail. Damaged text counts as a stop that did not end."""
+    text = _read_mark(record, mailbox)
+    if text is None:
+        return None
+    return MailboxStop.TAKEN if text.partition(" ")[0] == MailboxStop.TAKEN else MailboxStop.STOPPING
+
+
+def _read_mark(record: Path, mailbox: str) -> str | None:
+    try:
+        return (record.with_name(COURIER_STOPPED) / mailbox).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+
+
+def clear_stop(record: Path, mailbox: str) -> None:
+    (record.with_name(COURIER_STOPPED) / mailbox).unlink(missing_ok=True)
+
+
+def find_stopping(record: Path, member: str) -> list[str]:
+    """The mailboxes of the member with a stop that did not end, also those of its former conversations."""
+    return sorted(name for name in _names_in(record.with_name(COURIER_STOPPED))
+                  if _read_mark(record, name) == f"{MailboxStop.STOPPING} {member}")
+
+
+def find_taken(record: Path) -> set[str]:
+    """The mailboxes whose waiting messages send.py has."""
+    return {name for name in _names_in(record.with_name(COURIER_STOPPED)) if read_stop(record, name) is MailboxStop.TAKEN}
+
+
+def _names_in(folder: Path) -> set[str]:
+    try:
+        return {name for name in os.listdir(folder) if not atomic_file.is_staging_file_name(name)}
+    except FileNotFoundError:
+        return set()
+
+
+def waiting_conversations_without_owner(record: Path, current: Iterable[str]) -> set[str]:
+    """Find waiting mail outside the current conversations. Leave each mailbox unchanged."""
+    if "STAFF_FILE" in os.environ:
+        return set()
+    conversations = {name for name in _names_in(_mailboxes_folder()) if name.startswith(("session-", "codex-"))}
+    return find_waiting(record, conversations.difference(current))
+
+
+def find_waiting(record: Path, mailboxes: Iterable[str]) -> set[str]:
     """The mailboxes with a message that waits. A folder that is not readable counts, and the first error gives one line.
 
-    A private record has no mailboxes. The names come from one read, because most members have no mailbox.
+    A private record has no mailboxes. The names come from one read, because most members have no mailbox. A mailbox
+    whose messages `rollback --take-mail` took does not count.
     """
     if "STAFF_FILE" in os.environ:
         return set()
     try:
-        present = set(os.listdir(_mailboxes_folder()))
-    except FileNotFoundError:
-        return set()
+        present = _names_in(_mailboxes_folder())
     except OSError as error:
         report_no_start(error)
         return set(mailboxes)
     waiting, errors = set[str](), list[OSError]()
-    for name in present.intersection(mailboxes):
+    present = present and present.intersection(mailboxes)
+    try:
+        present = present and present - find_taken(record)
+    except OSError as error:
+        errors.append(error)
+    for name in present:
         try:
             with os.scandir(pending_folder(name)) as files:
                 if any(files):
@@ -232,7 +308,7 @@ def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterabl
         return
     try:
         program = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         report_no_start(error)
         return
     for name, reason in starts.items():
@@ -300,7 +376,7 @@ def _owes_notice(last_start: float, since: float, now: float) -> bool:
 def _cause(record: Path, last_start: float, since: float) -> str:
     try:
         _ = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         return _one_line(error)
     if not last_start:
         return "no start was made"

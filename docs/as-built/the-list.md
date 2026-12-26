@@ -407,6 +407,8 @@ Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.
 **Works** closes the change and keeps the List item in its current state.
+A close of the List item saves **Works** on each linked change without a verdict.
+The log of that change names the closer: nate for a close in the Studio, or else the agent.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The List shows a failed standalone Review verdict as an open change.
 A verdict preserves the linked change's image and other row fields.
@@ -587,8 +589,8 @@ It keeps the other live words.
 
 ## Workflow scan
 
-The daily scan stays off until the cutover.
-Only the cutover runs `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
+The daily scan is on since the cutover of Dec 26.
+The cutover ran `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
 The old model leaves the scan due and sends no start notice.
 With the new model, the first start creates one Scheduled item.
 It runs first at the start time and repeats daily in nate's time zone.

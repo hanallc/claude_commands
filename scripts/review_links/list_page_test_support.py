@@ -32,6 +32,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.message import review_hold, send
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1763,8 +1764,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  }catch(error){failures.push(String(error));}
  return failures;
 })()""".replace("__STUDIO_REVIEW_STEPS__", steps)
+        # A wait of the page ends first, so that the failure names its condition.
         result = browser.command("Runtime.evaluate",
-                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session)
+                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session,
+                                 timeout=TEST_HANG_GUARD_SECS + 20)
         self.assertNotIn("exceptionDetails", result, result)
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
@@ -1914,6 +1917,8 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
+ // One guard for all the waits of the steps, so that it ends before the limit of the browser command.
+ const hang=new Promise(resolve=>setTimeout(resolve,__HANG_GUARD_MS__));
  // Each condition has a name, so a timeout shows the ones that stayed false.
  const readyAll=(conditions,label,pending)=>{
   const open=()=>Object.keys(conditions).filter(name=>!conditions[name]());
@@ -1923,11 +1928,15 @@ window.fixtureRefreshList=async()=>{
   const words=()=>typeof label==='function' ? label() : label;
   // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
   if(pending){
-   await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   await Promise.race([
+    new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true})),
+    hang.then(()=>{throw new Error('The change did not finish: '+words());}),
+   ]);
    if(!condition()) throw new Error('The change finished without '+words()+'.');
   }
   if(condition()) return;
-  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+words()),8000)));
+  // Each change of the page checks the condition again. Only a hang reaches the guard.
+  await until(condition,hang.then(()=>'Timed out: '+words()));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -1959,7 +1968,7 @@ window.fixtureRefreshList=async()=>{
  const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=()=>window.fixtureRefreshList();
-""" + steps)
+""".replace("__HANG_GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)) + steps)
 
     def answer_linked_change(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
                              row: str, words: str) -> None:
@@ -2497,6 +2506,7 @@ window.fixtureRefreshList=async()=>{
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="list-page-test-")))
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
         config = self.root / "config"

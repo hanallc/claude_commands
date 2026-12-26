@@ -51,7 +51,11 @@ The second kind is a path that this worktree released and then wrote again; the 
 A plain, a kept (`--keep-work`) and an abandoned release all count.
 The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
 The first check of a Codex session has no recorded content, so there the change time decides.
-For each overlap, the hook records no claim and no order, and it does not stop the worker. It names the paths and the holders, and the next command checks these paths again.
+For each overlap, the worker continues without a claim or an order. The next shell command checks the paths again.
+The shell and edit hooks share a record for each session and checkout. They name each reservation once per file.
+A notice names only new holders. A holder counts as new if the shell hook saw it release the file.
+The hook keeps the full notice for unknown holders or an unclear check of free paths.
+It keeps all reports from cargo-berth, alerts, refusals and stops.
 `berth.foreign_held_files` names the changed files that other work protects now. The hook checks each of them again until one check is clear, also after an earlier command checked it.
 A file that leaves the list and comes back gets a new check.
 The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
@@ -86,7 +90,8 @@ The command builds `cargo-berth`, installs it in
 publication fails.
 
 As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (5 tests), from the checkout root.
-The check gets its own test folder in `/tmp`, so the command also works in a detached run and in an agent session.
+The installer creates the test folder in the scratch root and removes it when the check ends.
+After a hard stop, the hourly cleanup knows the folder and puts it on its list.
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
 ## Registration

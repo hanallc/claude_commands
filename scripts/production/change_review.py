@@ -1895,25 +1895,25 @@ def _number(row_text: str) -> int:
     return int(found.group(1)) if found else 0
 
 
-def _merged_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
-    """The day the row's Merged cell starts with: the row's age."""
+def _row_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
+    """The day the row's Merged cell starts with, or the day of its verdict: the row's age."""
     merged = row.get("Merged", "")
-    if merged in ("", NOT_YET, "—"):
-        return None
     try:
         return datetime.fromisoformat(merged.split(" ", 1)[0])
     except ValueError:
-        if sources is not None:
+        with suppress(ValueError):
+            return datetime.fromisoformat(row.get("Date", ""))
+        if sources is not None and merged not in ("", NOT_YET, "—"):
             raise
         return None
 
 
 def row_entries(rows: list[dict[str, str]], *, sources: list[Path] | None = None) -> list[urgency.Entry[dict[str, str]]]:
-    """The rows as urgency.py entries, by C number: each with its level, merge day and prerequisite."""
+    """The rows as urgency.py entries, by C number: each with its level, day and prerequisite."""
     entries: list[urgency.Entry[dict[str, str]]] = []
     for row in sorted(rows, key=lambda row: _number(row.get("#", ""))):
         level, after = _rank(row)
-        entries.append(urgency.Entry(row.get("#", ""), row, level, _merged_day(row, sources=sources), after=after))
+        entries.append(urgency.Entry(row.get("#", ""), row, level, _row_day(row, sources=sources), after=after))
     return entries
 
 
@@ -5261,6 +5261,22 @@ class RowWrite[Result]:
     after: Callable[[], None]
 
 
+def named_review_list(doc: Path) -> Path | NoPublicationList:
+    """Read the review list path that this production document names."""
+    if named := _line_value(doc):
+        return Path(named).expanduser()
+    return NoPublicationList()
+
+
+def named_review_lists() -> Generator[Path]:
+    """Give each review list that a showrunner's document names. It can be outside lists_directory()."""
+    for member in staff.initial_snapshot().find(kind="showrunner"):
+        if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
+            named = named_review_list(member.doc.path)
+            if isinstance(named, Path):
+                yield named
+
+
 @item_changes.session
 def _remove_unused_image(path: Path, identity: str) -> None:
     """Remove an image only after all known review lists release it."""
@@ -5273,11 +5289,7 @@ def _remove_unused_image(path: Path, identity: str) -> None:
                                             for saved in item_changes.index().items.values()
                                             for details in saved.item.record_details.values()):
                 return
-            for member in staff.initial_snapshot().find(kind="showrunner"):
-                if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
-                    named = _line_value(member.doc.path)
-                    if named:
-                        paths.add(Path(named).expanduser())
+            paths.update(named_review_lists())
             if any(row.get(IMAGE) == identity for source in paths for row in review_rows(source)):
                 return
         except (ChangeReviewError, OSError, UnicodeError) as error:
@@ -5508,7 +5520,7 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
 
 
 def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
-                          day: date, attempt: str | None) -> VerdictRecorded:
+                          day: date, attempt: str | None, who: str = 'nate') -> VerdictRecorded:
     """Keep the source fields when a linked change moves between tables."""
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -5524,7 +5536,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     if attempt is None:
         _retain_reviewed_fault(cells, verdict, stamp)
     else:
-        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
+        append_row_review_log(cells, review_events.ReviewLog(stamp, who, verdict, LIST_VERDICT_MARK + attempt))
     reopening = attempt is None and item_changes.moved()
     target = REVIEWED if not reopening and lands(verdict) else SECTION
     if target == REVIEWED:
@@ -6682,6 +6694,7 @@ class LinkedVerdictTarget:
     attempt: str
     validation_attempt: str = ''
     fault_words: str = ''
+    who: str = 'nate'
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = item_changes.row_key(path, row)
@@ -7093,11 +7106,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
 
         if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
             day = today()
-            attempt = cleanup.list_target.attempt
+            target = cleanup.list_target
             result = _edit(path, production, day,
-                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, target.attempt, target.who),
                            lambda _: f'verdict {local_row}', publish=publish, row=local_row,
-                           report_warning=warnings.append, validation=(cleanup.list_target.validation_attempt, verdict))
+                           report_warning=warnings.append, validation=(target.validation_attempt, verdict))
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report, validation_id=validation_id)
@@ -7122,8 +7135,8 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
 
 
 @item_changes.session
-def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
-    """Record Works for active changes without a verdict after the List saves a close."""
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+    """Record Works from the closer for active changes without a verdict after the List saves a close."""
     for key in reviews:
         try:
             if item_changes.moved():
@@ -7163,7 +7176,7 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                 # On an item, the attempt of an open check also names its verdict event and its result.
                 saved_attempt = attempt if attempt and item_changes.moved() else uuid4().hex
                 cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
-                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt))
+                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt, who=closer))
                 cleanup.save()
                 result = save_verdict(path, number, verdict, production, cleanup=cleanup)
                 if isinstance(result, VerdictRefused):

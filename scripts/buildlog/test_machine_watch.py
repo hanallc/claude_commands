@@ -972,6 +972,53 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(placed)}")
 
+    def test_a_missing_mac_reading_restarts_only_unsent_idle_notices(self) -> None:
+        notice = self.notice("mac")
+        alert = self.paths.mac.state / "alert.json"
+        block = self.paths.mac.mac_state / "block.json"
+        block_notice = self.paths.state / "mac-block.json"
+        for cause, state, bad_block in (
+                ("free", "unreadable", False), ("free", "unreachable", False),
+                ("blocked", "unreadable", False), ("blocked", "unreachable", False),
+                ("blocked", "unreadable", True)):
+            receivers = [OUTAGE_ADDRESS] if cause == "free" else [QUEUE_ADDRESS, "builds"]
+            for sent in (False, True):
+                with self.subTest(cause=cause, state=state, bad_block=bad_block, sent=sent):
+                    if cause == "blocked":
+                        self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
+                    self.mac_pass(START, "busy", "", 0)
+                    self.commands.clear()
+                    self.mac_pass(START, "idle", cause, 3)
+                    if sent:
+                        self.mac_pass(START + notice, "idle", cause, 3)
+                    before = receivers if sent else []
+                    self.assertEqual(self.receivers(), before)
+                    if bad_block:
+                        _ = block.write_text("{")
+                    idle = mac_idle.read_record(alert)
+                    lost = START + (notice if sent else 0) + 60
+                    for now in (lost, lost + HOUR):
+                        self.write_alert(now, state, "", 0, lost)
+                        mac_idle.write_record(alert, {**mac_idle.read_record(alert), "continuing_outage": idle})
+                        self.watch("mac", now)
+                    if bad_block:
+                        self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
+                        if sent:
+                            self.assertEqual(mac_idle.read_record(block_notice)["since"], START)
+                    recovered = lost + HOUR + 60
+                    start = lost + HOUR if cause == "blocked" else recovered
+                    for now in (recovered, start + notice - 1):
+                        self.mac_pass(now, "idle", cause, 3)
+                    self.assertEqual(self.receivers(), before)
+                    if sent and cause == "free":
+                        self.assertEqual(machine_watch.read_notice(self.paths.state / "mac.json"),
+                                         machine_watch.SavedNotice(since=START, sent=True,
+                                                                   kind=machine_watch.NoticeKind.MESSAGE))
+                    self.mac_pass(start + notice, "idle", cause, 3)
+                    self.assertEqual(self.receivers(), receivers)
+                    if cause == "free":
+                        self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(START if sent else start)}")
+
     def test_a_new_idle_block_sends_again(self) -> None:
         notice = self.notice("mac")
         self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))

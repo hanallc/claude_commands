@@ -1986,9 +1986,9 @@ def reap_children_from_previous_image() -> None:
 
 
 def sweep_snapshots(root: Path, now: float, *, stopping: Callable[[], bool] = lambda: False) -> int:
-    """Expire flat snapshots and legacy session snapshots without following symlinks."""
+    """Expire flat snapshots and legacy session snapshots without following symlinks. Keep each change picture."""
     retention = conf.read("review_links").number("snapshot_retention_seconds")
-    removed = sweep_change_images(root, now, stopping=stopping)
+    removed = 0
     if not root.exists():
         return removed
     try:
@@ -2026,68 +2026,6 @@ def sweep_snapshots(root: Path, now: float, *, stopping: Callable[[], bool] = la
                 continue
             except OSError as error:
                 print(f"review-links sweep: {folder}: {error}", file=sys.stderr)
-    return removed
-
-
-@item_changes.session
-def claimed_change_images(stopping: Callable[[], bool]) -> set[str]:
-    """Name each picture of a pending row, a linked reviewed row or a List item."""
-    def read_list() -> dict[str, list_records.ScannedListRow]:
-        return {f"{row.keeper}/{row.item.id}": row
-                for row in list_records.scan_list_records(require_root=True, stopping=stopping)}
-
-    claimed: set[str] = set()
-    for record in list_records.read_kept_items(read_list).values():
-        for details in record.item.record_details.values():
-            if isinstance(image := details.get("image"), str):
-                claimed.add(image)
-    for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md"):
-        snapshot = change_review.review_snapshot(path)
-        claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.pending)
-        claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.reviewed if row.get(change_review.ITEM))
-    return claimed
-
-
-def sweep_change_images(root: Path, now: float, *, stopping: Callable[[], bool] = lambda: False) -> int:
-    """Remove the old pictures that claimed_change_images does not name."""
-    folder = root / image_store.CHANGE_FOLDER
-    if folder.is_symlink() or not folder.is_dir():
-        return 0
-    removed = 0
-    try:
-        retention = conf.read("review_links").number("change_image_unclaimed_days") * 86400
-        unclaimed: set[str] = set()
-        for entry in folder.iterdir():
-            try:
-                if (image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir()
-                        and entry.stat().st_mtime < now - retention):
-                    unclaimed.add(entry.name)
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                print(f"review-links sweep: {entry}: {error}", file=sys.stderr)
-        # The first read of the List can be slow, so it does not hold the image lock that a save of a change row needs.
-        if unclaimed:
-            unclaimed -= claimed_change_images(stopping)
-        if not unclaimed or stopping():
-            return 0
-        # A save checks its picture and writes its row under this lock. The second read sees each earlier save,
-        # and a later save finds that the picture is gone. The read decodes only the items that changed.
-        with change_review.image_reference_lock():
-            for identity in sorted(unclaimed - claimed_change_images(stopping)):
-                if stopping():
-                    break
-                try:
-                    image_store.remove_change(root, identity)
-                    removed += 1
-                except FileNotFoundError:
-                    continue
-                except OSError as error:
-                    print(f"review-links sweep: {folder / identity}: {error}", file=sys.stderr)
-    # A ValueError is a List, a review list or a config that the sweep cannot read. The snapshots still expire.
-    except (OSError, ValueError, change_review.ChangeReviewError) as error:
-        if not stopping():
-            print(f"review-links sweep: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return removed
 
 

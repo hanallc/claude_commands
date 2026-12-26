@@ -519,8 +519,8 @@ def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[
     return tile
 
 
-def spend_per_run(total: Decimal, runs: int) -> str:
-    return f'${total / runs:.3f}' if runs else ''
+def spend_per_run(cost: aws_spend.RunMachineCost) -> str:
+    return f'${cost.per_run():.3f}' if cost.runs else ''
 
 
 def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False,
@@ -539,15 +539,14 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     outside = found.outside_daily_limit
     runs = (f'{found.runs} runs.' if not outside.runs
             else f'{found.runs - outside.runs} runs inside the limit, {outside.runs} outside.')
-    unrounded = aws_spend.day_card(found, bill_so_far=past)
-    card = unrounded.rounded()
+    card = aws_spend.day_card(found, bill_so_far=past).rounded()
     tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
     total_runs = max(found.runs, outside.runs)
     tile['inside'] = 'inside the daily limit'
     tile['period'] = day
     tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
                        'runs': total_runs, 'total_usd': f'${card.total():.2f}',
-                       'per_run': spend_per_run(unrounded.total(), total_runs)}
+                       'per_run': spend_per_run(aws_spend.day_run_cost(found, spend, past=past))}
     return tile
 
 
@@ -636,9 +635,10 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
                      + 'The monthly limit counts both amounts.', words, month_total=month.to_date)
     runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
     tile['period'] = period
-    unrounded = sum((aws_spend.day_card(day, bill_so_far=day.day < today_key).total() for day in month_days), Decimal(0))
+    run_costs = sum((aws_spend.day_run_cost(day, spend, past=day.day < today_key) for day in month_days),
+                    aws_spend.RunMachineCost())
     tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': tile['usd'],
-                       'per_run': spend_per_run(unrounded, runs)}
+                       'per_run': spend_per_run(run_costs)}
     points = [(0, Decimal(0))]
     accrued = Decimal(0)
     for day in aws_spend.month_days(month_days, today):

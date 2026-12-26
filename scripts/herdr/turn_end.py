@@ -808,14 +808,16 @@ def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = Worker
 def _document_job_turn(event: WorkerEvent, folder: Path) -> TurnOutcome:
     from scripts.astra import astra_work
     from scripts.production import document_job
+    from scripts.production.document_callers import StaffCaller
 
     job = document_job.document_job_at_stop(folder)
     if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != event.thread_id:
         return TurnOutcome.IGNORED
     if isinstance(job.outcome, astra_work.JobStillRunning):
-        active = staff.resolve_document_job(staff.snapshot(), event.thread_id)
-        if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
-            return TurnOutcome.IGNORED
+        if isinstance(job.brief.caller_address, StaffCaller):
+            active = staff.resolve_document_job(staff.snapshot(), event.thread_id)
+            if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
+                return TurnOutcome.IGNORED
         reply = event.reply
         if not reply and isinstance(event.native_stop, dict) and isinstance(path := event.native_stop.get("transcript_path"), str):
             reply = document_job.document_job_reply(folder, job, event.thread_id, path)

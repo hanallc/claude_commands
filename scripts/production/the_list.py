@@ -6072,10 +6072,12 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             review_keys: tuple[str, ...] = (), review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN,
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-            refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False) -> ListEdit:
+            refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
+            closer: str = "") -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
+    `closer` names the staff member that closes the item. Its source can be a sentence.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
@@ -6084,7 +6086,8 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review
-        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
+                                            closer or list_records.shown_source(result.item.closed_by))
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -11882,7 +11885,9 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                              allow_unreadable=studio_remove) as refusal:
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
-                                 else QuestionMove.CLOSE), refusal=refusal)
+                                 else QuestionMove.CLOSE), refusal=refusal,
+                             closer=(assigned_to.member.name if isinstance(assigned_to, ListCloseCaller) and not studio_remove
+                                     else ""))
         return _record_decision(result).item
 
     with _question_locks(item_store(keeper).path(identity), guarded) if acquire else nullcontext():

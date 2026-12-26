@@ -557,7 +557,7 @@ The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
-An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
+An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, commits that only its reflog names, or ignored files that no tool makes again.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
@@ -769,8 +769,9 @@ The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has change
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-A saved removal can come from the hand command or the unit release, which make no Git check.
-So a saved removal whose checkout is still at its own path gets every Git and process check.
+The sweep keeps a copy if only its reflog names a commit that was made in it. The line names the commits and the owner. See `copies.md`.
+The hand commands and the unit release make the same check.
+A checkout can change after its removal was saved. So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
 If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path if that name is free.
@@ -1053,11 +1054,41 @@ The unused inventory and the removal checks continue to treat the kept copy as i
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
 
+### Change pictures
+
+A full Linux sweep checks folders under `<review root>/change-images` before it publishes the removal list.
+The folder name must have 12 lower-case hexadecimal digits.
+The folder can hold only regular files. The guard refuses hard links, symbolic links and mounts.
+Each row gives the disk space that the files use.
+
+The sweep lists a folder only after `change_image_unclaimed_days` days and only if none of these sources names it.
+
+- Saved List items
+- Pending and reviewed rows in review lists
+- Commits that are not on `origin/main`
+- Publication plans
+- Review lists that local production documents name
+
+Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
+Before the first removal, the sweep reads all sources again without the lock. A damaged List item stops removal here.
+The sweep then takes `image_reference_lock` for one picture at a time.
+It checks all sources for that name again and releases the lock before the next picture.
+The List scan checks for item files and decodes matching items. An empty List stops removal.
+A failed read or a lock timeout keeps all remaining pictures.
+A new reference or a change to the folder keeps that picture.
+List writers can save text without the picture lock.
+Immediately before deletion, the sweep searches the saved List items for the picture name again.
+It then checks the stop request and approval. A stop or lost approval ends the batch.
+After each removal, the sweep records `unused change picture` in the build log.
+It then prints the result before the next removal.
+The record gives the bytes freed and the extent `whole` or `partial`.
+A partial removal, a failed record or a print error gives exit status 1. The sweep continues with the other folders.
+
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are change pictures, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -1093,18 +1124,33 @@ It is for one cleanup of the reviewed folders outside the folder model. A review
 The program checks each path again. A path stays when one of these checks fails:
 
 1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
-2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running session, or a mount point. It is not directly in the home folder. Neither its name nor the name of an entry in it has the id of a running session. The session folder of a staff row is the folder with the name of the row, and each folder with a record in `.holds` that names the row or its present session. A record that the program cannot read keeps its folder.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
-5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
-6. No process of this user that the scan can read uses it.
+5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review file. The summary names this time. The check reads the change time (ctime), which a copy or a move with an old time also sets. No entry is a link into `/nix`, because such a link can keep a built system. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it, and no process names it, or a path in it, in its command line. The check does not find a relative path, a variable other than `HOME`, a pattern (`*`), or a path with a space in the text of a shell command.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
 If the process scan is not complete, the program writes no list.
 
 The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
 The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
-No code removes a path of this kind yet, also after a yes.
+
+`scripts/lint/outside_sweep.py remove` removes the paths of the approved list on natedev, and no other path. The sweep timer does not start it.
+It needs `removal.mode = remove`, the proof record of `outside`, and nate's yes. The yes must be newer than each stop of the kind.
+The yes holds the rows of one list. A new yes for `outside` replaces the earlier yes, so finish the first list before a second one.
+Each path gets all checks again immediately before its removal, and two more checks:
+
+1. Its fingerprint is the same as in the list. So no entry in the path changed after the list.
+2. No program holds an `flock` lock on it, if it is a file. The program holds the lock itself while it removes the file.
+
+The removal takes only the entries that the last check read. A new or changed entry stops the removal of that path.
+The program reads the permission again before each removal.
+It reads the folders that must stay and the files in use again when the last read is older than the time that it took, about 1.4 seconds.
+Two paths of the list can hold the same file (a hard link). The removal of the first path changes that file, so the second path stays and needs a new list.
+It prints `removed`, or `stays` with the reason, for each path that exists. The totals at the end also count the paths that were gone.
+`sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
+If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
@@ -1191,7 +1237,10 @@ The record alone approves nothing. The command and each later removal check use 
 2. The transcript is in the project folder of a producer's worktree. The transcript of a unit, a showrunner or a subagent does not count.
 3. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate. A peer message, a hook text, a pasted block, a script line and a tool result do not count.
 4. The words are a plain yes. The first word is `yes`, `ok`, `okay`, `approve` or `approved`. Each other word is in `removal_yes.OTHER_WORDS`: `for`, `sure`, `to`, `all`, `that's`, `thats`, `it's`, `fine`, `good`, `please`, `delete`, `remove`, `them`, `it`, `go`, `ahead`, `recommended`, `thanks`. Case, dots, commas and brackets do not count. All other text is no yes, also `yes?`, an emoji or the name of a kind. The command prints the words that are not permitted, and the producer asks nate again for a plain yes.
-5. The last text of the producer before the yes shows the list mark of each kind. A text is one text block. The time gives the order, then the place in the file. The time of a prompt from the queue is the time when nate typed it, from its `enqueue` row. With no such row, nate must type the yes again. A text that is empty or only `—` does not count. The text must be after nate's turn before the yes. A command, a pasted block and a prompt with no line in the prompt record are also turns. If a mark is absent, the producer shows the list line of each kind again in one text and asks again.
+5. The last producer text before the yes must show the list mark of each kind. It must follow the previous human turn. Each text block counts as one text. The check ignores empty text and a single `—`. Time sets the order. File order resolves ties between texts.
+   A command, a paste and a prompt outside the prompt record each count as a turn. The check uses `sentAtMs` on each human user row that has this key, even without `promptSource`. The value must be a whole number of Unix milliseconds from zero through the row time.
+   Each delivery consumes the newest unused `enqueue` row with the same words, if one exists. A queued prompt uses that time only when it lacks `sentAtMs`. Commands and pastes without `sentAtMs` keep their row time.
+   All turns with the same delivery time must agree on one valid time of typing. If the time is missing, invalid or ambiguous, the user must type the yes again. If a mark is absent, the producer shows all list lines again in one text and asks again.
 
 A process checks each record one time. It reads only the `transcript_bytes` part, and the whole transcript only if that part does not prove the yes.
 The yes record stops a fault and a wrong record. A program that types into the producer's terminal can forge a yes. Only the root record stops that.

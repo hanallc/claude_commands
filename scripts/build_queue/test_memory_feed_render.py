@@ -138,6 +138,7 @@ def shared_chrome_debugger(case: type[unittest.TestCase]) -> HeldChrome:
 def hold_proof_chrome() -> None:
     """Hold the run folder and the Chrome of a proof that starts by hand, until the proof ends.
 
+    Report the exit status and messages of Chrome if the proof loses the debugger connection.
     The proof keeps the other end of stdin, so a killed proof also ends Chrome and removes the folders.
     The next run removes the folders if this process itself is killed.
     Node does not pass the hold of a copy run to this process, so the run folder is never inside a numbered copy.
@@ -145,7 +146,9 @@ def hold_proof_chrome() -> None:
     parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2], inside_copy=False)
     with test_run_folder(parent) as folder, chrome_debugger() as chrome:
         print(json.dumps([str(folder), chrome.address]), flush=True)
-        _ = sys.stdin.read()
+        proof = sys.stdin.read()
+        if LOST_DEBUGGER in proof:
+            print(chrome.report(proof), file=sys.stderr, flush=True)
 
 
 class BuildsPageProofFixture(unittest.TestCase):

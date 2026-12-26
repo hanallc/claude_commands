@@ -120,9 +120,10 @@ checkout_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -
     printf 'cargo-berth install failed during %s: checkout folder is inaccessible\n' "$step" >&2
     exit 1
 }
-# A detached run and an agent session put TMPDIR in a session folder, and a direct test refuses such a folder.
-# So the check gets its own folder in /tmp, as in a normal shell.
-check_directory=$(mktemp -d /tmp/cargo-berth-check.XXXXXX) || {
+# A detached run and an agent session put TMPDIR in a session folder. A direct test refuses that folder.
+# Omit both session IDs so the hourly cleanup can find the check folder in the scratch root.
+check_directory=$(env -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID \
+    "$checkout_directory/scripts/lib/py" "$checkout_directory/scripts/lib/scratch.py" new --name cargo-berth-check) || {
     printf 'cargo-berth install failed during %s: cannot create the test folder\n' "$step" >&2
     exit 1
 }

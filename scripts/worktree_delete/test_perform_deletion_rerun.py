@@ -54,17 +54,14 @@ class DeletionRerunTests(unittest.TestCase):
             f"roots.build={self.root / 'build'}\nroots.workspace={self.root / 'workspaces'}\n")
         self.scripts = self.root / "scripts/worktree_delete"
         self.scripts.mkdir(parents=True)
-        nonce_dir = self.root / "confirmations"
-        for name in ("record_confirmation.sh", "worktree_delete_validation.sh", "perform_deletion.sh"):
+        for name in ("confirm_gate.sh", "record_confirmation.sh", "worktree_delete_validation.sh", "perform_deletion.sh"):
             _ = shutil.copyfile(SCRIPTS / name, self.scripts / name)
-        _ = (self.scripts / "confirm_gate.sh").write_text((SCRIPTS / "confirm_gate.sh").read_text().replace(
-            'WT_CONFIRM_DIR="/tmp/claude/worktree_delete"', f"WT_CONFIRM_DIR={shlex.quote(str(nonce_dir))}"))
         for name in ("lib", "worktree"):
             (self.scripts.parent / name).symlink_to(SCRIPTS.parent / name, target_is_directory=True)
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text('{"schema": 2, "rows": []}')
         self.environment = {
-            **fixture_git_environment(self.root),
+            **fixture_git_environment(self.root), "XDG_STATE_HOME": str(self.root / "state-home"),
             **interpreter_cache_environment(self.root / "cache"),
             "CONF_DIR": str(settings), "WORKTREES_STATE_DIR": str(self.root / "state"),
             "GIT_CONFIG_SYSTEM": os.devnull, "GIT_ALLOW_PROTOCOL": "file", "STAFF_FILE": str(staff_file),
@@ -234,11 +231,9 @@ class ProtectedDeletionTests(unittest.TestCase):
         source = Path(__file__).resolve().parent
         self.scripts = self.root / "scripts/worktree_delete"
         self.scripts.mkdir(parents=True)
-        for name in ("record_confirmation.sh", "worktree_delete_validation.sh", "perform_deletion.sh"):
+        for name in ("confirm_gate.sh", "record_confirmation.sh", "worktree_delete_validation.sh", "perform_deletion.sh"):
             _ = shutil.copyfile(source / name, self.scripts / name)
-        self.nonce_dir = self.root / "confirmations"
-        _ = (self.scripts / "confirm_gate.sh").write_text((source / "confirm_gate.sh").read_text().replace(
-            'WT_CONFIRM_DIR="/tmp/claude/worktree_delete"', f"WT_CONFIRM_DIR={shlex.quote(str(self.nonce_dir))}"))
+        self.nonce_dir = self.root / "state/worktree-delete"
         for name in ("lib", "worktree"):
             (self.scripts.parent / name).symlink_to(source.parent / name, target_is_directory=True)
 
@@ -424,6 +419,9 @@ if [[ "$PYTHONPATH" == *:* ]]; then export PYTHONPATH="${{PYTHONPATH#*:}}"; else
                         self.confirm(checkout, preview_id)
                     else:
                         options.append("--automatic")
+                    self.assertTrue(list(self.nonce_dir.glob(f"{preview_id}.*")), "the preview is in the state folder")
+                if protected_preview:
+                    self.assertTrue((self.nonce_dir / f"{protected_preview}.confirmed").is_file())
                 nonces = {path: path.read_bytes() for path in self.nonce_dir.glob("*")}
                 result = attempt(checkout, worktree, "perform_deletion.sh", "integration", *options)
                 self.assertEqual(result.returncode, int(kept), result.stdout + result.stderr)
