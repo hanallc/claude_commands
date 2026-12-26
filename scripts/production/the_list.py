@@ -12261,7 +12261,7 @@ def _finish_found_answer(keeper: staff.StaffId, identity: str, question_id: str)
             answer = list_records.FoundWorkAnswer(choice)
             saved = _FoundAnswer(answer, words, request_id(request), number)
         case _:
-            raise ListError(f"Check the reservation for {identity} {question_id}.")
+            raise ListError(f"Check the reservation for {identity}.")
     _ = _save_answer(keeper, identity, question_id, answer, words, request, saved)
 
 
@@ -12275,7 +12275,7 @@ def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            raise ListError(f"Retry the change after the saved answer for {item.id} {q.question_id}.")
+            raise ListError(f"Retry the change after the saved answer for {item.id}.")
 
 
 def recover_found_answers() -> None:
@@ -12305,7 +12305,7 @@ def _found_child(keeper: staff.StaffId, item: ListItem, q: list_records.AgentQue
     if isinstance(saved.number, int) and store.path(f"L{number}").exists():
         child = list_records.load(keeper, f"L{number}")
         if not child.log or child.log[0].source != source:
-            raise ListError(f"Check the item for {item.id} {q.question_id} at L{number}.")
+            raise ListError(f"Check the item for {item.id} at L{number}.")
         return child
     fields: ItemChanges = {"item_type": subject.item_type, "done_when": subject.done_when,
                            "description": subject.words, "latest_status": source + ".",
@@ -12323,7 +12323,7 @@ def _found_child(keeper: staff.StaffId, item: ListItem, q: list_records.AgentQue
     _require_active_producers((item.producer,), staff.authority_snapshot())
     if saved.number is NextNumber.AVAILABLE:
         if claim.exists():
-            raise ListError(f"Retry the saved answer for {item.id} {q.question_id}.")
+            raise ListError(f"Retry the saved answer for {item.id}.")
         _reserve_number(store, number)
         data = {"number": number, "choice": saved.choice.value, "words": saved.words, "request": saved.request}
         write_text_atomic(claim, json.dumps(data) + "\n", new_file_mode=0o600)
@@ -12340,7 +12340,7 @@ def answer_request(item: ListItem, question_id: str) -> str:
             receipt = entry.what
             if isinstance(receipt, PageRequest) and receipt.action == "answer-question" and receipt.words == words:
                 return receipt.request.removeprefix("answer-question/")
-    raise ListError(f"Check the saved answer for {item.id} {question_id}.")
+    raise ListError(f"Check the saved answer for {item.id}.")
 
 
 def answer_question(keeper: staff.StaffId, identity: str, question_id: str,
@@ -12365,7 +12365,7 @@ def _save_answer(keeper: staff.StaffId, identity: str, question_id: str,
         if isinstance(status.number, int):
             if (status.answer != answer or (words and words != status.words)
                     or (isinstance(reserved, _FoundAnswer) and reserved.number != status.number)):
-                raise ActionChanged(f"{question_id} already has an answer. See L{status.number}.")
+                raise ActionChanged(f"This question already has an answer. See L{status.number}.")
             claim.unlink(missing_ok=True)
             return initial
         if isinstance(answer, list_records.FoundWorkAnswer) and status.answer == answer and not words:
@@ -13203,7 +13203,7 @@ def _item_ask(item: ListItem, ask_id: str) -> Ask:
     for ask in item.asks:
         if ask.ask_id == ask_id:
             return ask
-    raise ActionChanged(f"{item.id} has no ask {ask_id}")
+    raise ActionChanged(f"{item.id} does not have this request.")
 
 
 def _replace_ask(item: ListItem, changed: Ask) -> ListItem:
@@ -13398,10 +13398,13 @@ def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *
             _open(item)
         ask = _item_ask(item, ask_id)
         if ask.kind is AskKind.CHOICE:
-            raise ListError(f"{ask_id} is a choice")
+            raise ListError("This request is a choice.")
         if ask.kind is not AskKind.GO:
-            raise ListError(f"{ask_id} is an approval ask")
+            raise ListError("This request is an approval.")
         if ask.state is not expected:
+            if expected is GoState.OPEN:
+                state = ask.state.replace("_", " ")
+                raise ActionChanged(f"This request is {state}. Your press needs an open request.")
             raise ActionChanged(f"{ask_id} is {ask.state}; this change requires {expected}")
         changed = replace(ask, status=transition(ask, moment))
         saved = _close_ask(item, changed, moment) if ask.is_open else _replace_ask(item, changed)

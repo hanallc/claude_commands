@@ -7041,6 +7041,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 the_list.withdraw_ask(*keys, "The step can wait.", caller=MORTY)
             saved = list_records.load(MORTY.id, item.id)
             self.assertIs(saved.asks[0].state, final)
+
+            def press_no() -> list_records.Ask:
+                return the_list.close_go_no(*keys, source="nate")
+
             actions: tuple[tuple[list_records.GoState, Callable[[], object]], ...] = (
                 (state.OPEN, lambda: the_list.give_go(*keys, go_id, source="nate")),
                 (state.GIVEN, lambda: the_list.undo_go(*keys, go_id, source="nate")),
@@ -7048,13 +7052,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 (state.RUNNING, lambda: the_list.save_go_result(*keys, state=the_list.GoResultState.DONE,
                                                                result="Saved.", caller=OWNER)),
                 (state.OPEN, lambda: the_list.close_go_in_tab(*keys, caller=OWNER)),
-                (state.OPEN, lambda: the_list.close_go_no(*keys, source="nate")),
+                (state.OPEN, press_no),
                 (state.OPEN, lambda: the_list.withdraw_ask(*keys, "The step can wait.", caller=MORTY)),
             )
             for required, action in actions:
                 if required is not final:
-                    with self.subTest(state=final, required=required), self.assertRaises(list_records.ListError):
+                    with self.subTest(state=final, required=required), self.assertRaises(list_records.ListError) as error:
                         _ = action()
+                    if final is state.WITHDRAWN and action is press_no:
+                        self.assertEqual(str(error.exception), "This request is withdrawn. Your press needs an open request.")
             self.assertEqual(list_records.load(MORTY.id, item.id), saved)
 
     def test_go_notice_observes_each_saved_state_once_with_the_item_and_ask_key(self) -> None:

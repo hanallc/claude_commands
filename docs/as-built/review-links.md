@@ -1182,6 +1182,7 @@ Saved positions and exchange IDs identify copies in the display.
 Review keeps the legacy history when it cannot identify a copy.
 Review, the question count and `/next` interpret legacy local times in the user's zone.
 Mark read removes the mark.
+Review and Studio show “Marked read” for a change. The saved receipt keeps the question ID.
 Mark read also works when the Question owner is unavailable.
 An active Later value continues to apply after Mark read.
 A decision that still requires an action stays in Open after Mark read if Later does not hide it.

@@ -989,6 +989,45 @@ class ListPageTests(ListPageFixture):
  }
 """)
 
+    def test_local_ids_stay_in_agent_messages_and_leave_the_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the chart")
+        subject = list_records.FoundWork("Fix the chart", "Check Q1.", "All jobs show.", list_records.ItemType.BUG,
+                                         list_records.FoundWorkAnswer.QUEUE, "The chart must include each job.")
+        question = the_list.found_work(MORTY.id, item.id, OWNER, subject, request="chart")
+        saved = the_list.answer_question(MORTY.id, item.id, question.question_id,
+                                         list_records.FoundWorkAnswer.QUEUE, "", "answer")
+        notice = the_list.feedback_requests(saved)["answer"]
+        self.assertIn(f"{item.id} W1: Check Q1.", notice.words)
+        preview = list_page.list_words_preview(MORTY.id, notice, staff.snapshot(), saved)
+        self.assertTrue(preview["words"].startswith(f"{item.id}: Check Q1.\n"))
+        self.assertNotIn(f"{item.id} W1:", self.render_sequence_detail(saved))
+        status = saved.agent_questions[0].status
+        assert isinstance(status, list_records.AgentQuestionAnswer)
+        child = list_records.load(MORTY.id, f"L{status.number}")
+        receipt = list_records.ItemChange(NOW, "Marked read: Q12", "nate", extra_keys=(("change", "sdlc/C1"),))
+        detail = self.render_sequence_detail(replace(child, log=(*child.log, receipt)))
+        self.assertIn("<div>Marked read <small>", detail)
+        self.assertNotIn("Marked read: Q12", detail)
+        self.assertNotIn(f"Found work on {item.id} W1", detail)
+        self.assertIn(f"Found work on {item.id}.", detail)
+        no = list_records.PageFeedback("no", "nate pressed No on the Go request A2 of L42 (Chart): Check W1.",
+                                       action="go-no")
+        picture = list_records.PageFeedback("image", "L5/Q2\nPicture failed.", action="action-words")
+        personal = list_records.PageFeedback("tell", "L42 W1: I checked Q1.", action="tell")
+        for value, shown in (
+            (no, "nate pressed No on the Go request of L42 (Chart): Check W1."),
+            (picture, "L5\nPicture failed."),
+            (personal, personal.words),
+            ("Found work on L42 W1", "Found work on L42"),
+            ("Found work on L42 W1 in Q1.", "Found work on L42 W1 in Q1."),
+            ("Marked read: Q1", "Marked read"),
+            ("Marked read: great", "Marked read: great"),
+            ("Marked read: Q1 is correct", "Marked read: Q1 is correct"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(list_page.shown_list_text(value), shown)
+
     def test_question_back_keeps_the_question_and_wait_until_the_answer(self) -> None:
         root = self.root / "reviews"
         folder = list_records.folder(MORTY.id)

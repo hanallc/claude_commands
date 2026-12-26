@@ -3274,6 +3274,8 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
         if index in filed_copies:
             continue
         words = entry.words
+        if isinstance(item.source, review_items.ChangeSource) and entry.who == 'nate' and words.startswith('Marked read: '):
+            words = 'Marked read'
         if isinstance(handoff, review_items.FiledReviewExchange) and index in handoff.answer_events:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
