@@ -154,8 +154,8 @@ class ListPageDeliveryTests(ListPageFixture):
 
             self.assertEqual(len(deliveries), 3)
             self.assertEqual(len({delivery.attempt for delivery in deliveries}), 3)
-            self.assertTrue(all(delivery.recipients == (OWNER.id,) and words in delivery.message
-                                for delivery in deliveries))
+            self.assertEqual([delivery.recipients for delivery in deliveries], [(OTHER.id, MORTY.id)] * 3)
+            self.assertTrue(all(words in delivery.message for delivery in deliveries))
             row = change_page.answer_row(replace(page, rows=('C1',)), 'C1')
             self.assertEqual([event.words for event in review_events.decode(row['Review log'])],
                              ['feedback: ' + words] * 3)
