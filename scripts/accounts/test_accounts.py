@@ -7,6 +7,7 @@ from scripts.direct import pass_record as pass_recorder
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.conf_fixture import config_lines, write_session_retries_fixture
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 import sys
@@ -10961,6 +10962,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def setUp(self) -> None:
         from scripts.production import staff_test_support
 
+        _ = self.enterContext(fsync_skipped())
         _ = self.enterContext(patch.object(staff_test_support, "config_environment", write_pane_move_staff_settings))
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
