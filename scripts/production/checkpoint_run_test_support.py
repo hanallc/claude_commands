@@ -279,8 +279,13 @@ class _CheckpointProcesses:
         return forked_main(_publisher_child, command, dict(os.environ), Path.cwd(), group=streams)
 
 
+def forked_publisher() -> AbstractContextManager[object]:
+    """Run the publisher in a fork that keeps the test's machine name."""
+    return patch.object(merge_checkpoint, "subprocess", _CheckpointProcesses())
+
+
 def use_forked_publisher() -> None:
-    _ = unittest.enterModuleContext(patch.object(merge_checkpoint, "subprocess", _CheckpointProcesses()))
+    _ = unittest.enterModuleContext(forked_publisher())
 
 
 def setUpModule() -> None:

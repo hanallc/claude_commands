@@ -3242,6 +3242,9 @@ class ReadyListTests(ProducerFixture):
     def test_an_unreadable_list_leaves_a_merge_of_the_run_incomplete(self) -> None:
         """List 2467 rule 1: the pair check cannot read the List, so the merge of this run is not finished."""
         merged = self.merge_change("Change-Review: Panel | Read | Panel result")
+        work = the_list.add(KEEPER_ID, "Panel", owner=self.unit.id, source="test", changes={})
+        text_merge = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — panel internals",
+                                       branch="internals")
         self.promote()
         list_records.folder(KEEPER_ID).mkdir(parents=True, exist_ok=True)
         _ = (list_records.folder(KEEPER_ID) / "L900.md").write_text("This List item has no frontmatter.\n")
@@ -3249,6 +3252,11 @@ class ReadyListTests(ProducerFixture):
         _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
         self.assertTrue(any("cannot read the List to check entries" in problem for problem in limit.incomplete),
                         limit.incomplete)
+
+        (list_records.folder(KEEPER_ID) / "L900.md").unlink()
+        self.assertEqual(self.ready()[0], 0)
+        self.assertEqual([row["Item"] for row in change_review.pending(self.listing) if text_merge[:8] in row["Merged"]],
+                         [work.id])
 
     def test_a_scan_reads_the_merges_of_its_run_before_older_merges(self) -> None:
         """List 2607 (morty): the limit can cut only older work, so the first read goes to the merge of this run."""
@@ -3316,6 +3324,70 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual((original / source["file"]).read_bytes(), expected.read_bytes())
         assert "before" in pair
         self.assertEqual((images / pair["id"] / pair["before"]).read_bytes(), before.read_bytes())
+
+    def test_a_manual_table_row_covers_the_text_entry_for_its_item_and_merge(self) -> None:
+        work = the_list.add(KEEPER_ID, "Panel", owner=self.unit.id, source="test", changes={})
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — panel internals")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        image = fixture_image()
+        code, _, error = run("add", "--production", "top", "--repo", str(self.repo), "--merged", merged,
+                             "--change", "No visible change: Panel internals.", "--check", "Read", "--see", "Ready",
+                             "--item", work.id, "--image", image)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.ready()[0], 0)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)],
+                         ["No visible change: Panel internals."])
+
+        with self.subTest(row="withdrawn from the item"):
+            self.assertTrue(change_review.withdraw_row(self.listing, "C1", "Wrong panel", datetime.now(UTC),
+                                                       self.doc, off_item=True))
+            _ = self.merge_change(f"Change-Review: New panel | Read | Open | image {image}", branch="new-panel")
+            self.promote()
+            self.assertEqual(self.ready()[0], 0)
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["New panel"])
+
+        with self.subTest(row="joined add requests"):
+            joined = fixture_image()
+            code, _, error = run("add", "--production", "top", "--repo", str(self.repo), "--merged", merged,
+                                 "--change", "Window", "--check", "Read", "--see", "Open",
+                                 "--item", work.id, "--image", joined)
+            self.assertEqual(code, 0, error)
+            request = next(row["Add request"] for row in change_review.pending(self.listing) if row["Change"] == "Window")
+            _ = self.listing.write_text(self.listing.read_text().replace(request, "a" * 32 + ", " + request))
+            _ = self.merge_change(f"Change-Review: Frame | Read | Blue | image {joined}", branch="frame")
+            self.promote()
+            self.assertEqual(self.ready()[0], 0)
+            self.assertNotIn("Frame", [row["Change"] for row in change_review.pending(self.listing)])
+
+    def test_a_manual_picture_on_an_item_covers_other_merges_only_on_its_list(self) -> None:
+        list_settings.write_routes(list_records.folder(KEEPER_ID), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        work = the_list.add(KEEPER_ID, "Panel", owner=self.unit.id, source="test", changes={})
+        other = the_list.add(KEEPER_ID, "Title", owner=self.unit.id, source="test", changes={})
+        image, separate = fixture_image(), fixture_image()
+        earlier = self.merge_change("Change-Review: none — setup", branch="setup")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        code, _, error = run("add", "--production", "top", "--repo", str(self.repo), "--merged", earlier,
+                             "--change", "Panel", "--check", "Read", "--see", "Ready", "--item", work.id, "--image", image)
+        self.assertEqual(code, 0, error)
+        _ = self.merge_change(f"Change-Review-Item: {other.id}\n"
+                              + f"Change-Review: Title | Read | Left | image {image}\n"
+                              + f"Change-Review: Border | Read | Right | image {image}")
+        self.promote()
+        self.assertEqual(self.ready()[0], 0)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Panel"])
+        limit = change_review.ScanLimit(float("inf"))
+        _ = change_review.list_ready_rows(self.repo, self.doc, "integration", limit=limit)
+        self.assertEqual(limit.read, 0)
+
+        with self.subTest(picture="No manual row"):
+            _ = self.merge_change(f"Change-Review-Item: {other.id}\n"
+                                  + f"Change-Review: Size | Read | Large | image {separate}\n"
+                                  + f"Change-Review: Color | Read | Red | image {separate}", branch="colors")
+            self.promote()
+            self.assertEqual(self.ready()[0], 0)
+            self.assertCountEqual([row["Change"] for row in change_review.pending(self.listing)], ["Panel", "Size", "Color"])
 
     def test_list_ready_covers_a_line_whose_images_page_picture_is_approved(self) -> None:
         images = self.root / "links" / image_store.IMAGES_FOLDER
@@ -3490,6 +3562,20 @@ class ReadyListTests(ProducerFixture):
                     self.assertEqual(row["Producer"], "")
                     self.assertEqual(row["Production"], unit_lookup.doc_owner(self.doc, staff.snapshot()).id)
 
+        with self.subTest(destination="main"):
+            _ = self.git("checkout", "-b", "direct")
+            _ = self.git("commit", "--allow-empty", "-m",
+                         pictured_review_lines("checkpoint(old-branch): direct\n\nChange-Review: Direct | Read | Ready"))
+            _ = self.git("checkout", "integration")
+            _ = self.git("merge", "--no-ff", "direct", "-m", "Merge direct into integration")
+            _ = self.git("push", "origin", "HEAD:main")
+            self.assertEqual(self.ready()[0], 0)
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)].count("Direct"), 1)
+            written = self.listing.read_bytes()
+            self.assertEqual(self.ready()[0], 0)
+            self.assertEqual(self.listing.read_bytes(), written)
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)].count("Direct"), 1)
+
     def test_a_second_scan_of_an_unregistered_unit_adds_no_row_or_staff_note(self) -> None:
         _ = self.merge_change("Change-Review: First | Read | First result\n"
                               + "Change-Review: Second | Read | Second result\n"
@@ -3608,7 +3694,7 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(len(added), 4)
 
     def test_text_matching_reserves_its_row_before_an_edited_row_covers_another_change(self) -> None:
-        _ = self.merge_change("Change-Review: First | Read | First result\n"
+        earlier = self.merge_change("Change-Review: First | Read | First result\n"
                               + "Change-Review: Second | Read | Second result")
         self.promote()
         self.assertEqual(self.ready()[0], 0)
@@ -3618,6 +3704,31 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.ready(), (0, "", ""))
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited first", "Second"])
         self.assertEqual(self.listing.read_bytes(), written)
+
+        with self.subTest(words="Two titles with different pictures"):
+            producer = self.branch_unit("titles", "titles", "titles", "titles.md")
+            first, second = fixture_image(), fixture_image()
+            merged = self.merge_change(f"Change-Review: Title | Read | Left | image {first}\n"
+                                       + f"Change-Review: Title | Read | Right | image {second}\n"
+                                       + "Change-Review: Caption | Read | Below", branch="titles")
+            self.promote()
+            _ = change_review.append_rows(self.listing, [Visible("Title", "Read", "Right", image=second),
+                                                         Visible("Title", "Read", "Left", image=first)],
+                                          date(2026, 11, 7), merged[:8], self.doc,
+                                          producers=[producer.id, producer.id], record=staff.snapshot())
+            before_scan = self.listing.read_bytes()
+            self.assertEqual(self.ready()[0], 0)
+            self.assertCountEqual([row["Change"] for row in change_review.pending(self.listing)],
+                                  ["Edited first", "Second", "Title", "Title", "Caption"])
+
+        with self.subTest(cover="A manual row has the first picture"):
+            _ = self.listing.write_bytes(before_scan)
+            code, _, error = run("add", "--production", "top", "--repo", str(self.repo), "--merged", earlier,
+                                 "--change", "Overview", "--check", "Read", "--see", "Left", "--image", first)
+            self.assertEqual(code, 0, error)
+            _ = change_review.list_ready(self.repo, self.doc, "integration", review_list=self.listing)
+            self.assertCountEqual([row["Change"] for row in change_review.pending(self.listing)],
+                                  ["Edited first", "Second", "Title", "Title", "Overview", "Caption"])
 
     def test_one_edited_row_leaves_the_second_change_of_its_merge_uncovered(self) -> None:
         merged = self.merge_change("Change-Review: First | Read | First result\n"
@@ -3822,17 +3933,54 @@ class ReadyListTests(ProducerFixture):
 
     def test_a_child_scan_skips_the_merges_its_parent_made_before_the_fork(self) -> None:
         child_doc, units = self.hand_merged_base()
+        _ = self.git("merge", "--ff-only", "child-integration")
+        _ = self.git("checkout", "-b", "parent-change")
+        _ = self.git("commit", "--allow-empty", "-m",
+                     pictured_review_lines("fix(parent): light\n\nChange-Review: Light | Read | On"))
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", "parent-change", "-m", "Hand merge the light")
+        _ = self.git("push", "origin", "HEAD:main")
         _ = change_review.list_ready(self.repo, child_doc, "child-integration")
         rows = change_review.pending(self.listing)
         self.assertEqual([(row["Change"], row["Producer"], row["Production"]) for row in rows],
                          [("Door", units["praxis"].id, units["child"].id)])
 
+        _ = change_review.list_ready(self.repo, self.doc, "integration")
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Door", "Cable", "Fires", "Light"])
+
+    def test_a_parent_writes_the_child_merge_that_both_branches_share(self) -> None:
+        child_doc, units = self.hand_merged_base()
+        _ = self.git("push", "origin", "child-integration:integration")
+        _ = change_review.list_ready(self.repo, child_doc, "child-integration")
+        _ = change_review.list_ready(self.repo, self.doc, "integration")
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Producer"], row["Production"]) for row in rows if row["Change"] == "Door"],
+                         [(units["praxis"].id, units["child"].id)])
+
     def test_a_hand_merge_row_names_the_merging_production_and_no_producer(self) -> None:
-        _, units = self.hand_merged_base()
+        child_doc, units = self.hand_merged_base()
         _ = change_review.list_ready(self.repo, self.doc, "integration")
         rows = change_review.pending(self.listing)
         self.assertEqual([(row["Change"], row["Producer"], row["Production"]) for row in rows],
                          [("Cable", "", units["top"].id), ("Fires", "", units["top"].id)])
+
+        with self.subTest(integration="advances before the child scans"):
+            _ = self.git("push", "origin", "child-integration:integration")
+            _ = change_review.list_ready(self.repo, child_doc, "child-integration")
+            _ = change_review.list_ready(self.repo, self.doc, "integration")
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)].count("Door"), 1)
+
+        with self.subTest(integration="advances when the child has a separate list and loses its branch"):
+            _ = self.git("push", "--force", "origin", "integration")
+            self.listing.unlink()
+            change_review._scan_record(self.doc, "integration", ".txt").unlink()  # pyright: ignore[reportPrivateUsage]
+            child_list = self.root / "change-review - child.md"
+            _ = child_doc.write_text(child_doc.read_text().replace(str(self.listing), str(child_list)))
+            _ = change_review.list_ready(self.repo, self.doc, "integration")
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Cable", "Fires"])
+            _ = self.git("push", "origin", "child-integration:integration", ":child-integration")
+            _ = change_review.list_ready(self.repo, self.doc, "integration")
+            self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Cable", "Fires", "Door"])
 
     def test_the_parent_scan_adds_its_own_merges_after_a_child_scan(self) -> None:
         child_doc, _ = self.hand_merged_base()

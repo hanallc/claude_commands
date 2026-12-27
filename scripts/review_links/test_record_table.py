@@ -275,6 +275,7 @@ const content={
   '[data-empty]':empty,'table':table,'[data-missing-keys]':notice})[selector],
  querySelectorAll:selector=>selector==='[data-list-item]' ? rows : [],
 };
+class MutationObserver{observe(){} disconnect(){}}
 const document={createElement:element,getElementById:()=>null};
 const location={search:queryString,hash:fragment,pathname:'/console/review.html'};
 const history={replaceState(_state,_title,url){this.url=url;}};
