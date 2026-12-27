@@ -301,8 +301,11 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                 command.finish()
             self.assertEqual(process.returncode, status, output)
             self.assertEqual(kept.read_bytes(), str(status).encode())
-            self.assertTrue(output.decode().endswith(f'guest ran in {self.guest_home / "build/claude/mac-linux"}\n'),
-                            output)
+            ending = f'guest ran in {self.guest_home / "build/claude/mac-linux"}\n'
+            if status == 4:
+                storage = mac_linux.guest_temporary_storage()
+                ending += f'\n/tmp was in memory with a limit of {storage.limit_bytes / 2**30:g} GiB.\n'
+            self.assertTrue(output.decode().endswith(ending), output)
             # start reads the start line, so the process output does not hold it.
             self.assertNotIn(mac_linux.RUN_START.encode(), output)
             self.assertEqual(self.git('for-each-ref', 'refs/mac-linux'), '')

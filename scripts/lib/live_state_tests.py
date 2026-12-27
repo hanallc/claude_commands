@@ -213,6 +213,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read kernel process state to check that the fixture descendants have ended.", (
         ("test_a_stopped_natedev_side_ends_the_guest_run_with_no_cleanup",
          "for entry in Path('/proc').iterdir():"),
+        ("test_private_tmp_survives_only_until_the_command_ends",
+         "for link in Path('/proc').glob('[0-9]*/ns/mnt'):"),
         ("test_the_link_watcher_ends_with_the_run_and_leaves_no_process",
          "for entry in Path('/proc').iterdir():"),
     )),
